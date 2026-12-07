@@ -4,6 +4,7 @@
 struct term_font;
 struct term_xkb;
 struct term_kms;
+struct term_gpu;
 
 int term_font_open(const char *family, int px_size, struct term_font **out_font);
 void term_font_close(struct term_font *font);
@@ -26,6 +27,7 @@ int term_kms_open(int vt_num, struct term_kms **out_kms);
 void term_kms_close(struct term_kms *kms);
 int term_kms_width(const struct term_kms *kms);
 int term_kms_height(const struct term_kms *kms);
+int term_kms_dpi(const struct term_kms *kms);
 int term_kms_active(const struct term_kms *kms);
 int term_kms_fd(const struct term_kms *kms);
 int term_kms_switch_vt(struct term_kms *kms, int vt_num);
@@ -47,6 +49,38 @@ void term_kms_blit_alpha(
     int bg_rgb
 );
 int term_kms_present(struct term_kms *kms);
+
+int term_gpu_open_dmabuf(int width, int height, struct term_gpu **out_gpu);
+int term_gpu_open_kms(struct term_kms *kms, struct term_gpu **out_gpu);
+void term_gpu_close(struct term_gpu *gpu);
+int term_gpu_resize(struct term_gpu *gpu, int width, int height);
+int term_gpu_dmabuf_fd(const struct term_gpu *gpu, int slot);
+int term_gpu_send_dmabuf(const struct term_gpu *gpu, int slot, const char *abstract_name);
+int term_gpu_dmabuf_stride(const struct term_gpu *gpu, int slot);
+int term_gpu_dmabuf_mod_hi(const struct term_gpu *gpu, int slot);
+int term_gpu_dmabuf_mod_lo(const struct term_gpu *gpu, int slot);
+void term_gpu_set_grid(struct term_gpu *gpu, int cols, int rows, int cell_w, int cell_h, int pad);
+void term_gpu_clear_atlas(struct term_gpu *gpu);
+void term_gpu_upload_row(
+    struct term_gpu *gpu,
+    struct term_font *font,
+    int row,
+    const long *row_data,
+    unsigned long row_data_len
+);
+void term_gpu_begin_frame(struct term_gpu *gpu, int slot, int bg_rgb);
+void term_gpu_draw_cells(struct term_gpu *gpu, int cur_col, int cur_row, int cur_rgb, int cur_mode);
+void term_gpu_draw_image(
+    struct term_gpu *gpu,
+    int x,
+    int y,
+    int w,
+    int h,
+    const long *rgba,
+    unsigned long rgba_len
+);
+int term_gpu_end_frame(struct term_gpu *gpu, int slot);
+int term_gpu_present_kms(struct term_gpu *gpu, struct term_kms *kms);
 
 int term_pam_auth(const char *user, const char *password);
 

@@ -65,6 +65,8 @@
           vulkan-loader
           libxkbcommon
           wayland
+          libglvnd
+          libgbm
           freetype
           fontconfig
           libdrm

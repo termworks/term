@@ -9,6 +9,8 @@ let
     pkgs.fontconfig
     pkgs.libxkbcommon
     pkgs.libdrm
+    pkgs.libglvnd
+    pkgs.libgbm
     pkgs.seatd
     pkgs.udev
     pkgs.linux-pam

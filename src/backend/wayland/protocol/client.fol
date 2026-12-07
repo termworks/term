@@ -1,28 +1,16 @@
-// SHM double-buffered pixel slots, window lifecycle, and frame presentation.
+// SHM fallback slots, zero-copy DMA-BUF slots, frame pacing, and window lifecycle.
 
 pro (Client[mut, bor])destroy_slot(slot: int): non = {
     var empty: vec[int] = {};
     if (slot == 0) {
-        if (self.buf0_id != 0) {
-            var s: int = send_msg(self.sock, self.buf0_id, 0, [bor]empty);
-            self.buf0_id = 0;
-        } else {};
-        if (self.map0 > 0) {
-            var m: int = std::unix::mmap_close(self.map0);
-            self.map0 = 0;
-        } else {};
+        if (self.buf0_id != 0) { var s: int = send_msg(self.sock, self.buf0_id, 0, [bor]empty); self.buf0_id = 0; } else {};
+        if (self.map0 > 0) { var m: int = std::unix::mmap_close(self.map0); self.map0 = 0; } else {};
         self.buf0_w = 0;
         self.buf0_h = 0;
         self.buf0_busy = false;
     } else {
-        if (self.buf1_id != 0) {
-            var s: int = send_msg(self.sock, self.buf1_id, 0, [bor]empty);
-            self.buf1_id = 0;
-        } else {};
-        if (self.map1 > 0) {
-            var m: int = std::unix::mmap_close(self.map1);
-            self.map1 = 0;
-        } else {};
+        if (self.buf1_id != 0) { var s: int = send_msg(self.sock, self.buf1_id, 0, [bor]empty); self.buf1_id = 0; } else {};
+        if (self.map1 > 0) { var m: int = std::unix::mmap_close(self.map1); self.map1 = 0; } else {};
         self.buf1_w = 0;
         self.buf1_h = 0;
         self.buf1_busy = false;
@@ -31,26 +19,17 @@ pro (Client[mut, bor])destroy_slot(slot: int): non = {
 };
 
 pro (Client[mut, bor])ensure_slot(slot: int, w: int, h: int): bol = {
-    if (slot == 0 and self.buf0_id != 0 and self.buf0_w == w and self.buf0_h == h) {
-        return true;
-    } else {};
-    if (slot == 1 and self.buf1_id != 0 and self.buf1_w == w and self.buf1_h == h) {
-        return true;
-    } else {};
+    if (slot == 0 and self.buf0_id != 0 and self.buf0_w == w and self.buf0_h == h) { return true; } else {};
+    if (slot == 1 and self.buf1_id != 0 and self.buf1_w == w and self.buf1_h == h) { return true; } else {};
 
     self.destroy_slot(slot);
     var stride: int = w * 4;
     var size: int = stride * h;
     var fd: int = std::unix::memfd_create("term-shm", size);
-    if (fd < 0) {
-        return false;
-    } else {};
+    if (fd < 0) { return false; } else {};
     var prot: int = std::unix::PROT_READ + std::unix::PROT_WRITE;
     var map: int = std::unix::mmap_open(fd, 0, size, prot, true);
-    if (map <= 0) {
-        var cl: int = std::unix::close(fd);
-        return false;
-    } else {};
+    if (map <= 0) { var cl: int = std::unix::close(fd); return false; } else {};
 
     var pool_id: int = self.alloc_id();
     var[mut] pool_req: WireBuf = wire_buf();
@@ -58,10 +37,7 @@ pro (Client[mut, bor])ensure_slot(slot: int, w: int, h: int): bol = {
     pool_req.u32(size);
     var sent_pool: int = send_msg_fd(self.sock, self.shm_id, 0, [bor]pool_req.bytes, fd);
     var cl_fd: int = std::unix::close(fd);
-    if (sent_pool < 0) {
-        var cl_map: int = std::unix::mmap_close(map);
-        return false;
-    } else {};
+    if (sent_pool < 0) { var cl_map: int = std::unix::mmap_close(map); return false; } else {};
 
     var buf_id: int = self.alloc_id();
     var[mut] buf_req: WireBuf = wire_buf();
@@ -74,24 +50,126 @@ pro (Client[mut, bor])ensure_slot(slot: int, w: int, h: int): bol = {
     var sent_buf: int = send_msg(self.sock, pool_id, 0, [bor]buf_req.bytes);
     var empty: vec[int] = {};
     var sent_destroy: int = send_msg(self.sock, pool_id, 1, [bor]empty);
-    if (sent_buf < 0) {
-        var cl_map: int = std::unix::mmap_close(map);
-        return false;
-    } else {};
+    if (sent_buf < 0) { var cl_map: int = std::unix::mmap_close(map); return false; } else {};
 
     if (slot == 0) {
-        self.buf0_id = buf_id;
-        self.map0 = map;
-        self.buf0_w = w;
-        self.buf0_h = h;
-        self.buf0_busy = false;
+        self.buf0_id = buf_id; self.map0 = map; self.buf0_w = w; self.buf0_h = h; self.buf0_busy = false;
     } else {
-        self.buf1_id = buf_id;
-        self.map1 = map;
-        self.buf1_w = w;
-        self.buf1_h = h;
-        self.buf1_busy = false;
+        self.buf1_id = buf_id; self.map1 = map; self.buf1_w = w; self.buf1_h = h; self.buf1_busy = false;
     };
+    return true;
+};
+
+pro[exp] (Client[mut, bor])destroy_dmabuf_slots(): non = {
+    var empty: vec[int] = {};
+    if (self.dmabuf_buf0_id != 0) {
+        var s0: int = send_msg(self.sock, self.dmabuf_buf0_id, 0, [bor]empty);
+        self.dmabuf_buf0_id = 0;
+    } else {};
+    if (self.dmabuf_buf1_id != 0) {
+        var s1: int = send_msg(self.sock, self.dmabuf_buf1_id, 0, [bor]empty);
+        self.dmabuf_buf1_id = 0;
+    } else {};
+    self.dmabuf_busy0 = false;
+    self.dmabuf_busy1 = false;
+    self.dmabuf_w = 0;
+    self.dmabuf_h = 0;
+    return;
+};
+
+pro (Client[mut, bor])create_dmabuf_buffer(fd: int, w: int, h: int, stride: int, mod_hi: int, mod_lo: int): int = {
+    if (self.dmabuf_id == 0 or fd < 0) { return 0; } else {};
+    var params_id: int = self.alloc_id();
+    var[mut] cp: WireBuf = wire_buf();
+    cp.u32(params_id);
+    if (send_msg(self.sock, self.dmabuf_id, 1, [bor]cp.bytes) < 0) { return 0; } else {};
+
+    var[mut] add: WireBuf = wire_buf();
+    add.u32(0);
+    add.u32(0);
+    add.u32(stride);
+    add.u32(mod_hi);
+    add.u32(mod_lo);
+    if (send_msg_fd(self.sock, params_id, 1, [bor]add.bytes, fd) < 0) { return 0; } else {};
+
+    var buf_id: int = self.alloc_id();
+    var[mut] im: WireBuf = wire_buf();
+    im.u32(buf_id);
+    im.u32(w);
+    im.u32(h);
+    im.u32(DRM_FORMAT_XRGB8888);
+    im.u32(0);
+    var ok: int = send_msg(self.sock, params_id, 3, [bor]im.bytes);
+    var empty: vec[int] = {};
+    var dp: int = send_msg(self.sock, params_id, 0, [bor]empty);
+    if (ok < 0) { return 0; } else {};
+    return buf_id;
+};
+
+pro[exp] (Client[mut, bor])bind_dmabuf_pair(
+    w: int, h: int,
+    fd0: int, stride0: int, mod_hi0: int, mod_lo0: int,
+    fd1: int, stride1: int, mod_hi1: int, mod_lo1: int,
+): bol = {
+    self.destroy_dmabuf_slots();
+    var b0: int = self.create_dmabuf_buffer(fd0, w, h, stride0, mod_hi0, mod_lo0);
+    var b1: int = self.create_dmabuf_buffer(fd1, w, h, stride1, mod_hi1, mod_lo1);
+    if (b0 == 0 or b1 == 0) {
+        self.destroy_dmabuf_slots();
+        return false;
+    } else {};
+    self.dmabuf_buf0_id = b0;
+    self.dmabuf_buf1_id = b1;
+    self.dmabuf_w = w;
+    self.dmabuf_h = h;
+    return true;
+};
+
+pro[exp] (Client[mut, bor])next_dmabuf_slot(): int = {
+    if (not self.dmabuf_busy0) { self.active_slot = 0; return 0; } else {};
+    if (not self.dmabuf_busy1) { self.active_slot = 1; return 1; } else {};
+    var rt: bol = self.roundtrip();
+    if (not self.dmabuf_busy1) { self.active_slot = 1; return 1; } else {};
+    self.active_slot = 0;
+    return 0;
+};
+
+pro[exp] (Client[mut, bor])present_dmabuf(slot: int): bol = {
+    var[mut] buf_id: int = self.dmabuf_buf0_id;
+    if (slot == 1) {
+        buf_id = self.dmabuf_buf1_id;
+        self.dmabuf_busy1 = true;
+    } else {
+        self.dmabuf_busy0 = true;
+    };
+    if (buf_id == 0) { return false; } else {};
+
+    var[mut] att: WireBuf = wire_buf();
+    att.u32(buf_id);
+    att.u32(0);
+    att.u32(0);
+    if (send_msg(self.sock, self.surface_id, 1, [bor]att.bytes) < 0) { return false; } else {};
+
+    var[mut] dmg: WireBuf = wire_buf();
+    dmg.u32(0);
+    dmg.u32(0);
+    dmg.u32(self.width);
+    dmg.u32(self.height);
+    if (send_msg(self.sock, self.surface_id, 2, [bor]dmg.bytes) < 0) { return false; } else {};
+
+    if (not self.frame_pending) {
+        var fcb: int = self.alloc_id();
+        var[mut] fr: WireBuf = wire_buf();
+        fr.u32(fcb);
+        if (send_msg(self.sock, self.surface_id, 3, [bor]fr.bytes) >= 0) {
+            self.frame_cb_id = fcb;
+            self.frame_pending = true;
+        } else {};
+    } else {};
+
+    var empty: vec[int] = {};
+    if (send_msg(self.sock, self.surface_id, 6, [bor]empty) < 0) { return false; } else {};
+    self.dirty = false;
     return true;
 };
 
@@ -100,22 +178,16 @@ pro open_wayland_socket(): int = {
     var display: str = std::os::env("WAYLAND_DISPLAY");
     if (.len(display) > 0) {
         var explicit: str = socket_path(runtime_dir, display);
-        if (.len(explicit) == 0) {
-            return 0 - 1;
-        } else {};
+        if (.len(explicit) == 0) { return 0 - 1; } else {};
         return std::unix::connect(explicit, std::unix::SOCK_STREAM);
     } else {};
-    if (.len(runtime_dir) == 0) {
-        return 0 - 1;
-    } else {};
+    if (.len(runtime_dir) == 0) { return 0 - 1; } else {};
     var candidates: vec[str] = { "wayland-0", "wayland-1", "wayland-2", "wayland-3" };
     var[mut] i: int = 0;
     loop (i < .len(candidates)) {
         var path: str = socket_path(runtime_dir, candidates[i]);
         var s: int = std::unix::connect(path, std::unix::SOCK_STREAM);
-        if (s >= 0) {
-            return s;
-        } else {};
+        if (s >= 0) { return s; } else {};
         i = i + 1;
     };
     return 0 - 1;
@@ -123,84 +195,58 @@ pro open_wayland_socket(): int = {
 
 pro[exp] connect_window(cfg: app::Config): Client = {
     var[mut] c: Client = {
-        sock = 0 - 1,
-        next_id = 2,
-        registry_id = 0,
-        compositor_id = 0,
-        shm_id = 0,
-        xdg_wm_base_id = 0,
-        seat_id = 0,
-        decor_mgr_id = 0,
-        surface_id = 0,
-        xdg_surface_id = 0,
-        xdg_toplevel_id = 0,
-        decor_id = 0,
-        keyboard_id = 0,
-        pointer_id = 0,
-        sync_cb_id = 0,
-        sync_done = false,
-        buf0_id = 0,
-        map0 = 0,
-        buf0_w = 0,
-        buf0_h = 0,
-        buf0_busy = false,
-        buf1_id = 0,
-        map1 = 0,
-        buf1_w = 0,
-        buf1_h = 0,
-        buf1_busy = false,
-        active_slot = 0,
-        width = cfg.width,
-        height = cfg.height,
-        pending_w = 0,
-        pending_h = 0,
-        configured = false,
-        resized = false,
-        closed = true,
-        focused = true,
-        dirty = true,
-        mods = 0,
-        repeat_rate = 25,
-        repeat_delay = 400,
-        pointer_x = 0,
-        pointer_y = 0,
-        keymap_fd = 0 - 1,
-        keymap_size = 0,
-        rx = {},
-        events = {},
+        sock = 0 - 1, next_id = 2,
+        registry_id = 0, compositor_id = 0, shm_id = 0, dmabuf_id = 0,
+        xdg_wm_base_id = 0, seat_id = 0, decor_mgr_id = 0,
+        output_id = 0, frac_mgr_id = 0, frac_scale_id = 0,
+        data_mgr_id = 0, data_dev_id = 0, data_src_id = 0, sel_offer_id = 0,
+        surface_id = 0, xdg_surface_id = 0, xdg_toplevel_id = 0, decor_id = 0,
+        keyboard_id = 0, pointer_id = 0,
+        sync_cb_id = 0, sync_done = false,
+        frame_cb_id = 0, frame_pending = false,
+        buf0_id = 0, map0 = 0, buf0_w = 0, buf0_h = 0, buf0_busy = false,
+        buf1_id = 0, map1 = 0, buf1_w = 0, buf1_h = 0, buf1_busy = false,
+        dmabuf_buf0_id = 0, dmabuf_buf1_id = 0, dmabuf_busy0 = false, dmabuf_busy1 = false,
+        dmabuf_w = 0, dmabuf_h = 0, active_slot = 0,
+        width = cfg.width, height = cfg.height, pending_w = 0, pending_h = 0,
+        scale_120 = 120, scale_changed = false,
+        configured = false, resized = false, closed = true, focused = true, dirty = true,
+        mods = 0, last_serial = 0, repeat_rate = 25, repeat_delay = 400,
+        pointer_x = 0, pointer_y = 0, keymap_fd = 0 - 1, keymap_size = 0,
+        clip_owned = "", rx = {}, rx_fds = {}, events = {},
     };
     var sock: int = open_wayland_socket();
-    if (sock < 0) {
-        return c;
-    } else {};
+    if (sock < 0) { return c; } else {};
     c.sock = sock;
     c.closed = false;
 
     c.registry_id = c.alloc_id();
     var[mut] reg_req: WireBuf = wire_buf();
     reg_req.u32(c.registry_id);
-    if (send_msg(c.sock, WL_DISPLAY_ID, 1, [bor]reg_req.bytes) < 0) {
-        c.closed = true;
-        return c;
-    } else {};
-
-    if (not c.roundtrip()) {
-        c.closed = true;
-        return c;
-    } else {};
-    if (not c.roundtrip()) {
-        c.closed = true;
-        return c;
-    } else {};
-    if (c.compositor_id == 0 or c.shm_id == 0 or c.xdg_wm_base_id == 0) {
-        c.closed = true;
-        return c;
-    } else {};
+    if (send_msg(c.sock, WL_DISPLAY_ID, 1, [bor]reg_req.bytes) < 0) { c.closed = true; return c; } else {};
+    if (not c.roundtrip()) { c.closed = true; return c; } else {};
+    if (not c.roundtrip()) { c.closed = true; return c; } else {};
+    if (c.compositor_id == 0 or c.shm_id == 0 or c.xdg_wm_base_id == 0) { c.closed = true; return c; } else {};
 
     c.surface_id = c.alloc_id();
     var[mut] surf_req: WireBuf = wire_buf();
     surf_req.u32(c.surface_id);
     var s1: int = send_msg(c.sock, c.compositor_id, 0, [bor]surf_req.bytes);
+
+    if (c.frac_mgr_id != 0) {
+        c.frac_scale_id = c.alloc_id();
+        var[mut] fs_req: WireBuf = wire_buf();
+        fs_req.u32(c.frac_scale_id);
+        fs_req.u32(c.surface_id);
+        var sfs: int = send_msg(c.sock, c.frac_mgr_id, 1, [bor]fs_req.bytes);
+    } else {};
+    if (c.data_mgr_id != 0 and c.seat_id != 0) {
+        c.data_dev_id = c.alloc_id();
+        var[mut] dd_req: WireBuf = wire_buf();
+        dd_req.u32(c.data_dev_id);
+        dd_req.u32(c.seat_id);
+        var sdd: int = send_msg(c.sock, c.data_mgr_id, 1, [bor]dd_req.bytes);
+    } else {};
 
     c.xdg_surface_id = c.alloc_id();
     var[mut] xs_req: WireBuf = wire_buf();
@@ -234,18 +280,12 @@ pro[exp] connect_window(cfg: app::Config): Client = {
 
     var empty: vec[int] = {};
     var sc: int = send_msg(c.sock, c.surface_id, 6, [bor]empty);
-
     var[mut] tries: int = 0;
     loop (not c.configured and not c.closed and tries < 32) {
         var ready: vec[int] = std::unix::poll({ c.sock }, { std::unix::POLL_IN }, 2000);
-        if (.len(ready) == 0) {
-            c.closed = true;
-        } else {
-            var d: int = c.drain_socket();
-        };
+        if (.len(ready) == 0) { c.closed = true; } else { var d: int = c.drain_socket(); };
         tries = tries + 1;
     };
-
     var nb: int = std::unix::set_nonblock(c.sock, true);
     return c;
 };
@@ -253,84 +293,59 @@ pro[exp] connect_window(cfg: app::Config): Client = {
 pro[exp] (Client[mut, bor])acquire_backbuffer(): int = {
     var[mut] slot: int = 0;
     if (self.buf0_busy) {
-        if (not self.buf1_busy) {
-            slot = 1;
-        } else {
+        if (not self.buf1_busy) { slot = 1; } else {
             var rt: bol = self.roundtrip();
-            if (self.buf0_busy and not self.buf1_busy) {
-                slot = 1;
-            } else {};
+            if (self.buf0_busy and not self.buf1_busy) { slot = 1; } else {};
         };
     } else {};
-
-    if (not self.ensure_slot(slot, self.width, self.height)) {
-        return 0 - 1;
-    } else {};
-
+    if (not self.ensure_slot(slot, self.width, self.height)) { return 0 - 1; } else {};
     self.active_slot = slot;
-    if (slot == 1) {
-        return self.map1;
-    } else {};
+    if (slot == 1) { return self.map1; } else {};
     return self.map0;
 };
 
 pro[exp] (Client[mut, bor])present(): bol = {
     var[mut] buf_id: int = self.buf0_id;
-    if (self.active_slot == 1) {
-        buf_id = self.buf1_id;
-        self.buf1_busy = true;
-    } else {
-        self.buf0_busy = true;
-    };
+    if (self.active_slot == 1) { buf_id = self.buf1_id; self.buf1_busy = true; } else { self.buf0_busy = true; };
 
     var[mut] att: WireBuf = wire_buf();
-    att.u32(buf_id);
-    att.u32(0);
-    att.u32(0);
-    if (send_msg(self.sock, self.surface_id, 1, [bor]att.bytes) < 0) {
-        return false;
-    } else {};
+    att.u32(buf_id); att.u32(0); att.u32(0);
+    if (send_msg(self.sock, self.surface_id, 1, [bor]att.bytes) < 0) { return false; } else {};
 
     var[mut] dmg: WireBuf = wire_buf();
-    dmg.u32(0);
-    dmg.u32(0);
-    dmg.u32(self.width);
-    dmg.u32(self.height);
-    if (send_msg(self.sock, self.surface_id, 2, [bor]dmg.bytes) < 0) {
-        return false;
+    dmg.u32(0); dmg.u32(0); dmg.u32(self.width); dmg.u32(self.height);
+    if (send_msg(self.sock, self.surface_id, 2, [bor]dmg.bytes) < 0) { return false; } else {};
+
+    if (not self.frame_pending) {
+        var fcb: int = self.alloc_id();
+        var[mut] fr: WireBuf = wire_buf();
+        fr.u32(fcb);
+        if (send_msg(self.sock, self.surface_id, 3, [bor]fr.bytes) >= 0) {
+            self.frame_cb_id = fcb;
+            self.frame_pending = true;
+        } else {};
     } else {};
 
     var empty: vec[int] = {};
-    if (send_msg(self.sock, self.surface_id, 6, [bor]empty) < 0) {
-        return false;
-    } else {};
+    if (send_msg(self.sock, self.surface_id, 6, [bor]empty) < 0) { return false; } else {};
     self.dirty = false;
     return true;
 };
 
 pro[exp] (Client[mut, bor])close(): non = {
-    if (self.keymap_fd >= 0) {
-        var kf: int = std::unix::close(self.keymap_fd);
-        self.keymap_fd = 0 - 1;
-    } else {};
-    if (self.sock < 0) {
-        return;
-    } else {};
+    if (self.keymap_fd >= 0) { var kf: int = std::unix::close(self.keymap_fd); self.keymap_fd = 0 - 1; } else {};
+    if (self.sock < 0) { return; } else {};
+    self.destroy_dmabuf_slots();
     self.destroy_slot(0);
     self.destroy_slot(1);
     var empty: vec[int] = {};
-    if (self.decor_id != 0) {
-        var s: int = send_msg(self.sock, self.decor_id, 0, [bor]empty);
-    } else {};
-    if (self.xdg_toplevel_id != 0) {
-        var s: int = send_msg(self.sock, self.xdg_toplevel_id, 0, [bor]empty);
-    } else {};
-    if (self.xdg_surface_id != 0) {
-        var s: int = send_msg(self.sock, self.xdg_surface_id, 0, [bor]empty);
-    } else {};
-    if (self.surface_id != 0) {
-        var s: int = send_msg(self.sock, self.surface_id, 0, [bor]empty);
-    } else {};
+    if (self.data_src_id != 0) { var s: int = send_msg(self.sock, self.data_src_id, 1, [bor]empty); } else {};
+    if (self.sel_offer_id != 0) { var s: int = send_msg(self.sock, self.sel_offer_id, 2, [bor]empty); } else {};
+    if (self.frac_scale_id != 0) { var s: int = send_msg(self.sock, self.frac_scale_id, 0, [bor]empty); } else {};
+    if (self.decor_id != 0) { var s: int = send_msg(self.sock, self.decor_id, 0, [bor]empty); } else {};
+    if (self.xdg_toplevel_id != 0) { var s: int = send_msg(self.sock, self.xdg_toplevel_id, 0, [bor]empty); } else {};
+    if (self.xdg_surface_id != 0) { var s: int = send_msg(self.sock, self.xdg_surface_id, 0, [bor]empty); } else {};
+    if (self.surface_id != 0) { var s: int = send_msg(self.sock, self.surface_id, 0, [bor]empty); } else {};
     var cl: int = std::unix::close(self.sock);
     self.sock = 0 - 1;
     self.closed = true;

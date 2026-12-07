@@ -1,5 +1,5 @@
 #define _GNU_SOURCE
-#include "platform.h"
+#include "internal.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -34,6 +34,7 @@
 #define KMS_EV_SEAT_ENABLED 3
 #define KMS_EV_SEAT_DISABLED 4
 #define KMS_EV_CLOSED 5
+#define KMS_EV_RESIZED 6
 
 #define MOD_SHIFT 1
 #define MOD_CTRL 2
@@ -41,12 +42,16 @@
 #define MOD_SUPER 8
 #define MOD_CAPS 16
 
-static void *dlopen_or(const char *soname, const char *fallback) {
+void *term_dlopen_or(const char *soname, const char *fallback) {
     void *h = dlopen(soname, RTLD_NOW | RTLD_LOCAL);
     if (!h && fallback && fallback[0] != '\0') {
         h = dlopen(fallback, RTLD_NOW | RTLD_LOCAL);
     }
     return h;
+}
+
+static void *dlopen_or(const char *soname, const char *fallback) {
+    return term_dlopen_or(soname, fallback);
 }
 
 #ifndef TERM_LIB_FT
@@ -286,7 +291,47 @@ int term_font_rasterize(
     return 1;
 }
 
-/* XKB dynamic loader and key translation. */
+int term_font_rasterize_u8(
+    struct term_font *f,
+    int codepoint,
+    int bold,
+    uint8_t *out_alpha,
+    int cell_w,
+    int cell_h
+) {
+    if (!f || !out_alpha || codepoint < 32 || cell_w != f->cell_w || cell_h != f->cell_h) return 0;
+    size_t needed = (size_t)cell_w * (size_t)cell_h;
+    memset(out_alpha, 0, needed);
+    FT_UInt gidx = f->api.get_char_index(f->face, (FT_ULong)codepoint);
+    if (gidx == 0) return 0;
+    if (f->api.load_glyph(f->face, gidx, FT_LOAD_DEFAULT) != 0) return 0;
+    if (f->api.render_glyph(f->face->glyph, FT_RENDER_MODE_NORMAL) != 0) return 0;
+
+    FT_Bitmap *bm = &f->face->glyph->bitmap;
+    int left = f->face->glyph->bitmap_left;
+    int top = f->baseline - f->face->glyph->bitmap_top;
+    int bw = (int)bm->width;
+    int bh = (int)bm->rows;
+    int pitch = bm->pitch < 0 ? -bm->pitch : bm->pitch;
+
+    for (int r = 0; r < bh; r++) {
+        int dy = top + r;
+        if (dy < 0 || dy >= cell_h) continue;
+        const unsigned char *src = bm->buffer + (size_t)r * (size_t)pitch;
+        for (int c = 0; c < bw; c++) {
+            int dx = left + c;
+            if (dx < 0 || dx >= cell_w) continue;
+            uint8_t v = src[c];
+            size_t idx = (size_t)dy * (size_t)cell_w + (size_t)dx;
+            if (v > out_alpha[idx]) out_alpha[idx] = v;
+            if (bold && dx + 1 < cell_w) {
+                uint8_t bv = (uint8_t)((v * 3u) / 4u);
+                if (bv > out_alpha[idx + 1]) out_alpha[idx + 1] = bv;
+            }
+        }
+    }
+    return 1;
+}
 
 struct xkb_api {
     void *lib;
@@ -434,6 +479,7 @@ struct drm_api {
     int (*add_fb)(int, uint32_t, uint32_t, uint8_t, uint8_t, uint32_t, uint32_t, uint32_t *);
     int (*rm_fb)(int, uint32_t);
     int (*page_flip)(int, uint32_t, uint32_t, uint32_t, void *);
+    int (*handle_event)(int, drmEventContextPtr);
 };
 
 struct seat_api {
@@ -463,6 +509,14 @@ struct udev_api {
     const char *(*dev_get_property)(struct udev_device *, const char *);
     struct udev_device *(*dev_unref)(struct udev_device *);
     struct udev_enumerate *(*enum_unref)(struct udev_enumerate *);
+    struct udev_monitor *(*mon_new_from_netlink)(struct udev *, const char *);
+    int (*mon_add_match_subsystem)(struct udev_monitor *, const char *, const char *);
+    int (*mon_enable_receiving)(struct udev_monitor *);
+    int (*mon_get_fd)(struct udev_monitor *);
+    struct udev_device *(*mon_receive_device)(struct udev_monitor *);
+    struct udev_monitor *(*mon_unref)(struct udev_monitor *);
+    const char *(*dev_get_action)(struct udev_device *);
+    const char *(*dev_get_subsystem)(struct udev_device *);
 };
 
 struct kms_fb {
@@ -498,7 +552,11 @@ struct term_kms {
     int front;
     int width;
     int height;
+    int dpi;
     int stride_px;
+    struct udev *udev_ctx;
+    struct udev_monitor *udev_mon;
+    int udev_fd;
 
     int input_fds[KMS_MAX_INPUTS];
     int input_dev_ids[KMS_MAX_INPUTS];
@@ -563,6 +621,7 @@ static int load_drm_api(struct drm_api *api) {
     *(void **)&api->add_fb = dlsym(api->lib, "drmModeAddFB");
     *(void **)&api->rm_fb = dlsym(api->lib, "drmModeRmFB");
     *(void **)&api->page_flip = dlsym(api->lib, "drmModePageFlip");
+    *(void **)&api->handle_event = dlsym(api->lib, "drmHandleEvent");
     if (!api->get_resources || !api->free_resources || !api->get_connector ||
         !api->free_connector || !api->get_encoder || !api->free_encoder ||
         !api->get_crtc || !api->free_crtc || !api->set_crtc || !api->add_fb || !api->rm_fb) {
@@ -611,6 +670,14 @@ static void load_udev_api(struct udev_api *api) {
     *(void **)&api->dev_get_property = dlsym(api->lib, "udev_device_get_property_value");
     *(void **)&api->dev_unref = dlsym(api->lib, "udev_device_unref");
     *(void **)&api->enum_unref = dlsym(api->lib, "udev_enumerate_unref");
+    *(void **)&api->mon_new_from_netlink = dlsym(api->lib, "udev_monitor_new_from_netlink");
+    *(void **)&api->mon_add_match_subsystem = dlsym(api->lib, "udev_monitor_filter_add_match_subsystem_devtype");
+    *(void **)&api->mon_enable_receiving = dlsym(api->lib, "udev_monitor_enable_receiving");
+    *(void **)&api->mon_get_fd = dlsym(api->lib, "udev_monitor_get_fd");
+    *(void **)&api->mon_receive_device = dlsym(api->lib, "udev_monitor_receive_device");
+    *(void **)&api->mon_unref = dlsym(api->lib, "udev_monitor_unref");
+    *(void **)&api->dev_get_action = dlsym(api->lib, "udev_device_get_action");
+    *(void **)&api->dev_get_subsystem = dlsym(api->lib, "udev_device_get_subsystem");
 }
 
 static int kms_alloc_fb(struct term_kms *k, struct kms_fb *fb) {
@@ -721,6 +788,8 @@ int term_kms_open(int vt_num, struct term_kms **out_kms) {
     k->drm_fd = -1;
     k->drm_dev_id = -1;
     k->epoll_fd = -1;
+    k->udev_fd = -1;
+    k->dpi = 96;
 
     if (!load_drm_api(&k->drm)) {
         free(k);
@@ -798,6 +867,12 @@ int term_kms_open(int vt_num, struct term_kms **out_kms) {
         k->crtc_id = res->crtcs[0];
     }
 
+    k->width = (int)k->mode.hdisplay;
+    k->height = (int)k->mode.vdisplay;
+    if (chosen_conn->mmWidth > 0) {
+        int calc_dpi = (int)(((uint64_t)k->width * 254u) / ((uint64_t)chosen_conn->mmWidth * 10u));
+        if (calc_dpi >= 72 && calc_dpi <= 400) k->dpi = calc_dpi;
+    }
     k->drm.free_connector(chosen_conn);
     k->drm.free_resources(res);
 
@@ -805,9 +880,6 @@ int term_kms_open(int vt_num, struct term_kms **out_kms) {
         term_kms_close(k);
         return 1;
     }
-
-    k->width = (int)k->mode.hdisplay;
-    k->height = (int)k->mode.vdisplay;
     k->saved_crtc = k->drm.get_crtc(k->drm_fd, k->crtc_id);
 
     if (!kms_alloc_fb(k, &k->fbs[0]) || !kms_alloc_fb(k, &k->fbs[1])) {
@@ -824,6 +896,23 @@ int term_kms_open(int vt_num, struct term_kms **out_kms) {
     }
 
     kms_open_keyboards(k);
+    if (k->udev.lib && k->udev.new_udev && k->udev.mon_new_from_netlink &&
+        k->udev.mon_add_match_subsystem && k->udev.mon_enable_receiving && k->udev.mon_get_fd) {
+        k->udev_ctx = k->udev.new_udev();
+        if (k->udev_ctx) {
+            k->udev_mon = k->udev.mon_new_from_netlink(k->udev_ctx, "udev");
+            if (k->udev_mon) {
+                k->udev.mon_add_match_subsystem(k->udev_mon, "input", NULL);
+                k->udev.mon_add_match_subsystem(k->udev_mon, "drm", NULL);
+                k->udev.mon_enable_receiving(k->udev_mon);
+                k->udev_fd = k->udev.mon_get_fd(k->udev_mon);
+                if (k->udev_fd >= 0) {
+                    int fl = fcntl(k->udev_fd, F_GETFL, 0);
+                    if (fl >= 0) fcntl(k->udev_fd, F_SETFL, fl | O_NONBLOCK);
+                }
+            }
+        }
+    }
     k->epoll_fd = epoll_create1(EPOLL_CLOEXEC);
     if (k->epoll_fd >= 0) {
         if (k->seat_handle) {
@@ -832,6 +921,10 @@ int term_kms_open(int vt_num, struct term_kms **out_kms) {
                 struct epoll_event ev = { .events = EPOLLIN, .data.fd = sfd };
                 epoll_ctl(k->epoll_fd, EPOLL_CTL_ADD, sfd, &ev);
             }
+        }
+        if (k->udev_fd >= 0) {
+            struct epoll_event ev = { .events = EPOLLIN, .data.fd = k->udev_fd };
+            epoll_ctl(k->epoll_fd, EPOLL_CTL_ADD, k->udev_fd, &ev);
         }
         for (int i = 0; i < k->input_count; i++) {
             struct epoll_event ev = { .events = EPOLLIN, .data.fd = k->input_fds[i] };
@@ -854,6 +947,8 @@ void term_kms_close(struct term_kms *k) {
     kms_free_fb(k, &k->fbs[1]);
 
     if (k->epoll_fd >= 0) close(k->epoll_fd);
+    if (k->udev_mon && k->udev.mon_unref) k->udev.mon_unref(k->udev_mon);
+    if (k->udev_ctx && k->udev.unref) k->udev.unref(k->udev_ctx);
     for (int i = 0; i < k->input_count; i++) {
         if (k->seat_handle && k->input_dev_ids[i] >= 0) {
             k->seat.close_device(k->seat_handle, k->input_dev_ids[i]);
@@ -873,8 +968,61 @@ void term_kms_close(struct term_kms *k) {
 
 int term_kms_width(const struct term_kms *k) { return k ? k->width : 0; }
 int term_kms_height(const struct term_kms *k) { return k ? k->height : 0; }
+int term_kms_dpi(const struct term_kms *k) { return k ? k->dpi : 96; }
 int term_kms_active(const struct term_kms *k) { return k ? k->seat_active : 0; }
 int term_kms_fd(const struct term_kms *k) { return k ? k->epoll_fd : -1; }
+
+int term_kms_get_drm_fd(const struct term_kms *k) { return k ? k->drm_fd : -1; }
+
+int term_kms_add_fb_handle(
+    struct term_kms *k,
+    uint32_t width,
+    uint32_t height,
+    uint32_t stride,
+    uint32_t handle,
+    uint32_t *out_fb_id
+) {
+    if (!k || k->drm_fd < 0 || !out_fb_id) return -1;
+    return k->drm.add_fb(k->drm_fd, width, height, 24, 32, stride, handle, out_fb_id);
+}
+
+void term_kms_rm_fb_id(struct term_kms *k, uint32_t fb_id) {
+    if (k && k->drm_fd >= 0 && fb_id != 0 && k->drm.rm_fb) {
+        k->drm.rm_fb(k->drm_fd, fb_id);
+    }
+}
+
+static void on_drm_page_flip(int fd, unsigned int frame, unsigned int sec, unsigned int usec, void *data) {
+    (void)fd; (void)frame; (void)sec; (void)usec;
+    int *waiting = (int *)data;
+    if (waiting) *waiting = 0;
+}
+
+int term_kms_flip_fb(struct term_kms *k, uint32_t fb_id) {
+    if (!k || !k->seat_active || k->drm_fd < 0 || fb_id == 0) return 0;
+    if (k->drm.page_flip && k->drm.handle_event) {
+        int waiting = 1;
+        if (k->drm.page_flip(k->drm_fd, k->crtc_id, fb_id, DRM_MODE_PAGE_FLIP_EVENT, &waiting) == 0) {
+            drmEventContext ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.version = DRM_EVENT_CONTEXT_VERSION;
+            ev.page_flip_handler = on_drm_page_flip;
+            int tries = 0;
+            while (waiting && tries < 4) {
+                struct pollfd pfd = { .fd = k->drm_fd, .events = POLLIN, .revents = 0 };
+                int rc = poll(&pfd, 1, 50);
+                if (rc > 0 && (pfd.revents & POLLIN)) {
+                    k->drm.handle_event(k->drm_fd, &ev);
+                } else {
+                    break;
+                }
+                tries++;
+            }
+            return 0;
+        }
+    }
+    return k->drm.set_crtc(k->drm_fd, k->crtc_id, fb_id, 0, 0, &k->conn_id, 1, &k->mode);
+}
 
 int term_kms_switch_vt(struct term_kms *k, int vt_num) {
     if (!k || !k->seat_handle || vt_num < 1) return -1;
@@ -897,6 +1045,54 @@ static void kms_update_mod(struct term_kms *k, int code, int val) {
     }
 }
 
+static void kms_handle_udev(struct term_kms *k) {
+    if (!k->udev_mon || !k->udev.mon_receive_device) return;
+    struct udev_device *dev = NULL;
+    while ((dev = k->udev.mon_receive_device(k->udev_mon)) != NULL) {
+        const char *subsys = k->udev.dev_get_subsystem ? k->udev.dev_get_subsystem(dev) : NULL;
+        const char *action = k->udev.dev_get_action ? k->udev.dev_get_action(dev) : NULL;
+        if (subsys && strcmp(subsys, "input") == 0 && action && strcmp(action, "add") == 0) {
+            const char *node = k->udev.dev_get_devnode(dev);
+            const char *is_kb = k->udev.dev_get_property(dev, "ID_INPUT_KEYBOARD");
+            if (node && is_kb && strcmp(is_kb, "1") == 0 && k->input_count < KMS_MAX_INPUTS) {
+                int fd = -1;
+                int dev_id = -1;
+                if (k->seat_handle) dev_id = k->seat.open_device(k->seat_handle, node, &fd);
+                else fd = open(node, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+                if (fd >= 0) {
+                    int fl = fcntl(fd, F_GETFL, 0);
+                    if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+                    k->input_fds[k->input_count] = fd;
+                    k->input_dev_ids[k->input_count] = dev_id;
+                    if (k->epoll_fd >= 0) {
+                        struct epoll_event ev = { .events = EPOLLIN, .data.fd = fd };
+                        epoll_ctl(k->epoll_fd, EPOLL_CTL_ADD, fd, &ev);
+                    }
+                    k->input_count++;
+                }
+            }
+        } else if (subsys && strcmp(subsys, "drm") == 0 && action && strcmp(action, "change") == 0) {
+            drmModeConnectorPtr conn = k->drm.get_connector(k->drm_fd, k->conn_id);
+            if (conn) {
+                if (conn->connection == DRM_MODE_CONNECTED && conn->count_modes > 0) {
+                    drmModeModeInfo next = conn->modes[0];
+                    for (int i = 0; i < conn->count_modes; i++) {
+                        if (conn->modes[i].type & DRM_MODE_TYPE_PREFERRED) { next = conn->modes[i]; break; }
+                    }
+                    if ((int)next.hdisplay != k->width || (int)next.vdisplay != k->height) {
+                        k->mode = next;
+                        k->width = (int)next.hdisplay;
+                        k->height = (int)next.vdisplay;
+                        kms_push_ev(k, KMS_EV_RESIZED, k->width, k->height);
+                    }
+                }
+                k->drm.free_connector(conn);
+            }
+        }
+        k->udev.dev_unref(dev);
+    }
+}
+
 int term_kms_poll_event(struct term_kms *k, int timeout_ms) {
     if (!k) return KMS_EV_NONE;
     if (k->q_count > 0) {
@@ -906,9 +1102,10 @@ int term_kms_poll_event(struct term_kms *k, int timeout_ms) {
         return k->current.kind;
     }
 
-    struct pollfd pfds[KMS_MAX_INPUTS + 1];
+    struct pollfd pfds[KMS_MAX_INPUTS + 2];
     int nfds = 0;
     int seat_idx = -1;
+    int udev_idx = -1;
     if (k->seat_handle) {
         seat_idx = nfds;
         pfds[nfds].fd = k->seat.get_fd(k->seat_handle);
@@ -916,8 +1113,14 @@ int term_kms_poll_event(struct term_kms *k, int timeout_ms) {
         pfds[nfds].revents = 0;
         nfds++;
     }
+    if (k->udev_fd >= 0) {
+        udev_idx = nfds;
+        pfds[nfds].fd = k->udev_fd;
+        pfds[nfds].events = POLLIN;
+        pfds[nfds].revents = 0;
+        nfds++;
+    }
     int input_start = nfds;
-    if (k->epoll_fd >= 0) close(k->epoll_fd);
     for (int i = 0; i < k->input_count; i++) {
         pfds[nfds].fd = k->input_fds[i];
         pfds[nfds].events = POLLIN;
@@ -930,8 +1133,10 @@ int term_kms_poll_event(struct term_kms *k, int timeout_ms) {
         if (seat_idx >= 0 && (pfds[seat_idx].revents & POLLIN)) {
             k->seat.dispatch(k->seat_handle, 0);
         }
-        if (k->epoll_fd >= 0) close(k->epoll_fd);
-    for (int i = 0; i < k->input_count; i++) {
+        if (udev_idx >= 0 && (pfds[udev_idx].revents & POLLIN)) {
+            kms_handle_udev(k);
+        }
+        for (int i = 0; i < k->input_count; i++) {
             if (pfds[input_start + i].revents & POLLIN) {
                 struct input_event iev;
                 while (read(k->input_fds[i], &iev, sizeof(iev)) == (ssize_t)sizeof(iev)) {
@@ -1041,7 +1246,7 @@ void term_kms_blit_alpha(
 int term_kms_present(struct term_kms *k) {
     if (!k || !k->seat_active || k->drm_fd < 0) return 0;
     int back = 1 - k->front;
-    if (k->drm.set_crtc(k->drm_fd, k->crtc_id, k->fbs[back].fb_id, 0, 0, &k->conn_id, 1, &k->mode) != 0) {
+    if (term_kms_flip_fb(k, k->fbs[back].fb_id) != 0) {
         return -1;
     }
     k->front = back;

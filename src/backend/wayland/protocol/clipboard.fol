@@ -1,0 +1,83 @@
+// Native Wayland clipboard over wl_data_device / wl_data_source / wl_data_offer.
+
+pro[exp] (Client[mut, bor])set_clipboard(text: str): non = {
+    self.clip_owned = text;
+    if (self.sock < 0 or self.data_mgr_id == 0 or self.data_dev_id == 0) {
+        return;
+    } else {};
+    if (self.data_src_id != 0) {
+        var empty: vec[int] = {};
+        var d: int = send_msg(self.sock, self.data_src_id, 1, [bor]empty);
+        self.data_src_id = 0;
+    } else {};
+    var src_id: int = self.alloc_id();
+    var[mut] cr: WireBuf = wire_buf();
+    cr.u32(src_id);
+    if (send_msg(self.sock, self.data_mgr_id, 0, [bor]cr.bytes) < 0) {
+        return;
+    } else {};
+    self.data_src_id = src_id;
+
+    var[mut] m1: WireBuf = wire_buf();
+    m1.text("text/plain;charset=utf-8");
+    var s1: int = send_msg(self.sock, src_id, 0, [bor]m1.bytes);
+
+    var[mut] m2: WireBuf = wire_buf();
+    m2.text("UTF8_STRING");
+    var s2: int = send_msg(self.sock, src_id, 0, [bor]m2.bytes);
+
+    var[mut] sel: WireBuf = wire_buf();
+    sel.u32(src_id);
+    sel.u32(self.last_serial);
+    var s3: int = send_msg(self.sock, self.data_dev_id, 1, [bor]sel.bytes);
+    return;
+};
+
+pro[exp] (Client[mut, bor])read_clipboard(): str = {
+    if (self.data_src_id != 0 and .len(self.clip_owned) > 0) {
+        return self.clip_owned;
+    } else {};
+    if (self.sock < 0 or self.sel_offer_id == 0) {
+        return self.clip_owned;
+    } else {};
+    var pipe_fds: vec[int] = std::unix::socketpair(std::unix::SOCK_STREAM);
+    if (.len(pipe_fds) < 2 or pipe_fds[0] < 0 or pipe_fds[1] < 0) {
+        return self.clip_owned;
+    } else {};
+    var rfd: int = pipe_fds[0];
+    var wfd: int = pipe_fds[1];
+
+    var[mut] req: WireBuf = wire_buf();
+    req.text("text/plain;charset=utf-8");
+    var sent: int = send_msg_fd(self.sock, self.sel_offer_id, 1, [bor]req.bytes, wfd);
+    var cw: int = std::unix::close(wfd);
+    if (sent < 0) {
+        var cr: int = std::unix::close(rfd);
+        return self.clip_owned;
+    } else {};
+
+    var[mut] out: vec[int] = {};
+    var[mut] tries: int = 0;
+    loop (tries < 16) {
+        var ready: vec[int] = std::unix::poll({ rfd }, { std::unix::POLL_IN }, 100);
+        if (.len(ready) == 0) {
+            break;
+        } else {};
+        var chunk: vec[int] = std::unix::read(rfd, 8192);
+        var n: int = .len(chunk);
+        if (n == 0) {
+            break;
+        } else {};
+        var[mut] i: int = 0;
+        loop (i < n) {
+            out.push(chunk[i]);
+            i = i + 1;
+        };
+        tries = tries + 1;
+    };
+    var cr2: int = std::unix::close(rfd);
+    if (.len(out) == 0) {
+        return self.clip_owned;
+    } else {};
+    return .str_from_bytes(out);
+};

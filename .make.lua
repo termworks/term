@@ -182,11 +182,11 @@ end
 
 local function ensure_native()
   local cflags_res = oslo.run{
-    "pkg-config", "--cflags", "freetype2", "fontconfig", "xkbcommon", "libdrm", "libseat", "libudev",
+    "pkg-config", "--cflags", "freetype2", "fontconfig", "xkbcommon", "libdrm", "libseat", "libudev", "egl", "glesv2", "gbm",
     capture = true,
   }
   assert(cflags_res.ok, "pkg-config failed for native platform headers")
-  local cmd = { "gcc", "-std=c11", "-O2", "-fPIC", "-Wall", "-Wextra", "-Werror" }
+  local base = { "gcc", "-std=c11", "-O2", "-fPIC", "-Wall", "-Wextra", "-Werror" }
   local lib_defs = {
     { "TERM_LIB_FT", "freetype2", "libfreetype.so.6" },
     { "TERM_LIB_FC", "fontconfig", "libfontconfig.so.1" },
@@ -195,23 +195,36 @@ local function ensure_native()
     { "TERM_LIB_SEAT", "libseat", "libseat.so.1" },
     { "TERM_LIB_UDEV", "libudev", "libudev.so.1" },
     { "TERM_LIB_PAM", "pam", "libpam.so.0" },
+    { "TERM_LIB_EGL", "egl", "libEGL.so.1" },
+    { "TERM_LIB_GLES", "glesv2", "libGLESv2.so.2" },
+    { "TERM_LIB_GBM", "gbm", "libgbm.so.1" },
   }
   for _, entry in ipairs(lib_defs) do
     local path = pkg_lib_path(entry[2], entry[3])
     if path ~= "" then
-      cmd[#cmd + 1] = "-D" .. entry[1] .. '="' .. path .. '"'
+      base[#base + 1] = "-D" .. entry[1] .. '="' .. path .. '"'
     end
   end
   for flag in (cflags_res.out or ""):gmatch("%S+") do
-    cmd[#cmd + 1] = flag
+    base[#base + 1] = flag
   end
-  cmd[#cmd + 1] = "-c"
-  cmd[#cmd + 1] = "native/platform.c"
-  cmd[#cmd + 1] = "-o"
-  cmd[#cmd + 1] = "native/platform.o"
-  assert(oslo.run(cmd).ok, "failed to compile native/platform.c")
-  sh.ar("rcs", "native/libterm_platform.a", "native/platform.o")
-  sh.rm("-f", "native/platform.o")
+  local sources = { "native/platform.c", "native/gpu.c" }
+  local objs = {}
+  for _, src in ipairs(sources) do
+    local obj = src:gsub("%.c$", ".o")
+    local cmd = {}
+    for _, v in ipairs(base) do cmd[#cmd + 1] = v end
+    cmd[#cmd + 1] = "-c"
+    cmd[#cmd + 1] = src
+    cmd[#cmd + 1] = "-o"
+    cmd[#cmd + 1] = obj
+    assert(oslo.run(cmd).ok, "failed to compile " .. src)
+    objs[#objs + 1] = obj
+  end
+  local ar_args = { "rcs", "native/libterm_platform.a" }
+  for _, obj in ipairs(objs) do ar_args[#ar_args + 1] = obj end
+  sh.ar(table.unpack(ar_args))
+  for _, obj in ipairs(objs) do sh.rm("-f", obj) end
 end
 
 make.recipe{
