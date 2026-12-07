@@ -9,6 +9,7 @@ pro kms_gpu_loop(
     cfg_path: str,
 ): int = {
     var[mut] cfg: app::Config = initial_cfg;
+    var base_font_size: int = cfg.font_size;
     cfg.cell_w = .widen(plat::term_font_cell_w(face));
     cfg.cell_h = .widen(plat::term_font_cell_h(face));
 
@@ -41,6 +42,7 @@ pro kms_gpu_loop(
     var nb: int = std::unix::set_nonblock(master, true);
 
     var[mut] screen: grid::Screen = grid::new_screen(g.cols, g.rows, cfg.fg_rgb, cfg.bg_rgb);
+    screen.cursor_shape = cfg.cursor_shape;
     var kms_fd: int = .widen(plat::term_kms_fd(kms));
     var blink_fd: int = std::unix::timerfd_open(true);
     if (blink_fd >= 0) {
@@ -121,11 +123,19 @@ pro kms_gpu_loop(
                                 if (fd == ino_fd) {
                                     var changed: vec[str] = std::fs::inotify_read(ino_fd);
                                     if (.len(changed) > 0) {
+                                        var prev_fs: int = cfg.font_size;
                                         cfg = config::load_config(cfg, cfg_path);
+                                        if (cfg.font_size != prev_fs) {
+                                            var cfs32: i32 = .narrow(cfg.font_size) || 15;
+                                            if (plat::term_font_set_size(face, cfs32) == 0) {
+                                                plat::term_gpu_clear_atlas(gpu);
+                                            } else {};
+                                        } else {};
                                         cfg.cell_w = .widen(plat::term_font_cell_w(face));
                                         cfg.cell_h = .widen(plat::term_font_cell_h(face));
                                         screen.default_bg = cfg.bg_rgb;
                                         screen.default_fg = cfg.fg_rgb;
+                                        screen.cursor_shape = cfg.cursor_shape;
                                         var rg: app::Grid = app::compute_grid_sized(fb_w, fb_h, cfg.padding, cfg.cell_w, cfg.cell_h);
                                         screen.resize(rg.cols, rg.rows);
                                         var rzp: int = std::term::pty_resize(master, rg.cols, rg.rows, fb_w, fb_h);
@@ -171,33 +181,54 @@ pro kms_gpu_loop(
                                             var vt32: i32 = .narrow(target_vt) || 1;
                                             var sw: i32 = plat::term_kms_switch_vt(kms, vt32);
                                         } else {
-                                            if (input::has_ctrl(b) and input::has_shift(b) and a == input::KEY_V) {
-                                                if (.len(clipboard) > 0) {
-                                                    var pasted: vec[int] = input::wrap_paste(clipboard, screen.bracketed_paste);
-                                                    write_all_pty(master, [bor]pasted);
-                                                } else {};
-                                            } else {
-                                                if (input::has_shift(b) and a == input::KEY_PAGEUP) {
-                                                    screen.scroll_view(screen.rows / 2);
+                                            var[mut] zsize: int = 0;
+                                            if (input::has_ctrl(b) and not input::has_alt(b)) {
+                                                if (a == input::KEY_EQUAL) { zsize = .min(72, cfg.font_size + 1); } else {};
+                                                if (a == input::KEY_MINUS) { zsize = .max(8, cfg.font_size - 1); } else {};
+                                                if (a == input::KEY_0) { zsize = base_font_size; } else {};
+                                            } else {};
+                                            if (zsize > 0 and zsize != cfg.font_size) {
+                                                var zs32: i32 = .narrow(zsize) || 15;
+                                                if (plat::term_font_set_size(face, zs32) == 0) {
+                                                    cfg.font_size = zsize;
+                                                    cfg.cell_w = .widen(plat::term_font_cell_w(face));
+                                                    cfg.cell_h = .widen(plat::term_font_cell_h(face));
+                                                    plat::term_gpu_clear_atlas(gpu);
+                                                    var zg: app::Grid = app::compute_grid_sized(fb_w, fb_h, cfg.padding, cfg.cell_w, cfg.cell_h);
+                                                    screen.resize(zg.cols, zg.rows);
+                                                    var rzz: int = std::term::pty_resize(master, zg.cols, zg.rows, fb_w, fb_h);
                                                     full_upload = true;
                                                     dirty = true;
+                                                } else {};
+                                            } else {
+                                                if (input::has_ctrl(b) and input::has_shift(b) and a == input::KEY_V) {
+                                                    if (.len(clipboard) > 0) {
+                                                        var pasted: vec[int] = input::wrap_paste(clipboard, screen.bracketed_paste);
+                                                        write_all_pty(master, [bor]pasted);
+                                                    } else {};
                                                 } else {
-                                                    if (input::has_shift(b) and a == input::KEY_PAGEDOWN) {
-                                                        screen.scroll_view(0 - (screen.rows / 2));
+                                                    if (input::has_shift(b) and a == input::KEY_PAGEUP) {
+                                                        screen.scroll_view(screen.rows / 2);
                                                         full_upload = true;
                                                         dirty = true;
                                                     } else {
-                                                        var a32: i32 = .narrow(a) || 0;
-                                                        var b32: i32 = .narrow(b) || 0;
-                                                        var u32_cp: int = .widen(plat::term_xkb_key_utf32(xkb, a32, b32));
-                                                        var encoded: vec[int] = input::encode_key(
-                                                            a, u32_cp, b, screen.app_cursor_keys, screen.kitty_kbd_flags,
-                                                        );
-                                                        if (.len(encoded) > 0) {
-                                                            write_all_pty(master, [bor]encoded);
-                                                            blink_on = true;
+                                                        if (input::has_shift(b) and a == input::KEY_PAGEDOWN) {
+                                                            screen.scroll_view(0 - (screen.rows / 2));
+                                                            full_upload = true;
                                                             dirty = true;
-                                                        } else {};
+                                                        } else {
+                                                            var a32: i32 = .narrow(a) || 0;
+                                                            var b32: i32 = .narrow(b) || 0;
+                                                            var u32_cp: int = .widen(plat::term_xkb_key_utf32(xkb, a32, b32));
+                                                            var encoded: vec[int] = input::encode_key(
+                                                                a, u32_cp, b, screen.app_cursor_keys, screen.kitty_kbd_flags,
+                                                            );
+                                                            if (.len(encoded) > 0) {
+                                                                write_all_pty(master, [bor]encoded);
+                                                                blink_on = true;
+                                                                dirty = true;
+                                                            } else {};
+                                                        };
                                                     };
                                                 };
                                             };

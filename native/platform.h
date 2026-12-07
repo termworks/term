@@ -8,12 +8,13 @@ struct term_gpu;
 
 int term_font_open(const char *family, int px_size, struct term_font **out_font);
 void term_font_close(struct term_font *font);
+int term_font_set_size(struct term_font *font, int px_size);
 int term_font_cell_w(const struct term_font *font);
 int term_font_cell_h(const struct term_font *font);
 int term_font_rasterize(
     struct term_font *font,
     int codepoint,
-    int bold,
+    int style,
     long *out_alpha,
     unsigned long alpha_len
 );
@@ -59,6 +60,7 @@ int term_gpu_send_dmabuf(const struct term_gpu *gpu, int slot, const char *abstr
 int term_gpu_dmabuf_stride(const struct term_gpu *gpu, int slot);
 int term_gpu_dmabuf_mod_hi(const struct term_gpu *gpu, int slot);
 int term_gpu_dmabuf_mod_lo(const struct term_gpu *gpu, int slot);
+int term_gpu_dmabuf_format(const struct term_gpu *gpu, int slot);
 void term_gpu_set_grid(struct term_gpu *gpu, int cols, int rows, int cell_w, int cell_h, int pad);
 void term_gpu_clear_atlas(struct term_gpu *gpu);
 void term_gpu_upload_row(
@@ -68,7 +70,7 @@ void term_gpu_upload_row(
     const long *row_data,
     unsigned long row_data_len
 );
-void term_gpu_begin_frame(struct term_gpu *gpu, int slot, int bg_rgb);
+void term_gpu_begin_frame(struct term_gpu *gpu, int slot, int bg_rgb, int opacity);
 void term_gpu_draw_cells(struct term_gpu *gpu, int cur_col, int cur_row, int cur_rgb, int cur_mode);
 void term_gpu_draw_image(
     struct term_gpu *gpu,
