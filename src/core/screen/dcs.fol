@@ -1,0 +1,167 @@
+// DCS handler for XTGETTCAP (+q) and DECRQSS ($q).
+
+fun dcs_hex_nibble(b: int): int = {
+    if (b >= 48 and b <= 57) { return b - 48; } else {};
+    if (b >= 97 and b <= 102) { return b - 87; } else {};
+    if (b >= 65 and b <= 70) { return b - 55; } else {};
+    return 0 - 1;
+};
+
+fun dcs_hex_char(n: int): str = {
+    if (n < 10) { return std::strn::from_byte(48 + n); } else {};
+    return std::strn::from_byte(55 + n);
+};
+
+fun dcs_hex_encode(text: str): str = {
+    var bytes: vec[int] = .str_bytes(text);
+    var n: int = .len(bytes);
+    var[mut] out: str = "";
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var b: int = .bit_and(bytes[i], 255);
+        out = out + dcs_hex_char(.bit_and(.shr(b, 4), 15)) + dcs_hex_char(.bit_and(b, 15));
+        i = i + 1;
+    };
+    return out;
+};
+
+fun dcs_hex_decode(hex: str): str = {
+    var bytes: vec[int] = .str_bytes(hex);
+    var n: int = .len(bytes);
+    if (n == 0 or (n % 2) != 0) { return ""; } else {};
+    var[mut] out: vec[int] = {};
+    var[mut] i: int = 0;
+    loop (i + 1 < n) {
+        var hi: int = dcs_hex_nibble(bytes[i]);
+        var lo: int = dcs_hex_nibble(bytes[i + 1]);
+        if (hi < 0 or lo < 0) { return ""; } else {};
+        out.push((hi * 16) + lo);
+        i = i + 2;
+    };
+    return .str_from_bytes(out);
+};
+
+fun dcs_hex_valid(hex: str): bol = {
+    var bytes: vec[int] = .str_bytes(hex);
+    var n: int = .len(bytes);
+    if (n == 0 or (n % 2) != 0) { return false; } else {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (dcs_hex_nibble(bytes[i]) < 0) { return false; } else {};
+        i = i + 1;
+    };
+    return true;
+};
+
+fun lookup_tcap_bool(name: str): bol = {
+    return name == "Tc" or name == "RGB" or name == "Sync" or name == "Su";
+};
+
+fun lookup_tcap_str(name: str): str = {
+    var esc: str = .byte_to_str(27);
+    var bel: str = .byte_to_str(7);
+    if (name == "TN" or name == "name") { return "xterm-256color"; } else {};
+    if (name == "colors" or name == "Co") { return "256"; } else {};
+    if (name == "Smulx") { return esc + "[4:%p1%dm"; } else {};
+    if (name == "Setulc") { return esc + "[58:2::%p1%{65536}%/%d:%p1%{256}%/%{255}%&%d:%p1%{255}%&%d%;m"; } else {};
+    if (name == "Ms") { return esc + "]52;%p1%s;%p2%s" + bel; } else {};
+    if (name == "Ss") { return esc + "[%p1%d q"; } else {};
+    if (name == "Se") { return esc + "[2 q"; } else {};
+    if (name == "Smol") { return esc + "[53m"; } else {};
+    if (name == "Rmol") { return esc + "[55m"; } else {};
+    if (name == "setrgbf") { return esc + "[38;2;%p1%d;%p2%d;%p3%dm"; } else {};
+    if (name == "setrgbb") { return esc + "[48;2;%p1%d;%p2%d;%p3%dm"; } else {};
+    return "";
+};
+
+pro (Screen[mut, bor])handle_xtgettcap(body: str): non = {
+    var esc: str = .byte_to_str(27);
+    var st: str = esc + "\\";
+    var[mut] rest: str = body;
+    var[mut] more: bol = true;
+    loop (more) {
+        var sep: int = std::strn::find(rest, ";");
+        var[mut] item: str = rest;
+        if (sep >= 0) {
+            item = std::strn::sub(rest, 0, sep);
+            rest = std::strn::sub(rest, sep + 1, .len(rest) - sep - 1);
+        } else {
+            more = false;
+        };
+        if (.len(item) == 0) {
+            self.push_reply(esc + "P0+r" + st);
+        } else {
+            if (not dcs_hex_valid(item)) {
+                self.push_reply(esc + "P0+r" + item + st);
+            } else {
+                var key: str = dcs_hex_decode(item);
+                if (lookup_tcap_bool(key)) {
+                    self.push_reply(esc + "P1+r" + item + st);
+                } else {
+                    var val: str = lookup_tcap_str(key);
+                    if (.len(val) > 0) {
+                        self.push_reply(esc + "P1+r" + item + "=" + dcs_hex_encode(val) + st);
+                    } else {
+                        self.push_reply(esc + "P0+r" + item + st);
+                    };
+                };
+            };
+        };
+    };
+    return;
+};
+
+fun (Screen[bor])cursor_style_num(): int = {
+    if (self.cursor_shape == CURSOR_BLOCK) {
+        if (self.cursor_blink) { return 1; } else { return 2; };
+    } else {};
+    if (self.cursor_shape == CURSOR_UNDERLINE) {
+        if (self.cursor_blink) { return 3; } else { return 4; };
+    } else {};
+    if (self.cursor_blink) { return 5; } else { return 6; };
+};
+
+pro (Screen[mut, bor])handle_decrqss(req: str): non = {
+    var esc: str = .byte_to_str(27);
+    var st: str = esc + "\\";
+    if (req == "m") {
+        self.push_reply(esc + "P1$r" + self.format_decrqss_sgr() + "m" + st);
+        return;
+    } else {};
+    if (req == "r") {
+        var t: str = std::fmt::int_to_str(self.scroll_top + 1);
+        var b: str = std::fmt::int_to_str(self.scroll_bottom + 1);
+        self.push_reply(esc + "P1$r" + t + ";" + b + "r" + st);
+        return;
+    } else {};
+    if (req == "s") {
+        if (self.declrmm) {
+            var l: str = std::fmt::int_to_str(self.margin_left + 1);
+            var r: str = std::fmt::int_to_str(self.margin_right + 1);
+            self.push_reply(esc + "P1$r" + l + ";" + r + "s" + st);
+        } else {
+            self.push_reply(esc + "P0$r" + st);
+        };
+        return;
+    } else {};
+    if (req == " q") {
+        self.push_reply(esc + "P1$r" + std::fmt::int_to_str(self.cursor_style_num()) + " q" + st);
+        return;
+    } else {};
+    self.push_reply(esc + "P0$r" + st);
+    return;
+};
+
+pro (Screen[mut, bor])dispatch_dcs(): non = {
+    var raw: str = .str_from_bytes(self.dcs_buf);
+    self.dcs_buf = {};
+    if (std::strn::starts_with(raw, "+q")) {
+        self.handle_xtgettcap(std::strn::sub(raw, 2, .len(raw) - 2));
+        return;
+    } else {};
+    if (std::strn::starts_with(raw, "$q")) {
+        self.handle_decrqss(std::strn::sub(raw, 2, .len(raw) - 2));
+        return;
+    } else {};
+    return;
+};

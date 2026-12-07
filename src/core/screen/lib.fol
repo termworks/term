@@ -13,6 +13,14 @@ con[exp] FLAG_WIDE_LEAD: int = 256;
 con[exp] FLAG_WIDE_TAIL: int = 512;
 con[exp] FLAG_SEARCH_MATCH: int = 1024;
 con[exp] FLAG_SEARCH_CUR: int = 2048;
+con[exp] FLAG_DOUBLE_UL: int = 4096;
+con[exp] FLAG_DOTTED_UL: int = 8192;
+con[exp] FLAG_DASHED_UL: int = 16384;
+con[exp] FLAG_BLINK: int = 32768;
+con[exp] FLAG_CONCEAL: int = 65536;
+con[exp] FLAG_OVERLINE: int = 131072;
+con[exp] FLAG_WIDE_SPACER: int = 262144;
+con[exp] FLAG_UL_MASK: int = 28744;
 
 con[exp] CURSOR_BLOCK: int = 0;
 con[exp] CURSOR_UNDERLINE: int = 1;
@@ -37,19 +45,47 @@ typ[exp] ImagePlacement: rec = {
     rgba: vec[int],
 };
 
+typ[exp] SavedCursor: rec = {
+    col: int,
+    row: int,
+    fg: int,
+    bg: int,
+    flags: int,
+    ul_color: int,
+    wrap_next: bol,
+    origin_mode: bol,
+    g0: int,
+    g1: int,
+    g2: int,
+    g3: int,
+    charset_gl: int,
+    charset_single_shift: int,
+};
+
+typ[exp] SgrEntry: rec = {
+    fg: int,
+    bg: int,
+    flags: int,
+    ul_color: int,
+};
+
 typ[exp] Screen: rec = {
     cols: int,
     rows: int,
     cells: vec[Cell],
+    wrapped: vec[int],
     alt_cells: vec[Cell],
+    alt_wrapped: vec[int],
     alt_cols: int,
     alt_rows: int,
     alt_cur_col: int,
     alt_cur_row: int,
     in_alt: bol,
     sb_cells: vec[Cell],
+    sb_wrapped: vec[int],
     sb_cols: int,
     sb_rows: int,
+    sb_head: int,
     view_offset: int,
     dirty: vec[int],
     cur_col: int,
@@ -58,30 +94,58 @@ typ[exp] Screen: rec = {
     cursor_shape: int,
     cursor_blink: bol,
     wrap_next: bol,
-    saved_col: int,
-    saved_row: int,
-    saved_fg: int,
-    saved_bg: int,
-    saved_flags: int,
+    saved_main: SavedCursor,
+    saved_alt: SavedCursor,
     scroll_top: int,
     scroll_bottom: int,
+    declrmm: bol,
+    margin_left: int,
+    margin_right: int,
+    tab_stops: vec[int],
     cur_fg: int,
     cur_bg: int,
     cur_flags: int,
     cur_ul_color: int,
     default_fg: int,
     default_bg: int,
+    px_w: int,
+    px_h: int,
+    cell_w: int,
+    cell_h: int,
+    insert_mode: bol,
+    lnm: bol,
+    reverse_video: bol,
+    origin_mode: bol,
+    reverse_wrap: bol,
     app_cursor_keys: bol,
+    app_keypad: bol,
+    backarrow_bs: bol,
     auto_wrap: bol,
+    alt_scroll: bol,
+    meta_sends_esc: bol,
     bracketed_paste: bol,
     sync_output: bol,
+    sync_seq: int,
+    grapheme_mode: bol,
+    color_scheme_notify: bol,
     focus_reporting: bol,
     inband_resize: bol,
+    modify_other_keys: int,
     last_cp: int,
     mouse_mode: int,
     mouse_sgr: bol,
+    mouse_sgr_pixels: bol,
     kitty_kbd_flags: int,
     kitty_kbd_stack: vec[int],
+    saved_dec_modes: vec[int],
+    sgr_stack: vec[SgrEntry],
+    title_stack: vec[str],
+    g0: int,
+    g1: int,
+    g2: int,
+    g3: int,
+    charset_gl: int,
+    charset_single_shift: int,
     sel_active: bol,
     sel_start_col: int,
     sel_start_row: int,
@@ -106,8 +170,11 @@ typ[exp] Screen: rec = {
     replies: vec[int],
     images: vec[ImagePlacement],
     vt_state: int,
+    esc_inter: int,
     utf8_cp: int,
     utf8_need: int,
+    utf8_lo: int,
+    utf8_hi: int,
     csi_prefix: int,
     csi_inter: int,
     csi_params: vec[int],
@@ -120,7 +187,9 @@ typ[exp] Screen: rec = {
     csi_cur_sub_off: int,
     csi_cur_sub_len: int,
     osc_buf: vec[int],
+    osc_term_bel: bol,
     apc_buf: vec[int],
+    dcs_buf: vec[int],
     kitty_chunk_buf: vec[int],
     kitty_chunk_w: int,
     kitty_chunk_h: int,
@@ -172,6 +241,43 @@ fun[exp] blank_cell(fg: int, bg: int): Cell = {
     return { cp = 32, fg = fg, bg = bg, flags = 0, ul_color = 0 - 1 };
 };
 
+fun[exp] wide_spacer_cell(fg: int, bg: int): Cell = {
+    return { cp = 32, fg = fg, bg = bg, flags = FLAG_WIDE_SPACER, ul_color = 0 - 1 };
+};
+
+fun default_saved_cursor(fg: int, bg: int): SavedCursor = {
+    return {
+        col = 0,
+        row = 0,
+        fg = fg,
+        bg = bg,
+        flags = 0,
+        ul_color = 0 - 1,
+        wrap_next = false,
+        origin_mode = false,
+        g0 = 0,
+        g1 = 0,
+        g2 = 0,
+        g3 = 0,
+        charset_gl = 0,
+        charset_single_shift = 0,
+    };
+};
+
+fun make_tab_stops(cols: int): vec[int] = {
+    var[mut] out: vec[int] = {};
+    var[mut] c: int = 0;
+    loop (c < cols) {
+        if (c > 0 and (c % 8) == 0) {
+            out.push(1);
+        } else {
+            out.push(0);
+        };
+        c = c + 1;
+    };
+    return out;
+};
+
 fun make_cells(cols: int, rows: int, fg: int, bg: int): vec[Cell] = {
     var[mut] out: vec[Cell] = {};
     var total: int = cols * rows;
@@ -198,19 +304,25 @@ fun[exp] new_screen(cols: int, rows: int, fg: int, bg: int): Screen = {
     var[mut] r: int = rows;
     if (c < 1) { c = 1; } else {};
     if (r < 1) { r = 1; } else {};
+    var cw: int = app::DEFAULT_CELL_WIDTH;
+    var ch: int = app::DEFAULT_CELL_HEIGHT;
     return {
         cols = c,
         rows = r,
         cells = make_cells(c, r, fg, bg),
+        wrapped = make_dirty(r, 0),
         alt_cells = {},
+        alt_wrapped = {},
         alt_cols = 0,
         alt_rows = 0,
         alt_cur_col = 0,
         alt_cur_row = 0,
         in_alt = false,
         sb_cells = {},
+        sb_wrapped = {},
         sb_cols = c,
         sb_rows = 0,
+        sb_head = 0,
         view_offset = 0,
         dirty = make_dirty(r, 1),
         cur_col = 0,
@@ -219,30 +331,58 @@ fun[exp] new_screen(cols: int, rows: int, fg: int, bg: int): Screen = {
         cursor_shape = CURSOR_BLOCK,
         cursor_blink = true,
         wrap_next = false,
-        saved_col = 0,
-        saved_row = 0,
-        saved_fg = fg,
-        saved_bg = bg,
-        saved_flags = 0,
+        saved_main = default_saved_cursor(fg, bg),
+        saved_alt = default_saved_cursor(fg, bg),
         scroll_top = 0,
         scroll_bottom = r - 1,
+        declrmm = false,
+        margin_left = 0,
+        margin_right = c - 1,
+        tab_stops = make_tab_stops(c),
         cur_fg = fg,
         cur_bg = bg,
         cur_flags = 0,
         cur_ul_color = 0 - 1,
         default_fg = fg,
         default_bg = bg,
+        px_w = c * cw,
+        px_h = r * ch,
+        cell_w = cw,
+        cell_h = ch,
+        insert_mode = false,
+        lnm = false,
+        reverse_video = false,
+        origin_mode = false,
+        reverse_wrap = false,
         app_cursor_keys = false,
+        app_keypad = false,
+        backarrow_bs = false,
         auto_wrap = true,
+        alt_scroll = true,
+        meta_sends_esc = true,
         bracketed_paste = false,
         sync_output = false,
+        sync_seq = 0,
+        grapheme_mode = false,
+        color_scheme_notify = false,
         focus_reporting = false,
         inband_resize = false,
+        modify_other_keys = 0,
         last_cp = 32,
         mouse_mode = 0,
         mouse_sgr = false,
+        mouse_sgr_pixels = false,
         kitty_kbd_flags = 0,
         kitty_kbd_stack = {},
+        saved_dec_modes = {},
+        sgr_stack = {},
+        title_stack = {},
+        g0 = 0,
+        g1 = 0,
+        g2 = 0,
+        g3 = 0,
+        charset_gl = 0,
+        charset_single_shift = 0,
         sel_active = false,
         sel_start_col = 0,
         sel_start_row = 0,
@@ -267,8 +407,11 @@ fun[exp] new_screen(cols: int, rows: int, fg: int, bg: int): Screen = {
         replies = {},
         images = {},
         vt_state = 0,
+        esc_inter = 0,
         utf8_cp = 0,
         utf8_need = 0,
+        utf8_lo = 128,
+        utf8_hi = 191,
         csi_prefix = 0,
         csi_inter = 0,
         csi_params = {},
@@ -281,7 +424,9 @@ fun[exp] new_screen(cols: int, rows: int, fg: int, bg: int): Screen = {
         csi_cur_sub_off = 0,
         csi_cur_sub_len = 0,
         osc_buf = {},
+        osc_term_bel = false,
         apc_buf = {},
+        dcs_buf = {},
         kitty_chunk_buf = {},
         kitty_chunk_w = 0,
         kitty_chunk_h = 0,

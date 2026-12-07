@@ -36,13 +36,16 @@ pro wayland_loop_no_face(xkb[bor]: plat::XkbMap, initial_cfg: app::Config, cfg_p
     } else {};
     var nb: int = std::unix::set_nonblock(master, true);
     var[mut] screen: grid::Screen = grid::new_screen(g.cols, g.rows, cfg.fg_rgb, cfg.bg_rgb);
+    screen.set_pixel_size(g.cols * cfg.cell_w, g.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
     var sig_fd: int = std::unix::signalfd_open({ std::os::SIGINT, std::os::SIGTERM });
+    var[mut] sync_w: SyncWatch = { start_ms = 0, last_seq = 0 };
 
     loop (not client.closed) {
         if (client.resized) {
             client.resized = false;
             var ng: app::Grid = app::compute_grid_sized(client.width, client.height, cfg.padding, cfg.cell_w, cfg.cell_h);
             screen.resize(ng.cols, ng.rows);
+            screen.set_pixel_size(ng.cols * cfg.cell_w, ng.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
             var rz: int = std::term::pty_resize(master, ng.cols, ng.rows, client.width, client.height);
             client.dirty = true;
         } else {};
@@ -54,7 +57,7 @@ pro wayland_loop_no_face(xkb[bor]: plat::XkbMap, initial_cfg: app::Config, cfg_p
                 var a32: i32 = .narrow(a) || 0;
                 var b32: i32 = .narrow(b) || 0;
                 var u32: int = .widen(plat::term_xkb_key_utf32(xkb, a32, b32));
-                var enc: vec[int] = input::encode_key(a, u32, b, screen.app_cursor_keys, screen.kitty_kbd_flags);
+                var enc: vec[int] = encode_screen_key([bor]screen, a, u32, b);
                 if (.len(enc) > 0) { write_all_pty(master, [bor]enc); client.dirty = true; } else {};
             } else {};
             ei = ei + 4;
@@ -64,6 +67,10 @@ pro wayland_loop_no_face(xkb[bor]: plat::XkbMap, initial_cfg: app::Config, cfg_p
             var rep: vec[int] = screen.replies;
             screen.replies = {};
             write_all_pty(master, [bor]rep);
+        } else {};
+        if (sync_w.check(screen.sync_output, screen.sync_seq)) {
+            screen.sync_output = false;
+            screen.mark_all_dirty();
         } else {};
         if (not client.closed and (client.dirty or screen.has_dirty()) and not screen.sync_output) {
             var map: int = client.acquire_backbuffer();
@@ -78,7 +85,8 @@ pro wayland_loop_no_face(xkb[bor]: plat::XkbMap, initial_cfg: app::Config, cfg_p
             var[mut] handles: vec[int] = { client.sock, master };
             var[mut] events: vec[int] = { std::unix::POLL_IN, std::unix::POLL_IN };
             if (sig_fd >= 0) { handles.push(sig_fd); events.push(std::unix::POLL_IN); } else {};
-            var ready: vec[int] = std::unix::poll(handles, events, 0 - 1);
+            var poll_ms: int = sync_w.poll_timeout(screen.sync_output, 0 - 1);
+            var ready: vec[int] = std::unix::poll(handles, events, poll_ms);
             var[mut] r: int = 0;
             loop (r + 1 < .len(ready)) {
                 var fd: int = ready[r];

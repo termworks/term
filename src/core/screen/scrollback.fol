@@ -1,0 +1,217 @@
+// Ring-buffer scrollback, cell_at lookup, scroll_view, and Kitty unscroll.
+
+fun resize_tab_stops(old_tabs[bor]: vec[int], nc: int): vec[int] = {
+    var old_len: int = .len(old_tabs);
+    var[mut] out: vec[int] = {};
+    var[mut] c: int = 0;
+    loop (c < nc) {
+        if (c < old_len) {
+            out.push(old_tabs[c]);
+        } else {
+            if (c > 0 and (c % 8) == 0) { out.push(1); } else { out.push(0); };
+        };
+        c = c + 1;
+    };
+    return out;
+};
+
+fun[exp] (Screen[bor])cell_at(col: int, row: int): Cell = {
+    if (col < 0 or col >= self.cols or row < 0 or row >= self.rows) {
+        return blank_cell(self.default_fg, self.default_bg);
+    } else {};
+    if (self.view_offset > 0 and not self.in_alt) {
+        var hist_index: int = self.sb_rows - self.view_offset + row;
+        if (hist_index >= 0 and hist_index < self.sb_rows) {
+            if (col < self.sb_cols) {
+                var sb: vec[Cell] = self.sb_cells;
+                var phys: int = (self.sb_head + hist_index) % MAX_SCROLLBACK;
+                var off: int = (phys * self.sb_cols) + col;
+                if (off >= 0 and off < .len(sb)) {
+                    return sb[off];
+                } else {};
+            } else {};
+            return blank_cell(self.default_fg, self.default_bg);
+        } else {
+            var live_row: int = row - self.view_offset;
+            if (live_row >= 0 and live_row < self.rows) {
+                var lc: vec[Cell] = self.cells;
+                return lc[(live_row * self.cols) + col];
+            } else {};
+            return blank_cell(self.default_fg, self.default_bg);
+        };
+    } else {};
+    var lc: vec[Cell] = self.cells;
+    return lc[(row * self.cols) + col];
+};
+
+pro[exp] (Screen[mut, bor])scroll_view(delta: int): non = {
+    if (self.in_alt) { return; } else {};
+    var[mut] next: int = self.view_offset + delta;
+    if (next < 0) { next = 0; } else {};
+    if (next > self.sb_rows) { next = self.sb_rows; } else {};
+    if (next != self.view_offset) {
+        self.view_offset = next;
+        self.mark_all_dirty();
+    } else {};
+    return;
+};
+
+pro (Screen[mut, bor])push_scrollback_rows(count: int): non = {
+    if (self.in_alt or count <= 0) { return; } else {};
+    var cols: int = self.cols;
+    if (self.sb_cols != cols) {
+        self.sb_cells = {};
+        self.sb_wrapped = {};
+        self.sb_cols = cols;
+        self.sb_rows = 0;
+        self.sb_head = 0;
+        self.view_offset = 0;
+        self.prompt_marks = {};
+    } else {};
+    var[mut] sb: vec[Cell] = self.sb_cells;
+    var[mut] sb_w: vec[int] = self.sb_wrapped;
+    var live: vec[Cell] = self.cells;
+    var live_w: vec[int] = self.wrapped;
+    var[mut] sb_rows: int = self.sb_rows;
+    var[mut] sb_head: int = self.sb_head;
+    var rows_to_push: int = .min(count, self.rows);
+    var[mut] dropped: int = 0;
+    var[mut] r: int = 0;
+    loop (r < rows_to_push) {
+        var src: int = r * cols;
+        var[mut] wflag: int = 0;
+        if (r < .len(live_w)) { wflag = live_w[r]; } else {};
+        if (sb_rows < MAX_SCROLLBACK) {
+            var[mut] c: int = 0;
+            loop (c < cols) {
+                sb.push(live[src + c]);
+                c = c + 1;
+            };
+            sb_w.push(wflag);
+            sb_rows = sb_rows + 1;
+        } else {
+            var dst: int = sb_head * cols;
+            var[mut] c: int = 0;
+            loop (c < cols) {
+                sb[dst + c] = live[src + c];
+                c = c + 1;
+            };
+            sb_w[sb_head] = wflag;
+            sb_head = (sb_head + 1) % MAX_SCROLLBACK;
+            dropped = dropped + 1;
+        };
+        r = r + 1;
+    };
+    self.sb_cells = sb;
+    self.sb_wrapped = sb_w;
+    self.sb_rows = sb_rows;
+    self.sb_head = sb_head;
+    if (dropped > 0) {
+        var old_m: vec[int] = self.prompt_marks;
+        var[mut] new_m: vec[int] = {};
+        var[mut] mi: int = 0;
+        loop (mi < .len(old_m)) {
+            var mv: int = old_m[mi] - dropped;
+            if (mv >= 0) { new_m.push(mv); } else {};
+            mi = mi + 1;
+        };
+        self.prompt_marks = new_m;
+        if (self.view_offset > sb_rows) { self.view_offset = sb_rows; } else {};
+    } else {};
+    return;
+};
+
+pro (Screen[mut, bor])unscroll_rows(count: int): non = {
+    if (self.in_alt or self.sb_rows <= 0 or count <= 0) { return; } else {};
+    var k: int = .min(count, .min(self.sb_rows, self.rows));
+    if (k <= 0) { return; } else {};
+    var cols: int = self.cols;
+    var rows: int = self.rows;
+    var sb_cols: int = self.sb_cols;
+    var old_sb_rows: int = self.sb_rows;
+    var old_sb_head: int = self.sb_head;
+    var blank: Cell = blank_cell(self.default_fg, self.default_bg);
+    var[mut] live: vec[Cell] = self.cells;
+    var[mut] live_w: vec[int] = self.wrapped;
+    var[mut] sb: vec[Cell] = self.sb_cells;
+    var[mut] sb_w: vec[int] = self.sb_wrapped;
+
+    var[mut] r: int = rows - 1;
+    loop (r >= k) {
+        var dst: int = r * cols;
+        var src: int = (r - k) * cols;
+        var[mut] c: int = 0;
+        loop (c < cols) {
+            live[dst + c] = live[src + c];
+            c = c + 1;
+        };
+        live_w[r] = live_w[r - k];
+        r = r - 1;
+    };
+
+    var copy_c: int = .min(cols, sb_cols);
+    var[mut] i: int = 0;
+    loop (i < k) {
+        var hi: int = old_sb_rows - k + i;
+        var phys: int = (old_sb_head + hi) % MAX_SCROLLBACK;
+        var sbase: int = phys * sb_cols;
+        var dbase: int = i * cols;
+        var[mut] c: int = 0;
+        loop (c < cols) {
+            if (c < copy_c and sbase + c < .len(sb)) {
+                live[dbase + c] = sb[sbase + c];
+            } else {
+                live[dbase + c] = blank;
+            };
+            c = c + 1;
+        };
+        if (phys >= 0 and phys < .len(sb_w)) {
+            live_w[i] = sb_w[phys];
+        } else {
+            live_w[i] = 0;
+        };
+        i = i + 1;
+    };
+
+    var new_sb_rows: int = old_sb_rows - k;
+    if (old_sb_head == 0) {
+        var[mut] pop_c: int = k * sb_cols;
+        loop (pop_c > 0 and .len(sb) > 0) {
+            sb.pop();
+            pop_c = pop_c - 1;
+        };
+        var[mut] pop_w: int = k;
+        loop (pop_w > 0 and .len(sb_w) > 0) {
+            sb_w.pop();
+            pop_w = pop_w - 1;
+        };
+        self.sb_cells = sb;
+        self.sb_wrapped = sb_w;
+        self.sb_head = 0;
+    } else {
+        var[mut] lin_sb: vec[Cell] = {};
+        var[mut] lin_w: vec[int] = {};
+        var[mut] lr: int = 0;
+        loop (lr < new_sb_rows) {
+            var phys: int = (old_sb_head + lr) % MAX_SCROLLBACK;
+            var sbase: int = phys * sb_cols;
+            var[mut] c: int = 0;
+            loop (c < sb_cols) {
+                lin_sb.push(sb[sbase + c]);
+                c = c + 1;
+            };
+            lin_w.push(sb_w[phys]);
+            lr = lr + 1;
+        };
+        self.sb_cells = lin_sb;
+        self.sb_wrapped = lin_w;
+        self.sb_head = 0;
+    };
+
+    self.cells = live;
+    self.wrapped = live_w;
+    self.sb_rows = new_sb_rows;
+    if (self.view_offset > new_sb_rows) { self.view_offset = new_sb_rows; } else {};
+    self.mark_all_dirty();
+    return;
+};

@@ -53,6 +53,15 @@
 #define FLAG_SELECTED 128
 #define FLAG_WIDE_LEAD 256
 #define FLAG_WIDE_TAIL 512
+#define FLAG_SEARCH_MATCH 1024
+#define FLAG_SEARCH_CUR 2048
+#define FLAG_DOUBLE_UL 4096
+#define FLAG_DOTTED_UL 8192
+#define FLAG_DASHED_UL 16384
+#define FLAG_BLINK 32768
+#define FLAG_CONCEAL 65536
+#define FLAG_OVERLINE 131072
+#define FLAG_WIDE_SPACER 262144
 
 struct egl_api {
     void *lib;
@@ -321,6 +330,7 @@ static const char *CELL_FS =
     "flat in uint v_has_glyph;\n"
     "flat in int v_cur_mode;\n"
     "uniform float u_atlas_size;\n"
+    "uniform vec4 u_cursor;\n"
     "uniform vec4 u_cursor_rgb;\n"
     "uniform sampler2D u_atlas_tex;\n"
     "out vec4 o_color;\n"
@@ -328,7 +338,9 @@ static const char *CELL_FS =
     "  vec2 p = v_local * v_cell_dim;\n"
     "  float out_a = v_bg_alpha;\n"
     "  vec3 out_rgb = v_bg * v_bg_alpha;\n"
-    "  if (v_has_glyph != 0u) {\n"
+    "  bool conceal = (v_flags & 65536u) != 0u;\n"
+    "  bool hide_glyph = conceal || (((v_flags & 32768u) != 0u) && (u_cursor.w < 0.5));\n"
+    "  if (v_has_glyph != 0u && !hide_glyph) {\n"
     "    ivec2 max_p = max(ivec2(v_cell_dim) - ivec2(1), ivec2(0));\n"
     "    ivec2 tc = ivec2(v_atlas_origin) + clamp(ivec2(floor(p)), ivec2(0), max_p);\n"
     "    float a = texelFetch(u_atlas_tex, tc, 0).r;\n"
@@ -340,17 +352,32 @@ static const char *CELL_FS =
     "    out_a = mix(out_a, 1.0, a);\n"
     "    out_rgb = mix(out_rgb, v_fg, a);\n"
     "  }\n"
-    "  if ((v_flags & 8u) != 0u) {\n"
+    "  if ((v_flags & 8u) != 0u && !conceal) {\n"
     "    if ((v_flags & 64u) != 0u) {\n"
     "      float wave = v_cell_dim.y - 2.0 + sin(p.x * 1.5707963) * 1.0;\n"
     "      if (abs(p.y - wave) < 0.85) { out_rgb = v_ul; out_a = 1.0; }\n"
+    "    } else if ((v_flags & 4096u) != 0u) {\n"
+    "      if ((p.y >= v_cell_dim.y - 1.0 && p.y < v_cell_dim.y) || (p.y >= v_cell_dim.y - 3.0 && p.y < v_cell_dim.y - 2.0)) {\n"
+    "        out_rgb = v_ul; out_a = 1.0;\n"
+    "      }\n"
+    "    } else if ((v_flags & 8192u) != 0u) {\n"
+    "      if (p.y >= v_cell_dim.y - 2.0 && p.y < v_cell_dim.y - 1.0 && mod(floor(p.x), 2.0) < 1.0) {\n"
+    "        out_rgb = v_ul; out_a = 1.0;\n"
+    "      }\n"
+    "    } else if ((v_flags & 16384u) != 0u) {\n"
+    "      if (p.y >= v_cell_dim.y - 2.0 && p.y < v_cell_dim.y - 1.0 && mod(floor(p.x), 5.0) < 3.0) {\n"
+    "        out_rgb = v_ul; out_a = 1.0;\n"
+    "      }\n"
     "    } else if (p.y >= v_cell_dim.y - 2.0 && p.y < v_cell_dim.y - 1.0) {\n"
     "      out_rgb = v_ul; out_a = 1.0;\n"
     "    }\n"
     "  }\n"
-    "  if ((v_flags & 32u) != 0u) {\n"
+    "  if ((v_flags & 32u) != 0u && !conceal) {\n"
     "    float mid = floor(v_cell_dim.y * 0.5);\n"
     "    if (p.y >= mid && p.y < mid + 1.0) { out_rgb = v_fg; out_a = 1.0; }\n"
+    "  }\n"
+    "  if ((v_flags & 131072u) != 0u && !conceal) {\n"
+    "    if (p.y < 1.0) { out_rgb = v_fg; out_a = 1.0; }\n"
     "  }\n"
     "  if (v_cur_mode == 2) {\n"
     "    if (p.x < 1.0 || p.x >= v_cell_dim.x - 1.0 || p.y < 1.0 || p.y >= v_cell_dim.y - 1.0) {\n"
@@ -1258,7 +1285,9 @@ void term_gpu_draw_cells(struct term_gpu *g, int cur_col, int cur_row, int cur_r
     g->gl.uniform2f(g->u_fb_size, (float)g->width, (float)g->height);
     g->gl.uniform2f(g->u_cell_size, (float)g->cell_w, (float)g->cell_h);
     g->gl.uniform1i(g->u_atlas_tex, 0);
-    g->gl.uniform4f(g->u_cursor, (float)cur_col, (float)cur_row, (float)cur_mode, 0.0f);
+    int cm = cur_mode & 15;
+    float blink_vis = (cur_mode & 16) ? 1.0f : 0.0f;
+    g->gl.uniform4f(g->u_cursor, (float)cur_col, (float)cur_row, (float)cm, blink_vis);
     g->gl.uniform4f(
         g->u_cursor_rgb,
         (float)((cur_rgb >> 16) & 255) / 255.0f,

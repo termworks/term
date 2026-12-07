@@ -1,4 +1,4 @@
-// Byte-by-byte VT500 and streaming UTF-8 state machine on Screen.
+// Byte-by-byte VT500 and WHATWG streaming UTF-8 state machine on Screen.
 
 con STATE_GROUND: int = 0;
 con STATE_ESC: int = 1;
@@ -10,10 +10,84 @@ con STATE_APC: int = 6;
 con STATE_APC_ESC: int = 7;
 con STATE_DCS: int = 8;
 con STATE_DCS_ESC: int = 9;
+con STATE_IGNORE_STR: int = 10;
+con STATE_IGNORE_STR_ESC: int = 11;
+
+pro (Screen[mut, bor])exec_c0(b: int): non = {
+    if (b == 7) { return; } else {};
+    if (b == 8) {
+        var lm: int = self.eff_left();
+        if (self.reverse_wrap and self.auto_wrap) {
+            if (self.wrap_next) {
+                self.wrap_next = false;
+                return;
+            } else {};
+            if (self.cur_col == lm and self.cur_row > self.scroll_top) {
+                self.cur_col = self.eff_right();
+                self.cur_row = self.cur_row - 1;
+                return;
+            } else {};
+        } else {
+            self.wrap_next = false;
+        };
+        if (self.cur_col > lm) {
+            self.cur_col = self.cur_col - 1;
+        } else {
+            if (self.cur_col > 0 and self.cur_col < lm) {
+                self.cur_col = self.cur_col - 1;
+            } else {};
+        };
+        return;
+    } else {};
+    if (b == 9) {
+        self.tab_forward(1);
+        return;
+    } else {};
+    if (b == 10 or b == 11 or b == 12) {
+        if (self.lnm) { self.cur_col = self.eff_left(); } else {};
+        self.linefeed();
+        return;
+    } else {};
+    if (b == 13) {
+        var lm: int = self.eff_left();
+        if (self.cur_col >= lm) {
+            self.cur_col = lm;
+        } else {
+            self.cur_col = 0;
+        };
+        self.wrap_next = false;
+        return;
+    } else {};
+    if (b == 14) {
+        self.charset_gl = 1;
+        return;
+    } else {};
+    if (b == 15) {
+        self.charset_gl = 0;
+        return;
+    } else {};
+    return;
+};
 
 pro (Screen[mut, bor])feed_byte(b: int): non = {
+    if (b == 24 or b == 26) {
+        self.vt_state = STATE_GROUND;
+        self.osc_buf = {};
+        self.apc_buf = {};
+        self.dcs_buf = {};
+        self.esc_inter = 0;
+        self.csi_has_param = false;
+        self.csi_in_sub = false;
+        self.utf8_need = 0;
+        self.utf8_lo = 128;
+        self.utf8_hi = 191;
+        if (b == 26) { self.put_char(0xFFFD); } else {};
+        return;
+    } else {};
+
     if (self.vt_state == STATE_OSC) {
         if (b == 7) {
+            self.osc_term_bel = true;
             self.dispatch_osc();
             self.vt_state = STATE_GROUND;
             return;
@@ -22,21 +96,20 @@ pro (Screen[mut, bor])feed_byte(b: int): non = {
             self.vt_state = STATE_OSC_ESC;
             return;
         } else {};
-        if (.len(self.osc_buf) < 65536) {
-            self.osc_buf.push(b);
-        } else {};
+        if (.len(self.osc_buf) < 65536) { self.osc_buf.push(b); } else {};
         return;
     } else {};
 
     if (self.vt_state == STATE_OSC_ESC) {
         if (b == 92) {
+            self.osc_term_bel = false;
             self.dispatch_osc();
             self.vt_state = STATE_GROUND;
             return;
         } else {};
         self.osc_buf = {};
-        self.vt_state = STATE_GROUND;
-        return;
+        self.vt_state = STATE_ESC;
+        self.esc_inter = 0;
     } else {};
 
     if (self.vt_state == STATE_APC) {
@@ -44,9 +117,7 @@ pro (Screen[mut, bor])feed_byte(b: int): non = {
             self.vt_state = STATE_APC_ESC;
             return;
         } else {};
-        if (.len(self.apc_buf) < 4194304) {
-            self.apc_buf.push(b);
-        } else {};
+        if (.len(self.apc_buf) < 4194304) { self.apc_buf.push(b); } else {};
         return;
     } else {};
 
@@ -57,29 +128,61 @@ pro (Screen[mut, bor])feed_byte(b: int): non = {
             return;
         } else {};
         self.apc_buf = {};
-        self.vt_state = STATE_GROUND;
-        return;
+        self.vt_state = STATE_ESC;
+        self.esc_inter = 0;
     } else {};
 
     if (self.vt_state == STATE_DCS) {
         if (b == 27) {
             self.vt_state = STATE_DCS_ESC;
+            return;
         } else {};
+        if (.len(self.dcs_buf) < 65536) { self.dcs_buf.push(b); } else {};
         return;
     } else {};
 
     if (self.vt_state == STATE_DCS_ESC) {
-        self.vt_state = STATE_GROUND;
+        if (b == 92) {
+            self.dispatch_dcs();
+            self.vt_state = STATE_GROUND;
+            return;
+        } else {};
+        self.dcs_buf = {};
+        self.vt_state = STATE_ESC;
+        self.esc_inter = 0;
+    } else {};
+
+    if (self.vt_state == STATE_IGNORE_STR) {
+        if (b == 27) { self.vt_state = STATE_IGNORE_STR_ESC; } else {};
         return;
     } else {};
 
-    if (b == 27) {
+    if (self.vt_state == STATE_IGNORE_STR_ESC) {
+        if (b == 92) {
+            self.vt_state = STATE_GROUND;
+            return;
+        } else {};
         self.vt_state = STATE_ESC;
-        self.utf8_need = 0;
+        self.esc_inter = 0;
+    } else {};
+
+    if (b == 27) {
+        if (self.vt_state == STATE_GROUND and self.utf8_need > 0) {
+            self.utf8_need = 0;
+            self.utf8_lo = 128;
+            self.utf8_hi = 191;
+            self.put_char(0xFFFD);
+        } else {};
+        self.vt_state = STATE_ESC;
+        self.esc_inter = 0;
         return;
     } else {};
 
     if (self.vt_state == STATE_ESC) {
+        if (b >= 7 and b <= 15) {
+            self.exec_c0(b);
+            return;
+        } else {};
         if (b == 91) {
             self.vt_state = STATE_CSI;
             self.csi_prefix = 0;
@@ -95,54 +198,27 @@ pro (Screen[mut, bor])feed_byte(b: int): non = {
             self.csi_in_sub = false;
             return;
         } else {};
-        if (b == 93) {
-            self.vt_state = STATE_OSC;
-            self.osc_buf = {};
-            return;
-        } else {};
-        if (b == 95) {
-            self.vt_state = STATE_APC;
-            self.apc_buf = {};
-            return;
-        } else {};
-        if (b == 80) {
-            self.vt_state = STATE_DCS;
-            return;
-        } else {};
-        if (b == 55) {
-            self.save_cursor();
-            self.vt_state = STATE_GROUND;
-            return;
-        } else {};
-        if (b == 56) {
-            self.restore_cursor();
-            self.vt_state = STATE_GROUND;
-            return;
-        } else {};
-        if (b == 77) {
-            self.reverse_index();
-            self.vt_state = STATE_GROUND;
-            return;
-        } else {};
-        if (b == 69) {
-            self.cur_col = 0;
-            self.linefeed();
-            self.vt_state = STATE_GROUND;
-            return;
-        } else {};
-        if (b == 68) {
-            self.linefeed();
-            self.vt_state = STATE_GROUND;
-            return;
-        } else {};
-        if (b == 99) {
-            self.reset_attrs();
-            self.erase_display(2);
-            self.move_to(0, 0);
-            self.vt_state = STATE_GROUND;
-            return;
-        } else {};
+        if (b == 93) { self.vt_state = STATE_OSC; self.osc_buf = {}; return; } else {};
+        if (b == 95) { self.vt_state = STATE_APC; self.apc_buf = {}; return; } else {};
+        if (b == 80) { self.vt_state = STATE_DCS; self.dcs_buf = {}; return; } else {};
+        if (b == 88 or b == 94) { self.vt_state = STATE_IGNORE_STR; return; } else {};
+        if (b == 55) { self.save_cursor(); self.vt_state = STATE_GROUND; return; } else {};
+        if (b == 56) { self.restore_cursor(); self.vt_state = STATE_GROUND; return; } else {};
+        if (b == 77) { self.reverse_index(); self.vt_state = STATE_GROUND; return; } else {};
+        if (b == 69) { self.cur_col = self.eff_left(); self.linefeed(); self.vt_state = STATE_GROUND; return; } else {};
+        if (b == 68) { self.linefeed(); self.vt_state = STATE_GROUND; return; } else {};
+        if (b == 72) { self.set_tab_stop(); self.vt_state = STATE_GROUND; return; } else {};
+        if (b == 61) { self.app_keypad = true; self.vt_state = STATE_GROUND; return; } else {};
+        if (b == 62) { self.app_keypad = false; self.vt_state = STATE_GROUND; return; } else {};
+        if (b == 54) { self.decbi(); self.vt_state = STATE_GROUND; return; } else {};
+        if (b == 57) { self.decfi(); self.vt_state = STATE_GROUND; return; } else {};
+        if (b == 78) { self.charset_single_shift = 2; self.vt_state = STATE_GROUND; return; } else {};
+        if (b == 79) { self.charset_single_shift = 3; self.vt_state = STATE_GROUND; return; } else {};
+        if (b == 110) { self.charset_gl = 2; self.vt_state = STATE_GROUND; return; } else {};
+        if (b == 111) { self.charset_gl = 3; self.vt_state = STATE_GROUND; return; } else {};
+        if (b == 99) { self.full_reset(); self.vt_state = STATE_GROUND; return; } else {};
         if (b >= 32 and b <= 47) {
+            self.esc_inter = b;
             self.vt_state = STATE_ESC_INTER;
             return;
         } else {};
@@ -151,13 +227,25 @@ pro (Screen[mut, bor])feed_byte(b: int): non = {
     } else {};
 
     if (self.vt_state == STATE_ESC_INTER) {
+        if (b >= 7 and b <= 15) { self.exec_c0(b); return; } else {};
+        if (b == 127 or (b >= 32 and b <= 47)) { return; } else {};
         if (b >= 48 and b <= 126) {
+            if (self.esc_inter == 35 and b == 56) {
+                self.decaln();
+            } else {
+                if (self.esc_inter >= 40 and self.esc_inter <= 43) {
+                    self.designate_charset(self.esc_inter - 40, b);
+                } else {};
+            };
+            self.esc_inter = 0;
             self.vt_state = STATE_GROUND;
         } else {};
         return;
     } else {};
 
     if (self.vt_state == STATE_CSI) {
+        if (b == 7 or b == 127) { return; } else {};
+        if (b >= 8 and b <= 15) { self.exec_c0(b); return; } else {};
         if (b >= 48 and b <= 57) {
             self.csi_cur = (self.csi_cur * 10) + (b - 48);
             self.csi_has_param = true;
@@ -228,132 +316,83 @@ pro (Screen[mut, bor])feed_byte(b: int): non = {
     } else {};
 
     if (self.utf8_need > 0) {
-        if (.bit_and(b, 192) == 128) {
+        if (b >= self.utf8_lo and b <= self.utf8_hi) {
             self.utf8_cp = (self.utf8_cp * 64) + .bit_and(b, 63);
             self.utf8_need = self.utf8_need - 1;
+            self.utf8_lo = 128;
+            self.utf8_hi = 191;
             if (self.utf8_need == 0) {
+                self.charset_single_shift = 0;
                 self.put_char(self.utf8_cp);
             } else {};
             return;
         } else {
             self.utf8_need = 0;
+            self.utf8_lo = 128;
+            self.utf8_hi = 191;
+            self.put_char(0xFFFD);
         };
     } else {};
 
-    if (b == 7) {
-        return;
-    } else {};
-    if (b == 8) {
-        self.wrap_next = false;
-        if (self.cur_col > 0) {
-            self.cur_col = self.cur_col - 1;
-        } else {};
-        return;
-    } else {};
-    if (b == 9) {
-        var next_tab: int = ((self.cur_col / 8) + 1) * 8;
-        if (next_tab >= self.cols) {
-            self.cur_col = self.cols - 1;
-        } else {
-            self.cur_col = next_tab;
-        };
-        self.wrap_next = false;
-        return;
-    } else {};
-    if (b == 10 or b == 11 or b == 12) {
-        self.linefeed();
-        return;
-    } else {};
-    if (b == 13) {
-        self.cur_col = 0;
-        self.wrap_next = false;
+    if (b >= 7 and b <= 15) {
+        self.exec_c0(b);
         return;
     } else {};
     if (b >= 32 and b < 127) {
-        self.put_char(b);
+        self.put_char(self.translate_charset(b));
         return;
     } else {};
-    if (b >= 192 and b < 224) {
+    if (b >= 194 and b <= 223) {
         self.utf8_cp = .bit_and(b, 31);
         self.utf8_need = 1;
+        self.utf8_lo = 128;
+        self.utf8_hi = 191;
         return;
     } else {};
-    if (b >= 224 and b < 240) {
+    if (b == 224) {
+        self.utf8_cp = 0;
+        self.utf8_need = 2;
+        self.utf8_lo = 160;
+        self.utf8_hi = 191;
+        return;
+    } else {};
+    if ((b >= 225 and b <= 236) or b == 238 or b == 239) {
         self.utf8_cp = .bit_and(b, 15);
         self.utf8_need = 2;
+        self.utf8_lo = 128;
+        self.utf8_hi = 191;
         return;
     } else {};
-    if (b >= 240 and b < 248) {
+    if (b == 237) {
+        self.utf8_cp = 13;
+        self.utf8_need = 2;
+        self.utf8_lo = 128;
+        self.utf8_hi = 159;
+        return;
+    } else {};
+    if (b == 240) {
+        self.utf8_cp = 0;
+        self.utf8_need = 3;
+        self.utf8_lo = 144;
+        self.utf8_hi = 191;
+        return;
+    } else {};
+    if (b >= 241 and b <= 243) {
         self.utf8_cp = .bit_and(b, 7);
         self.utf8_need = 3;
+        self.utf8_lo = 128;
+        self.utf8_hi = 191;
         return;
     } else {};
-    return;
-};
-
-pro (Screen[mut, bor])dispatch_osc(): non = {
-    var raw: str = .str_from_bytes(self.osc_buf);
-    self.osc_buf = {};
-    var act: osc::Action = osc::parse(raw);
-    if (act.kind == osc::ACT_TITLE) {
-        self.title = act.text;
-        self.title_dirty = true;
+    if (b == 244) {
+        self.utf8_cp = 4;
+        self.utf8_need = 3;
+        self.utf8_lo = 128;
+        self.utf8_hi = 143;
         return;
     } else {};
-    if (act.kind == osc::ACT_CWD) {
-        self.cwd = act.text;
-        return;
-    } else {};
-    if (act.kind == osc::ACT_HYPERLINK) {
-        self.hyperlink = act.text;
-        return;
-    } else {};
-    if (act.kind == osc::ACT_FG_COLOR and act.rgb >= 0) {
-        self.default_fg = act.rgb;
-        self.cur_fg = act.rgb;
-        self.mark_all_dirty();
-        return;
-    } else {};
-    if (act.kind == osc::ACT_BG_COLOR and act.rgb >= 0) {
-        self.default_bg = act.rgb;
-        self.cur_bg = act.rgb;
-        self.mark_all_dirty();
-        return;
-    } else {};
-    if (act.kind == osc::ACT_QUERY_FG) {
-        self.push_reply(osc::format_osc_rgb(10, self.default_fg));
-        return;
-    } else {};
-    if (act.kind == osc::ACT_QUERY_BG) {
-        self.push_reply(osc::format_osc_rgb(11, self.default_bg));
-        return;
-    } else {};
-    if (act.kind == osc::ACT_CURSOR_COLOR and act.rgb >= 0) {
-        self.cursor_rgb_override = act.rgb;
-        self.mark_row(self.cur_row);
-        return;
-    } else {};
-    if (act.kind == osc::ACT_QUERY_CURSOR) {
-        var c_rgb: int = self.default_fg;
-        if (self.cursor_rgb_override >= 0) {
-            self.push_reply(osc::format_osc_rgb(12, self.cursor_rgb_override));
-        } else {
-            self.push_reply(osc::format_osc_rgb(12, c_rgb));
-        };
-        return;
-    } else {};
-    if (act.kind == osc::ACT_PROMPT_MARK) {
-        self.record_prompt_mark();
-        self.custom_oscs.push("133;" + act.text);
-        return;
-    } else {};
-    if (act.kind == osc::ACT_CLIPBOARD) {
-        self.clipboard_out = act.text;
-        self.clipboard_dirty = true;
-        return;
-    } else {};
-    if (act.kind == osc::ACT_CUSTOM) {
-        self.custom_oscs.push(act.text);
+    if (b >= 128) {
+        self.put_char(0xFFFD);
         return;
     } else {};
     return;

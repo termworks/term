@@ -1,4 +1,11 @@
-// Shared Wayland DMA-BUF handle adoption and font zoom helpers.
+// Shared Wayland DMA-BUF, zoom, mouse/wheel, key, and sync-output helpers.
+
+con SYNC_TIMEOUT_MS: int = 250;
+
+typ SyncWatch: rec = {
+    start_ms: int,
+    last_seq: int,
+};
 
 fun int_tag(v: int): str = {
     if (v <= 0) { return "0"; } else {};
@@ -29,6 +36,146 @@ fun zoom_target_size(key: int, mods: int, cur_size: int, base_size: int): int = 
         return base_size;
     } else {};
     return 0;
+};
+
+fun clamp_px(raw: int, pad: int, limit: int): int = {
+    var[mut] v: int = raw - pad;
+    if (v < 0) { v = 0; } else {};
+    var hi: int = .max(0, limit - 1);
+    if (v > hi) { v = hi; } else {};
+    return v;
+};
+
+fun evdev_mouse_btn(code: int): int = {
+    if (code == 272) { return 0; } else {};
+    if (code == 274) { return 1; } else {};
+    if (code == 273) { return 2; } else {};
+    return 0 - 1;
+};
+
+fun encode_screen_key(screen[bor]: grid::Screen, evdev: int, utf32: int, mods: int): vec[int] = {
+    return input::encode_key_ex(
+        evdev,
+        utf32,
+        mods,
+        screen.app_cursor_keys,
+        screen.kitty_kbd_flags,
+        screen.modify_other_keys,
+        screen.backarrow_bs,
+        screen.lnm,
+    );
+};
+
+pro (SyncWatch[mut, bor])check(sync_output: bol, sync_seq: int): bol = {
+    if (sync_output) {
+        var now: int = std::time::now_ms();
+        if (self.start_ms == 0 or sync_seq != self.last_seq) {
+            self.start_ms = now;
+            self.last_seq = sync_seq;
+        } else {
+            if (now - self.start_ms >= SYNC_TIMEOUT_MS) {
+                self.start_ms = 0;
+                return true;
+            } else {};
+        };
+    } else {
+        self.start_ms = 0;
+    };
+    return false;
+};
+
+pro (SyncWatch[bor])poll_timeout(sync_output: bol, base_ms: int): int = {
+    if (sync_output and self.start_ms > 0) {
+        var rem: int = .max(1, SYNC_TIMEOUT_MS - (std::time::now_ms() - self.start_ms));
+        if (base_ms < 0 or rem < base_ms) { return rem; } else {};
+    } else {};
+    return base_ms;
+};
+
+pro send_mouse_btn(
+    master: int,
+    screen[bor]: grid::Screen,
+    cfg: app::Config,
+    raw_x: int,
+    raw_y: int,
+    code: int,
+    pressed: bol,
+): non = {
+    var btn: int = evdev_mouse_btn(code);
+    if (btn < 0) { return; } else {};
+    if (screen.mouse_sgr_pixels) {
+        var px_x: int = clamp_px(raw_x, cfg.padding, screen.cols * cfg.cell_w);
+        var px_y: int = clamp_px(raw_y, cfg.padding, screen.rows * cfg.cell_h);
+        var seq: vec[int] = input::encode_mouse_sgr_pixels(btn, px_x, px_y, pressed);
+        write_all_pty(master, [bor]seq);
+    } else {
+        var col: int = app::clamp_cursor((raw_x - cfg.padding) / cfg.cell_w, screen.cols);
+        var row: int = app::clamp_cursor((raw_y - cfg.padding) / cfg.cell_h, screen.rows);
+        var seq: vec[int] = input::encode_mouse_sgr(btn, col, row, pressed);
+        write_all_pty(master, [bor]seq);
+    };
+    return;
+};
+
+pro send_mouse_motion(
+    master: int,
+    screen[bor]: grid::Screen,
+    cfg: app::Config,
+    raw_x: int,
+    raw_y: int,
+    mouse_down: bol,
+): non = {
+    if (not (screen.mouse_mode == 1003 or (screen.mouse_mode == 1002 and mouse_down))) {
+        return;
+    } else {};
+    var[mut] mcode: int = 35;
+    if (mouse_down) { mcode = 32; } else {};
+    if (screen.mouse_sgr_pixels) {
+        var px_x: int = clamp_px(raw_x, cfg.padding, screen.cols * cfg.cell_w);
+        var px_y: int = clamp_px(raw_y, cfg.padding, screen.rows * cfg.cell_h);
+        var seq: vec[int] = input::encode_mouse_sgr_pixels(mcode, px_x, px_y, true);
+        write_all_pty(master, [bor]seq);
+    } else {
+        var col: int = app::clamp_cursor((raw_x - cfg.padding) / cfg.cell_w, screen.cols);
+        var row: int = app::clamp_cursor((raw_y - cfg.padding) / cfg.cell_h, screen.rows);
+        var seq: vec[int] = input::encode_mouse_sgr(mcode, col, row, true);
+        write_all_pty(master, [bor]seq);
+    };
+    return;
+};
+
+pro handle_wheel(
+    master: int,
+    screen[bor]: grid::Screen,
+    cfg: app::Config,
+    px: int,
+    py: int,
+    delta: int,
+): int = {
+    if (delta == 0) { return 0; } else {};
+    if (screen.mouse_mode > 0 and (screen.mouse_sgr_pixels or screen.mouse_sgr)) {
+        var[mut] wbtn: int = 65;
+        if (delta < 0) { wbtn = 64; } else {};
+        if (screen.mouse_sgr_pixels) {
+            var px_x: int = clamp_px(px, cfg.padding, screen.cols * cfg.cell_w);
+            var px_y: int = clamp_px(py, cfg.padding, screen.rows * cfg.cell_h);
+            var seq: vec[int] = input::encode_mouse_sgr_pixels(wbtn, px_x, px_y, true);
+            write_all_pty(master, [bor]seq);
+        } else {
+            var col: int = app::clamp_cursor((px - cfg.padding) / cfg.cell_w, screen.cols);
+            var row: int = app::clamp_cursor((py - cfg.padding) / cfg.cell_h, screen.rows);
+            var seq: vec[int] = input::encode_mouse_sgr(wbtn, col, row, true);
+            write_all_pty(master, [bor]seq);
+        };
+        return 0;
+    } else {};
+    if (screen.in_alt and screen.alt_scroll) {
+        var aseq: vec[int] = input::encode_alt_scroll(delta < 0, screen.app_cursor_keys, 3);
+        write_all_pty(master, [bor]aseq);
+        return 0;
+    } else {};
+    if (delta < 0) { return 3; } else {};
+    return 0 - 3;
 };
 
 pro adopt_dmabuf_handle(gpu[bor]: plat::GpuRenderer, slot: int, seq: int): int = {

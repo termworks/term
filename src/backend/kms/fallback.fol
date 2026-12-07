@@ -30,16 +30,22 @@ pro kms_loop_no_face(
     } else {};
     var nb: int = std::unix::set_nonblock(master, true);
     var[mut] screen: grid::Screen = grid::new_screen(g.cols, g.rows, cfg.fg_rgb, cfg.bg_rgb);
+    screen.set_pixel_size(g.cols * cfg.cell_w, g.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
     var kms_fd: int = .widen(plat::term_kms_fd(kms));
     var sig_fd: int = std::unix::signalfd_open({ std::os::SIGINT, std::os::SIGTERM });
     var[mut] running: bol = true;
     var[mut] dirty: bol = true;
+    var[mut] sync_w: KmsSyncWatch = { start_ms = 0, last_seq = 0 };
 
     loop (running) {
         if (.len(screen.replies) > 0) {
             var rep: vec[int] = screen.replies;
             screen.replies = {};
             write_all_pty(master, [bor]rep);
+        } else {};
+        if (sync_w.check(screen.sync_output, screen.sync_seq)) {
+            screen.sync_output = false;
+            screen.mark_all_dirty();
         } else {};
         if (running and plat::term_kms_active(kms) != 0 and (dirty or screen.has_dirty()) and not screen.sync_output) {
             render::draw_screen_kms(kms, cfg, [bor]screen, [bor]atlas, true);
@@ -61,6 +67,7 @@ pro kms_loop_no_face(
                 handles.push(sig_fd);
                 events.push(std::unix::POLL_IN);
             } else {};
+            pms = sync_w.poll_timeout(screen.sync_output, pms);
             var ready: vec[int] = std::unix::poll(handles, events, pms);
             var[mut] ri: int = 0;
             loop (ri + 1 < .len(ready)) {
@@ -100,7 +107,7 @@ pro kms_loop_no_face(
                         var a32: i32 = .narrow(a) || 0;
                         var b32: i32 = .narrow(b) || 0;
                         var u32: int = .widen(plat::term_xkb_key_utf32(xkb, a32, b32));
-                        var enc: vec[int] = input::encode_key(a, u32, b, screen.app_cursor_keys, screen.kitty_kbd_flags);
+                        var enc: vec[int] = kms_encode_key([bor]screen, a, u32, b);
                         if (.len(enc) > 0) { write_all_pty(master, [bor]enc); dirty = true; } else {};
                     };
                 } else {};

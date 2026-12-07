@@ -1,0 +1,371 @@
+// O(N) bidirectional reflow on primary screen resize.
+
+fun is_def_blank(c: Cell, def_fg: int, def_bg: int): bol = {
+    return c.cp == 32 and c.fg == def_fg and c.bg == def_bg and c.flags == 0;
+};
+
+fun phys_wrap_at(
+    live_w[bor]: vec[int],
+    sb_w[bor]: vec[int],
+    sb_rows: int,
+    sb_head: int,
+    r: int,
+): int = {
+    if (r < sb_rows) {
+        var phys: int = (sb_head + r) % MAX_SCROLLBACK;
+        if (phys >= 0 and phys < .len(sb_w)) { return sb_w[phys]; } else {};
+        return 0;
+    } else {};
+    var lr: int = r - sb_rows;
+    if (lr >= 0 and lr < .len(live_w)) { return live_w[lr]; } else {};
+    return 0;
+};
+
+fun phys_row_blank(
+    live[bor]: vec[Cell],
+    sb[bor]: vec[Cell],
+    old_cols: int,
+    sb_cols: int,
+    sb_rows: int,
+    sb_head: int,
+    r: int,
+    def_fg: int,
+    def_bg: int,
+): bol = {
+    if (r < sb_rows) {
+        var phys: int = (sb_head + r) % MAX_SCROLLBACK;
+        var base: int = phys * sb_cols;
+        var[mut] c: int = 0;
+        loop (c < sb_cols) {
+            if (not is_def_blank(sb[base + c], def_fg, def_bg)) { return false; } else {};
+            c = c + 1;
+        };
+        return true;
+    } else {};
+    var base: int = (r - sb_rows) * old_cols;
+    var[mut] c: int = 0;
+    loop (c < old_cols) {
+        if (not is_def_blank(live[base + c], def_fg, def_bg)) { return false; } else {};
+        c = c + 1;
+    };
+    return true;
+};
+
+pro (Screen[mut, bor])reflow_resize(nc: int, nr: int): non = {
+    var old_cols: int = self.cols;
+    var old_rows: int = self.rows;
+    var old_sb_rows: int = self.sb_rows;
+    var old_sb_cols: int = self.sb_cols;
+    var old_sb_head: int = self.sb_head;
+    var def_fg: int = self.default_fg;
+    var def_bg: int = self.default_bg;
+    var def_blank: Cell = blank_cell(def_fg, def_bg);
+    var live_cells: vec[Cell] = self.cells;
+    var live_wrap: vec[int] = self.wrapped;
+    var sb_cells: vec[Cell] = self.sb_cells;
+    var sb_wrap: vec[int] = self.sb_wrapped;
+    var old_marks: vec[int] = self.prompt_marks;
+    var old_tabs: vec[int] = self.tab_stops;
+
+    var total_old: int = old_sb_rows + old_rows;
+    var cur_abs_row: int = old_sb_rows + self.cur_row;
+    var cur_abs_col: int = self.cur_col;
+    var old_wrap_next: bol = self.wrap_next;
+    var saved_matches_cur: bol = (self.saved_main.row == self.cur_row and self.saved_main.col == self.cur_col);
+    var old_view_off: int = self.view_offset;
+    var view_top_abs: int = old_sb_rows - old_view_off;
+
+    var[mut] last_active: int = total_old - 1;
+    loop (last_active > cur_abs_row) {
+        var w_cur: int = phys_wrap_at([bor]live_wrap, [bor]sb_wrap, old_sb_rows, old_sb_head, last_active);
+        var[mut] w_prev: int = 0;
+        if (last_active > 0) {
+            w_prev = phys_wrap_at([bor]live_wrap, [bor]sb_wrap, old_sb_rows, old_sb_head, last_active - 1);
+        } else {};
+        if (w_cur == 0 and w_prev == 0 and phys_row_blank([bor]live_cells, [bor]sb_cells, old_cols, old_sb_cols, old_sb_rows, old_sb_head, last_active, def_fg, def_bg)) {
+            last_active = last_active - 1;
+        } else {
+            break;
+        };
+    };
+    var active_rows: int = last_active + 1;
+
+    var[mut] out_cells: vec[Cell] = {};
+    var[mut] out_wrap: vec[int] = {};
+    var[mut] out_rows: int = 0;
+    var[mut] raw_marks: vec[int] = {};
+    var[mut] mark_idx: int = 0;
+    var old_marks_len: int = .len(old_marks);
+    var[mut] new_cur_abs_row: int = 0;
+    var[mut] new_cur_col: int = 0;
+    var[mut] new_wrap_next: bol = false;
+    var[mut] cursor_placed: bol = false;
+    var[mut] mapped_view_top: int = 0;
+
+    var[mut] line_start: int = 0;
+    loop (line_start < active_rows) {
+        var[mut] line_end: int = line_start;
+        loop (line_end + 1 < active_rows and phys_wrap_at([bor]live_wrap, [bor]sb_wrap, old_sb_rows, old_sb_head, line_end) == 1) {
+            line_end = line_end + 1;
+        };
+        var log_start_out: int = out_rows;
+        loop (mark_idx < old_marks_len and old_marks[mark_idx] <= line_end) {
+            var rm_len: int = .len(raw_marks);
+            if (rm_len == 0 or raw_marks[rm_len - 1] != log_start_out) {
+                raw_marks.push(log_start_out);
+            } else {};
+            mark_idx = mark_idx + 1;
+        };
+        if (old_view_off > 0 and view_top_abs >= line_start and view_top_abs <= line_end) {
+            mapped_view_top = log_start_out;
+        } else {};
+
+        var[mut] line_cells: vec[Cell] = {};
+        var[mut] has_cursor: bol = false;
+        var[mut] cur_log_col: int = 0;
+        var[mut] r: int = line_start;
+        loop (r <= line_end) {
+            var is_sb: bol = r < old_sb_rows;
+            var[mut] r_cols: int = old_cols;
+            var[mut] base: int = (r - old_sb_rows) * old_cols;
+            if (is_sb) {
+                var phys: int = (old_sb_head + r) % MAX_SCROLLBACK;
+                r_cols = old_sb_cols;
+                base = phys * old_sb_cols;
+            } else {};
+            var[mut] r_len: int = r_cols;
+            if (r < line_end) {
+                if (r_cols > 0) {
+                    var[mut] last_c: Cell = def_blank;
+                    if (is_sb) { last_c = sb_cells[base + r_cols - 1]; } else { last_c = live_cells[base + r_cols - 1]; };
+                    if (.bit_and(last_c.flags, FLAG_WIDE_SPACER) != 0) { r_len = r_cols - 1; } else {};
+                } else {};
+            } else {
+                var[mut] k: int = r_cols - 1;
+                loop (k >= 0) {
+                    var[mut] kc: Cell = def_blank;
+                    if (is_sb) { kc = sb_cells[base + k]; } else { kc = live_cells[base + k]; };
+                    if (not is_def_blank(kc, def_fg, def_bg)) { break; } else {};
+                    k = k - 1;
+                };
+                r_len = k + 1;
+            };
+            if (r == cur_abs_row) {
+                has_cursor = true;
+                if (r < line_end) {
+                    cur_log_col = .len(line_cells) + .min(cur_abs_col, r_len);
+                } else {
+                    cur_log_col = .len(line_cells) + cur_abs_col;
+                    if (old_wrap_next) { cur_log_col = cur_log_col + 1; } else {};
+                };
+            } else {};
+            var[mut] c: int = 0;
+            loop (c < r_len) {
+                if (is_sb) { line_cells.push(sb_cells[base + c]); } else { line_cells.push(live_cells[base + c]); };
+                c = c + 1;
+            };
+            r = r + 1;
+        };
+
+        var llen: int = .len(line_cells);
+        if (llen == 0) {
+            var[mut] p: int = 0;
+            loop (p < nc) {
+                out_cells.push(def_blank);
+                p = p + 1;
+            };
+            out_wrap.push(0);
+            if (has_cursor) {
+                new_cur_abs_row = out_rows;
+                new_cur_col = .min(cur_log_col, nc - 1);
+                new_wrap_next = false;
+                cursor_placed = true;
+            } else {};
+            out_rows = out_rows + 1;
+        } else {
+            var[mut] col: int = 0;
+            var[mut] i: int = 0;
+            loop (i < llen) {
+                var cell: Cell = line_cells[i];
+                if (.bit_and(cell.flags, FLAG_WIDE_TAIL) != 0) {
+                    i = i + 1;
+                } else {
+                    var is_wide: bol = (.bit_and(cell.flags, FLAG_WIDE_LEAD) != 0) and (i + 1 < llen) and (.bit_and(line_cells[i + 1].flags, FLAG_WIDE_TAIL) != 0);
+                    if (is_wide and nc < 2) {
+                        if (has_cursor and not cursor_placed and (cur_log_col == i or cur_log_col == i + 1)) {
+                            new_cur_abs_row = out_rows;
+                            new_cur_col = col;
+                            new_wrap_next = false;
+                            cursor_placed = true;
+                        } else {};
+                        var narrow_c: Cell = {
+                            cp = cell.cp,
+                            fg = cell.fg,
+                            bg = cell.bg,
+                            flags = .bit_and(cell.flags, .bit_not(FLAG_WIDE_LEAD)),
+                            ul_color = cell.ul_color,
+                        };
+                        out_cells.push(narrow_c);
+                        col = col + 1;
+                        i = i + 2;
+                        if (col == nc and i < llen) { out_wrap.push(1); out_rows = out_rows + 1; col = 0; } else {};
+                    } else {
+                        if (is_wide) {
+                            if (col + 2 > nc) {
+                                if (col == nc - 1) { out_cells.push(wide_spacer_cell(def_fg, def_bg)); } else {};
+                                out_wrap.push(1);
+                                out_rows = out_rows + 1;
+                                col = 0;
+                            } else {};
+                            if (has_cursor and not cursor_placed and (cur_log_col == i or cur_log_col == i + 1)) {
+                                new_cur_abs_row = out_rows;
+                                new_cur_col = col + (cur_log_col - i);
+                                new_wrap_next = false;
+                                cursor_placed = true;
+                            } else {};
+                            out_cells.push(cell);
+                            out_cells.push(line_cells[i + 1]);
+                            col = col + 2;
+                            i = i + 2;
+                            if (col == nc and i < llen) { out_wrap.push(1); out_rows = out_rows + 1; col = 0; } else {};
+                        } else {
+                            if (has_cursor and not cursor_placed and cur_log_col == i) {
+                                new_cur_abs_row = out_rows;
+                                new_cur_col = col;
+                                new_wrap_next = false;
+                                cursor_placed = true;
+                            } else {};
+                            var[mut] emit_c: Cell = cell;
+                            if (.bit_and(cell.flags, FLAG_WIDE_LEAD + FLAG_WIDE_SPACER) != 0) {
+                                emit_c = {
+                                    cp = cell.cp,
+                                    fg = cell.fg,
+                                    bg = cell.bg,
+                                    flags = .bit_and(cell.flags, .bit_not(FLAG_WIDE_LEAD + FLAG_WIDE_SPACER)),
+                                    ul_color = cell.ul_color,
+                                };
+                            } else {};
+                            out_cells.push(emit_c);
+                            col = col + 1;
+                            i = i + 1;
+                            if (col == nc and i < llen) { out_wrap.push(1); out_rows = out_rows + 1; col = 0; } else {};
+                        };
+                    };
+                };
+            };
+            var tail_col: int = col;
+            var[mut] pad: int = tail_col;
+            loop (pad < nc) {
+                out_cells.push(def_blank);
+                pad = pad + 1;
+            };
+            out_wrap.push(0);
+            var last_row: int = out_rows;
+            out_rows = out_rows + 1;
+            if (has_cursor and not cursor_placed) {
+                var extra: int = .max(0, cur_log_col - llen);
+                var target_col: int = tail_col + extra;
+                if (target_col < nc) {
+                    new_cur_abs_row = last_row;
+                    new_cur_col = target_col;
+                    new_wrap_next = false;
+                } else {
+                    new_cur_abs_row = last_row;
+                    new_cur_col = nc - 1;
+                    new_wrap_next = (tail_col == nc and extra == 0);
+                };
+                cursor_placed = true;
+            } else {};
+        };
+        line_start = line_end + 1;
+    };
+
+    var[mut] raw_sb_rows: int = 0;
+    var[mut] drop_rows: int = 0;
+    var[mut] new_sb_rows: int = 0;
+    if (out_rows <= nr) {
+        var extra_rows: int = nr - out_rows;
+        var extra_cells: int = extra_rows * nc;
+        var[mut] ec: int = 0;
+        loop (ec < extra_cells) { out_cells.push(def_blank); ec = ec + 1; };
+        var[mut] er: int = 0;
+        loop (er < extra_rows) { out_wrap.push(0); er = er + 1; };
+        self.cells = out_cells;
+        self.wrapped = out_wrap;
+        self.sb_cells = {};
+        self.sb_wrapped = {};
+    } else {
+        raw_sb_rows = out_rows - nr;
+        drop_rows = .max(0, raw_sb_rows - MAX_SCROLLBACK);
+        new_sb_rows = raw_sb_rows - drop_rows;
+        var[mut] new_sb_cells: vec[Cell] = {};
+        var[mut] new_sb_wrap: vec[int] = {};
+        var[mut] si: int = drop_rows * nc;
+        var sb_cell_end: int = raw_sb_rows * nc;
+        loop (si < sb_cell_end) { new_sb_cells.push(out_cells[si]); si = si + 1; };
+        var[mut] sr: int = drop_rows;
+        loop (sr < raw_sb_rows) { new_sb_wrap.push(out_wrap[sr]); sr = sr + 1; };
+        var[mut] new_live_cells: vec[Cell] = {};
+        var[mut] new_live_wrap: vec[int] = {};
+        var[mut] li: int = sb_cell_end;
+        var live_cell_end: int = out_rows * nc;
+        loop (li < live_cell_end) { new_live_cells.push(out_cells[li]); li = li + 1; };
+        var[mut] lr: int = raw_sb_rows;
+        loop (lr < out_rows) { new_live_wrap.push(out_wrap[lr]); lr = lr + 1; };
+        self.cells = new_live_cells;
+        self.wrapped = new_live_wrap;
+        self.sb_cells = new_sb_cells;
+        self.sb_wrapped = new_sb_wrap;
+    };
+
+    var[mut] new_marks: vec[int] = {};
+    var[mut] mi: int = 0;
+    loop (mi < .len(raw_marks)) {
+        var mv: int = raw_marks[mi] - drop_rows;
+        if (mv >= 0) { new_marks.push(mv); } else {};
+        mi = mi + 1;
+    };
+
+    var[mut] new_vo: int = 0;
+    if (old_view_off > 0) {
+        new_vo = new_sb_rows - (mapped_view_top - drop_rows);
+        if (new_vo < 0) { new_vo = 0; } else {};
+        if (new_vo > new_sb_rows) { new_vo = new_sb_rows; } else {};
+    } else {};
+
+    self.cols = nc;
+    self.rows = nr;
+    self.sb_cols = nc;
+    self.sb_rows = new_sb_rows;
+    self.sb_head = 0;
+    self.cur_col = app::clamp_cursor(new_cur_col, nc);
+    self.cur_row = app::clamp_cursor(new_cur_abs_row - raw_sb_rows, nr);
+    self.wrap_next = new_wrap_next;
+    self.view_offset = new_vo;
+    self.prompt_marks = new_marks;
+    self.tab_stops = resize_tab_stops([bor]old_tabs, nc);
+    self.dirty = make_dirty(nr, 1);
+    self.scroll_top = 0;
+    self.scroll_bottom = nr - 1;
+    self.margin_left = 0;
+    self.margin_right = nc - 1;
+    self.sel_active = false;
+    self.hover_row = 0 - 1;
+    self.px_w = nc * self.cell_w;
+    self.px_h = nr * self.cell_h;
+    var[mut] sm: SavedCursor = self.saved_main;
+    if (saved_matches_cur) {
+        sm.col = self.cur_col;
+        sm.row = self.cur_row;
+    } else {
+        sm.col = app::clamp_cursor(sm.col, nc);
+        sm.row = app::clamp_cursor(sm.row, nr);
+    };
+    self.saved_main = sm;
+    if (self.search_active) {
+        self.run_search();
+    } else {
+        self.search_matches = {};
+    };
+    return;
+};

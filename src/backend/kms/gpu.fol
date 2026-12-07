@@ -38,6 +38,7 @@ pro kms_gpu_loop(
     var nb: int = std::unix::set_nonblock(master, true);
 
     var[mut] screen: grid::Screen = grid::new_screen(g.cols, g.rows, cfg.fg_rgb, cfg.bg_rgb);
+    screen.set_pixel_size(g.cols * cfg.cell_w, g.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
     screen.cursor_shape = cfg.cursor_shape;
     var kms_fd: int = .widen(plat::term_kms_fd(kms));
     var blink_fd: int = std::unix::timerfd_open(true);
@@ -52,6 +53,7 @@ pro kms_gpu_loop(
     var[mut] dirty: bol = true;
     var[mut] full_upload: bol = true;
     var[mut] clipboard: str = "";
+    var[mut] sync_w: KmsSyncWatch = { start_ms = 0, last_seq = 0 };
 
     loop (running) {
         if (screen.clipboard_dirty) {
@@ -64,6 +66,10 @@ pro kms_gpu_loop(
             write_all_pty(master, [bor]rep);
         } else {};
 
+        if (sync_w.check(screen.sync_output, screen.sync_seq)) {
+            screen.sync_output = false;
+            screen.mark_all_dirty();
+        } else {};
         var active: bol = plat::term_kms_active(kms) != 0;
         if (running and active and (dirty or screen.has_dirty()) and not screen.sync_output) {
             render::draw_screen_gpu(gpu, face, 0, cfg, [bor]screen, true, blink_on, full_upload);
@@ -82,6 +88,7 @@ pro kms_gpu_loop(
             if (sig_fd >= 0) { handles.push(sig_fd); events.push(std::unix::POLL_IN); } else {};
             if (ino_fd >= 0) { handles.push(ino_fd); events.push(std::unix::POLL_IN); } else {};
 
+            poll_ms = sync_w.poll_timeout(screen.sync_output, poll_ms);
             var ready: vec[int] = std::unix::poll(handles, events, poll_ms);
             var[mut] check_kms: bol = kms_fd < 0;
             var[mut] ri: int = 0;
@@ -134,6 +141,7 @@ pro kms_gpu_loop(
                                         screen.cursor_shape = cfg.cursor_shape;
                                         var rg: app::Grid = app::compute_grid_sized(fb_w, fb_h, cfg.padding, cfg.cell_w, cfg.cell_h);
                                         screen.resize(rg.cols, rg.rows);
+                                        screen.set_pixel_size(rg.cols * cfg.cell_w, rg.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
                                         var rzp: int = std::term::pty_resize(master, rg.cols, rg.rows, fb_w, fb_h);
                                         full_upload = true;
                                         dirty = true;
@@ -167,6 +175,7 @@ pro kms_gpu_loop(
                                     fb_h = b;
                                     var ng: app::Grid = app::compute_grid_sized(fb_w, fb_h, cfg.padding, cfg.cell_w, cfg.cell_h);
                                     screen.resize(ng.cols, ng.rows);
+                                    screen.set_pixel_size(ng.cols * cfg.cell_w, ng.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
                                     var rz: int = std::term::pty_resize(master, ng.cols, ng.rows, fb_w, fb_h);
                                     full_upload = true;
                                     dirty = true;
@@ -192,6 +201,7 @@ pro kms_gpu_loop(
                                                     plat::term_gpu_clear_atlas(gpu);
                                                     var zg: app::Grid = app::compute_grid_sized(fb_w, fb_h, cfg.padding, cfg.cell_w, cfg.cell_h);
                                                     screen.resize(zg.cols, zg.rows);
+                                                    screen.set_pixel_size(zg.cols * cfg.cell_w, zg.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
                                                     var rzz: int = std::term::pty_resize(master, zg.cols, zg.rows, fb_w, fb_h);
                                                     full_upload = true;
                                                     dirty = true;
@@ -216,9 +226,7 @@ pro kms_gpu_loop(
                                                             var a32: i32 = .narrow(a) || 0;
                                                             var b32: i32 = .narrow(b) || 0;
                                                             var u32_cp: int = .widen(plat::term_xkb_key_utf32(xkb, a32, b32));
-                                                            var encoded: vec[int] = input::encode_key(
-                                                                a, u32_cp, b, screen.app_cursor_keys, screen.kitty_kbd_flags,
-                                                            );
+                                                            var encoded: vec[int] = kms_encode_key([bor]screen, a, u32_cp, b);
                                                             if (.len(encoded) > 0) {
                                                                 write_all_pty(master, [bor]encoded);
                                                                 blink_on = true;

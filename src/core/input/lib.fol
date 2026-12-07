@@ -163,14 +163,17 @@ fun str_to_vec(s: str): vec[int] = {
     return .str_bytes(s);
 };
 
-// Encodes a key press into PTY bytes (supporting both Kitty CSI-u and xterm legacy).
+// Encodes a key press into PTY bytes (Kitty CSI-u, modifyOtherKeys, and xterm legacy).
 
-fun[exp] encode_key(
+fun[exp] encode_key_ex(
     evdev_code: int,
     utf32: int,
     mods: int,
     app_cursor: bol,
     kitty_flags: int,
+    mok: int,
+    backarrow_bs: bol,
+    lnm: bol,
 ): vec[int] = {
     var mod_p: int = csi_mod_param(mods);
     var esc: str = .byte_to_str(27);
@@ -193,13 +196,55 @@ fun[exp] encode_key(
         } else {};
     } else {};
 
+    if (kitty_flags == 0 and (mok == 1 or mok == 2) and mod_p > 1) {
+        var[mut] mcp: int = utf32;
+        var is_ctrl_key: bol = (evdev_code == KEY_ESC or evdev_code == KEY_ENTER or evdev_code == KEY_TAB or evdev_code == KEY_BACKSPACE);
+        if (evdev_code == KEY_ESC) { mcp = 27; } else {};
+        if (evdev_code == KEY_ENTER) { mcp = 13; } else {};
+        if (evdev_code == KEY_TAB) { mcp = 9; } else {};
+        if (evdev_code == KEY_BACKSPACE) {
+            if (backarrow_bs) { mcp = 8; } else { mcp = 127; };
+        } else {};
+        if (mcp <= 0) { mcp = evdev_to_ascii(evdev_code, has_shift(mods)); } else {};
+        if (mcp > 0) {
+            var[mut] use_mok: bol = false;
+            if (mok == 2) {
+                if (has_ctrl(mods) or has_alt(mods)) {
+                    use_mok = true;
+                } else {
+                    if (has_shift(mods) and (evdev_code == KEY_ENTER or evdev_code == KEY_TAB or evdev_code == KEY_BACKSPACE or evdev_code == KEY_SPACE)) {
+                        use_mok = true;
+                    } else {};
+                };
+            } else {
+                if (evdev_code == KEY_ENTER and (has_ctrl(mods) or has_shift(mods) or has_alt(mods))) { use_mok = true; } else {};
+                if (evdev_code == KEY_TAB and (has_ctrl(mods) or has_alt(mods))) { use_mok = true; } else {};
+                if (evdev_code == KEY_ESC and (has_ctrl(mods) or has_shift(mods))) { use_mok = true; } else {};
+                if (evdev_code == KEY_BACKSPACE and has_shift(mods)) { use_mok = true; } else {};
+                if (not is_ctrl_key and has_ctrl(mods) and has_shift(mods)) { use_mok = true; } else {};
+                if (not is_ctrl_key and has_ctrl(mods) and mcp >= 48 and mcp <= 57) { use_mok = true; } else {};
+            };
+            if (use_mok) {
+                return str_to_vec(esc + "[27;" + std::fmt::int_to_str(mod_p) + ";" + std::fmt::int_to_str(mcp) + "~");
+            } else {};
+        } else {};
+    } else {};
+
     if (evdev_code == KEY_ESC) { return { 27 }; } else {};
-    if (evdev_code == KEY_ENTER) { return { 13 }; } else {};
+    if (evdev_code == KEY_ENTER) {
+        if (lnm) { return { 13, 10 }; } else {};
+        return { 13 };
+    } else {};
     if (evdev_code == KEY_TAB) {
         if (has_shift(mods)) { return str_to_vec(esc + "[Z"); } else {};
         return { 9 };
     } else {};
     if (evdev_code == KEY_BACKSPACE) {
+        if (backarrow_bs) {
+            if (has_ctrl(mods)) { return { 127 }; } else {};
+            if (has_alt(mods)) { return { 27, 8 }; } else {};
+            return { 8 };
+        } else {};
         if (has_ctrl(mods)) { return { 8 }; } else {};
         if (has_alt(mods)) { return { 27, 127 }; } else {};
         return { 127 };
@@ -298,6 +343,16 @@ fun[exp] encode_key(
     return utf8;
 };
 
+fun[exp] encode_key(
+    evdev_code: int,
+    utf32: int,
+    mods: int,
+    app_cursor: bol,
+    kitty_flags: int,
+): vec[int] = {
+    return encode_key_ex(evdev_code, utf32, mods, app_cursor, kitty_flags, 0, false, false);
+};
+
 fun[exp] encode_mouse_sgr(button: int, col: int, row: int, pressed: bol): vec[int] = {
     var esc: str = .byte_to_str(27);
     var[mut] tail: str = "m";
@@ -307,6 +362,34 @@ fun[exp] encode_mouse_sgr(button: int, col: int, row: int, pressed: bol): vec[in
         std::fmt::int_to_str(col + 1) + ";" +
         std::fmt::int_to_str(row + 1) + tail
     );
+};
+
+fun[exp] encode_mouse_sgr_pixels(button: int, px_x: int, px_y: int, pressed: bol): vec[int] = {
+    var esc: str = .byte_to_str(27);
+    var[mut] tail: str = "m";
+    if (pressed) { tail = "M"; } else {};
+    return str_to_vec(
+        esc + "[<" + std::fmt::int_to_str(button) + ";" +
+        std::fmt::int_to_str(px_x) + ";" +
+        std::fmt::int_to_str(px_y) + tail
+    );
+};
+
+fun[exp] encode_alt_scroll(up: bol, app_cursor: bol, lines: int): vec[int] = {
+    var esc: str = .byte_to_str(27);
+    var[mut] seq: str = esc + "[B";
+    if (up) {
+        if (app_cursor) { seq = esc + "OA"; } else { seq = esc + "[A"; };
+    } else {
+        if (app_cursor) { seq = esc + "OB"; } else {};
+    };
+    var[mut] out: str = "";
+    var[mut] i: int = 0;
+    loop (i < lines) {
+        out = out + seq;
+        i = i + 1;
+    };
+    return str_to_vec(out);
 };
 
 fun[exp] wrap_paste(text: str, bracketed: bol): vec[int] = {
