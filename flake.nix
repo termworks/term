@@ -69,6 +69,7 @@
           libgbm
           freetype
           fontconfig
+          harfbuzz
           libdrm
           seatd
           linux-pam

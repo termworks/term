@@ -40,6 +40,7 @@
 #endif
 
 #define ATLAS_SIZE 2048
+#define COLOR_ATLAS_SIZE 1024
 #define GLYPH_CAP 8192
 #define GLYPH_MASK (GLYPH_CAP - 1)
 
@@ -182,6 +183,7 @@ struct glyph_entry {
     uint16_t ax;
     uint16_t ay;
     uint8_t used;
+    uint8_t kind;
 };
 
 struct kms_bo_fb {
@@ -215,6 +217,14 @@ struct term_gpu {
     int pad;
     int def_bg_rgb;
     float bg_alpha;
+    int min_contrast_x10;
+    int faint_pct;
+    int gamma_x100;
+    int disable_ligatures;
+    int pad_balance;
+    int pad_extend;
+    int cur_col;
+    int cur_row;
 
     GLuint cell_prog;
     GLuint cell_vao;
@@ -225,13 +235,15 @@ struct term_gpu {
 
     GLint u_fb_size;
     GLint u_cell_size;
-    GLint u_pad;
-    GLint u_atlas_size;
+    GLint u_pad_origin;
+    GLint u_grid_size;
+    GLint u_render_opts;
     GLint u_flip_y;
     GLint u_cursor;
     GLint u_cursor_rgb;
     GLint u_default_bg;
     GLint u_atlas_tex;
+    GLint u_color_atlas_tex;
 
     GLuint img_prog;
     GLuint img_vao;
@@ -245,9 +257,19 @@ struct term_gpu {
     int atlas_x;
     int atlas_y;
     int atlas_row_h;
+    GLuint color_atlas_tex;
+    int color_atlas_x;
+    int color_atlas_y;
+    int color_atlas_row_h;
     struct glyph_entry glyph_tab[GLYPH_CAP];
     uint8_t *glyph_tmp;
     size_t glyph_tmp_cap;
+    uint8_t *glyph_rgba_tmp;
+    size_t glyph_rgba_tmp_cap;
+    uint32_t *shape_cps;
+    uint32_t *shape_gids;
+    struct term_shaped_glyph *shape_out;
+    size_t shape_cap;
 };
 
 static const char *CELL_VS =
@@ -257,7 +279,9 @@ static const char *CELL_VS =
     "layout(location=1) in uvec4 a_p1;\n"
     "uniform vec2 u_fb_size;\n"
     "uniform vec2 u_cell_size;\n"
-    "uniform float u_pad;\n"
+    "uniform vec2 u_pad_origin;\n"
+    "uniform vec2 u_grid_size;\n"
+    "uniform vec4 u_render_opts;\n"
     "uniform float u_flip_y;\n"
     "uniform vec4 u_cursor;\n"
     "uniform vec4 u_cursor_rgb;\n"
@@ -267,13 +291,39 @@ static const char *CELL_VS =
     "out vec2 v_cell_dim;\n"
     "out vec3 v_fg;\n"
     "out vec3 v_bg;\n"
+    "out vec3 v_pad_bg;\n"
     "out vec3 v_ul;\n"
     "flat out float v_bg_alpha;\n"
+    "flat out float v_pad_alpha;\n"
     "flat out uint v_flags;\n"
     "flat out uint v_has_glyph;\n"
     "flat out int v_cur_mode;\n"
     "vec3 unpack_rgb(uint c) {\n"
     "  return vec3(float((c >> 16u) & 255u), float((c >> 8u) & 255u), float(c & 255u)) / 255.0;\n"
+    "}\n"
+    "float srgb_lin(float c) {\n"
+    "  return (c <= 0.04045) ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4);\n"
+    "}\n"
+    "float rel_luma(vec3 rgb) {\n"
+    "  return 0.2126 * srgb_lin(rgb.r) + 0.7152 * srgb_lin(rgb.g) + 0.0722 * srgb_lin(rgb.b);\n"
+    "}\n"
+    "float contrast_ratio(float l1, float l2) {\n"
+    "  return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05);\n"
+    "}\n"
+    "vec3 enforce_contrast(vec3 fg, vec3 bg, float min_cr) {\n"
+    "  if (min_cr <= 1.001 || all(lessThan(abs(fg - bg), vec3(0.004)))) return fg;\n"
+    "  float lf = rel_luma(fg);\n"
+    "  float lb = rel_luma(bg);\n"
+    "  if (contrast_ratio(lf, lb) >= min_cr) return fg;\n"
+    "  vec3 target = (contrast_ratio(1.0, lb) >= contrast_ratio(0.0, lb)) ? vec3(1.0) : vec3(0.0);\n"
+    "  float lo = 0.0;\n"
+    "  float hi = 1.0;\n"
+    "  for (int i = 0; i < 8; i++) {\n"
+    "    float mid = 0.5 * (lo + hi);\n"
+    "    if (contrast_ratio(rel_luma(mix(fg, target, mid)), lb) >= min_cr) hi = mid;\n"
+    "    else lo = mid;\n"
+    "  }\n"
+    "  return mix(fg, target, hi);\n"
     "}\n"
     "void main() {\n"
     "  uint flags = a_p1.x;\n"
@@ -286,11 +336,20 @@ static const char *CELL_VS =
     "  uint row = (a_p0.x >> 16u) & 65535u;\n"
     "  float span = ((flags & 256u) != 0u) ? 2.0 : 1.0;\n"
     "  vec2 cdim = vec2(u_cell_size.x * span, u_cell_size.y);\n"
-    "  vec2 px = vec2(u_pad + float(col) * u_cell_size.x, u_pad + float(row) * u_cell_size.y) + corner * cdim;\n"
+    "  vec2 cell_origin = u_pad_origin + vec2(float(col) * u_cell_size.x, float(row) * u_cell_size.y);\n"
+    "  vec2 q0 = cell_origin;\n"
+    "  vec2 q1 = cell_origin + cdim;\n"
+    "  if (u_render_opts.w > 0.5) {\n"
+    "    if (col == 0u) q0.x = 0.0;\n"
+    "    if (float(col) + span >= u_grid_size.x - 0.5) q1.x = u_fb_size.x;\n"
+    "    if (row == 0u) q0.y = 0.0;\n"
+    "    if (float(row) + 1.0 >= u_grid_size.y - 0.5) q1.y = u_fb_size.y;\n"
+    "  }\n"
+    "  vec2 px = mix(q0, q1, corner);\n"
     "  float nx = (px.x / u_fb_size.x) * 2.0 - 1.0;\n"
     "  float ny = ((px.y / u_fb_size.y) * 2.0 - 1.0) * u_flip_y;\n"
     "  gl_Position = vec4(nx, ny, 0.0, 1.0);\n"
-    "  v_local = corner;\n"
+    "  v_local = (px - cell_origin) / cdim;\n"
     "  v_cell_dim = cdim;\n"
     "  v_atlas_origin = vec2(float(a_p0.y & 65535u), float((a_p0.y >> 16u) & 65535u));\n"
     "  vec3 fg = unpack_rgb(a_p0.z);\n"
@@ -299,15 +358,18 @@ static const char *CELL_VS =
     "  if ((flags & 128u) != 0u) { bg = vec3(0.184, 0.259, 0.388); }\n"
     "  if ((flags & 1024u) != 0u) { bg = vec3(0.38, 0.30, 0.11); fg = vec3(0.98, 0.94, 0.80); }\n"
     "  if ((flags & 2048u) != 0u) { bg = vec3(0.88, 0.58, 0.14); fg = vec3(0.06, 0.07, 0.10); }\n"
-    "  if ((flags & 2u) != 0u) { fg *= 0.667; }\n"
+    "  if ((flags & 2u) != 0u) { fg = mix(bg, fg, u_render_opts.y); }\n"
     "  bool is_def_bg = all(lessThan(abs(bg - u_default_bg.rgb), vec3(0.004)));\n"
     "  float bg_a = is_def_bg ? u_default_bg.a : 1.0;\n"
+    "  v_pad_bg = bg;\n"
+    "  v_pad_alpha = bg_a;\n"
     "  v_cur_mode = 0;\n"
     "  if (int(col) == int(u_cursor.x) && int(row) == int(u_cursor.y)) {\n"
     "    int cm = int(u_cursor.z);\n"
     "    if (cm == 1) { bg = u_cursor_rgb.rgb; fg = vec3(0.063, 0.078, 0.110); bg_a = 1.0; }\n"
     "    else if (cm >= 2) { v_cur_mode = cm; }\n"
     "  }\n"
+    "  fg = enforce_contrast(fg, bg, u_render_opts.x);\n"
     "  v_fg = fg;\n"
     "  v_bg = bg;\n"
     "  v_bg_alpha = bg_a;\n"
@@ -324,17 +386,25 @@ static const char *CELL_FS =
     "in vec2 v_cell_dim;\n"
     "in vec3 v_fg;\n"
     "in vec3 v_bg;\n"
+    "in vec3 v_pad_bg;\n"
     "in vec3 v_ul;\n"
     "flat in float v_bg_alpha;\n"
+    "flat in float v_pad_alpha;\n"
     "flat in uint v_flags;\n"
     "flat in uint v_has_glyph;\n"
     "flat in int v_cur_mode;\n"
-    "uniform float u_atlas_size;\n"
+    "uniform vec4 u_render_opts;\n"
     "uniform vec4 u_cursor;\n"
     "uniform vec4 u_cursor_rgb;\n"
     "uniform sampler2D u_atlas_tex;\n"
+    "uniform sampler2D u_color_atlas_tex;\n"
     "out vec4 o_color;\n"
     "void main() {\n"
+    "  bool in_cell = all(greaterThanEqual(v_local, vec2(0.0))) && all(lessThan(v_local, vec2(1.0)));\n"
+    "  if (!in_cell) {\n"
+    "    o_color = vec4(v_pad_bg * v_pad_alpha, v_pad_alpha);\n"
+    "    return;\n"
+    "  }\n"
     "  vec2 p = v_local * v_cell_dim;\n"
     "  float out_a = v_bg_alpha;\n"
     "  vec3 out_rgb = v_bg * v_bg_alpha;\n"
@@ -343,14 +413,21 @@ static const char *CELL_FS =
     "  if (v_has_glyph != 0u && !hide_glyph) {\n"
     "    ivec2 max_p = max(ivec2(v_cell_dim) - ivec2(1), ivec2(0));\n"
     "    ivec2 tc = ivec2(v_atlas_origin) + clamp(ivec2(floor(p)), ivec2(0), max_p);\n"
-    "    float a = texelFetch(u_atlas_tex, tc, 0).r;\n"
-    "    if (a > 0.0 && a < 1.0) {\n"
-    "      float fg_l = dot(v_fg, vec3(0.299, 0.587, 0.114));\n"
-    "      float bg_l = dot(v_bg, vec3(0.299, 0.587, 0.114));\n"
-    "      if (fg_l > bg_l) a = pow(a, 0.72);\n"
+    "    if (v_has_glyph == 2u) {\n"
+    "      vec4 ce = texelFetch(u_color_atlas_tex, tc, 0);\n"
+    "      if ((v_flags & 2u) != 0u) { ce *= u_render_opts.y; }\n"
+    "      out_rgb = ce.rgb + out_rgb * (1.0 - ce.a);\n"
+    "      out_a = ce.a + out_a * (1.0 - ce.a);\n"
+    "    } else {\n"
+    "      float a = texelFetch(u_atlas_tex, tc, 0).r;\n"
+    "      if (a > 0.0 && a < 1.0) {\n"
+    "        float fg_l = dot(v_fg, vec3(0.299, 0.587, 0.114));\n"
+    "        float bg_l = dot(v_bg, vec3(0.299, 0.587, 0.114));\n"
+    "        if (fg_l > bg_l) a = pow(a, u_render_opts.z);\n"
+    "      }\n"
+    "      out_a = mix(out_a, 1.0, a);\n"
+    "      out_rgb = mix(out_rgb, v_fg, a);\n"
     "    }\n"
-    "    out_a = mix(out_a, 1.0, a);\n"
-    "    out_rgb = mix(out_rgb, v_fg, a);\n"
     "  }\n"
     "  if ((v_flags & 8u) != 0u && !conceal) {\n"
     "    if ((v_flags & 64u) != 0u) {\n"
@@ -562,13 +639,15 @@ static int gpu_init_gl_objects(struct term_gpu *g) {
 
     g->u_fb_size = g->gl.get_uniform_loc(g->cell_prog, "u_fb_size");
     g->u_cell_size = g->gl.get_uniform_loc(g->cell_prog, "u_cell_size");
-    g->u_pad = g->gl.get_uniform_loc(g->cell_prog, "u_pad");
-    g->u_atlas_size = g->gl.get_uniform_loc(g->cell_prog, "u_atlas_size");
+    g->u_pad_origin = g->gl.get_uniform_loc(g->cell_prog, "u_pad_origin");
+    g->u_grid_size = g->gl.get_uniform_loc(g->cell_prog, "u_grid_size");
+    g->u_render_opts = g->gl.get_uniform_loc(g->cell_prog, "u_render_opts");
     g->u_flip_y = g->gl.get_uniform_loc(g->cell_prog, "u_flip_y");
     g->u_cursor = g->gl.get_uniform_loc(g->cell_prog, "u_cursor");
     g->u_cursor_rgb = g->gl.get_uniform_loc(g->cell_prog, "u_cursor_rgb");
     g->u_default_bg = g->gl.get_uniform_loc(g->cell_prog, "u_default_bg");
     g->u_atlas_tex = g->gl.get_uniform_loc(g->cell_prog, "u_atlas_tex");
+    g->u_color_atlas_tex = g->gl.get_uniform_loc(g->cell_prog, "u_color_atlas_tex");
 
     g->u_img_rect = g->gl.get_uniform_loc(g->img_prog, "u_img_rect");
     g->u_img_fb = g->gl.get_uniform_loc(g->img_prog, "u_img_fb");
@@ -602,6 +681,15 @@ static int gpu_init_gl_objects(struct term_gpu *g) {
     g->gl.tex_parami(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     g->gl.pixel_storei(GL_UNPACK_ALIGNMENT, 1);
     g->gl.tex_image2d(GL_TEXTURE_2D, 0, GL_R8, ATLAS_SIZE, ATLAS_SIZE, 0, GL_RED, GL_UNSIGNED_BYTE, NULL);
+
+    g->gl.gen_textures(1, &g->color_atlas_tex);
+    g->gl.bind_texture(GL_TEXTURE_2D, g->color_atlas_tex);
+    g->gl.tex_parami(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    g->gl.tex_parami(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    g->gl.tex_parami(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    g->gl.tex_parami(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    g->gl.pixel_storei(GL_UNPACK_ALIGNMENT, 4);
+    g->gl.tex_image2d(GL_TEXTURE_2D, 0, GL_RGBA8, COLOR_ATLAS_SIZE, COLOR_ATLAS_SIZE, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
     return 1;
 }
 
@@ -710,6 +798,11 @@ int term_gpu_open_dmabuf(int width, int height, struct term_gpu **out_gpu) {
     g->dpy = EGL_NO_DISPLAY;
     g->ctx = EGL_NO_CONTEXT;
     g->surf = EGL_NO_SURFACE;
+    g->min_contrast_x10 = 10;
+    g->faint_pct = 50;
+    g->gamma_x100 = 140;
+    g->cur_col = -1;
+    g->cur_row = -1;
 
     if (!load_gpu_apis(g)) { term_gpu_close(g); return 1; }
 
@@ -785,6 +878,11 @@ int term_gpu_open_kms(struct term_kms *kms, struct term_gpu **out_gpu) {
     g->dpy = EGL_NO_DISPLAY;
     g->ctx = EGL_NO_CONTEXT;
     g->surf = EGL_NO_SURFACE;
+    g->min_contrast_x10 = 10;
+    g->faint_pct = 50;
+    g->gamma_x100 = 140;
+    g->cur_col = -1;
+    g->cur_row = -1;
 
     if (!load_gpu_apis(g) || !g->gbm.surface_create || !g->egl.create_window_surface || !g->egl.swap_buffers) {
         term_gpu_close(g);
@@ -849,6 +947,7 @@ void term_gpu_close(struct term_gpu *g) {
         gpu_free_dmabuf_slot(g, &g->slots[0]);
         gpu_free_dmabuf_slot(g, &g->slots[1]);
         if (g->atlas_tex) g->gl.delete_textures(1, &g->atlas_tex);
+        if (g->color_atlas_tex) g->gl.delete_textures(1, &g->color_atlas_tex);
         if (g->img_tex) g->gl.delete_textures(1, &g->img_tex);
         if (g->cell_vbo) g->gl.delete_buffers(1, &g->cell_vbo);
         if (g->cell_vao) g->gl.delete_vaos(1, &g->cell_vao);
@@ -868,6 +967,10 @@ void term_gpu_close(struct term_gpu *g) {
     if (g->render_fd >= 0) close(g->render_fd);
     free(g->row_scratch);
     free(g->glyph_tmp);
+    free(g->glyph_rgba_tmp);
+    free(g->shape_cps);
+    free(g->shape_gids);
+    free(g->shape_out);
     if (g->gbm.lib) dlclose(g->gbm.lib);
     if (g->gl.lib) dlclose(g->gl.lib);
     if (g->egl.lib) dlclose(g->egl.lib);
@@ -967,6 +1070,41 @@ void term_gpu_clear_atlas(struct term_gpu *g) {
     g->atlas_x = 0;
     g->atlas_y = 0;
     g->atlas_row_h = 0;
+    g->color_atlas_x = 0;
+    g->color_atlas_y = 0;
+    g->color_atlas_row_h = 0;
+}
+
+void term_gpu_set_typography(
+    struct term_gpu *g,
+    int min_contrast_x10,
+    int faint_pct,
+    int gamma_x100,
+    int disable_ligatures,
+    int pad_balance,
+    int pad_extend
+) {
+    if (!g) return;
+    if (min_contrast_x10 < 10) min_contrast_x10 = 10;
+    if (min_contrast_x10 > 210) min_contrast_x10 = 210;
+    if (faint_pct < 0) faint_pct = 0;
+    if (faint_pct > 100) faint_pct = 100;
+    if (gamma_x100 < 30) gamma_x100 = 30;
+    if (gamma_x100 > 250) gamma_x100 = 250;
+    if (disable_ligatures < 0) disable_ligatures = 0;
+    if (disable_ligatures > 2) disable_ligatures = 2;
+    g->min_contrast_x10 = min_contrast_x10;
+    g->faint_pct = faint_pct;
+    g->gamma_x100 = gamma_x100;
+    g->disable_ligatures = disable_ligatures;
+    g->pad_balance = pad_balance ? 1 : 0;
+    g->pad_extend = pad_extend ? 1 : 0;
+}
+
+void term_gpu_set_cursor_pos(struct term_gpu *g, int cur_col, int cur_row) {
+    if (!g) return;
+    g->cur_col = cur_col;
+    g->cur_row = cur_row;
 }
 
 void term_gpu_set_grid(struct term_gpu *g, int cols, int rows, int cell_w, int cell_h, int pad) {
@@ -994,7 +1132,7 @@ void term_gpu_set_grid(struct term_gpu *g, int cols, int rows, int cell_w, int c
             g->row_scratch_cap = (size_t)cols;
         }
     }
-    size_t gsize = (size_t)cell_w * 2u * (size_t)cell_h;
+    size_t gsize = (size_t)cell_w * (size_t)TERM_MAX_LIGATURE_SPAN * (size_t)cell_h;
     if (gsize > g->glyph_tmp_cap) {
         uint8_t *buf = (uint8_t *)realloc(g->glyph_tmp, gsize);
         if (buf) {
@@ -1002,218 +1140,316 @@ void term_gpu_set_grid(struct term_gpu *g, int cols, int rows, int cell_w, int c
             g->glyph_tmp_cap = gsize;
         }
     }
-}
-
-static void fill_box_rect(uint8_t *out, int w, int h, int x0, int y0, int x1, int y1, uint8_t v) {
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > w) x1 = w;
-    if (y1 > h) y1 = h;
-    for (int y = y0; y < y1; y++) {
-        for (int x = x0; x < x1; x++) {
-            if (v > out[y * w + x]) out[y * w + x] = v;
+    size_t csize = (size_t)cell_w * 2u * (size_t)cell_h * 4u;
+    if (csize > g->glyph_rgba_tmp_cap) {
+        uint8_t *buf = (uint8_t *)realloc(g->glyph_rgba_tmp, csize);
+        if (buf) {
+            g->glyph_rgba_tmp = buf;
+            g->glyph_rgba_tmp_cap = csize;
+        }
+    }
+    if ((size_t)cols > g->shape_cap) {
+        size_t ncap = (size_t)cols;
+        uint32_t *nc = (uint32_t *)realloc(g->shape_cps, ncap * sizeof(uint32_t));
+        uint32_t *ng = (uint32_t *)realloc(g->shape_gids, ncap * sizeof(uint32_t));
+        struct term_shaped_glyph *no = (struct term_shaped_glyph *)realloc(
+            g->shape_out, ncap * 2u * sizeof(struct term_shaped_glyph));
+        if (nc && ng && no) {
+            g->shape_cps = nc;
+            g->shape_gids = ng;
+            g->shape_out = no;
+            g->shape_cap = ncap;
+        } else {
+            if (nc) g->shape_cps = nc;
+            if (ng) g->shape_gids = ng;
+            if (no) g->shape_out = no;
         }
     }
 }
 
-static int rasterize_box_u8(int cp, uint8_t *out, int w, int h) {
-    memset(out, 0, (size_t)w * (size_t)h);
-    int mx = w / 2;
-    int my = h / 2;
-    int t = (h >= 24) ? 2 : 1;
-    int ht = t + 1;
-
-    if (cp >= 0x2580 && cp <= 0x259f) {
-        if (cp == 0x2580) { fill_box_rect(out, w, h, 0, 0, w, my, 255); return 1; }
-        if (cp >= 0x2581 && cp <= 0x2588) {
-            int k = cp - 0x2580;
-            int bh = (h * k + 4) / 8;
-            if (bh < 1) bh = 1;
-            fill_box_rect(out, w, h, 0, h - bh, w, h, 255);
-            return 1;
-        }
-        if (cp >= 0x2589 && cp <= 0x258f) {
-            int k = 8 - (cp - 0x2588);
-            int bw = (w * k + 4) / 8;
-            if (bw < 1) bw = 1;
-            fill_box_rect(out, w, h, 0, 0, bw, h, 255);
-            return 1;
-        }
-        if (cp == 0x2590) { fill_box_rect(out, w, h, mx, 0, w, h, 255); return 1; }
-        if (cp == 0x2591) { fill_box_rect(out, w, h, 0, 0, w, h, 64); return 1; }
-        if (cp == 0x2592) { fill_box_rect(out, w, h, 0, 0, w, h, 128); return 1; }
-        if (cp == 0x2593) { fill_box_rect(out, w, h, 0, 0, w, h, 192); return 1; }
-        if (cp == 0x2594) { fill_box_rect(out, w, h, 0, 0, w, (h + 7) / 8, 255); return 1; }
-        if (cp == 0x2595) { fill_box_rect(out, w, h, w - (w + 7) / 8, 0, w, h, 255); return 1; }
-        static const uint8_t quad_mask[10] = { 4, 8, 1, 13, 9, 7, 11, 2, 6, 14 };
-        if (cp >= 0x2596 && cp <= 0x259f) {
-            uint8_t m = quad_mask[cp - 0x2596];
-            if (m & 1) fill_box_rect(out, w, h, 0, 0, mx, my, 255);
-            if (m & 2) fill_box_rect(out, w, h, mx, 0, w, my, 255);
-            if (m & 4) fill_box_rect(out, w, h, 0, my, mx, h, 255);
-            if (m & 8) fill_box_rect(out, w, h, mx, my, w, h, 255);
-            return 1;
-        }
-        return 0;
-    }
-
-    if (cp >= 0x2800 && cp <= 0x28ff) {
-        int bits = cp - 0x2800;
-        int dw = (w >= 8) ? 2 : 1;
-        int dh = (h >= 12) ? 2 : 1;
-        int cx0 = w / 4;
-        int cx1 = (w * 3) / 4 - (dw > 1 ? 1 : 0);
-        int ys[4] = { h / 8, (h * 3) / 8, (h * 5) / 8, (h * 7) / 8 };
-        static const uint8_t bx[8] = { 0, 0, 0, 1, 1, 1, 0, 1 };
-        static const uint8_t by[8] = { 0, 1, 2, 0, 1, 2, 3, 3 };
-        for (int b = 0; b < 8; b++) {
-            if (bits & (1 << b)) {
-                int px = bx[b] ? cx1 : cx0;
-                int py = ys[by[b]];
-                fill_box_rect(out, w, h, px, py, px + dw, py + dh, 255);
-            }
-        }
-        return 1;
-    }
-
-    if (cp == 0xe0b0 || cp == 0xe0b2) {
-        for (int y = 0; y < h; y++) {
-            float d = fabsf((float)y + 0.5f - (float)h * 0.5f) / ((float)h * 0.5f);
-            int span = (int)((1.0f - d) * (float)w + 0.5f);
-            if (cp == 0xe0b0) fill_box_rect(out, w, h, 0, y, span, y + 1, 255);
-            else fill_box_rect(out, w, h, w - span, y, w, y + 1, 255);
-        }
-        return 1;
-    }
-
-    if (cp < 0x2500 || cp > 0x257f) return 0;
-
-    int l = 0, r = 0, u = 0, d = 0;
-    switch (cp) {
-        case 0x2500: l = 1; r = 1; break;
-        case 0x2501: l = 2; r = 2; break;
-        case 0x2502: u = 1; d = 1; break;
-        case 0x2503: u = 2; d = 2; break;
-        case 0x250c: case 0x256d: r = 1; d = 1; break;
-        case 0x250f: r = 2; d = 2; break;
-        case 0x2510: case 0x256e: l = 1; d = 1; break;
-        case 0x2513: l = 2; d = 2; break;
-        case 0x2514: case 0x2570: r = 1; u = 1; break;
-        case 0x2517: r = 2; u = 2; break;
-        case 0x2518: case 0x256f: l = 1; u = 1; break;
-        case 0x251b: l = 2; u = 2; break;
-        case 0x251c: u = 1; d = 1; r = 1; break;
-        case 0x2523: u = 2; d = 2; r = 2; break;
-        case 0x2524: u = 1; d = 1; l = 1; break;
-        case 0x252b: u = 2; d = 2; l = 2; break;
-        case 0x252c: l = 1; r = 1; d = 1; break;
-        case 0x2533: l = 2; r = 2; d = 2; break;
-        case 0x2534: l = 1; r = 1; u = 1; break;
-        case 0x253b: l = 2; r = 2; u = 2; break;
-        case 0x253c: l = 1; r = 1; u = 1; d = 1; break;
-        case 0x254b: l = 2; r = 2; u = 2; d = 2; break;
-        case 0x2550: l = 3; r = 3; break;
-        case 0x2551: u = 3; d = 3; break;
-        case 0x2554: r = 3; d = 3; break;
-        case 0x2557: l = 3; d = 3; break;
-        case 0x255a: r = 3; u = 3; break;
-        case 0x255d: l = 3; u = 3; break;
-        case 0x2560: u = 3; d = 3; r = 3; break;
-        case 0x2563: u = 3; d = 3; l = 3; break;
-        case 0x2566: l = 3; r = 3; d = 3; break;
-        case 0x2569: l = 3; r = 3; u = 3; break;
-        case 0x256c: l = 3; r = 3; u = 3; d = 3; break;
-        case 0x2574: l = 1; break;
-        case 0x2575: u = 1; break;
-        case 0x2576: r = 1; break;
-        case 0x2577: d = 1; break;
-        case 0x2578: l = 2; break;
-        case 0x2579: u = 2; break;
-        case 0x257a: r = 2; break;
-        case 0x257b: d = 2; break;
-        default: return 0;
-    }
-
-    int ox = (w >= 8) ? 2 : 1;
-    int oy = (h >= 12) ? 2 : 1;
-    if (l == 1) fill_box_rect(out, w, h, 0, my, mx + t, my + t, 255);
-    if (l == 2) fill_box_rect(out, w, h, 0, my, mx + ht, my + ht, 255);
-    if (l == 3) {
-        fill_box_rect(out, w, h, 0, my - oy, mx + ox, my - oy + t, 255);
-        fill_box_rect(out, w, h, 0, my + oy, mx + ox, my + oy + t, 255);
-    }
-    if (r == 1) fill_box_rect(out, w, h, mx, my, w, my + t, 255);
-    if (r == 2) fill_box_rect(out, w, h, mx, my, w, my + ht, 255);
-    if (r == 3) {
-        fill_box_rect(out, w, h, mx - ox, my - oy, w, my - oy + t, 255);
-        fill_box_rect(out, w, h, mx - ox, my + oy, w, my + oy + t, 255);
-    }
-    if (u == 1) fill_box_rect(out, w, h, mx, 0, mx + t, my + t, 255);
-    if (u == 2) fill_box_rect(out, w, h, mx, 0, mx + ht, my + ht, 255);
-    if (u == 3) {
-        fill_box_rect(out, w, h, mx - ox, 0, mx - ox + t, my + oy, 255);
-        fill_box_rect(out, w, h, mx + ox, 0, mx + ox + t, my + oy, 255);
-    }
-    if (d == 1) fill_box_rect(out, w, h, mx, my, mx + t, h, 255);
-    if (d == 2) fill_box_rect(out, w, h, mx, my, mx + ht, h, 255);
-    if (d == 3) {
-        fill_box_rect(out, w, h, mx - ox, my - oy, mx - ox + t, h, 255);
-        fill_box_rect(out, w, h, mx + ox, my - oy, mx + ox + t, h, 255);
-    }
-    return 1;
+static uint64_t fnv1a_step(uint64_t h, uint64_t v) {
+    h ^= v;
+    return h * 1099511628211ULL;
 }
 
-static int gpu_ensure_glyph(struct term_gpu *g, struct term_font *font, int cp, int style, int wide, uint16_t *ax, uint16_t *ay) {
-    uint64_t key = ((uint64_t)(uint32_t)cp << 3) | (uint64_t)((wide ? 4 : 0) | (style & 3));
+static int is_nerd_pua(int cp) {
+    if (cp >= 0xE000 && cp <= 0xF8FF) return !term_sprite_has(cp);
+    if (cp >= 0xF0000 && cp <= 0xFFFFD) return 1;
+    if (cp >= 0x23FB && cp <= 0x23FE) return 1;
+    if (cp == 0x2B58) return 1;
+    return 0;
+}
+
+static void gpu_upload_atlas_slot(
+    struct term_gpu *g,
+    int kind,
+    int gw,
+    uint32_t slot,
+    uint32_t *io_idx,
+    uint16_t *out_gx,
+    uint16_t *out_gy
+) {
+    if (kind == TERM_GLYPH_COLOR) {
+        if (g->color_atlas_x + gw > COLOR_ATLAS_SIZE) {
+            g->color_atlas_x = 0;
+            g->color_atlas_y += g->color_atlas_row_h;
+            g->color_atlas_row_h = 0;
+        }
+        if (g->color_atlas_y + g->cell_h > COLOR_ATLAS_SIZE) {
+            term_gpu_clear_atlas(g);
+            *io_idx = slot;
+        }
+        uint16_t gx = (uint16_t)g->color_atlas_x;
+        uint16_t gy = (uint16_t)g->color_atlas_y;
+        g->color_atlas_x += gw;
+        if (g->cell_h > g->color_atlas_row_h) g->color_atlas_row_h = g->cell_h;
+        g->gl.bind_texture(GL_TEXTURE_2D, g->color_atlas_tex);
+        g->gl.pixel_storei(GL_UNPACK_ALIGNMENT, 4);
+        g->gl.tex_sub_image2d(GL_TEXTURE_2D, 0, gx, gy, gw, g->cell_h, GL_RGBA, GL_UNSIGNED_BYTE, g->glyph_rgba_tmp);
+        *out_gx = gx;
+        *out_gy = gy;
+    } else {
+        if (g->atlas_x + gw > ATLAS_SIZE) {
+            g->atlas_x = 0;
+            g->atlas_y += g->atlas_row_h;
+            g->atlas_row_h = 0;
+        }
+        if (g->atlas_y + g->cell_h > ATLAS_SIZE) {
+            term_gpu_clear_atlas(g);
+            *io_idx = slot;
+        }
+        uint16_t gx = (uint16_t)g->atlas_x;
+        uint16_t gy = (uint16_t)g->atlas_y;
+        g->atlas_x += gw;
+        if (g->cell_h > g->atlas_row_h) g->atlas_row_h = g->cell_h;
+        g->gl.bind_texture(GL_TEXTURE_2D, g->atlas_tex);
+        g->gl.pixel_storei(GL_UNPACK_ALIGNMENT, 1);
+        g->gl.tex_sub_image2d(GL_TEXTURE_2D, 0, gx, gy, gw, g->cell_h, GL_RED, GL_UNSIGNED_BYTE, g->glyph_tmp);
+        *out_gx = gx;
+        *out_gy = gy;
+    }
+}
+
+static int gpu_ensure_glyph(
+    struct term_gpu *g,
+    struct term_font *font,
+    int cp,
+    int style,
+    int wide,
+    int pua_norm,
+    uint16_t *ax,
+    uint16_t *ay
+) {
+    uint64_t key = ((uint64_t)(uint32_t)cp << 4) | (uint64_t)((pua_norm ? 8 : 0) | (wide ? 4 : 0) | (style & 3));
     uint32_t slot = (uint32_t)((key * 2654435761ULL) & GLYPH_MASK);
     int gw = wide ? (g->cell_w * 2) : g->cell_w;
     for (int probe = 0; probe < 32; probe++) {
         uint32_t idx = (slot + (uint32_t)probe) & GLYPH_MASK;
         if (!g->glyph_tab[idx].used) {
-            if (!g->glyph_tmp || gw < 1 || g->cell_h < 1) return 0;
-            int ok = 0;
-            if (!wide && ((cp >= 0x2500 && cp <= 0x259f) || (cp >= 0x2800 && cp <= 0x28ff) ||
-                          cp == 0xe0b0 || cp == 0xe0b2)) {
-                ok = rasterize_box_u8(cp, g->glyph_tmp, gw, g->cell_h);
+            if (!g->glyph_tmp || gw < 1 || g->cell_h < 1) return TERM_GLYPH_NONE;
+            int kind = TERM_GLYPH_NONE;
+            if (!wide && term_sprite_has(cp)) {
+                if (term_sprite_rasterize_u8(cp, g->glyph_tmp, gw, g->cell_h)) {
+                    kind = TERM_GLYPH_MONO;
+                }
             }
-            if (!ok && font) {
-                ok = term_font_rasterize_u8(font, cp, style, g->glyph_tmp, gw, g->cell_h);
+            if (kind == TERM_GLYPH_NONE && font) {
+                kind = term_font_rasterize_cell(font, cp, style, g->glyph_tmp, g->glyph_rgba_tmp, gw, g->cell_h, pua_norm);
             }
-            if (!ok) return 0;
+            if (kind == TERM_GLYPH_NONE) return TERM_GLYPH_NONE;
 
-            if (g->atlas_x + gw > ATLAS_SIZE) {
-                g->atlas_x = 0;
-                g->atlas_y += g->atlas_row_h;
-                g->atlas_row_h = 0;
-            }
-            if (g->atlas_y + g->cell_h > ATLAS_SIZE) {
-                term_gpu_clear_atlas(g);
-                idx = slot;
-            }
-            uint16_t gx = (uint16_t)g->atlas_x;
-            uint16_t gy = (uint16_t)g->atlas_y;
-            g->atlas_x += gw;
-            if (g->cell_h > g->atlas_row_h) g->atlas_row_h = g->cell_h;
-
-            g->gl.bind_texture(GL_TEXTURE_2D, g->atlas_tex);
-            g->gl.pixel_storei(GL_UNPACK_ALIGNMENT, 1);
-            g->gl.tex_sub_image2d(GL_TEXTURE_2D, 0, gx, gy, gw, g->cell_h, GL_RED, GL_UNSIGNED_BYTE, g->glyph_tmp);
-
+            uint16_t gx = 0, gy = 0;
+            gpu_upload_atlas_slot(g, kind, gw, slot, &idx, &gx, &gy);
             g->glyph_tab[idx].key = key;
             g->glyph_tab[idx].ax = gx;
             g->glyph_tab[idx].ay = gy;
             g->glyph_tab[idx].used = 1;
+            g->glyph_tab[idx].kind = (uint8_t)kind;
             *ax = gx;
             *ay = gy;
-            return 1;
+            return kind;
         }
         if (g->glyph_tab[idx].key == key) {
             *ax = g->glyph_tab[idx].ax;
             *ay = g->glyph_tab[idx].ay;
-            return 1;
+            return (int)g->glyph_tab[idx].kind;
         }
     }
-    return 0;
+    return TERM_GLYPH_NONE;
+}
+
+static int gpu_ensure_cluster(
+    struct term_gpu *g,
+    struct term_font *font,
+    const uint32_t *cps,
+    int clen,
+    int style,
+    int wide,
+    uint16_t *ax,
+    uint16_t *ay
+) {
+    uint64_t h = 1469598103934665603ULL;
+    h = fnv1a_step(h, (uint64_t)((wide ? 4 : 0) | (style & 3)));
+    h = fnv1a_step(h, (uint64_t)clen);
+    for (int i = 0; i < clen; i++) h = fnv1a_step(h, (uint64_t)cps[i]);
+    uint64_t key = (1ULL << 62) | (h & 0x3FFFFFFFFFFFFFFFULL);
+    uint32_t slot = (uint32_t)(h & GLYPH_MASK);
+    int gw = wide ? (g->cell_w * 2) : g->cell_w;
+
+    for (int probe = 0; probe < 32; probe++) {
+        uint32_t idx = (slot + (uint32_t)probe) & GLYPH_MASK;
+        if (!g->glyph_tab[idx].used) {
+            if (!font || !g->glyph_tmp || gw < 1 || g->cell_h < 1) return TERM_GLYPH_NONE;
+            int kind = term_font_rasterize_cluster(font, cps, clen, style, g->glyph_tmp, g->glyph_rgba_tmp, gw, g->cell_h);
+            if (kind == TERM_GLYPH_NONE) return TERM_GLYPH_NONE;
+
+            uint16_t gx = 0, gy = 0;
+            gpu_upload_atlas_slot(g, kind, gw, slot, &idx, &gx, &gy);
+            g->glyph_tab[idx].key = key;
+            g->glyph_tab[idx].ax = gx;
+            g->glyph_tab[idx].ay = gy;
+            g->glyph_tab[idx].used = 1;
+            g->glyph_tab[idx].kind = (uint8_t)kind;
+            *ax = gx;
+            *ay = gy;
+            return kind;
+        }
+        if (g->glyph_tab[idx].key == key) {
+            *ax = g->glyph_tab[idx].ax;
+            *ay = g->glyph_tab[idx].ay;
+            return (int)g->glyph_tab[idx].kind;
+        }
+    }
+    return TERM_GLYPH_NONE;
+}
+
+static int gpu_ensure_shaped_strip(
+    struct term_gpu *g,
+    struct term_font *font,
+    int style,
+    const struct term_shaped_glyph *glyphs,
+    int ng,
+    int span,
+    uint16_t *ax,
+    uint16_t *ay
+) {
+    if (!font || !g->glyph_tmp || span < 1 || span > TERM_MAX_LIGATURE_SPAN) return TERM_GLYPH_NONE;
+    int gw = g->cell_w * span;
+    if (gw < 1 || gw > ATLAS_SIZE || g->cell_h < 1) return TERM_GLYPH_NONE;
+
+    uint64_t h = 1469598103934665603ULL;
+    h = fnv1a_step(h, (uint64_t)(style & 3));
+    h = fnv1a_step(h, (uint64_t)span);
+    h = fnv1a_step(h, (uint64_t)ng);
+    for (int i = 0; i < ng; i++) {
+        h = fnv1a_step(h, (uint64_t)glyphs[i].glyph_id);
+        h = fnv1a_step(h, (uint64_t)(uint32_t)glyphs[i].x_offset);
+        h = fnv1a_step(h, (uint64_t)(uint32_t)glyphs[i].y_offset);
+        h = fnv1a_step(h, (uint64_t)(uint32_t)glyphs[i].x_advance);
+    }
+    uint64_t key = (2ULL << 62) | (h & 0x3FFFFFFFFFFFFFFFULL);
+    uint32_t slot = (uint32_t)(h & GLYPH_MASK);
+
+    for (int probe = 0; probe < 32; probe++) {
+        uint32_t idx = (slot + (uint32_t)probe) & GLYPH_MASK;
+        if (!g->glyph_tab[idx].used) {
+            if (!term_font_rasterize_shaped_u8(font, style, glyphs, ng, glyphs[0].cluster, g->glyph_tmp, gw, g->cell_h)) {
+                return TERM_GLYPH_NONE;
+            }
+            uint16_t gx = 0, gy = 0;
+            gpu_upload_atlas_slot(g, TERM_GLYPH_MONO, gw, slot, &idx, &gx, &gy);
+            g->glyph_tab[idx].key = key;
+            g->glyph_tab[idx].ax = gx;
+            g->glyph_tab[idx].ay = gy;
+            g->glyph_tab[idx].used = 1;
+            g->glyph_tab[idx].kind = TERM_GLYPH_MONO;
+            *ax = gx;
+            *ay = gy;
+            return TERM_GLYPH_MONO;
+        }
+        if (g->glyph_tab[idx].key == key) {
+            *ax = g->glyph_tab[idx].ax;
+            *ay = g->glyph_tab[idx].ay;
+            return (int)g->glyph_tab[idx].kind;
+        }
+    }
+    return TERM_GLYPH_NONE;
+}
+
+static void emit_shaped_run(
+    struct term_gpu *g,
+    struct term_font *font,
+    int run_start,
+    int run_len,
+    int style,
+    int allow_lig
+) {
+    int ng = term_font_shape_run(
+        font, style, g->shape_cps, run_len, allow_lig, g->shape_out, (int)(g->shape_cap * 2u)
+    );
+    if (ng <= 0) {
+        for (int i = 0; i < run_len; i++) {
+            uint16_t ax = 0, ay = 0;
+            int kind = gpu_ensure_glyph(g, font, (int)g->shape_cps[i], style, 0, 0, &ax, &ay);
+            g->row_scratch[run_start + i].atlas_xy = ((uint32_t)ay << 16) | (uint32_t)ax;
+            g->row_scratch[run_start + i].has_glyph = (uint32_t)kind;
+        }
+        return;
+    }
+
+    int k = 0;
+    while (k < ng) {
+        uint32_t cl = g->shape_out[k].cluster;
+        uint32_t next_cl = (k + 1 < ng) ? g->shape_out[k + 1].cluster : (uint32_t)run_len;
+        int unchanged = (cl < (uint32_t)run_len) &&
+                        (g->shape_out[k].glyph_id == g->shape_gids[cl]) &&
+                        (g->shape_out[k].x_offset == 0 && g->shape_out[k].y_offset == 0) &&
+                        (next_cl == cl + 1u);
+        if (unchanged) {
+            uint16_t ax = 0, ay = 0;
+            int kind = gpu_ensure_glyph(g, font, (int)g->shape_cps[cl], style, 0, 0, &ax, &ay);
+            g->row_scratch[run_start + (int)cl].atlas_xy = ((uint32_t)ay << 16) | (uint32_t)ax;
+            g->row_scratch[run_start + (int)cl].has_glyph = (uint32_t)kind;
+            k++;
+            continue;
+        }
+
+        int g0 = k;
+        uint32_t c0 = cl;
+        int g1 = k + 1;
+        while (g1 < ng) {
+            uint32_t gcl = g->shape_out[g1].cluster;
+            uint32_t gncl = (g1 + 1 < ng) ? g->shape_out[g1 + 1].cluster : (uint32_t)run_len;
+            if (gcl > c0 && (int)(gncl - c0) > TERM_MAX_LIGATURE_SPAN) break;
+            int g_plain = (gcl < (uint32_t)run_len) &&
+                          (g->shape_out[g1].glyph_id == g->shape_gids[gcl]) &&
+                          (g->shape_out[g1].x_offset == 0 && g->shape_out[g1].y_offset == 0) &&
+                          (gncl == gcl + 1u) && (gcl > g->shape_out[g1 - 1].cluster);
+            if (g_plain) break;
+            g1++;
+        }
+        if (c0 >= (uint32_t)run_len) {
+            k = g1;
+            continue;
+        }
+
+        uint32_t c1 = (g1 < ng) ? g->shape_out[g1].cluster : (uint32_t)run_len;
+        if (c1 <= c0) c1 = c0 + 1u;
+        if (c1 > (uint32_t)run_len) c1 = (uint32_t)run_len;
+        int span = (int)(c1 - c0);
+        if (span > TERM_MAX_LIGATURE_SPAN) span = TERM_MAX_LIGATURE_SPAN;
+
+        uint16_t ax = 0, ay = 0;
+        int kind = gpu_ensure_shaped_strip(g, font, style, &g->shape_out[g0], g1 - g0, span, &ax, &ay);
+        if (kind != TERM_GLYPH_NONE) {
+            for (int m = 0; m < span; m++) {
+                g->row_scratch[run_start + (int)c0 + m].atlas_xy =
+                    ((uint32_t)ay << 16) | (uint32_t)(ax + m * g->cell_w);
+                g->row_scratch[run_start + (int)c0 + m].has_glyph = (uint32_t)kind;
+            }
+        }
+        k = g1;
+    }
 }
 
 void term_gpu_upload_row(
@@ -1228,30 +1464,145 @@ void term_gpu_upload_row(
 
     for (int c = 0; c < g->cols; c++) {
         size_t base = (size_t)c * 5u;
-        int cp = (int)row_data[base];
         uint32_t fg = (uint32_t)row_data[base + 1];
         uint32_t bg = (uint32_t)row_data[base + 2];
         uint32_t flags = (uint32_t)row_data[base + 3];
         long ul_raw = row_data[base + 4];
         uint32_t ul = ul_raw < 0 ? 0xFFFFFFFFu : (uint32_t)ul_raw;
 
-        uint16_t ax = 0, ay = 0;
-        uint32_t has_g = 0;
-        if (cp != 32 && cp != 0 && (flags & FLAG_WIDE_TAIL) == 0) {
-            int style = ((flags & FLAG_BOLD) ? 1 : 0) | ((flags & FLAG_ITALIC) ? 2 : 0);
-            int wide = (flags & FLAG_WIDE_LEAD) != 0;
-            if (gpu_ensure_glyph(g, font, cp, style, wide, &ax, &ay)) {
-                has_g = 1;
-            }
-        }
         g->row_scratch[c].col_row = ((uint32_t)row << 16) | (uint32_t)c;
-        g->row_scratch[c].atlas_xy = ((uint32_t)ay << 16) | (uint32_t)ax;
+        g->row_scratch[c].atlas_xy = 0;
         g->row_scratch[c].fg_rgb = fg;
         g->row_scratch[c].bg_rgb = bg;
         g->row_scratch[c].flags = flags;
         g->row_scratch[c].ul_rgb = ul;
-        g->row_scratch[c].has_glyph = has_g;
+        g->row_scratch[c].has_glyph = 0;
         g->row_scratch[c].pad = 0;
+    }
+
+    int use_hb = term_font_has_harfbuzz(font) && g->shape_cps && g->shape_gids && g->shape_out &&
+                 g->shape_cap >= (size_t)g->cols &&
+                 (g->disable_ligatures != 2 || term_font_has_custom_features(font));
+    const uint32_t RUN_ATTR_MASK = FLAG_INVERSE | FLAG_SELECTED | FLAG_SEARCH_MATCH | FLAG_SEARCH_CUR;
+    const uint32_t WIDE_MASK = FLAG_WIDE_LEAD | FLAG_WIDE_TAIL | FLAG_WIDE_SPACER;
+    const uint32_t PUA_MATCH_MASK = FLAG_SELECTED | FLAG_SEARCH_MATCH | FLAG_SEARCH_CUR | FLAG_UNDERLINE | FLAG_INVERSE;
+
+    int c = 0;
+    while (c < g->cols) {
+        size_t base = (size_t)c * 5u;
+        long raw_cp = row_data[base];
+        uint32_t flags = g->row_scratch[c].flags;
+        if ((flags & FLAG_WIDE_TAIL) != 0) {
+            c++;
+            continue;
+        }
+        int style = ((flags & FLAG_BOLD) ? 1 : 0) | ((flags & FLAG_ITALIC) ? 2 : 0);
+        int wide = (flags & FLAG_WIDE_LEAD) != 0;
+
+        if (raw_cp < 0) {
+            size_t toff = (size_t)g->cols * 5u + (size_t)(-(raw_cp + 1));
+            if (toff < row_data_len) {
+                int clen = (int)row_data[toff];
+                if (clen >= 1 && clen <= 16 && toff + 1u + (size_t)clen <= row_data_len) {
+                    uint32_t cps[16];
+                    for (int k = 0; k < clen; k++) cps[k] = (uint32_t)row_data[toff + 1u + (size_t)k];
+                    uint16_t ax = 0, ay = 0;
+                    int kind = gpu_ensure_cluster(g, font, cps, clen, style, wide, &ax, &ay);
+                    g->row_scratch[c].atlas_xy = ((uint32_t)ay << 16) | (uint32_t)ax;
+                    g->row_scratch[c].has_glyph = (uint32_t)kind;
+                }
+            }
+            c++;
+            continue;
+        }
+
+        int cp = (int)raw_cp;
+        if (cp <= 32) {
+            c++;
+            continue;
+        }
+
+        if (!wide && is_nerd_pua(cp)) {
+            int can_overflow = 0;
+            if (!term_font_is_narrow_symbol(font, cp) && c + 1 < g->cols &&
+                !(row == g->cur_row && (c == g->cur_col || c + 1 == g->cur_col))) {
+                long next_cp = row_data[(size_t)(c + 1) * 5u];
+                uint32_t next_flags = g->row_scratch[c + 1].flags;
+                if ((next_cp == 32 || next_cp == 0) &&
+                    g->row_scratch[c + 1].bg_rgb == g->row_scratch[c].bg_rgb &&
+                    (next_flags & WIDE_MASK) == 0 &&
+                    (next_flags & PUA_MATCH_MASK) == (flags & PUA_MATCH_MASK)) {
+                    can_overflow = 1;
+                }
+            }
+            uint16_t ax = 0, ay = 0;
+            if (can_overflow) {
+                int kind = gpu_ensure_glyph(g, font, cp, style, 1, 1, &ax, &ay);
+                if (kind != TERM_GLYPH_NONE) {
+                    g->row_scratch[c].atlas_xy = ((uint32_t)ay << 16) | (uint32_t)ax;
+                    g->row_scratch[c].has_glyph = (uint32_t)kind;
+                    g->row_scratch[c + 1].atlas_xy = ((uint32_t)ay << 16) | (uint32_t)(ax + g->cell_w);
+                    g->row_scratch[c + 1].fg_rgb = g->row_scratch[c].fg_rgb;
+                    g->row_scratch[c + 1].flags = (g->row_scratch[c + 1].flags & ~(FLAG_DIM | FLAG_BLINK | FLAG_CONCEAL)) |
+                                                  (flags & (FLAG_DIM | FLAG_BLINK | FLAG_CONCEAL));
+                    g->row_scratch[c + 1].has_glyph = (uint32_t)kind;
+                    c += 2;
+                    continue;
+                }
+            }
+            int kind = gpu_ensure_glyph(g, font, cp, style, 0, 1, &ax, &ay);
+            g->row_scratch[c].atlas_xy = ((uint32_t)ay << 16) | (uint32_t)ax;
+            g->row_scratch[c].has_glyph = (uint32_t)kind;
+            c++;
+            continue;
+        }
+
+        uint32_t first_gid = 0;
+        if (use_hb && (flags & WIDE_MASK) == 0 && !term_sprite_has(cp) &&
+            term_font_primary_has_cp(font, cp, style, &first_gid)) {
+            int run_start = c;
+            int run_len = 0;
+            uint32_t fg0 = g->row_scratch[c].fg_rgb;
+            uint32_t bg0 = g->row_scratch[c].bg_rgb;
+            uint32_t attr0 = flags & RUN_ATTR_MASK;
+            int solo_cursor = (g->disable_ligatures == 1 && row == g->cur_row && c == g->cur_col);
+
+            while (c < g->cols) {
+                if (run_len > 0 && g->disable_ligatures == 1 && row == g->cur_row && c == g->cur_col) break;
+                long rcp = row_data[(size_t)c * 5u];
+                uint32_t rf = g->row_scratch[c].flags;
+                int rst = ((rf & FLAG_BOLD) ? 1 : 0) | ((rf & FLAG_ITALIC) ? 2 : 0);
+                if (rcp <= 32 || (rf & WIDE_MASK) != 0 || rst != style ||
+                    g->row_scratch[c].fg_rgb != fg0 || g->row_scratch[c].bg_rgb != bg0 ||
+                    (rf & RUN_ATTR_MASK) != attr0 || term_sprite_has((int)rcp) || is_nerd_pua((int)rcp)) {
+                    break;
+                }
+                uint32_t gid = 0;
+                if (!term_font_primary_has_cp(font, (int)rcp, style, &gid)) break;
+                g->shape_cps[run_len] = (uint32_t)rcp;
+                g->shape_gids[run_len] = gid;
+                run_len++;
+                c++;
+                if (solo_cursor) break;
+            }
+
+            if (run_len >= 2 || (run_len == 1 && term_font_has_custom_features(font))) {
+                int allow_lig = (g->disable_ligatures != 2) && !solo_cursor;
+                emit_shaped_run(g, font, run_start, run_len, style, allow_lig);
+            } else if (run_len == 1) {
+                uint16_t ax = 0, ay = 0;
+                int kind = gpu_ensure_glyph(g, font, (int)g->shape_cps[0], style, 0, 0, &ax, &ay);
+                g->row_scratch[run_start].atlas_xy = ((uint32_t)ay << 16) | (uint32_t)ax;
+                g->row_scratch[run_start].has_glyph = (uint32_t)kind;
+            }
+            continue;
+        }
+
+        uint16_t ax = 0, ay = 0;
+        int kind = gpu_ensure_glyph(g, font, cp, style, wide, 0, &ax, &ay);
+        g->row_scratch[c].atlas_xy = ((uint32_t)ay << 16) | (uint32_t)ax;
+        g->row_scratch[c].has_glyph = (uint32_t)kind;
+        c++;
     }
 
     g->gl.bind_buffer(GL_ARRAY_BUFFER, g->cell_vbo);
@@ -1284,7 +1635,23 @@ void term_gpu_draw_cells(struct term_gpu *g, int cur_col, int cur_row, int cur_r
     g->gl.use_program(g->cell_prog);
     g->gl.uniform2f(g->u_fb_size, (float)g->width, (float)g->height);
     g->gl.uniform2f(g->u_cell_size, (float)g->cell_w, (float)g->cell_h);
+
+    int extra_w = g->width - g->cols * g->cell_w;
+    int extra_h = g->height - g->rows * g->cell_h;
+    if (extra_w < 0) extra_w = 0;
+    if (extra_h < 0) extra_h = 0;
+    int pad_x = g->pad_balance ? (extra_w / 2) : g->pad;
+    int pad_y = g->pad_balance ? (extra_h / 2) : g->pad;
+    g->gl.uniform2f(g->u_pad_origin, (float)pad_x, (float)pad_y);
+    g->gl.uniform2f(g->u_grid_size, (float)g->cols, (float)g->rows);
+
+    float min_cr = (float)g->min_contrast_x10 / 10.0f;
+    float faint = (float)g->faint_pct / 100.0f;
+    float gamma_exp = 100.0f / (float)g->gamma_x100;
+    g->gl.uniform4f(g->u_render_opts, min_cr, faint, gamma_exp, g->pad_extend ? 1.0f : 0.0f);
+
     g->gl.uniform1i(g->u_atlas_tex, 0);
+    g->gl.uniform1i(g->u_color_atlas_tex, 1);
     int cm = cur_mode & 15;
     float blink_vis = (cur_mode & 16) ? 1.0f : 0.0f;
     g->gl.uniform4f(g->u_cursor, (float)cur_col, (float)cur_row, (float)cm, blink_vis);
@@ -1303,13 +1670,14 @@ void term_gpu_draw_cells(struct term_gpu *g, int cur_col, int cur_row, int cur_r
         g->bg_alpha
     );
     if (g->gl.uniform1f) {
-        g->gl.uniform1f(g->u_pad, (float)g->pad);
-        g->gl.uniform1f(g->u_atlas_size, (float)ATLAS_SIZE);
         g->gl.uniform1f(g->u_flip_y, g->is_kms ? -1.0f : 1.0f);
     }
 
     g->gl.active_texture(GL_TEXTURE0);
     g->gl.bind_texture(GL_TEXTURE_2D, g->atlas_tex);
+    g->gl.active_texture(GL_TEXTURE1);
+    g->gl.bind_texture(GL_TEXTURE_2D, g->color_atlas_tex);
+    g->gl.active_texture(GL_TEXTURE0);
     g->gl.bind_vertex_array(g->cell_vao);
     g->gl.draw_arrays_instanced(GL_TRIANGLE_STRIP, 0, 4, g->cols * g->rows);
 }

@@ -123,6 +123,26 @@ pro open_cfg_watcher(cfg_path: str): int = {
     return ino;
 };
 
+pro kms_scaled_px(kms[bor]: plat::KmsSession, font_size: int): int = {
+    var dpi: int = .widen(plat::term_kms_dpi(kms));
+    var[mut] scaled: int = font_size;
+    if (dpi > 110) {
+        scaled = (font_size * dpi) / 96;
+        if (scaled > 72) { scaled = 72; } else {};
+    } else {};
+    return scaled;
+};
+
+pro kms_notify_theme(master: int, screen[bor]: grid::Screen, prev_bg: int, next_bg: int): non = {
+    if (screen.color_scheme_notify and app::is_dark_rgb(prev_bg) != app::is_dark_rgb(next_bg)) {
+        var[mut] mode: str = "2";
+        if (app::is_dark_rgb(next_bg)) { mode = "1"; } else {};
+        var seq: vec[int] = .str_bytes(.byte_to_str(27) + "[?997;" + mode + "n");
+        write_all_pty(master, [bor]seq);
+    } else {};
+    return;
+};
+
 pro kms_event_loop(
     kms[bor]: plat::KmsSession,
     xkb[bor]: plat::XkbMap,
@@ -260,17 +280,18 @@ pro kms_event_loop(
                                 if (fd == ino_fd) {
                                     var changed: vec[str] = std::fs::inotify_read(ino_fd);
                                     if (.len(changed) > 0) {
-                                        var prev_fam: str = cfg.font_family;
-                                        var prev_sz: int = cfg.font_size;
+                                        var prev_cfg: app::Config = cfg;
                                         cfg = config::load_config(cfg, cfg_path);
-                                        if (cfg.font_family != prev_fam or cfg.font_size != prev_sz) {
-                                            atlas = render::load_font_atlas(cfg.font_family, cfg.font_size);
+                                        if (cfg.font_family != prev_cfg.font_family or cfg.font_size != prev_cfg.font_size or cfg.font_variation != prev_cfg.font_variation or cfg.symbol_map != prev_cfg.symbol_map or cfg.adjust_cell_w != prev_cfg.adjust_cell_w or cfg.adjust_cell_h != prev_cfg.adjust_cell_h or cfg.adjust_baseline != prev_cfg.adjust_baseline) {
+                                            atlas = render::load_font_atlas_cfg(cfg);
                                             live_face = false;
                                             cfg.cell_w = atlas.cell_w;
                                             cfg.cell_h = atlas.cell_h;
                                         } else {};
                                         screen.default_bg = cfg.bg_rgb;
                                         screen.default_fg = cfg.fg_rgb;
+                                        screen.cursor_shape = cfg.cursor_shape;
+                                        kms_notify_theme(master, [bor]screen, prev_cfg.bg_rgb, cfg.bg_rgb);
                                         var rg: app::Grid = app::compute_grid_sized(fb_w, fb_h, cfg.padding, cfg.cell_w, cfg.cell_h);
                                         screen.resize(rg.cols, rg.rows);
                                         screen.set_pixel_size(rg.cols * cfg.cell_w, rg.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
@@ -368,14 +389,10 @@ pro try_kms_gpu(
 };
 
 pro run_with_font(kms[bor]: plat::KmsSession, xkb[bor]: plat::XkbMap, cfg: app::Config, cfg_path: str): int = {
-    var dpi: int = .widen(plat::term_kms_dpi(kms));
-    var[mut] scaled_px: int = cfg.font_size;
-    if (dpi > 110) {
-        scaled_px = (cfg.font_size * dpi) / 96;
-        if (scaled_px > 72) { scaled_px = 72; } else {};
-    } else {};
+    var scaled_px: int = kms_scaled_px(kms, cfg.font_size);
     var sz32: i32 = .narrow(scaled_px) || 15;
     var face: plat::FontFace = plat::term_font_open([bor]cfg.font_family, sz32) || return kms_loop_no_face(kms, xkb, cfg, cfg_path);
+    render::apply_font_config([bor]face, cfg);
     var rc: int = try_kms_gpu(kms, xkb, [bor]face, cfg, cfg_path);
     plat::term_font_close([mov]face);
     return rc;

@@ -1,0 +1,291 @@
+// Slice 4 unit tests: UAX #29 graphemes, mode ?2027, typography config, bold_is_bright, padding.
+
+pro[] test_slice4_graphemes_basic(): int = {
+    var[mut] bad: int = 0;
+    var esc: str = .byte_to_str(27);
+
+    // Combining marks with ?2027 off and at right margin.
+    var[mut] s: grid::Screen = grid::new_screen(4, 2, 0xd8dee9, 0x0e1015);
+    var comb_seq: vec[int] = { 101, 0xCC, 0x81, 66, 67, 68, 0xCC, 0x81, 69 };
+    s.feed([bor]comb_seq);
+    var cps0: vec[int] = s.cell_cps(0, 0);
+    var cps3: vec[int] = s.cell_cps(3, 0);
+    s.sel_active = true;
+    s.sel_start_col = 0;
+    s.sel_start_row = 0;
+    s.sel_end_col = 0;
+    s.sel_end_row = 0;
+    var sel_e: str = s.selected_text();
+    var exp_e: str = .str_from_bytes({ 101, 0xCC, 0x81 });
+    bad = bad + expect_true(
+        "combining marks attach in-place, preserve wrap_next at right margin, and copy as UTF-8",
+        .len(cps0) == 2 and cps0[0] == 101 and cps0[1] == 0x0301
+        and .len(cps3) == 2 and cps3[0] == 68 and cps3[1] == 0x0301
+        and s.cell_at(0, 1).cp == 69 and sel_e == exp_e
+    );
+
+    // Legacy ?2027 off: skin tone is standalone width 2, VS16 does not widen.
+    var[mut] leg: grid::Screen = grid::new_screen(10, 2, 0xffffff, 0x000000);
+    // 👍 (F0 9F 91 8D) + 🏽 (F0 9F 8F BD) + ⚙ (E2 9A 99) + VS16 (EF B8 8F)
+    var leg_seq: vec[int] = {
+        0xF0, 0x9F, 0x91, 0x8D,
+        0xF0, 0x9F, 0x8F, 0xBD,
+        0xE2, 0x9A, 0x99, 0xEF, 0xB8, 0x8F,
+    };
+    leg.feed([bor]leg_seq);
+    var gear_cps: vec[int] = leg.cell_cps(4, 0);
+    bad = bad + expect_true(
+        "legacy mode (?2027 off) keeps skin tone width 2+2 and VS16 width 1",
+        leg.cur_col == 5 and .len(gear_cps) == 2 and gear_cps[0] == 0x2699 and gear_cps[1] == 0xFE0F
+        and .bit_and(leg.cell_at(4, 0).flags, grid::FLAG_WIDE_LEAD) == 0
+    );
+
+    // Mode ?2027 on: ZWJ family (7 cps) and profession with skin tone (4 cps).
+    var[mut] zwj: grid::Screen = grid::new_screen(12, 2, 0xffffff, 0x000000);
+    var en2027: vec[int] = .str_bytes(esc + "[?2027h");
+    zwj.feed([bor]en2027);
+    // 👨‍👩‍👧‍👦 = 1F468 200D 1F469 200D 1F467 200D 1F466
+    var fam: vec[int] = {
+        0xF0, 0x9F, 0x91, 0xA8, 0xE2, 0x80, 0x8D,
+        0xF0, 0x9F, 0x91, 0xA9, 0xE2, 0x80, 0x8D,
+        0xF0, 0x9F, 0x91, 0xA7, 0xE2, 0x80, 0x8D,
+        0xF0, 0x9F, 0x91, 0xA6,
+    };
+    // 👩🏽‍💻 = 1F469 1F3FD 200D 1F4BB
+    var dev: vec[int] = {
+        0xF0, 0x9F, 0x91, 0xA9, 0xF0, 0x9F, 0x8F, 0xBD,
+        0xE2, 0x80, 0x8D, 0xF0, 0x9F, 0x92, 0xBB,
+    };
+    zwj.feed([bor]fam);
+    var after_fam_col: int = zwj.cur_col;
+    zwj.feed([bor]dev);
+    var fam_cps: vec[int] = zwj.cell_cps(0, 0);
+    var dev_cps: vec[int] = zwj.cell_cps(2, 0);
+    zwj.sel_active = true;
+    zwj.sel_start_col = 0;
+    zwj.sel_start_row = 0;
+    zwj.sel_end_col = 3;
+    zwj.sel_end_row = 0;
+    var exp_zwj: str = .str_from_bytes(fam) + .str_from_bytes(dev);
+    bad = bad + expect_true(
+        "mode ?2027 clusters ZWJ family (7 cps) and skin-tone profession (4 cps) in width 2",
+        after_fam_col == 2 and zwj.cur_col == 4
+        and .len(fam_cps) == 7 and .len(dev_cps) == 4
+        and zwj.selected_text() == exp_zwj
+    );
+    return bad;
+};
+
+pro[] test_slice4_vs_ri_keycap_reflow(): int = {
+    var[mut] bad: int = 0;
+    var esc: str = .byte_to_str(27);
+    var en2027: vec[int] = .str_bytes(esc + "[?2027h");
+
+    // VS16 widens text-default symbol; VS15 narrows emoji-default symbol.
+    var[mut] vs: grid::Screen = grid::new_screen(10, 2, 0xffffff, 0x000000);
+    vs.feed([bor]en2027);
+    // ⚙ + FE0F (widen 1->2)
+    var gear_vs16: vec[int] = { 0xE2, 0x9A, 0x99, 0xEF, 0xB8, 0x8F };
+    vs.feed([bor]gear_vs16);
+    var wide_ok: bol = vs.cur_col == 2
+    and .bit_and(vs.cell_at(0, 0).flags, grid::FLAG_WIDE_LEAD) != 0
+    and .bit_and(vs.cell_at(1, 0).flags, grid::FLAG_WIDE_TAIL) != 0;
+    // ⚡ (E2 9A A1, default wide 2) + FE0E (narrow 2->1)
+    var bolt_vs15: vec[int] = { 0xE2, 0x9A, 0xA1, 0xEF, 0xB8, 0x8E };
+    vs.feed([bor]bolt_vs15);
+    var narrow_ok: bol = vs.cur_col == 3
+    and .bit_and(vs.cell_at(2, 0).flags, grid::FLAG_WIDE_LEAD) == 0
+    and vs.cell_at(3, 0).cp == 32;
+    bad = bad + expect_true(
+        "mode ?2027 VS16 widens 1->2 and VS15 narrows 2->1",
+        wide_ok and narrow_ok
+    );
+
+    // Right-margin VS16 wrap: 4-col screen + "ABC⚙\uFE0F".
+    var[mut] rm: grid::Screen = grid::new_screen(4, 3, 0xffffff, 0x000000);
+    rm.feed([bor]en2027);
+    var rm_seq: vec[int] = { 65, 66, 67, 0xE2, 0x9A, 0x99, 0xEF, 0xB8, 0x8F };
+    rm.feed([bor]rm_seq);
+    var rm_cps: vec[int] = rm.cell_cps(0, 1);
+    bad = bad + expect_true(
+        "right-margin VS16 wraps lead cell with FLAG_WIDE_SPACER and wrapped=1",
+        .bit_and(rm.cell_at(3, 0).flags, grid::FLAG_WIDE_SPACER) != 0
+        and rm.wrapped[0] == 1
+        and .len(rm_cps) == 2 and rm_cps[0] == 0x2699 and rm_cps[1] == 0xFE0F
+        and .bit_and(rm.cell_at(0, 1).flags, grid::FLAG_WIDE_LEAD) != 0
+        and rm.cur_row == 1 and rm.cur_col == 2
+    );
+
+    // Regional Indicator flag pairs (GB12/GB13): 🇺🇸🇫🇷.
+    var[mut] ri: grid::Screen = grid::new_screen(10, 2, 0xffffff, 0x000000);
+    ri.feed([bor]en2027);
+    var flags: vec[int] = {
+        0xF0, 0x9F, 0x87, 0xBA, 0xF0, 0x9F, 0x87, 0xB8,
+        0xF0, 0x9F, 0x87, 0xAB, 0xF0, 0x9F, 0x87, 0xB7,
+    };
+    ri.feed([bor]flags);
+    ri.sel_active = true;
+    ri.sel_start_col = 0;
+    ri.sel_start_row = 0;
+    ri.sel_end_col = 3;
+    ri.sel_end_row = 0;
+    var us_cps: vec[int] = ri.cell_cps(0, 0);
+    var fr_cps: vec[int] = ri.cell_cps(2, 0);
+    bad = bad + expect_true(
+        "GB12/GB13 pairs Regional Indicators into 2 width-2 flag clusters",
+        ri.cur_col == 4 and .len(us_cps) == 2 and .len(fr_cps) == 2
+        and ri.selected_text() == .str_from_bytes(flags)
+    );
+
+    // Keycap ("1\uFE0F\u20E3") and Tag sequence (England flag, 7 cps).
+    var[mut] kt: grid::Screen = grid::new_screen(10, 2, 0xffffff, 0x000000);
+    kt.feed([bor]en2027);
+    var keycap: vec[int] = { 0x31, 0xEF, 0xB8, 0x8F, 0xE2, 0x83, 0xA3 };
+    // 🏴 (F0 9F 8F B4) + tags g,b,e,n,g,cancel (E0067..E007F)
+    var eng: vec[int] = {
+        0xF0, 0x9F, 0x8F, 0xB4,
+        0xF3, 0xA0, 0x81, 0xA7,
+        0xF3, 0xA0, 0x81, 0xA2,
+        0xF3, 0xA0, 0x81, 0xA5,
+        0xF3, 0xA0, 0x81, 0xAE,
+        0xF3, 0xA0, 0x81, 0xA7,
+        0xF3, 0xA0, 0x81, 0xBF,
+    };
+    kt.feed([bor]keycap);
+    kt.feed([bor]eng);
+    var kc_cps: vec[int] = kt.cell_cps(0, 0);
+    var eng_cps: vec[int] = kt.cell_cps(2, 0);
+    bad = bad + expect_true(
+        "keycap (3 cps) and subdivision tag flag (7 cps) form width-2 clusters",
+        kt.cur_col == 4 and .len(kc_cps) == 3 and .len(eng_cps) == 7
+    );
+
+    // Reflow preserves cluster_id across narrow/widen.
+    var[mut] rf: grid::Screen = grid::new_screen(8, 3, 0xffffff, 0x000000);
+    rf.feed([bor]en2027);
+    var fam_a: vec[int] = {
+        65, 66, 67,
+        0xF0, 0x9F, 0x91, 0xA8, 0xE2, 0x80, 0x8D,
+        0xF0, 0x9F, 0x91, 0xA9, 0xE2, 0x80, 0x8D,
+        0xF0, 0x9F, 0x91, 0xA7, 0xE2, 0x80, 0x8D,
+        0xF0, 0x9F, 0x91, 0xA6,
+        90,
+    };
+    rf.feed([bor]fam_a);
+    rf.resize(4, 3);
+    var rf_cps_n: vec[int] = rf.cell_cps(0, 1);
+    rf.resize(8, 3);
+    rf.sel_active = true;
+    rf.sel_start_col = 0;
+    rf.sel_start_row = 0;
+    rf.sel_end_col = 5;
+    rf.sel_end_row = 0;
+    bad = bad + expect_true(
+        "reflow preserves grapheme cluster_id and selected_text across narrow/widen",
+        .len(rf_cps_n) == 7 and rf.selected_text() == .str_from_bytes(fam_a)
+    );
+    // Cluster compaction preserves clusters in live cells, scrollback, and alt_cells.
+    var[mut] comp: grid::Screen = grid::new_screen(4, 2, 0xffffff, 0x000000);
+    var sb_cl: vec[int] = { 97, 0xCC, 0x81, 13, 10, 98, 0xCC, 0x82, 13, 10, 99, 0xCC, 0x83 };
+    comp.feed([bor]sb_cl);
+    comp.enter_alt_screen();
+    var alt_cl: vec[int] = { 13, 101, 0xCC, 0x81 };
+    var[mut] ci: int = 0;
+    loop (ci < 4100) {
+        comp.feed([bor]alt_cl);
+        ci = ci + 1;
+    };
+    var compact_size: int = .len(comp.cluster_off);
+    comp.leave_alt_screen();
+    var live_cps: vec[int] = comp.cell_cps(0, 1);
+    comp.scroll_view(1);
+    var sb_cps: vec[int] = comp.cell_cps(0, 0);
+    bad = bad + expect_true(
+        "cluster compaction remaps live, scrollback, and alt_cells without dangling IDs",
+        compact_size < 16
+        and .len(live_cps) == 2 and live_cps[0] == 99 and live_cps[1] == 0x0303
+        and .len(sb_cps) == 2 and sb_cps[0] == 97 and sb_cps[1] == 0x0301
+    );
+    return bad;
+};
+
+pro[] test_slice4_config_palette_padding(): int = {
+    var[mut] bad: int = 0;
+    var esc: str = .byte_to_str(27);
+
+    var cfg_text: str = "font_features = +liga,-calt,+zero\n"
+    + "font_variation = wght=550,wdth=95\n"
+    + "disable_ligatures = cursor\n"
+    + "symbol_map = U+E0A0-U+E0D7=Symbols Nerd Font Mono\n"
+    + "symbol_map = U+2500-U+257F=DejaVu Sans Mono\n"
+    + "narrow_symbols = U+E0A0-U+E0D7=1\n"
+    + "adjust_cell_w = 2\n"
+    + "adjust_cell_h = 4\n"
+    + "adjust_baseline = -2\n"
+    + "minimum_contrast = 4.5\n"
+    + "bold-is-bright = true\n"
+    + "bold_color = #ffaa00\n"
+    + "faint_opacity = 65\n"
+    + "text_gamma = 1.6\n"
+    + "window_padding_balance = true\n"
+    + "window_padding_color = extend\n";
+    var c1: app::Config = config::apply_text(app::default_config(), cfg_text);
+    var c2: app::Config = config::apply_text(c1, cfg_text);
+    var c_int: app::Config = config::apply_text(app::default_config(), "minimum_contrast = 70\nfaint_opacity = 0.45\ntext_composition_strategy = linear\n");
+    var c_whole: app::Config = config::apply_text(app::default_config(), "minimum_contrast = 4\ntext_gamma = 2\n");
+    var c_low_g: app::Config = config::apply_text(app::default_config(), "text_gamma = 0.7\n");
+    var c_clr: app::Config = config::apply_text(c2, "font_features = none\nsymbol_map = none\nnarrow_symbols = none\nbold_color = none\n");
+    bad = bad + expect_true(
+        "config parser handles all Slice 4 keys, aliases, floats, signed deltas, and idempotent reload",
+        c1.font_features == "+liga,-calt,+zero"
+        and c1.font_variation == "wght=550,wdth=95"
+        and c1.disable_ligatures == app::LIGATURES_CURSOR
+        and c1.symbol_map == "U+E0A0-U+E0D7=Symbols Nerd Font Mono\nU+2500-U+257F=DejaVu Sans Mono"
+        and c2.symbol_map == c1.symbol_map
+        and c1.narrow_symbols == "U+E0A0-U+E0D7=1"
+        and c2.narrow_symbols == c1.narrow_symbols
+        and c1.adjust_cell_w == 2 and c1.adjust_cell_h == 4 and c1.adjust_baseline == (0 - 2)
+        and c1.minimum_contrast == 45 and c_int.minimum_contrast == 70 and c_whole.minimum_contrast == 40
+        and c1.bold_is_bright and c1.bold_color == 0xffaa00
+        and c1.faint_opacity == 65 and c_int.faint_opacity == 45
+        and c1.text_gamma == 160 and c_int.text_gamma == 100 and c_whole.text_gamma == 200 and c_low_g.text_gamma == 70
+        and c1.window_padding_balance and c1.window_padding_extend
+        and c_clr.font_features == "" and c_clr.symbol_map == "" and c_clr.narrow_symbols == "" and c_clr.bold_color == (0 - 1)
+    );
+
+    // bold_is_bright + bold_color + DECSC/DECRC & XTPUSHSGR/XTPOPSGR provenance.
+    var[mut] bs: grid::Screen = grid::new_screen(10, 2, 0xd8dee9, 0x0e1015);
+    var bseq: vec[int] = .str_bytes(esc + "[1;31mA" + esc + "[#{" + esc + "[0;1mB" + esc + "[#}C" + esc + "[38;2;1;2;3mD");
+    bs.feed([bor]bseq);
+    var ca: grid::Cell = bs.cell_at(0, 0);
+    var cb: grid::Cell = bs.cell_at(1, 0);
+    var cc: grid::Cell = bs.cell_at(2, 0);
+    var cd: grid::Cell = bs.cell_at(3, 0);
+    bad = bad + expect_true(
+        "bold_is_bright promotes SGR 30..37+bold to ANSI 8..15 and bold_color overrides default bold fg",
+        grid::effective_fg(ca, false) == grid::ansi_color(1)
+        and grid::effective_fg(ca, true) == grid::ansi_color(9)
+        and grid::effective_fg(cc, true) == grid::ansi_color(9)
+        and grid::resolve_fg(cb, true, 0xffaa00, 0xd8dee9) == 0xffaa00
+        and grid::resolve_fg(cd, true, 0xffaa00, 0xd8dee9) == 0x010203
+    );
+
+    // Balanced padding calculation.
+    var pr_off: app::PadRect = app::compute_padding(100, 60, 12, 8, 16, 9, 2, false);
+    var pr_bal: app::PadRect = app::compute_padding(100, 60, 12, 8, 16, 9, 2, true);
+    bad = bad + expect_true(
+        "compute_padding splits leftover pixels symmetrically when balanced",
+        pr_off.left == 12 and pr_off.top == 12
+        and pr_bal.left == 14 and pr_bal.right == 14
+        and pr_bal.top == 14 and pr_bal.bottom == 14
+    );
+    return bad;
+};
+
+pro[] run_slice4_tests(): int = {
+    var[mut] bad: int = 0;
+    bad = bad + test_slice4_graphemes_basic();
+    bad = bad + test_slice4_vs_ri_keycap_reflow();
+    bad = bad + test_slice4_config_palette_padding();
+    return bad;
+};

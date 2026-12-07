@@ -9,6 +9,11 @@ struct term_gpu;
 int term_font_open(const char *family, int px_size, struct term_font **out_font);
 void term_font_close(struct term_font *font);
 int term_font_set_size(struct term_font *font, int px_size);
+int term_font_set_family(struct term_font *font, const char *family);
+void term_font_set_features(struct term_font *font, const char *features);
+void term_font_set_variations(struct term_font *font, const char *variations);
+void term_font_set_symbol_map(struct term_font *font, const char *symbol_map, const char *narrow_symbols);
+int term_font_set_adjust(struct term_font *font, int cw_delta, int ch_delta, int baseline_delta);
 int term_font_cell_w(const struct term_font *font);
 int term_font_cell_h(const struct term_font *font);
 int term_font_rasterize(
@@ -62,6 +67,16 @@ int term_gpu_dmabuf_mod_hi(const struct term_gpu *gpu, int slot);
 int term_gpu_dmabuf_mod_lo(const struct term_gpu *gpu, int slot);
 int term_gpu_dmabuf_format(const struct term_gpu *gpu, int slot);
 void term_gpu_set_grid(struct term_gpu *gpu, int cols, int rows, int cell_w, int cell_h, int pad);
+void term_gpu_set_typography(
+    struct term_gpu *gpu,
+    int min_contrast_x10,
+    int faint_pct,
+    int gamma_x100,
+    int disable_ligatures,
+    int pad_balance,
+    int pad_extend
+);
+void term_gpu_set_cursor_pos(struct term_gpu *gpu, int cur_col, int cur_row);
 void term_gpu_clear_atlas(struct term_gpu *gpu);
 void term_gpu_upload_row(
     struct term_gpu *gpu,

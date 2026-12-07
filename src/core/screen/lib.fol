@@ -20,6 +20,9 @@ con[exp] FLAG_BLINK: int = 32768;
 con[exp] FLAG_CONCEAL: int = 65536;
 con[exp] FLAG_OVERLINE: int = 131072;
 con[exp] FLAG_WIDE_SPACER: int = 262144;
+con[exp] FLAG_FG_ANSI8: int = 524288;
+con[exp] FLAG_FG_IDX_SHIFT: int = 20;
+con[exp] FLAG_FG_IDX_MASK: int = 7340032;
 con[exp] FLAG_UL_MASK: int = 28744;
 
 con[exp] CURSOR_BLOCK: int = 0;
@@ -34,6 +37,7 @@ typ[exp] Cell: rec = {
     bg: int,
     flags: int,
     ul_color: int,
+    cluster_id: int,
 };
 
 typ[exp] ImagePlacement: rec = {
@@ -52,6 +56,7 @@ typ[exp] SavedCursor: rec = {
     bg: int,
     flags: int,
     ul_color: int,
+    fg_idx: int,
     wrap_next: bol,
     origin_mode: bol,
     g0: int,
@@ -67,6 +72,7 @@ typ[exp] SgrEntry: rec = {
     bg: int,
     flags: int,
     ul_color: int,
+    fg_idx: int,
 };
 
 typ[exp] Screen: rec = {
@@ -106,6 +112,12 @@ typ[exp] Screen: rec = {
     cur_bg: int,
     cur_flags: int,
     cur_ul_color: int,
+    cur_fg_idx: int,
+    cluster_cps: vec[int],
+    cluster_off: vec[int],
+    cluster_len: vec[int],
+    last_cell_row: int,
+    last_cell_col: int,
     default_fg: int,
     default_bg: int,
     px_w: int,
@@ -198,51 +210,12 @@ typ[exp] Screen: rec = {
     kitty_chunk_active: bol,
 };
 
-// Standard 16 and 256 color palette resolution.
-
-fun[exp] ansi_color(idx: int): int = {
-    if (idx == 0) { return 0x1b1e28; } else {};
-    if (idx == 1) { return 0xe06c75; } else {};
-    if (idx == 2) { return 0x98c379; } else {};
-    if (idx == 3) { return 0xe5c07b; } else {};
-    if (idx == 4) { return 0x61afef; } else {};
-    if (idx == 5) { return 0xc678dd; } else {};
-    if (idx == 6) { return 0x56b6c2; } else {};
-    if (idx == 7) { return 0xd8dee9; } else {};
-    if (idx == 8) { return 0x4c566a; } else {};
-    if (idx == 9) { return 0xf07178; } else {};
-    if (idx == 10) { return 0xb5e890; } else {};
-    if (idx == 11) { return 0xffcb6b; } else {};
-    if (idx == 12) { return 0x82aaff; } else {};
-    if (idx == 13) { return 0xdda0dd; } else {};
-    if (idx == 14) { return 0x89ddff; } else {};
-    if (idx == 15) { return 0xedf2f7; } else {};
-    if (idx >= 16 and idx <= 231) {
-        var n: int = idx - 16;
-        var bi: int = n % 6;
-        var gi: int = (n / 6) % 6;
-        var ri: int = n / 36;
-        var[mut] r: int = 0;
-        var[mut] g: int = 0;
-        var[mut] b: int = 0;
-        if (ri > 0) { r = 55 + (ri * 40); } else {};
-        if (gi > 0) { g = 55 + (gi * 40); } else {};
-        if (bi > 0) { b = 55 + (bi * 40); } else {};
-        return (r * 65536) + (g * 256) + b;
-    } else {};
-    if (idx >= 232 and idx <= 255) {
-        var v: int = 8 + ((idx - 232) * 10);
-        return (v * 65536) + (v * 256) + v;
-    } else {};
-    return app::DEFAULT_FG_RGB;
-};
-
 fun[exp] blank_cell(fg: int, bg: int): Cell = {
-    return { cp = 32, fg = fg, bg = bg, flags = 0, ul_color = 0 - 1 };
+    return { cp = 32, fg = fg, bg = bg, flags = 0, ul_color = 0 - 1, cluster_id = 0 };
 };
 
 fun[exp] wide_spacer_cell(fg: int, bg: int): Cell = {
-    return { cp = 32, fg = fg, bg = bg, flags = FLAG_WIDE_SPACER, ul_color = 0 - 1 };
+    return { cp = 32, fg = fg, bg = bg, flags = FLAG_WIDE_SPACER, ul_color = 0 - 1, cluster_id = 0 };
 };
 
 fun default_saved_cursor(fg: int, bg: int): SavedCursor = {
@@ -253,6 +226,7 @@ fun default_saved_cursor(fg: int, bg: int): SavedCursor = {
         bg = bg,
         flags = 0,
         ul_color = 0 - 1,
+        fg_idx = 0 - 1,
         wrap_next = false,
         origin_mode = false,
         g0 = 0,
@@ -343,6 +317,12 @@ fun[exp] new_screen(cols: int, rows: int, fg: int, bg: int): Screen = {
         cur_bg = bg,
         cur_flags = 0,
         cur_ul_color = 0 - 1,
+        cur_fg_idx = 0 - 1,
+        cluster_cps = {},
+        cluster_off = {},
+        cluster_len = {},
+        last_cell_row = 0 - 1,
+        last_cell_col = 0 - 1,
         default_fg = fg,
         default_bg = bg,
         px_w = c * cw,
@@ -434,26 +414,4 @@ fun[exp] new_screen(cols: int, rows: int, fg: int, bg: int): Screen = {
         kitty_chunk_id = 0,
         kitty_chunk_active = false,
     };
-};
-
-fun[exp] char_width(cp: int): int = {
-    if (cp < 32 or (cp >= 127 and cp < 160)) { return 0; } else {};
-    if ((cp >= 0x0300 and cp <= 0x036F) or (cp >= 0x1AB0 and cp <= 0x1AFF) or
-        (cp >= 0x1DC0 and cp <= 0x1DFF) or (cp >= 0x20D0 and cp <= 0x20FF) or
-        (cp >= 0xFE00 and cp <= 0xFE0F) or (cp >= 0xFE20 and cp <= 0xFE2F) or
-        cp == 0x200B or cp == 0x200C or cp == 0x200D or cp == 0xFEFF) {
-        return 0;
-    } else {};
-    if (cp >= 0x1100 and (
-            cp <= 0x115F or cp == 0x2329 or cp == 0x232A or
-            (cp >= 0x2E80 and cp <= 0x303E) or (cp >= 0x3040 and cp <= 0xA4CF) or
-            (cp >= 0xAC00 and cp <= 0xD7A3) or (cp >= 0xF900 and cp <= 0xFAFF) or
-            (cp >= 0xFE10 and cp <= 0xFE19) or (cp >= 0xFE30 and cp <= 0xFE6F) or
-            (cp >= 0xFF00 and cp <= 0xFF60) or (cp >= 0xFFE0 and cp <= 0xFFE6) or
-            (cp >= 0x1F300 and cp <= 0x1F9FF) or (cp >= 0x1FA70 and cp <= 0x1FAFF) or
-            (cp >= 0x20000 and cp <= 0x3FFFD)
-    )) {
-        return 2;
-    } else {};
-    return 1;
 };

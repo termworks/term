@@ -7,6 +7,7 @@ let
   libPath = lib.makeLibraryPath [
     pkgs.freetype
     pkgs.fontconfig
+    pkgs.harfbuzz
     pkgs.libxkbcommon
     pkgs.libdrm
     pkgs.libglvnd

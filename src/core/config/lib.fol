@@ -42,16 +42,98 @@ pro[exp] default_config_path(): str = {
     return config_path_from(std::os::env("XDG_CONFIG_HOME"), std::os::env("HOME"));
 };
 
+fun normalize_key(raw: str): str = {
+    var bytes: vec[int] = .str_bytes(raw);
+    var n: int = .len(bytes);
+    var[mut] out: vec[int] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var b: int = bytes[i];
+        if (b == 45) {
+            out.push(95);
+        } else {
+            out.push(b);
+        };
+        i = i + 1;
+    };
+    return .str_from_bytes(out);
+};
+
+fun parse_bool(text: str, fallback: bol): bol = {
+    if (text == "true" or text == "1" or text == "yes" or text == "on") { return true; } else {};
+    if (text == "false" or text == "0" or text == "no" or text == "off") { return false; } else {};
+    return fallback;
+};
+
+fun parse_signed_int(text: str, fallback: int): int = {
+    var s: str = std::strn::trim(text);
+    if (.len(s) == 0) { return fallback; } else {};
+    if (std::strn::starts_with(s, "-")) {
+        var rest: str = std::strn::sub(s, 1, .len(s) - 1);
+        var mag: int = std::strn::to_int(rest, 0 - 1);
+        if (mag < 0) { return fallback; } else {};
+        return 0 - mag;
+    } else {};
+    if (std::strn::starts_with(s, "+")) {
+        var rest: str = std::strn::sub(s, 1, .len(s) - 1);
+        return std::strn::to_int(rest, fallback);
+    } else {};
+    return std::strn::to_int(s, fallback);
+};
+
+fun parse_scaled(text: str, scale: int, lo: int, hi: int, fallback: int): int = {
+    var s: str = std::strn::trim(text);
+    if (.len(s) == 0) { return fallback; } else {};
+    var dot: int = std::strn::find(s, ".");
+    var[mut] v: int = 0 - 1;
+    if (dot >= 0) {
+        var ipart: str = std::strn::sub(s, 0, dot);
+        var fpart: str = std::strn::sub(s, dot + 1, .len(s) - dot - 1);
+        var[mut] whole: int = 0;
+        if (.len(ipart) > 0) {
+            whole = std::strn::to_int(ipart, 0 - 1);
+            if (whole < 0) { return fallback; } else {};
+        } else {};
+        var fbytes: vec[int] = .str_bytes(fpart);
+        var flen: int = .len(fbytes);
+        var[mut] frac: int = 0;
+        var[mut] mult: int = scale / 10;
+        var[mut] fi: int = 0;
+        loop (fi < flen) {
+            var fb: int = fbytes[fi];
+            if (fb < 48 or fb > 57) { return fallback; } else {};
+            if (mult > 0) {
+                frac = frac + ((fb - 48) * mult);
+                mult = mult / 10;
+            } else {};
+            fi = fi + 1;
+        };
+        v = (whole * scale) + frac;
+    } else {
+        v = std::strn::to_int(s, 0 - 1);
+        if (v >= 0 and v < lo and (v * scale) >= lo and (v * scale) <= hi) {
+            v = v * scale;
+        } else {};
+    };
+    if (v >= lo and v <= hi) { return v; } else {};
+    return fallback;
+};
+
 fun[exp] apply_text(base: app::Config, contents: str): app::Config = {
     var[mut] cfg: app::Config = base;
     var lines: vec[str] = std::strn::lines(contents);
+    var nlines: int = .len(lines);
+    var[mut] sym_acc: str = "";
+    var[mut] saw_sym: bol = false;
+    var[mut] nar_acc: str = "";
+    var[mut] saw_nar: bol = false;
     var[mut] i: int = 0;
-    loop (i < .len(lines)) {
+    loop (i < nlines) {
         var line: str = std::strn::trim(lines[i]);
         if (.len(line) > 0 and not std::strn::starts_with(line, "#")) {
             var eq: int = std::strn::find(line, "=");
             if (eq > 0) {
-                var key: str = std::strn::trim(std::strn::sub(line, 0, eq));
+                var key: str = normalize_key(std::strn::trim(std::strn::sub(line, 0, eq)));
                 var val: str = std::strn::trim(std::strn::sub(line, eq + 1, .len(line) - eq - 1));
                 if (key == "title" and .len(val) > 0) { cfg.title = val; } else {};
                 if (key == "font" and .len(val) > 0) { cfg.font_family = val; } else {};
@@ -66,6 +148,59 @@ fun[exp] apply_text(base: app::Config, contents: str): app::Config = {
                     var fs: int = std::strn::to_int(val, cfg.font_size);
                     if (fs >= 8 and fs <= 72) { cfg.font_size = fs; } else {};
                 } else {};
+                if (key == "font_features" or key == "font_feature") {
+                    if (val == "none" or .len(val) == 0) { cfg.font_features = ""; } else { cfg.font_features = val; };
+                } else {};
+                if (key == "font_variation" or key == "font_variations") {
+                    if (val == "none" or .len(val) == 0) { cfg.font_variation = ""; } else { cfg.font_variation = val; };
+                } else {};
+                if (key == "disable_ligatures") { cfg.disable_ligatures = app::parse_disable_ligatures(val, cfg.disable_ligatures); } else {};
+                if (key == "symbol_map") {
+                    saw_sym = true;
+                    if (val == "none" or .len(val) == 0) {
+                        sym_acc = "";
+                    } else {
+                        if (.len(sym_acc) > 0) { sym_acc = sym_acc + "\n" + val; } else { sym_acc = val; };
+                    };
+                } else {};
+                if (key == "narrow_symbols") {
+                    saw_nar = true;
+                    if (val == "none" or .len(val) == 0) {
+                        nar_acc = "";
+                    } else {
+                        if (.len(nar_acc) > 0) { nar_acc = nar_acc + "\n" + val; } else { nar_acc = val; };
+                    };
+                } else {};
+                if (key == "adjust_cell_w") {
+                    var aw: int = parse_signed_int(val, cfg.adjust_cell_w);
+                    if (aw >= (0 - 16) and aw <= 32) { cfg.adjust_cell_w = aw; } else {};
+                } else {};
+                if (key == "adjust_cell_h") {
+                    var ah: int = parse_signed_int(val, cfg.adjust_cell_h);
+                    if (ah >= (0 - 16) and ah <= 32) { cfg.adjust_cell_h = ah; } else {};
+                } else {};
+                if (key == "adjust_baseline") {
+                    var ab: int = parse_signed_int(val, cfg.adjust_baseline);
+                    if (ab >= (0 - 16) and ab <= 16) { cfg.adjust_baseline = ab; } else {};
+                } else {};
+                if (key == "minimum_contrast") { cfg.minimum_contrast = parse_scaled(val, 10, 10, 210, cfg.minimum_contrast); } else {};
+                if (key == "bold_is_bright") { cfg.bold_is_bright = parse_bool(val, cfg.bold_is_bright); } else {};
+                if (key == "bold_color") {
+                    if (val == "none" or .len(val) == 0) { cfg.bold_color = 0 - 1; } else { cfg.bold_color = parse_hex_rgb(val, cfg.bold_color); };
+                } else {};
+                if (key == "faint_opacity") { cfg.faint_opacity = parse_scaled(val, 100, 0, 100, cfg.faint_opacity); } else {};
+                if (key == "text_gamma") { cfg.text_gamma = parse_scaled(val, 100, 30, 250, cfg.text_gamma); } else {};
+                if (key == "text_composition_strategy") {
+                    if (val == "legacy" or val == "platform") { cfg.text_gamma = 140; } else {};
+                    if (val == "linear") { cfg.text_gamma = 100; } else {};
+                    if (val == "crisp") { cfg.text_gamma = 172; } else {};
+                } else {};
+                if (key == "window_padding_balance") { cfg.window_padding_balance = parse_bool(val, cfg.window_padding_balance); } else {};
+                if (key == "window_padding_extend") { cfg.window_padding_extend = parse_bool(val, cfg.window_padding_extend); } else {};
+                if (key == "window_padding_color") {
+                    if (val == "extend") { cfg.window_padding_extend = true; } else {};
+                    if (val == "background") { cfg.window_padding_extend = false; } else {};
+                } else {};
                 if (key == "bg") { cfg.bg_rgb = parse_hex_rgb(val, cfg.bg_rgb); } else {};
                 if (key == "fg") { cfg.fg_rgb = parse_hex_rgb(val, cfg.fg_rgb); } else {};
                 if (key == "cursor") { cfg.cursor_rgb = parse_hex_rgb(val, cfg.cursor_rgb); } else {};
@@ -78,6 +213,8 @@ fun[exp] apply_text(base: app::Config, contents: str): app::Config = {
         } else {};
         i = i + 1;
     };
+    if (saw_sym) { cfg.symbol_map = sym_acc; } else {};
+    if (saw_nar) { cfg.narrow_symbols = nar_acc; } else {};
     return cfg;
 };
 

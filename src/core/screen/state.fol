@@ -8,6 +8,7 @@ pro[exp] (Screen[mut, bor])save_cursor(): non = {
         bg = self.cur_bg,
         flags = self.cur_flags,
         ul_color = self.cur_ul_color,
+        fg_idx = self.cur_fg_idx,
         wrap_next = self.wrap_next,
         origin_mode = self.origin_mode,
         g0 = self.g0,
@@ -26,6 +27,7 @@ pro[exp] (Screen[mut, bor])save_cursor(): non = {
 };
 
 pro[exp] (Screen[mut, bor])restore_cursor(): non = {
+    self.clear_last_cell();
     var[mut] snap: SavedCursor = self.saved_main;
     if (self.in_alt) { snap = self.saved_alt; } else {};
     self.cur_col = app::clamp_cursor(snap.col, self.cols);
@@ -34,6 +36,7 @@ pro[exp] (Screen[mut, bor])restore_cursor(): non = {
     self.cur_bg = snap.bg;
     self.cur_flags = snap.flags;
     self.cur_ul_color = snap.ul_color;
+    self.cur_fg_idx = snap.fg_idx;
     self.wrap_next = snap.wrap_next;
     self.origin_mode = snap.origin_mode;
     self.g0 = snap.g0;
@@ -63,6 +66,7 @@ pro[exp] (Screen[mut, bor])set_pixel_size(px_w: int, px_h: int, cell_w: int, cel
 
 pro[exp] (Screen[mut, bor])enter_alt_screen(): non = {
     if (self.in_alt) { return; } else {};
+    self.clear_last_cell();
     self.alt_cells = self.cells;
     self.alt_wrapped = self.wrapped;
     self.alt_cols = self.cols;
@@ -86,6 +90,7 @@ pro[exp] (Screen[mut, bor])enter_alt_screen(): non = {
 
 pro[exp] (Screen[mut, bor])leave_alt_screen(): non = {
     if (not self.in_alt) { return; } else {};
+    self.clear_last_cell();
     var restored: vec[Cell] = self.alt_cells;
     var restored_w: vec[int] = self.alt_wrapped;
     var prev_cols: int = self.alt_cols;
@@ -121,6 +126,7 @@ pro[exp] (Screen[mut, bor])resize(new_cols: int, new_rows: int): non = {
     var nc: int = .max(1, new_cols);
     var nr: int = .max(1, new_rows);
     if (nc == self.cols and nr == self.rows) { return; } else {};
+    self.clear_last_cell();
     if (not self.in_alt) {
         self.reflow_resize(nc, nr);
         return;
@@ -169,6 +175,7 @@ pro[exp] (Screen[mut, bor])reset_attrs(): non = {
     self.cur_bg = self.default_bg;
     self.cur_flags = 0;
     self.cur_ul_color = 0 - 1;
+    self.cur_fg_idx = 0 - 1;
     return;
 };
 
@@ -203,6 +210,18 @@ fun[exp] (Screen[bor])is_selected(col: int, row: int): bol = {
     return true;
 };
 
+fun encode_utf8_cp(cp: int): vec[int] = {
+    if (cp >= 32 and cp < 128) { return { cp }; } else {};
+    if (cp >= 128 and cp < 2048) { return { 192 + .shr(cp, 6), 128 + .bit_and(cp, 63) }; } else {};
+    if (cp >= 2048 and cp < 65536) {
+        return { 224 + .shr(cp, 12), 128 + .bit_and(.shr(cp, 6), 63), 128 + .bit_and(cp, 63) };
+    } else {};
+    if (cp >= 65536 and cp <= 0x10FFFF) {
+        return { 240 + .shr(cp, 18), 128 + .bit_and(.shr(cp, 12), 63), 128 + .bit_and(.shr(cp, 6), 63), 128 + .bit_and(cp, 63) };
+    } else {};
+    return { 32 };
+};
+
 fun[exp] (Screen[bor])selected_text(): str = {
     if (not self.sel_active) { return ""; } else {};
     var[mut] r0: int = self.sel_start_row;
@@ -221,6 +240,11 @@ fun[exp] (Screen[bor])selected_text(): str = {
     var live_wrap: vec[int] = self.wrapped;
     var sb_cells: vec[Cell] = self.sb_cells;
     var sb_wrap: vec[int] = self.sb_wrapped;
+    var cl_cps: vec[int] = self.cluster_cps;
+    var cl_off: vec[int] = self.cluster_off;
+    var cl_len: vec[int] = self.cluster_len;
+    var cl_off_n: int = .len(cl_off);
+    var cl_cps_n: int = .len(cl_cps);
     var cols: int = self.cols;
     var rows: int = self.rows;
     var sb_cols: int = self.sb_cols;
@@ -255,6 +279,7 @@ fun[exp] (Screen[bor])selected_text(): str = {
         loop (c <= ce) {
             var[mut] cp: int = 32;
             var[mut] flags: int = 0;
+            var[mut] cid: int = 0;
             if (view_off > 0) {
                 var hi: int = sb_rows - view_off + r;
                 if (hi >= 0 and hi < sb_rows) {
@@ -264,6 +289,7 @@ fun[exp] (Screen[bor])selected_text(): str = {
                         if (soff >= 0 and soff < .len(sb_cells)) {
                             cp = sb_cells[soff].cp;
                             flags = sb_cells[soff].flags;
+                            cid = sb_cells[soff].cluster_id;
                         } else {};
                     } else {};
                 } else {
@@ -272,40 +298,32 @@ fun[exp] (Screen[bor])selected_text(): str = {
                         var lc: Cell = live_cells[(lr * cols) + c];
                         cp = lc.cp;
                         flags = lc.flags;
+                        cid = lc.cluster_id;
                     } else {};
                 };
             } else {
                 var lc: Cell = live_cells[(r * cols) + c];
                 cp = lc.cp;
                 flags = lc.flags;
+                cid = lc.cluster_id;
             };
             if (.bit_and(flags, FLAG_WIDE_TAIL + FLAG_WIDE_SPACER) == 0) {
-                if (cp >= 32 and cp < 128) {
-                    line_bytes.push(cp);
-                    if (cp != 32) { last_nonspace = .len(line_bytes) - 1; } else {};
-                } else {
-                    if (cp >= 128 and cp < 2048) {
-                        line_bytes.push(192 + .shr(cp, 6));
-                        line_bytes.push(128 + .bit_and(cp, 63));
-                        last_nonspace = .len(line_bytes) - 1;
-                    } else {
-                        if (cp >= 2048 and cp < 65536) {
-                            line_bytes.push(224 + .shr(cp, 12));
-                            line_bytes.push(128 + .bit_and(.shr(cp, 6), 63));
-                            line_bytes.push(128 + .bit_and(cp, 63));
-                            last_nonspace = .len(line_bytes) - 1;
-                        } else {
-                            if (cp >= 65536 and cp <= 0x10FFFF) {
-                                line_bytes.push(240 + .shr(cp, 18));
-                                line_bytes.push(128 + .bit_and(.shr(cp, 12), 63));
-                                line_bytes.push(128 + .bit_and(.shr(cp, 6), 63));
-                                line_bytes.push(128 + .bit_and(cp, 63));
-                                last_nonspace = .len(line_bytes) - 1;
-                            } else {
-                                line_bytes.push(32);
-                            };
-                        };
+                if (cid > 0 and cid <= cl_off_n) {
+                    var off: int = cl_off[cid - 1];
+                    var clen: int = cl_len[cid - 1];
+                    var[mut] k: int = 0;
+                    loop (k < clen and off + k < cl_cps_n) {
+                        var ubytes: vec[int] = encode_utf8_cp(cl_cps[off + k]);
+                        var[mut] ui: int = 0;
+                        loop (ui < .len(ubytes)) { line_bytes.push(ubytes[ui]); ui = ui + 1; };
+                        k = k + 1;
                     };
+                    last_nonspace = .len(line_bytes) - 1;
+                } else {
+                    var ubytes: vec[int] = encode_utf8_cp(cp);
+                    var[mut] ui: int = 0;
+                    loop (ui < .len(ubytes)) { line_bytes.push(ubytes[ui]); ui = ui + 1; };
+                    if (cp != 32 and cp >= 32) { last_nonspace = .len(line_bytes) - 1; } else {};
                 };
             } else {};
             c = c + 1;

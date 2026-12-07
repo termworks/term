@@ -190,6 +190,7 @@ local function ensure_native()
   local lib_defs = {
     { "TERM_LIB_FT", "freetype2", "libfreetype.so.6" },
     { "TERM_LIB_FC", "fontconfig", "libfontconfig.so.1" },
+    { "TERM_LIB_HB", "harfbuzz", "libharfbuzz.so.0" },
     { "TERM_LIB_XKB", "xkbcommon", "libxkbcommon.so.0" },
     { "TERM_LIB_DRM", "libdrm", "libdrm.so.2" },
     { "TERM_LIB_SEAT", "libseat", "libseat.so.1" },
@@ -208,7 +209,7 @@ local function ensure_native()
   for flag in (cflags_res.out or ""):gmatch("%S+") do
     base[#base + 1] = flag
   end
-  local sources = { "native/platform.c", "native/gpu.c" }
+  local sources = { "native/platform.c", "native/gpu.c", "native/sprites.c" }
   local objs = {}
   for _, src in ipairs(sources) do
     local obj = src:gsub("%.c$", ".o")
@@ -310,7 +311,7 @@ make.recipe{
   desc = "remove every build output",
   run = function()
     oslo.run{ "fol", "tool", "clean" }
-    sh.rm("-rf", ".fol", NAME, "native/libterm_platform.a", "native/platform.o")
+    sh.rm("-rf", ".fol", NAME, "native/libterm_platform.a", "native/platform.o", "native/gpu.o", "native/sprites.o")
   end,
 }
 

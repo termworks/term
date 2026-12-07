@@ -2,10 +2,72 @@
 
 con GPU_FLAG_SELECTED: int = 128;
 
+pro[exp] apply_font_config(face[bor]: plat::FontFace, cfg: app::Config): non = {
+    plat::term_font_set_features(face, [bor]cfg.font_features);
+    plat::term_font_set_variations(face, [bor]cfg.font_variation);
+    plat::term_font_set_symbol_map(face, [bor]cfg.symbol_map, [bor]cfg.narrow_symbols);
+    var adj_ok: i32 = plat::term_font_set_adjust(
+        face,
+        to_i32(cfg.adjust_cell_w),
+        to_i32(cfg.adjust_cell_h),
+        to_i32(cfg.adjust_baseline),
+    );
+    return;
+};
+
+pro[exp] apply_gpu_config(gpu[bor]: plat::GpuRenderer, cfg: app::Config): non = {
+    var[mut] pb: i32 = 0;
+    if (cfg.window_padding_balance) { pb = 1; } else {};
+    var[mut] pe: i32 = 0;
+    if (cfg.window_padding_extend) { pe = 1; } else {};
+    plat::term_gpu_set_typography(
+        gpu,
+        to_i32(cfg.minimum_contrast),
+        to_i32(cfg.faint_opacity),
+        to_i32(cfg.text_gamma),
+        to_i32(cfg.disable_ligatures),
+        pb,
+        pe,
+    );
+    return;
+};
+
+pro[exp] reload_gpu_font_if_changed(
+    gpu[bor]: plat::GpuRenderer,
+    face[bor]: plat::FontFace,
+    prev: app::Config,
+    next: app::Config,
+    scaled_px: int,
+): bol = {
+    var fam_ch: bol = next.font_family != prev.font_family;
+    var sz_ch: bol = next.font_size != prev.font_size;
+    var typo_ch: bol = (next.font_features != prev.font_features)
+    or (next.font_variation != prev.font_variation)
+    or (next.symbol_map != prev.symbol_map)
+    or (next.narrow_symbols != prev.narrow_symbols)
+    or (next.adjust_cell_w != prev.adjust_cell_w)
+    or (next.adjust_cell_h != prev.adjust_cell_h)
+    or (next.adjust_baseline != prev.adjust_baseline);
+    if (fam_ch) {
+        var f_rc: i32 = plat::term_font_set_family(face, [bor]next.font_family);
+    } else {};
+    if (sz_ch or fam_ch) {
+        var s_rc: i32 = plat::term_font_set_size(face, to_i32(scaled_px));
+    } else {};
+    if (fam_ch or sz_ch or typo_ch) {
+        apply_font_config(face, next);
+        plat::term_gpu_clear_atlas(gpu);
+        return true;
+    } else {};
+    return false;
+};
+
 pro[exp] draw_screen_gpu(
     gpu[bor]: plat::GpuRenderer,
     face[bor]: plat::FontFace,
     slot: int,
+    fb_w: int,
+    fb_h: int,
     cfg: app::Config,
     screen[bor]: grid::Screen,
     focused: bol,
@@ -19,8 +81,11 @@ pro[exp] draw_screen_gpu(
     var cw: int = cfg.cell_w;
     var ch: int = cfg.cell_h;
     var pad: int = cfg.padding;
+    var pr: app::PadRect = app::compute_padding(fb_w, fb_h, pad, cw, ch, cols, rows, cfg.window_padding_balance);
 
     plat::term_gpu_set_grid(gpu, to_i32(cols), to_i32(rows), to_i32(cw), to_i32(ch), to_i32(pad));
+    apply_gpu_config(gpu, cfg);
+    plat::term_gpu_set_cursor_pos(gpu, to_i32(screen.cur_col), to_i32(screen.cur_row));
 
     var dirty: vec[int] = screen.dirty;
     var cells: vec[grid::Cell] = screen.cells;
@@ -28,6 +93,11 @@ pro[exp] draw_screen_gpu(
     var sb_cols: int = screen.sb_cols;
     var sb_rows: int = screen.sb_rows;
     var sb_head: int = screen.sb_head;
+    var cl_cps: vec[int] = screen.cluster_cps;
+    var cl_off: vec[int] = screen.cluster_off;
+    var cl_len: vec[int] = screen.cluster_len;
+    var cl_off_n: int = .len(cl_off);
+    var cl_cps_n: int = .len(cl_cps);
     var rev_video: bol = screen.reverse_video;
     var sel_active: bol = screen.sel_active;
     var search_active: bol = screen.search_active;
@@ -35,6 +105,8 @@ pro[exp] draw_screen_gpu(
     var hover_row: int = screen.hover_row;
     var hover_c0: int = screen.hover_col0;
     var hover_c1: int = screen.hover_col1;
+    var bold_bright: bol = cfg.bold_is_bright;
+    var bold_col: int = cfg.bold_color;
     var[mut] view_off: int = 0;
     if (not screen.in_alt) { view_off = screen.view_offset; } else {};
 
@@ -55,6 +127,7 @@ pro[exp] draw_screen_gpu(
         var row_dirty: bol = full_upload or is_search_bar or (r < .len(dirty) and dirty[r] != 0);
         if (row_dirty) {
             var[mut] row_buf: vec[int] = {};
+            var[mut] cluster_tail: vec[int] = {};
             var row_base: int = r * cols;
             var[mut] c: int = 0;
             loop (c < cols) {
@@ -89,13 +162,37 @@ pro[exp] draw_screen_gpu(
                     if (r == hover_row and c >= hover_c0 and c <= hover_c1) {
                         flags = .bit_or(flags, grid::FLAG_UNDERLINE);
                     } else {};
-                    row_buf.push(cell.cp);
-                    row_buf.push(cell.fg);
+                    var cid: int = cell.cluster_id;
+                    if (cid > 0 and cid <= cl_off_n) {
+                        var coff: int = cl_off[cid - 1];
+                        var clen: int = cl_len[cid - 1];
+                        if (clen >= 1 and coff + clen <= cl_cps_n) {
+                            var tpos: int = .len(cluster_tail);
+                            cluster_tail.push(clen);
+                            var[mut] ck: int = 0;
+                            loop (ck < clen) {
+                                cluster_tail.push(cl_cps[coff + ck]);
+                                ck = ck + 1;
+                            };
+                            row_buf.push(0 - (1 + tpos));
+                        } else {
+                            row_buf.push(cell.cp);
+                        };
+                    } else {
+                        row_buf.push(cell.cp);
+                    };
+                    row_buf.push(grid::resolve_fg(cell, bold_bright, bold_col, def_fg));
                     row_buf.push(cell.bg);
                     row_buf.push(flags);
                     row_buf.push(cell.ul_color);
                 };
                 c = c + 1;
+            };
+            var tlen: int = .len(cluster_tail);
+            var[mut] ti: int = 0;
+            loop (ti < tlen) {
+                row_buf.push(cluster_tail[ti]);
+                ti = ti + 1;
             };
             plat::term_gpu_upload_row(gpu, face, to_i32(r), [bor]row_buf);
         } else {};
@@ -139,14 +236,14 @@ pro[exp] draw_screen_gpu(
     );
 
     if (view_off > 0 and sb_rows > 0) {
-        var total_h: int = (rows * ch) + (pad * 2);
+        var total_h: int = fb_h;
         var total_lines: int = sb_rows + rows;
         var[mut] thumb_h: int = (total_h * rows) / total_lines;
         if (thumb_h < 24) { thumb_h = 24; } else {};
         if (thumb_h > total_h - 8) { thumb_h = total_h - 8; } else {};
         var track_h: int = total_h - thumb_h - 8;
         var thumb_y: int = 4 + ((track_h * (sb_rows - view_off)) / sb_rows);
-        var bar_x: int = (cols * cw) + (pad * 2) - 6;
+        var bar_x: int = .max(0, fb_w - 6);
         plat::term_gpu_draw_rect(gpu, to_i32(bar_x), to_i32(thumb_y), 4, to_i32(thumb_h), to_i32(0x7aa2f7), 200);
     } else {};
 
@@ -155,8 +252,8 @@ pro[exp] draw_screen_gpu(
     var[mut] idx: int = 0;
     loop (idx < icount) {
         var img: grid::ImagePlacement = imgs[idx];
-        var ox: int = app::cell_x(img.col, pad, cw);
-        var oy: int = app::cell_y(img.row, pad, ch);
+        var ox: int = app::cell_x(img.col, pr.left, cw);
+        var oy: int = app::cell_y(img.row, pr.top, ch);
         var rgba: vec[int] = img.rgba;
         plat::term_gpu_draw_image(
             gpu,

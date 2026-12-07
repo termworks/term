@@ -29,6 +29,7 @@ fun[exp] (Screen[bor])has_dirty(): bol = {
 };
 
 pro (Screen[mut, bor])scroll_up_region(top: int, bottom: int, count: int, push_sb: bol): non = {
+    self.clear_last_cell();
     var[mut] n: int = count;
     var span: int = bottom - top + 1;
     if (n <= 0 or span <= 0) { return; } else {};
@@ -94,6 +95,7 @@ pro[exp] (Screen[mut, bor])scroll_up(top: int, bottom: int, count: int): non = {
 };
 
 pro[exp] (Screen[mut, bor])scroll_down(top: int, bottom: int, count: int): non = {
+    self.clear_last_cell();
     var[mut] n: int = count;
     var span: int = bottom - top + 1;
     if (n <= 0 or span <= 0) { return; } else {};
@@ -152,6 +154,7 @@ pro[exp] (Screen[mut, bor])scroll_down(top: int, bottom: int, count: int): non =
 };
 
 pro[exp] (Screen[mut, bor])linefeed(): non = {
+    self.clear_last_cell();
     self.wrapped[self.cur_row] = 0;
     self.wrap_next = false;
     if (self.cur_row == self.scroll_bottom) {
@@ -165,6 +168,7 @@ pro[exp] (Screen[mut, bor])linefeed(): non = {
 };
 
 pro (Screen[mut, bor])soft_wrap(): non = {
+    self.clear_last_cell();
     self.wrap_next = false;
     var lm: int = self.eff_left();
     var rm: int = self.eff_right();
@@ -183,6 +187,7 @@ pro (Screen[mut, bor])soft_wrap(): non = {
 };
 
 pro[exp] (Screen[mut, bor])reverse_index(): non = {
+    self.clear_last_cell();
     self.wrap_next = false;
     if (self.cur_row == self.scroll_top) {
         self.scroll_down(self.scroll_top, self.scroll_bottom, 1);
@@ -195,6 +200,7 @@ pro[exp] (Screen[mut, bor])reverse_index(): non = {
 };
 
 pro[exp] (Screen[mut, bor])put_char(cp: int): non = {
+    if (self.try_attach_grapheme(cp)) { return; } else {};
     var w: int = char_width(cp);
     if (w == 0) { return; } else {};
     self.last_cp = cp;
@@ -230,39 +236,49 @@ pro[exp] (Screen[mut, bor])put_char(cp: int): non = {
     } else {};
 
     var base: int = self.cur_row * self.cols;
-    var idx: int = base + self.cur_col;
+    var written_col: int = self.cur_col;
+    var idx: int = base + written_col;
     var prev: Cell = self.cells[idx];
-    if (.bit_and(prev.flags, FLAG_WIDE_TAIL) != 0 and self.cur_col > 0) {
+    if (.bit_and(prev.flags, FLAG_WIDE_TAIL) != 0 and written_col > 0) {
         self.cells[idx - 1] = blank_cell(self.cur_fg, self.cur_bg);
     } else {};
-    if (.bit_and(prev.flags, FLAG_WIDE_LEAD) != 0 and self.cur_col + 1 < self.cols) {
+    if (.bit_and(prev.flags, FLAG_WIDE_LEAD) != 0 and written_col + 1 < self.cols) {
         self.cells[idx + 1] = blank_cell(self.cur_fg, self.cur_bg);
     } else {};
 
-    if (w == 2 and self.cur_col + 1 <= rlim) {
+    var[mut] cell_flags: int = self.cur_flags;
+    if (self.cur_fg_idx >= 0 and self.cur_fg_idx <= 7) {
+        cell_flags = .bit_or(cell_flags, FLAG_FG_ANSI8 + .shl(self.cur_fg_idx, FLAG_FG_IDX_SHIFT));
+    } else {};
+
+    if (w == 2 and written_col + 1 <= rlim) {
         var nxt: Cell = self.cells[idx + 1];
-        if (.bit_and(nxt.flags, FLAG_WIDE_LEAD) != 0 and self.cur_col + 2 < self.cols) {
+        if (.bit_and(nxt.flags, FLAG_WIDE_LEAD) != 0 and written_col + 2 < self.cols) {
             self.cells[idx + 2] = blank_cell(self.cur_fg, self.cur_bg);
         } else {};
         self.cells[idx] = {
             cp = cp,
             fg = self.cur_fg,
             bg = self.cur_bg,
-            flags = .bit_or(self.cur_flags, FLAG_WIDE_LEAD),
+            flags = .bit_or(cell_flags, FLAG_WIDE_LEAD),
             ul_color = self.cur_ul_color,
+            cluster_id = 0,
         };
         self.cells[idx + 1] = {
             cp = 32,
             fg = self.cur_fg,
             bg = self.cur_bg,
-            flags = .bit_or(self.cur_flags, FLAG_WIDE_TAIL),
+            flags = .bit_or(cell_flags, FLAG_WIDE_TAIL),
             ul_color = self.cur_ul_color,
+            cluster_id = 0,
         };
+        self.last_cell_row = self.cur_row;
+        self.last_cell_col = written_col;
         self.dirty[self.cur_row] = 1;
-        if (self.cur_col + 2 > rlim) {
+        if (written_col + 2 > rlim) {
             if (self.auto_wrap) { self.wrap_next = true; } else {};
         } else {
-            self.cur_col = self.cur_col + 2;
+            self.cur_col = written_col + 2;
         };
         return;
     } else {};
@@ -271,165 +287,31 @@ pro[exp] (Screen[mut, bor])put_char(cp: int): non = {
         cp = cp,
         fg = self.cur_fg,
         bg = self.cur_bg,
-        flags = self.cur_flags,
+        flags = cell_flags,
         ul_color = self.cur_ul_color,
+        cluster_id = 0,
     };
+    self.last_cell_row = self.cur_row;
+    self.last_cell_col = written_col;
     self.dirty[self.cur_row] = 1;
-    if (self.cur_col + 1 > rlim) {
+    if (written_col + 1 > rlim) {
         if (self.auto_wrap) { self.wrap_next = true; } else {};
     } else {
-        self.cur_col = self.cur_col + 1;
+        self.cur_col = written_col + 1;
     };
     return;
 };
 
 pro[exp] (Screen[mut, bor])move_to(col: int, row: int): non = {
+    self.clear_last_cell();
     self.wrap_next = false;
     self.cur_col = app::clamp_cursor(col, self.cols);
     self.cur_row = app::clamp_cursor(row, self.rows);
     return;
 };
 
-pro[exp] (Screen[mut, bor])erase_line(mode: int): non = {
-    var blank: Cell = blank_cell(self.cur_fg, self.cur_bg);
-    var cols: int = self.cols;
-    var base: int = self.cur_row * cols;
-    var[mut] start: int = 0;
-    var[mut] stop: int = cols;
-    if (mode == 0) {
-        start = self.cur_col;
-        self.wrapped[self.cur_row] = 0;
-    } else {
-        if (mode == 1) {
-            stop = self.cur_col + 1;
-            if (stop > cols) { stop = cols; } else {};
-            if (self.cur_row > 0) { self.wrapped[self.cur_row - 1] = 0; } else {};
-            if (stop >= cols) { self.wrapped[self.cur_row] = 0; } else {};
-        } else {
-            self.wrapped[self.cur_row] = 0;
-            if (self.cur_row > 0) { self.wrapped[self.cur_row - 1] = 0; } else {};
-        };
-    };
-    var[mut] buf: vec[Cell] = self.cells;
-    var[mut] c: int = start;
-    loop (c < stop) {
-        buf[base + c] = blank;
-        c = c + 1;
-    };
-    if (start > 0 and .bit_and(buf[base + start - 1].flags, FLAG_WIDE_LEAD) != 0) { buf[base + start - 1] = blank; } else {};
-    if (stop < cols and .bit_and(buf[base + stop].flags, FLAG_WIDE_TAIL) != 0) { buf[base + stop] = blank; } else {};
-    self.cells = buf;
-    self.dirty[self.cur_row] = 1;
-    return;
-};
-
-pro[exp] (Screen[mut, bor])erase_display(mode: int): non = {
-    var blank: Cell = blank_cell(self.cur_fg, self.cur_bg);
-    var cols: int = self.cols;
-    var rows: int = self.rows;
-    if (mode == 0) {
-        self.erase_line(0);
-        var[mut] buf: vec[Cell] = self.cells;
-        var[mut] d: vec[int] = self.dirty;
-        var[mut] w: vec[int] = self.wrapped;
-        var[mut] r: int = self.cur_row + 1;
-        loop (r < rows) {
-            var base: int = r * cols;
-            var[mut] c: int = 0;
-            loop (c < cols) {
-                buf[base + c] = blank;
-                c = c + 1;
-            };
-            w[r] = 0;
-            d[r] = 1;
-            r = r + 1;
-        };
-        self.cells = buf;
-        self.dirty = d;
-        self.wrapped = w;
-        return;
-    } else {};
-    if (mode == 1) {
-        var[mut] buf: vec[Cell] = self.cells;
-        var[mut] d: vec[int] = self.dirty;
-        var[mut] w: vec[int] = self.wrapped;
-        var[mut] r: int = 0;
-        loop (r < self.cur_row) {
-            var base: int = r * cols;
-            var[mut] c: int = 0;
-            loop (c < cols) {
-                buf[base + c] = blank;
-                c = c + 1;
-            };
-            w[r] = 0;
-            d[r] = 1;
-            r = r + 1;
-        };
-        self.cells = buf;
-        self.dirty = d;
-        self.wrapped = w;
-        self.erase_line(1);
-        return;
-    } else {};
-    if (mode == 22) {
-        if (not self.in_alt) {
-            self.push_scrollback_rows(rows);
-        } else {};
-        self.cells = make_cells(cols, rows, self.cur_fg, self.cur_bg);
-        self.wrapped = make_dirty(rows, 0);
-        self.dirty = make_dirty(rows, 1);
-        self.images = {};
-        if (self.sb_rows > 0) {
-            var last_phys: int = (self.sb_head + self.sb_rows - 1) % MAX_SCROLLBACK;
-            if (last_phys >= 0 and last_phys < .len(self.sb_wrapped)) {
-                self.sb_wrapped[last_phys] = 0;
-            } else {};
-        } else {};
-        return;
-    } else {};
-    self.cells = make_cells(cols, rows, self.cur_fg, self.cur_bg);
-    self.wrapped = make_dirty(rows, 0);
-    self.dirty = make_dirty(rows, 1);
-    self.images = {};
-    if (mode == 3) {
-        self.sb_cells = {};
-        self.sb_wrapped = {};
-        self.sb_rows = 0;
-        self.sb_head = 0;
-        self.view_offset = 0;
-        self.prompt_marks = {};
-    } else {
-        if (self.sb_rows > 0) {
-            var last_phys: int = (self.sb_head + self.sb_rows - 1) % MAX_SCROLLBACK;
-            if (last_phys >= 0 and last_phys < .len(self.sb_wrapped)) {
-                self.sb_wrapped[last_phys] = 0;
-            } else {};
-        } else {};
-    };
-    return;
-};
-
-pro[exp] (Screen[mut, bor])erase_chars(count: int): non = {
-    var blank: Cell = blank_cell(self.cur_fg, self.cur_bg);
-    var cols: int = self.cols;
-    var base: int = self.cur_row * cols;
-    var[mut] stop: int = self.cur_col + count;
-    if (stop > cols) { stop = cols; } else {};
-    var[mut] buf: vec[Cell] = self.cells;
-    var sc: int = self.cur_col;
-    var[mut] c: int = sc;
-    loop (c < stop) {
-        buf[base + c] = blank;
-        c = c + 1;
-    };
-    if (sc > 0 and .bit_and(buf[base + sc - 1].flags, FLAG_WIDE_LEAD) != 0) { buf[base + sc - 1] = blank; } else {};
-    if (stop < cols and .bit_and(buf[base + stop].flags, FLAG_WIDE_TAIL) != 0) { buf[base + stop] = blank; } else {};
-    self.cells = buf;
-    self.dirty[self.cur_row] = 1;
-    return;
-};
-
 pro[exp] (Screen[mut, bor])insert_chars(count: int): non = {
+    self.clear_last_cell();
     var lm: int = self.eff_left();
     var rm: int = self.eff_right();
     if (self.cur_col < lm or self.cur_col > rm) { return; } else {};
@@ -463,6 +345,7 @@ pro[exp] (Screen[mut, bor])insert_chars(count: int): non = {
 };
 
 pro[exp] (Screen[mut, bor])delete_chars(count: int): non = {
+    self.clear_last_cell();
     var lm: int = self.eff_left();
     var rm: int = self.eff_right();
     if (self.cur_col < lm or self.cur_col > rm) { return; } else {};
