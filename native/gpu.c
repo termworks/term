@@ -116,6 +116,7 @@ struct gl_api {
     GLenum (*check_fb_status)(GLenum);
     void (*delete_framebuffers)(GLsizei, const GLuint *);
     void (*viewport)(GLint, GLint, GLsizei, GLsizei);
+    void (*scissor)(GLint, GLint, GLsizei, GLsizei);
     void (*clear_color)(GLfloat, GLfloat, GLfloat, GLfloat);
     void (*clear)(GLbitfield);
     void (*enable)(GLenum);
@@ -287,6 +288,8 @@ static const char *CELL_VS =
     "  vec3 bg = unpack_rgb(a_p0.w);\n"
     "  if ((flags & 16u) != 0u) { vec3 t = fg; fg = bg; bg = t; }\n"
     "  if ((flags & 128u) != 0u) { bg = vec3(0.184, 0.259, 0.388); }\n"
+    "  if ((flags & 1024u) != 0u) { bg = vec3(0.38, 0.30, 0.11); fg = vec3(0.98, 0.94, 0.80); }\n"
+    "  if ((flags & 2048u) != 0u) { bg = vec3(0.88, 0.58, 0.14); fg = vec3(0.06, 0.07, 0.10); }\n"
     "  if ((flags & 2u) != 0u) { fg *= 0.667; }\n"
     "  bool is_def_bg = all(lessThan(abs(bg - u_default_bg.rgb), vec3(0.004)));\n"
     "  float bg_a = is_def_bg ? u_default_bg.a : 1.0;\n"
@@ -322,15 +325,21 @@ static const char *CELL_FS =
     "uniform sampler2D u_atlas_tex;\n"
     "out vec4 o_color;\n"
     "void main() {\n"
+    "  vec2 p = v_local * v_cell_dim;\n"
     "  float out_a = v_bg_alpha;\n"
     "  vec3 out_rgb = v_bg * v_bg_alpha;\n"
     "  if (v_has_glyph != 0u) {\n"
-    "    vec2 uv = (v_atlas_origin + v_local * v_cell_dim) / u_atlas_size;\n"
-    "    float a = texture(u_atlas_tex, uv).r;\n"
+    "    ivec2 max_p = max(ivec2(v_cell_dim) - ivec2(1), ivec2(0));\n"
+    "    ivec2 tc = ivec2(v_atlas_origin) + clamp(ivec2(floor(p)), ivec2(0), max_p);\n"
+    "    float a = texelFetch(u_atlas_tex, tc, 0).r;\n"
+    "    if (a > 0.0 && a < 1.0) {\n"
+    "      float fg_l = dot(v_fg, vec3(0.299, 0.587, 0.114));\n"
+    "      float bg_l = dot(v_bg, vec3(0.299, 0.587, 0.114));\n"
+    "      if (fg_l > bg_l) a = pow(a, 0.72);\n"
+    "    }\n"
     "    out_a = mix(out_a, 1.0, a);\n"
     "    out_rgb = mix(out_rgb, v_fg, a);\n"
     "  }\n"
-    "  vec2 p = v_local * v_cell_dim;\n"
     "  if ((v_flags & 8u) != 0u) {\n"
     "    if ((v_flags & 64u) != 0u) {\n"
     "      float wave = v_cell_dim.y - 2.0 + sin(p.x * 1.5707963) * 1.0;\n"
@@ -449,6 +458,7 @@ static int load_gpu_apis(struct term_gpu *g) {
     *(void **)&g->gl.check_fb_status = dlsym(g->gl.lib, "glCheckFramebufferStatus");
     *(void **)&g->gl.delete_framebuffers = dlsym(g->gl.lib, "glDeleteFramebuffers");
     *(void **)&g->gl.viewport = dlsym(g->gl.lib, "glViewport");
+    *(void **)&g->gl.scissor = dlsym(g->gl.lib, "glScissor");
     *(void **)&g->gl.clear_color = dlsym(g->gl.lib, "glClearColor");
     *(void **)&g->gl.clear = dlsym(g->gl.lib, "glClear");
     *(void **)&g->gl.enable = dlsym(g->gl.lib, "glEnable");
@@ -967,58 +977,163 @@ void term_gpu_set_grid(struct term_gpu *g, int cols, int rows, int cell_w, int c
     }
 }
 
+static void fill_box_rect(uint8_t *out, int w, int h, int x0, int y0, int x1, int y1, uint8_t v) {
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > w) x1 = w;
+    if (y1 > h) y1 = h;
+    for (int y = y0; y < y1; y++) {
+        for (int x = x0; x < x1; x++) {
+            if (v > out[y * w + x]) out[y * w + x] = v;
+        }
+    }
+}
+
 static int rasterize_box_u8(int cp, uint8_t *out, int w, int h) {
     memset(out, 0, (size_t)w * (size_t)h);
     int mx = w / 2;
     int my = h / 2;
-    if (cp == 0x2500 || cp == 0x2501) {
-        for (int x = 0; x < w; x++) out[my * w + x] = 255;
+    int t = (h >= 24) ? 2 : 1;
+    int ht = t + 1;
+
+    if (cp >= 0x2580 && cp <= 0x259f) {
+        if (cp == 0x2580) { fill_box_rect(out, w, h, 0, 0, w, my, 255); return 1; }
+        if (cp >= 0x2581 && cp <= 0x2588) {
+            int k = cp - 0x2580;
+            int bh = (h * k + 4) / 8;
+            if (bh < 1) bh = 1;
+            fill_box_rect(out, w, h, 0, h - bh, w, h, 255);
+            return 1;
+        }
+        if (cp >= 0x2589 && cp <= 0x258f) {
+            int k = 8 - (cp - 0x2588);
+            int bw = (w * k + 4) / 8;
+            if (bw < 1) bw = 1;
+            fill_box_rect(out, w, h, 0, 0, bw, h, 255);
+            return 1;
+        }
+        if (cp == 0x2590) { fill_box_rect(out, w, h, mx, 0, w, h, 255); return 1; }
+        if (cp == 0x2591) { fill_box_rect(out, w, h, 0, 0, w, h, 64); return 1; }
+        if (cp == 0x2592) { fill_box_rect(out, w, h, 0, 0, w, h, 128); return 1; }
+        if (cp == 0x2593) { fill_box_rect(out, w, h, 0, 0, w, h, 192); return 1; }
+        if (cp == 0x2594) { fill_box_rect(out, w, h, 0, 0, w, (h + 7) / 8, 255); return 1; }
+        if (cp == 0x2595) { fill_box_rect(out, w, h, w - (w + 7) / 8, 0, w, h, 255); return 1; }
+        static const uint8_t quad_mask[10] = { 4, 8, 1, 13, 9, 7, 11, 2, 6, 14 };
+        if (cp >= 0x2596 && cp <= 0x259f) {
+            uint8_t m = quad_mask[cp - 0x2596];
+            if (m & 1) fill_box_rect(out, w, h, 0, 0, mx, my, 255);
+            if (m & 2) fill_box_rect(out, w, h, mx, 0, w, my, 255);
+            if (m & 4) fill_box_rect(out, w, h, 0, my, mx, h, 255);
+            if (m & 8) fill_box_rect(out, w, h, mx, my, w, h, 255);
+            return 1;
+        }
+        return 0;
+    }
+
+    if (cp >= 0x2800 && cp <= 0x28ff) {
+        int bits = cp - 0x2800;
+        int dw = (w >= 8) ? 2 : 1;
+        int dh = (h >= 12) ? 2 : 1;
+        int cx0 = w / 4;
+        int cx1 = (w * 3) / 4 - (dw > 1 ? 1 : 0);
+        int ys[4] = { h / 8, (h * 3) / 8, (h * 5) / 8, (h * 7) / 8 };
+        static const uint8_t bx[8] = { 0, 0, 0, 1, 1, 1, 0, 1 };
+        static const uint8_t by[8] = { 0, 1, 2, 0, 1, 2, 3, 3 };
+        for (int b = 0; b < 8; b++) {
+            if (bits & (1 << b)) {
+                int px = bx[b] ? cx1 : cx0;
+                int py = ys[by[b]];
+                fill_box_rect(out, w, h, px, py, px + dw, py + dh, 255);
+            }
+        }
         return 1;
     }
-    if (cp == 0x2502 || cp == 0x2503) {
-        for (int y = 0; y < h; y++) out[y * w + mx] = 255;
+
+    if (cp == 0xe0b0 || cp == 0xe0b2) {
+        for (int y = 0; y < h; y++) {
+            float d = fabsf((float)y + 0.5f - (float)h * 0.5f) / ((float)h * 0.5f);
+            int span = (int)((1.0f - d) * (float)w + 0.5f);
+            if (cp == 0xe0b0) fill_box_rect(out, w, h, 0, y, span, y + 1, 255);
+            else fill_box_rect(out, w, h, w - span, y, w, y + 1, 255);
+        }
         return 1;
     }
-    if (cp == 0x250c || cp == 0x256d) {
-        for (int x = mx; x < w; x++) out[my * w + x] = 255;
-        for (int y = my; y < h; y++) out[y * w + mx] = 255;
-        return 1;
+
+    if (cp < 0x2500 || cp > 0x257f) return 0;
+
+    int l = 0, r = 0, u = 0, d = 0;
+    switch (cp) {
+        case 0x2500: l = 1; r = 1; break;
+        case 0x2501: l = 2; r = 2; break;
+        case 0x2502: u = 1; d = 1; break;
+        case 0x2503: u = 2; d = 2; break;
+        case 0x250c: case 0x256d: r = 1; d = 1; break;
+        case 0x250f: r = 2; d = 2; break;
+        case 0x2510: case 0x256e: l = 1; d = 1; break;
+        case 0x2513: l = 2; d = 2; break;
+        case 0x2514: case 0x2570: r = 1; u = 1; break;
+        case 0x2517: r = 2; u = 2; break;
+        case 0x2518: case 0x256f: l = 1; u = 1; break;
+        case 0x251b: l = 2; u = 2; break;
+        case 0x251c: u = 1; d = 1; r = 1; break;
+        case 0x2523: u = 2; d = 2; r = 2; break;
+        case 0x2524: u = 1; d = 1; l = 1; break;
+        case 0x252b: u = 2; d = 2; l = 2; break;
+        case 0x252c: l = 1; r = 1; d = 1; break;
+        case 0x2533: l = 2; r = 2; d = 2; break;
+        case 0x2534: l = 1; r = 1; u = 1; break;
+        case 0x253b: l = 2; r = 2; u = 2; break;
+        case 0x253c: l = 1; r = 1; u = 1; d = 1; break;
+        case 0x254b: l = 2; r = 2; u = 2; d = 2; break;
+        case 0x2550: l = 3; r = 3; break;
+        case 0x2551: u = 3; d = 3; break;
+        case 0x2554: r = 3; d = 3; break;
+        case 0x2557: l = 3; d = 3; break;
+        case 0x255a: r = 3; u = 3; break;
+        case 0x255d: l = 3; u = 3; break;
+        case 0x2560: u = 3; d = 3; r = 3; break;
+        case 0x2563: u = 3; d = 3; l = 3; break;
+        case 0x2566: l = 3; r = 3; d = 3; break;
+        case 0x2569: l = 3; r = 3; u = 3; break;
+        case 0x256c: l = 3; r = 3; u = 3; d = 3; break;
+        case 0x2574: l = 1; break;
+        case 0x2575: u = 1; break;
+        case 0x2576: r = 1; break;
+        case 0x2577: d = 1; break;
+        case 0x2578: l = 2; break;
+        case 0x2579: u = 2; break;
+        case 0x257a: r = 2; break;
+        case 0x257b: d = 2; break;
+        default: return 0;
     }
-    if (cp == 0x2510 || cp == 0x256e) {
-        for (int x = 0; x <= mx; x++) out[my * w + x] = 255;
-        for (int y = my; y < h; y++) out[y * w + mx] = 255;
-        return 1;
+
+    int ox = (w >= 8) ? 2 : 1;
+    int oy = (h >= 12) ? 2 : 1;
+    if (l == 1) fill_box_rect(out, w, h, 0, my, mx + t, my + t, 255);
+    if (l == 2) fill_box_rect(out, w, h, 0, my, mx + ht, my + ht, 255);
+    if (l == 3) {
+        fill_box_rect(out, w, h, 0, my - oy, mx + ox, my - oy + t, 255);
+        fill_box_rect(out, w, h, 0, my + oy, mx + ox, my + oy + t, 255);
     }
-    if (cp == 0x2514 || cp == 0x2570) {
-        for (int x = mx; x < w; x++) out[my * w + x] = 255;
-        for (int y = 0; y <= my; y++) out[y * w + mx] = 255;
-        return 1;
+    if (r == 1) fill_box_rect(out, w, h, mx, my, w, my + t, 255);
+    if (r == 2) fill_box_rect(out, w, h, mx, my, w, my + ht, 255);
+    if (r == 3) {
+        fill_box_rect(out, w, h, mx - ox, my - oy, w, my - oy + t, 255);
+        fill_box_rect(out, w, h, mx - ox, my + oy, w, my + oy + t, 255);
     }
-    if (cp == 0x2518 || cp == 0x256f) {
-        for (int x = 0; x <= mx; x++) out[my * w + x] = 255;
-        for (int y = 0; y <= my; y++) out[y * w + mx] = 255;
-        return 1;
+    if (u == 1) fill_box_rect(out, w, h, mx, 0, mx + t, my + t, 255);
+    if (u == 2) fill_box_rect(out, w, h, mx, 0, mx + ht, my + ht, 255);
+    if (u == 3) {
+        fill_box_rect(out, w, h, mx - ox, 0, mx - ox + t, my + oy, 255);
+        fill_box_rect(out, w, h, mx + ox, 0, mx + ox + t, my + oy, 255);
     }
-    if (cp == 0x251c || cp == 0x2524 || cp == 0x252c || cp == 0x2534 || cp == 0x253c) {
-        if (cp != 0x251c) for (int x = 0; x <= mx; x++) out[my * w + x] = 255;
-        if (cp != 0x2524) for (int x = mx; x < w; x++) out[my * w + x] = 255;
-        if (cp != 0x252c) for (int y = 0; y <= my; y++) out[y * w + mx] = 255;
-        if (cp != 0x2534) for (int y = my; y < h; y++) out[y * w + mx] = 255;
-        return 1;
+    if (d == 1) fill_box_rect(out, w, h, mx, my, mx + t, h, 255);
+    if (d == 2) fill_box_rect(out, w, h, mx, my, mx + ht, h, 255);
+    if (d == 3) {
+        fill_box_rect(out, w, h, mx - ox, my - oy, mx - ox + t, h, 255);
+        fill_box_rect(out, w, h, mx + ox, my - oy, mx + ox + t, h, 255);
     }
-    if (cp == 0x2588) {
-        memset(out, 255, (size_t)w * (size_t)h);
-        return 1;
-    }
-    if (cp == 0x2584) {
-        for (int y = my; y < h; y++) memset(out + y * w, 255, (size_t)w);
-        return 1;
-    }
-    if (cp == 0x2580) {
-        for (int y = 0; y < my; y++) memset(out + y * w, 255, (size_t)w);
-        return 1;
-    }
-    return 0;
+    return 1;
 }
 
 static int gpu_ensure_glyph(struct term_gpu *g, struct term_font *font, int cp, int style, int wide, uint16_t *ax, uint16_t *ay) {
@@ -1030,7 +1145,8 @@ static int gpu_ensure_glyph(struct term_gpu *g, struct term_font *font, int cp, 
         if (!g->glyph_tab[idx].used) {
             if (!g->glyph_tmp || gw < 1 || g->cell_h < 1) return 0;
             int ok = 0;
-            if (!wide && cp >= 0x2500 && cp <= 0x259f) {
+            if (!wide && ((cp >= 0x2500 && cp <= 0x259f) || (cp >= 0x2800 && cp <= 0x28ff) ||
+                          cp == 0xe0b0 || cp == 0xe0b2)) {
                 ok = rasterize_box_u8(cp, g->glyph_tmp, gw, g->cell_h);
             }
             if (!ok && font) {
@@ -1167,6 +1283,20 @@ void term_gpu_draw_cells(struct term_gpu *g, int cur_col, int cur_row, int cur_r
     g->gl.bind_texture(GL_TEXTURE_2D, g->atlas_tex);
     g->gl.bind_vertex_array(g->cell_vao);
     g->gl.draw_arrays_instanced(GL_TRIANGLE_STRIP, 0, 4, g->cols * g->rows);
+}
+
+void term_gpu_draw_rect(struct term_gpu *g, int x, int y, int w, int h, int rgb, int alpha_255) {
+    if (!g || !g->gl.scissor || w < 1 || h < 1) return;
+    int sy = g->is_kms ? (g->height - y - h) : y;
+    float a = (alpha_255 >= 255) ? 1.0f : (alpha_255 <= 0 ? 0.0f : (float)alpha_255 / 255.0f);
+    float r = (float)((rgb >> 16) & 255) / 255.0f;
+    float gr = (float)((rgb >> 8) & 255) / 255.0f;
+    float b = (float)(rgb & 255) / 255.0f;
+    g->gl.enable(GL_SCISSOR_TEST);
+    g->gl.scissor(x, sy, w, h);
+    g->gl.clear_color(r * a, gr * a, b * a, a);
+    g->gl.clear(GL_COLOR_BUFFER_BIT);
+    g->gl.disable(GL_SCISSOR_TEST);
 }
 
 void term_gpu_draw_image(

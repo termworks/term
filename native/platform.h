@@ -72,6 +72,7 @@ void term_gpu_upload_row(
 );
 void term_gpu_begin_frame(struct term_gpu *gpu, int slot, int bg_rgb, int opacity);
 void term_gpu_draw_cells(struct term_gpu *gpu, int cur_col, int cur_row, int cur_rgb, int cur_mode);
+void term_gpu_draw_rect(struct term_gpu *gpu, int x, int y, int w, int h, int rgb, int alpha_255);
 void term_gpu_draw_image(
     struct term_gpu *gpu,
     int x,

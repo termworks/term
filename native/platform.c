@@ -104,6 +104,7 @@ struct ft_api {
     void (*fc_default_sub)(FcPattern *);
     FcPattern *(*fc_font_match)(FcConfig *, FcPattern *, FcResult *);
     FcResult (*fc_pattern_get_str)(const FcPattern *, const char *, int, FcChar8 **);
+    FcResult (*fc_pattern_get_int)(const FcPattern *, const char *, int, int *);
     void (*fc_pattern_destroy)(FcPattern *);
 };
 
@@ -113,12 +114,14 @@ struct term_font {
     FT_Face faces[4];
     char family[256];
     char base_path[512];
+    int base_index;
     int px_size;
     int cell_w;
     int cell_h;
     int baseline;
     FT_Face fallbacks[TERM_MAX_FALLBACKS];
     char fb_paths[TERM_MAX_FALLBACKS][512];
+    int fb_indices[TERM_MAX_FALLBACKS];
     int fb_count;
 };
 
@@ -155,6 +158,7 @@ static int load_ft_api(struct ft_api *api) {
         *(void **)&api->fc_default_sub = dlsym(api->fc_lib, "FcDefaultSubstitute");
         *(void **)&api->fc_font_match = dlsym(api->fc_lib, "FcFontMatch");
         *(void **)&api->fc_pattern_get_str = dlsym(api->fc_lib, "FcPatternGetString");
+        *(void **)&api->fc_pattern_get_int = dlsym(api->fc_lib, "FcPatternGetInteger");
         *(void **)&api->fc_pattern_destroy = dlsym(api->fc_lib, "FcPatternDestroy");
     }
     return 1;
@@ -186,8 +190,10 @@ static int resolve_font_path(
     int slant,
     uint32_t req_cp,
     char *out,
-    size_t out_cap
+    size_t out_cap,
+    int *out_index
 ) {
+    if (out_index) *out_index = 0;
     if (!family || family[0] == '\0') family = "monospace";
     if (req_cp == 0 && weight == FC_WEIGHT_REGULAR && slant == FC_SLANT_ROMAN &&
         family[0] == '/' && access(family, R_OK) == 0) {
@@ -224,6 +230,12 @@ static int resolve_font_path(
         FcChar8 *file = NULL;
         if (api->fc_pattern_get_str(match, FC_FILE, 0, &file) == FcResultMatch && file) {
             snprintf(out, out_cap, "%s", (const char *)file);
+            if (out_index && api->fc_pattern_get_int) {
+                int idx = 0;
+                if (api->fc_pattern_get_int(match, FC_INDEX, 0, &idx) == FcResultMatch && idx >= 0) {
+                    *out_index = idx;
+                }
+            }
             ok = 1;
         }
         api->fc_pattern_destroy(match);
@@ -235,16 +247,16 @@ static int resolve_font_path(
 
 static void update_font_metrics(struct term_font *f) {
     FT_Face base = f->faces[0];
-    int asc = (int)(base->size->metrics.ascender >> 6);
-    int desc = (int)((-base->size->metrics.descender) >> 6);
-    int line_h = (int)(base->size->metrics.height >> 6);
+    int asc = (int)((base->size->metrics.ascender + 32) >> 6);
+    int desc = (int)(((-base->size->metrics.descender) + 32) >> 6);
+    int line_h = (int)((base->size->metrics.height + 32) >> 6);
     if (line_h < asc + desc) line_h = asc + desc;
     if (line_h < f->px_size) line_h = f->px_size;
 
-    int adv = (int)(base->size->metrics.max_advance >> 6);
+    int adv = (int)((base->size->metrics.max_advance + 32) >> 6);
     FT_UInt m_idx = f->api.get_char_index(base, (FT_ULong)'M');
-    if (m_idx != 0 && f->api.load_glyph(base, m_idx, FT_LOAD_DEFAULT) == 0) {
-        int m_adv = (int)(base->glyph->advance.x >> 6);
+    if (m_idx != 0 && f->api.load_glyph(base, m_idx, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
+        int m_adv = (int)((base->glyph->advance.x + 32) >> 6);
         if (m_adv > 0) adv = m_adv;
     }
     if (adv < 6) adv = f->px_size / 2;
@@ -252,7 +264,12 @@ static void update_font_metrics(struct term_font *f) {
 
     f->cell_w = adv;
     f->cell_h = line_h;
-    f->baseline = asc > 0 ? asc : (line_h * 4) / 5;
+    int extra = line_h - (asc + desc);
+    if (asc > 0) {
+        f->baseline = asc + (extra > 0 ? extra / 2 : 0);
+    } else {
+        f->baseline = (line_h * 4) / 5;
+    }
 }
 
 int term_font_open(const char *family, int px_size, struct term_font **out_font) {
@@ -269,7 +286,7 @@ int term_font_open(const char *family, int px_size, struct term_font **out_font)
     snprintf(f->family, sizeof(f->family), "%s", family[0] ? family : "monospace");
     f->px_size = px_size;
 
-    if (!resolve_font_path(&f->api, f->family, FC_WEIGHT_REGULAR, FC_SLANT_ROMAN, 0, f->base_path, sizeof(f->base_path))) {
+    if (!resolve_font_path(&f->api, f->family, FC_WEIGHT_REGULAR, FC_SLANT_ROMAN, 0, f->base_path, sizeof(f->base_path), &f->base_index)) {
         if (f->api.fc_lib) dlclose(f->api.fc_lib);
         dlclose(f->api.ft_lib);
         free(f);
@@ -281,7 +298,7 @@ int term_font_open(const char *family, int px_size, struct term_font **out_font)
         free(f);
         return 1;
     }
-    if (f->api.new_face(f->lib, f->base_path, 0, &f->faces[0]) != 0 ||
+    if (f->api.new_face(f->lib, f->base_path, (FT_Long)f->base_index, &f->faces[0]) != 0 ||
         !apply_face_size(&f->api, f->faces[0], px_size)) {
         term_font_close(f);
         return 1;
@@ -291,10 +308,11 @@ int term_font_open(const char *family, int px_size, struct term_font **out_font)
     const int slants[4] = { FC_SLANT_ROMAN, FC_SLANT_ROMAN, FC_SLANT_ITALIC, FC_SLANT_ITALIC };
     for (int s = 1; s < 4; s++) {
         char vpath[512];
-        if (resolve_font_path(&f->api, f->family, weights[s], slants[s], 0, vpath, sizeof(vpath)) &&
-            strcmp(vpath, f->base_path) != 0) {
+        int vidx = 0;
+        if (resolve_font_path(&f->api, f->family, weights[s], slants[s], 0, vpath, sizeof(vpath), &vidx) &&
+            (strcmp(vpath, f->base_path) != 0 || vidx != f->base_index)) {
             FT_Face vf = NULL;
-            if (f->api.new_face(f->lib, vpath, 0, &vf) == 0) {
+            if (f->api.new_face(f->lib, vpath, (FT_Long)vidx, &vf) == 0) {
                 if (apply_face_size(&f->api, vf, px_size)) {
                     f->faces[s] = vf;
                 } else {
@@ -394,18 +412,20 @@ static FT_Face select_glyph_face(struct term_font *f, int cp, int style, FT_UInt
 
     if (f->fb_count < TERM_MAX_FALLBACKS) {
         char fpath[512];
-        if (resolve_font_path(&f->api, f->family, FC_WEIGHT_REGULAR, FC_SLANT_ROMAN, (uint32_t)cp, fpath, sizeof(fpath))) {
+        int fidx = 0;
+        if (resolve_font_path(&f->api, f->family, FC_WEIGHT_REGULAR, FC_SLANT_ROMAN, (uint32_t)cp, fpath, sizeof(fpath), &fidx)) {
             for (int i = 0; i < f->fb_count; i++) {
-                if (strcmp(f->fb_paths[i], fpath) == 0) return NULL;
+                if (strcmp(f->fb_paths[i], fpath) == 0 && f->fb_indices[i] == fidx) return NULL;
             }
             FT_Face nf = NULL;
-            if (f->api.new_face(f->lib, fpath, 0, &nf) == 0) {
+            if (f->api.new_face(f->lib, fpath, (FT_Long)fidx, &nf) == 0) {
                 if (apply_face_size(&f->api, nf, f->px_size)) {
                     gidx = f->api.get_char_index(nf, (FT_ULong)cp);
                     if (gidx != 0) {
                         int idx = f->fb_count++;
                         f->fallbacks[idx] = nf;
                         snprintf(f->fb_paths[idx], sizeof(f->fb_paths[idx]), "%s", fpath);
+                        f->fb_indices[idx] = fidx;
                         *syn_bold = want_bold;
                         *syn_italic = want_italic;
                         *out_gidx = gidx;
@@ -436,20 +456,50 @@ int term_font_rasterize_u8(
     int syn_italic = 0;
     FT_Face face = select_glyph_face(f, codepoint, style, &gidx, &syn_bold, &syn_italic);
     if (!face || gidx == 0) return 0;
-    if (f->api.load_glyph(face, gidx, FT_LOAD_DEFAULT) != 0) return 0;
+    if (f->api.load_glyph(face, gidx, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) != 0) return 0;
     if (f->api.render_glyph(face->glyph, FT_RENDER_MODE_NORMAL) != 0) return 0;
 
     FT_Bitmap *bm = &face->glyph->bitmap;
-    int left = face->glyph->bitmap_left;
-    int top = f->baseline - face->glyph->bitmap_top;
     int bw = (int)bm->width;
     int bh = (int)bm->rows;
     int pitch = bm->pitch < 0 ? -bm->pitch : bm->pitch;
 
-    if (left < 0) left = 0;
-    if (bw > 0 && left + bw > out_w && bw <= out_w) left = (out_w - bw) / 2;
-    if (top < 0 && bh <= out_h) top = 0;
-    if (top + bh > out_h && bh <= out_h) top = out_h - bh;
+    if (bm->pixel_mode == FT_PIXEL_MODE_BGRA && bw > 0 && bh > 0) {
+        int dw = out_w;
+        int dh = out_h;
+        int ox = 0;
+        int oy = 0;
+        if (bw * dh > bh * dw) {
+            dh = (bh * dw) / bw;
+            if (dh < 1) dh = 1;
+            oy = (out_h - dh) / 2;
+        } else {
+            dw = (bw * dh) / bh;
+            if (dw < 1) dw = 1;
+            ox = (out_w - dw) / 2;
+        }
+        for (int dy = 0; dy < dh; dy++) {
+            int sy = (dy * bh) / dh;
+            const unsigned char *src = bm->buffer + (size_t)sy * (size_t)pitch;
+            for (int dx = 0; dx < dw; dx++) {
+                int sx = (dx * bw) / dw;
+                uint8_t a = src[sx * 4 + 3];
+                out_alpha[(size_t)(oy + dy) * (size_t)out_w + (size_t)(ox + dx)] = a;
+            }
+        }
+        return 1;
+    }
+
+    int left = face->glyph->bitmap_left;
+    int top = f->baseline - face->glyph->bitmap_top;
+
+    int is_fallback = (face != f->faces[0] && face != f->faces[1] && face != f->faces[2] && face != f->faces[3]);
+    if (is_fallback) {
+        if (bw > 0 && (left < 0 || left + bw > out_w) && bw <= out_w) left = (out_w - bw) / 2;
+        if (bh > 0 && (top < 0 || top + bh > out_h) && bh <= out_h) top = (out_h - bh) / 2;
+    } else {
+        if (left < 0 && left + bw <= out_w) left = 0;
+    }
 
     for (int r = 0; r < bh; r++) {
         int dy = top + r;
@@ -459,7 +509,12 @@ int term_font_rasterize_u8(
         for (int c = 0; c < bw; c++) {
             int dx = left + c + shear;
             if (dx < 0 || dx >= out_w) continue;
-            uint8_t v = src[c];
+            uint8_t v = 0;
+            if (bm->pixel_mode == FT_PIXEL_MODE_MONO) {
+                v = (src[c >> 3] & (0x80 >> (c & 7))) ? 255 : 0;
+            } else {
+                v = src[c];
+            }
             size_t idx = (size_t)dy * (size_t)out_w + (size_t)dx;
             if (v > out_alpha[idx]) out_alpha[idx] = v;
             if (syn_bold && dx + 1 < out_w) {

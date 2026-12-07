@@ -28,30 +28,64 @@ pro[exp] draw_screen_gpu(
     var sb_cols: int = screen.sb_cols;
     var sb_rows: int = screen.sb_rows;
     var sel_active: bol = screen.sel_active;
+    var search_active: bol = screen.search_active;
+    var search_matches: vec[int] = screen.search_matches;
+    var hover_row: int = screen.hover_row;
+    var hover_c0: int = screen.hover_col0;
+    var hover_c1: int = screen.hover_col1;
     var[mut] view_off: int = 0;
     if (not screen.in_alt) { view_off = screen.view_offset; } else {};
 
+    var[mut] bar_bytes: vec[int] = {};
+    if (search_active) {
+        var mcount: int = .len(search_matches) / 3;
+        var[mut] counter: str = "0/0";
+        if (mcount > 0) {
+            counter = std::fmt::int_to_str(screen.search_index + 1) + "/" + std::fmt::int_to_str(mcount);
+        } else {};
+        bar_bytes = .str_bytes(" Search: " + screen.search_query + "  [" + counter + "]  (Enter/Shift+Enter, Esc)");
+    } else {};
+    var bar_len: int = .len(bar_bytes);
+
     var[mut] r: int = 0;
     loop (r < rows) {
-        var row_dirty: bol = full_upload or (r < .len(dirty) and dirty[r] != 0);
+        var is_search_bar: bol = search_active and r == rows - 1;
+        var row_dirty: bol = full_upload or is_search_bar or (r < .len(dirty) and dirty[r] != 0);
         if (row_dirty) {
             var[mut] row_buf: vec[int] = {};
             var row_base: int = r * cols;
             var[mut] c: int = 0;
             loop (c < cols) {
-                var[mut] cell: grid::Cell = cells[row_base + c];
-                if (view_off > 0) {
-                    cell = fetch_cell([bor]cells, [bor]sb_cells, cols, rows, sb_cols, sb_rows, view_off, def_fg, def_bg, c, r);
-                } else {};
-                var[mut] flags: int = cell.flags;
-                if (sel_active and screen.is_selected(c, r)) {
-                    flags = .bit_or(flags, GPU_FLAG_SELECTED);
-                } else {};
-                row_buf.push(cell.cp);
-                row_buf.push(cell.fg);
-                row_buf.push(cell.bg);
-                row_buf.push(flags);
-                row_buf.push(cell.ul_color);
+                if (is_search_bar) {
+                    var[mut] bcp: int = 32;
+                    if (c < bar_len) { bcp = bar_bytes[c]; } else {};
+                    row_buf.push(bcp);
+                    row_buf.push(0x0e1015);
+                    row_buf.push(0xe5c07b);
+                    row_buf.push(grid::FLAG_BOLD);
+                    row_buf.push(0 - 1);
+                } else {
+                    var[mut] cell: grid::Cell = cells[row_base + c];
+                    if (view_off > 0) {
+                        cell = fetch_cell([bor]cells, [bor]sb_cells, cols, rows, sb_cols, sb_rows, view_off, def_fg, def_bg, c, r);
+                    } else {};
+                    var[mut] flags: int = cell.flags;
+                    if (sel_active and screen.is_selected(c, r)) {
+                        flags = .bit_or(flags, GPU_FLAG_SELECTED);
+                    } else {};
+                    if (search_active and .len(search_matches) >= 3) {
+                        var sflag: int = screen.search_flag_at([bor]search_matches, c, r);
+                        if (sflag != 0) { flags = .bit_or(flags, sflag); } else {};
+                    } else {};
+                    if (r == hover_row and c >= hover_c0 and c <= hover_c1) {
+                        flags = .bit_or(flags, grid::FLAG_UNDERLINE);
+                    } else {};
+                    row_buf.push(cell.cp);
+                    row_buf.push(cell.fg);
+                    row_buf.push(cell.bg);
+                    row_buf.push(flags);
+                    row_buf.push(cell.ul_color);
+                };
                 c = c + 1;
             };
             plat::term_gpu_upload_row(gpu, face, to_i32(r), [bor]row_buf);
@@ -60,7 +94,7 @@ pro[exp] draw_screen_gpu(
     };
 
     var[mut] cur_mode: int = 0;
-    if (screen.cur_visible and screen.view_offset == 0) {
+    if (screen.cur_visible and screen.view_offset == 0 and not search_active) {
         var blink_show: bol = blink_on or not screen.cursor_blink;
         if (focused and blink_show) {
             if (screen.cursor_shape == grid::CURSOR_UNDERLINE) {
@@ -79,14 +113,29 @@ pro[exp] draw_screen_gpu(
         };
     } else {};
 
+    var[mut] cur_rgb: int = cfg.cursor_rgb;
+    if (screen.cursor_rgb_override >= 0) { cur_rgb = screen.cursor_rgb_override; } else {};
+
     plat::term_gpu_begin_frame(gpu, to_i32(slot), to_i32(def_bg), to_i32(cfg.opacity));
     plat::term_gpu_draw_cells(
         gpu,
         to_i32(screen.cur_col),
         to_i32(screen.cur_row),
-        to_i32(cfg.cursor_rgb),
+        to_i32(cur_rgb),
         to_i32(cur_mode),
     );
+
+    if (view_off > 0 and sb_rows > 0) {
+        var total_h: int = (rows * ch) + (pad * 2);
+        var total_lines: int = sb_rows + rows;
+        var[mut] thumb_h: int = (total_h * rows) / total_lines;
+        if (thumb_h < 24) { thumb_h = 24; } else {};
+        if (thumb_h > total_h - 8) { thumb_h = total_h - 8; } else {};
+        var track_h: int = total_h - thumb_h - 8;
+        var thumb_y: int = 4 + ((track_h * (sb_rows - view_off)) / sb_rows);
+        var bar_x: int = (cols * cw) + (pad * 2) - 6;
+        plat::term_gpu_draw_rect(gpu, to_i32(bar_x), to_i32(thumb_y), 4, to_i32(thumb_h), to_i32(0x7aa2f7), 200);
+    } else {};
 
     var imgs: vec[grid::ImagePlacement] = screen.images;
     var icount: int = .len(imgs);
