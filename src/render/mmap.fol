@@ -1,0 +1,250 @@
+// Wayland wl_shm mmap framebuffer rendering.
+
+pro stroke_rect_mmap(map: int, stride: int, x: int, y: int, w: int, h: int, xrgb: int): non = {
+    var t: int = std::unix::mmap_fill_rect_u32(map, stride, x, y, w, 1, xrgb);
+    var b: int = std::unix::mmap_fill_rect_u32(map, stride, x, y + h - 1, w, 1, xrgb);
+    var l: int = std::unix::mmap_fill_rect_u32(map, stride, x, y, 1, h, xrgb);
+    var r: int = std::unix::mmap_fill_rect_u32(map, stride, x + w - 1, y, 1, h, xrgb);
+    return;
+};
+
+pro curly_ul_mmap(map: int, stride: int, x: int, y: int, w: int, xrgb: int): non = {
+    var[mut] dx: int = 0;
+    loop (dx < w) {
+        var phase: int = dx % 4;
+        var[mut] dy: int = 0;
+        if (phase == 1) { dy = 0 - 1; } else {};
+        if (phase == 3) { dy = 1; } else {};
+        var p: int = std::unix::mmap_fill_rect_u32(map, stride, x + dx, y + dy, 1, 1, xrgb);
+        dx = dx + 1;
+    };
+    return;
+};
+
+pro draw_images_mmap(
+    map: int,
+    stride: int,
+    fb_w: int,
+    fb_h: int,
+    cfg: app::Config,
+    imgs[bor]: vec[grid::ImagePlacement],
+): non = {
+    var count: int = .len(imgs);
+    var[mut] idx: int = 0;
+    loop (idx < count) {
+        var img: grid::ImagePlacement = imgs[idx];
+        var rgba: vec[int] = img.rgba;
+        var rgba_len: int = .len(rgba);
+        var ox: int = app::cell_x(img.col, cfg.padding, cfg.cell_w);
+        var oy: int = app::cell_y(img.row, cfg.padding, cfg.cell_h);
+        var[mut] py: int = 0;
+        loop (py < img.px_h) {
+            var dy: int = oy + py;
+            if (dy >= 0 and dy < fb_h) {
+                var[mut] px: int = 0;
+                loop (px < img.px_w) {
+                    var dx: int = ox + px;
+                    if (dx >= 0 and dx < fb_w) {
+                        var off: int = ((py * img.px_w) + px) * 4;
+                        if (off + 3 < rgba_len and rgba[off + 3] > 0) {
+                            var rgb: int = (rgba[off] * 65536) + (rgba[off + 1] * 256) + rgba[off + 2];
+                            var w_ok: int = std::unix::mmap_write_u32(map, ((dy * stride) + dx) * 4, app::rgb_to_xrgb(rgb));
+                        } else {};
+                    } else {};
+                    px = px + 1;
+                };
+            } else {};
+            py = py + 1;
+        };
+        idx = idx + 1;
+    };
+    return;
+};
+
+pro[exp] draw_screen_mmap_ft(
+    map: int,
+    stride: int,
+    fb_w: int,
+    fb_h: int,
+    cfg: app::Config,
+    screen[bor]: grid::Screen,
+    atlas[bor]: FontAtlas,
+    face[bor]: plat::FontFace,
+    focused: bol,
+    blink_on: bol,
+): non = {
+    var def_bg: int = screen.default_bg;
+    var def_fg: int = screen.default_fg;
+    var cleared: int = std::unix::mmap_fill_u32(map, 0, fb_w * fb_h, app::rgb_to_xrgb(def_bg));
+    var cw: int = atlas.cell_w;
+    var ch: int = atlas.cell_h;
+    var rows: int = screen.rows;
+    var cols: int = screen.cols;
+    var cur_vis: bol = screen.cur_visible and screen.view_offset == 0;
+    var cur_r: int = screen.cur_row;
+    var cur_c: int = screen.cur_col;
+    var sel_active: bol = screen.sel_active;
+    var[mut] view_off: int = 0;
+    if (not screen.in_alt) { view_off = screen.view_offset; } else {};
+    var cells: vec[grid::Cell] = screen.cells;
+    var sb_cells: vec[grid::Cell] = screen.sb_cells;
+    var sb_cols: int = screen.sb_cols;
+    var sb_rows: int = screen.sb_rows;
+    var reg: vec[vec[int]] = atlas.regular;
+    var bld: vec[vec[int]] = atlas.bold;
+
+    var[mut] r: int = 0;
+    loop (r < rows) {
+        var py: int = app::cell_y(r, cfg.padding, ch);
+        var row_base: int = r * cols;
+        var[mut] c: int = 0;
+        loop (c < cols) {
+            var[mut] cell: grid::Cell = cells[row_base + c];
+            if (view_off > 0) {
+                cell = fetch_cell([bor]cells, [bor]sb_cells, cols, rows, sb_cols, sb_rows, view_off, def_fg, def_bg, c, r);
+            } else {};
+            var is_cursor: bol = cur_vis and r == cur_r and c == cur_c;
+            var is_sel: bol = sel_active and screen.is_selected(c, r);
+            if (cell.cp != 32 or cell.bg != def_bg or cell.flags != 0 or is_cursor or is_sel) {
+                var px: int = app::cell_x(c, cfg.padding, cw);
+                var[mut] fg: int = cell.fg;
+                var[mut] bg: int = cell.bg;
+                if (.bit_and(cell.flags, grid::FLAG_INVERSE) != 0) {
+                    var tmp: int = fg;
+                    fg = bg;
+                    bg = tmp;
+                } else {};
+                if (is_sel) { bg = app::DEFAULT_SEL_BG_RGB; } else {};
+                if (.bit_and(cell.flags, grid::FLAG_DIM) != 0) { fg = dim_rgb(fg); } else {};
+                if (is_cursor and focused and blink_on) {
+                    bg = cfg.cursor_rgb;
+                    fg = def_bg;
+                } else {};
+                if (bg != def_bg) {
+                    var fill: int = std::unix::mmap_fill_rect_u32(map, stride, px, py, cw, ch, app::rgb_to_xrgb(bg));
+                } else {};
+                if (cell.cp != 32 and cell.cp != 0) {
+                    var bold: bol = .bit_and(cell.flags, grid::FLAG_BOLD) != 0;
+                    var alpha: vec[int] = lookup_glyph_ft_vecs([bor]reg, [bor]bld, face, cw, ch, cell.cp, bold);
+                    var blitted: int = std::unix::mmap_blit_alpha(map, stride, px, py, cw, ch, alpha, fg, bg);
+                } else {};
+                if (.bit_and(cell.flags, grid::FLAG_UNDERLINE) != 0) {
+                    var[mut] ul_rgb: int = fg;
+                    if (cell.ul_color >= 0) { ul_rgb = cell.ul_color; } else {};
+                    if (.bit_and(cell.flags, grid::FLAG_CURLY_UL) != 0) {
+                        curly_ul_mmap(map, stride, px, py + ch - 2, cw, app::rgb_to_xrgb(ul_rgb));
+                    } else {
+                        var ul: int = std::unix::mmap_fill_rect_u32(map, stride, px, py + ch - 2, cw, 1, app::rgb_to_xrgb(ul_rgb));
+                    };
+                } else {};
+                if (.bit_and(cell.flags, grid::FLAG_STRIKE) != 0) {
+                    var st: int = std::unix::mmap_fill_rect_u32(map, stride, px, py + (ch / 2), cw, 1, app::rgb_to_xrgb(fg));
+                } else {};
+                if (is_cursor and not focused) {
+                    stroke_rect_mmap(map, stride, px, py, cw, ch, app::rgb_to_xrgb(cfg.cursor_rgb));
+                } else {};
+            } else {};
+            c = c + 1;
+        };
+        r = r + 1;
+    };
+    var imgs: vec[grid::ImagePlacement] = screen.images;
+    if (.len(imgs) > 0) {
+        draw_images_mmap(map, stride, fb_w, fb_h, cfg, [bor]imgs);
+    } else {};
+    return;
+};
+
+pro[exp] draw_screen_mmap(
+    map: int,
+    stride: int,
+    fb_w: int,
+    fb_h: int,
+    cfg: app::Config,
+    screen[bor]: grid::Screen,
+    atlas[bor]: FontAtlas,
+    focused: bol,
+    blink_on: bol,
+): non = {
+    var def_bg: int = screen.default_bg;
+    var def_fg: int = screen.default_fg;
+    var cleared: int = std::unix::mmap_fill_u32(map, 0, fb_w * fb_h, app::rgb_to_xrgb(def_bg));
+    var cw: int = atlas.cell_w;
+    var ch: int = atlas.cell_h;
+    var rows: int = screen.rows;
+    var cols: int = screen.cols;
+    var cur_vis: bol = screen.cur_visible and screen.view_offset == 0;
+    var cur_r: int = screen.cur_row;
+    var cur_c: int = screen.cur_col;
+    var sel_active: bol = screen.sel_active;
+    var[mut] view_off: int = 0;
+    if (not screen.in_alt) { view_off = screen.view_offset; } else {};
+    var cells: vec[grid::Cell] = screen.cells;
+    var sb_cells: vec[grid::Cell] = screen.sb_cells;
+    var sb_cols: int = screen.sb_cols;
+    var sb_rows: int = screen.sb_rows;
+    var reg: vec[vec[int]] = atlas.regular;
+    var bld: vec[vec[int]] = atlas.bold;
+    var bm: font::BitmapFont = atlas.fallback;
+
+    var[mut] r: int = 0;
+    loop (r < rows) {
+        var py: int = app::cell_y(r, cfg.padding, ch);
+        var row_base: int = r * cols;
+        var[mut] c: int = 0;
+        loop (c < cols) {
+            var[mut] cell: grid::Cell = cells[row_base + c];
+            if (view_off > 0) {
+                cell = fetch_cell([bor]cells, [bor]sb_cells, cols, rows, sb_cols, sb_rows, view_off, def_fg, def_bg, c, r);
+            } else {};
+            var is_cursor: bol = cur_vis and r == cur_r and c == cur_c;
+            var is_sel: bol = sel_active and screen.is_selected(c, r);
+            if (cell.cp != 32 or cell.bg != def_bg or cell.flags != 0 or is_cursor or is_sel) {
+                var px: int = app::cell_x(c, cfg.padding, cw);
+                var[mut] fg: int = cell.fg;
+                var[mut] bg: int = cell.bg;
+                if (.bit_and(cell.flags, grid::FLAG_INVERSE) != 0) {
+                    var tmp: int = fg;
+                    fg = bg;
+                    bg = tmp;
+                } else {};
+                if (is_sel) { bg = app::DEFAULT_SEL_BG_RGB; } else {};
+                if (.bit_and(cell.flags, grid::FLAG_DIM) != 0) { fg = dim_rgb(fg); } else {};
+                if (is_cursor and focused and blink_on) {
+                    bg = cfg.cursor_rgb;
+                    fg = def_bg;
+                } else {};
+                if (bg != def_bg) {
+                    var fill: int = std::unix::mmap_fill_rect_u32(map, stride, px, py, cw, ch, app::rgb_to_xrgb(bg));
+                } else {};
+                if (cell.cp != 32 and cell.cp != 0) {
+                    var bold: bol = .bit_and(cell.flags, grid::FLAG_BOLD) != 0;
+                    var alpha: vec[int] = lookup_glyph_vecs([bor]reg, [bor]bld, [bor]bm, cw, ch, cell.cp, bold);
+                    var blitted: int = std::unix::mmap_blit_alpha(map, stride, px, py, cw, ch, alpha, fg, bg);
+                } else {};
+                if (.bit_and(cell.flags, grid::FLAG_UNDERLINE) != 0) {
+                    var[mut] ul_rgb: int = fg;
+                    if (cell.ul_color >= 0) { ul_rgb = cell.ul_color; } else {};
+                    if (.bit_and(cell.flags, grid::FLAG_CURLY_UL) != 0) {
+                        curly_ul_mmap(map, stride, px, py + ch - 2, cw, app::rgb_to_xrgb(ul_rgb));
+                    } else {
+                        var ul: int = std::unix::mmap_fill_rect_u32(map, stride, px, py + ch - 2, cw, 1, app::rgb_to_xrgb(ul_rgb));
+                    };
+                } else {};
+                if (.bit_and(cell.flags, grid::FLAG_STRIKE) != 0) {
+                    var st: int = std::unix::mmap_fill_rect_u32(map, stride, px, py + (ch / 2), cw, 1, app::rgb_to_xrgb(fg));
+                } else {};
+                if (is_cursor and not focused) {
+                    stroke_rect_mmap(map, stride, px, py, cw, ch, app::rgb_to_xrgb(cfg.cursor_rgb));
+                } else {};
+            } else {};
+            c = c + 1;
+        };
+        r = r + 1;
+    };
+    var imgs: vec[grid::ImagePlacement] = screen.images;
+    if (.len(imgs) > 0) {
+        draw_images_mmap(map, stride, fb_w, fb_h, cfg, [bor]imgs);
+    } else {};
+    return;
+};

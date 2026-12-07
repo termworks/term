@@ -1,0 +1,181 @@
+// Kitty graphics protocol (APC G ... ST) and base64 byte decoder.
+
+fun b64_val(b: int): int = {
+    if (b >= 65 and b <= 90) { return b - 65; } else {};
+    if (b >= 97 and b <= 122) { return b - 71; } else {};
+    if (b >= 48 and b <= 57) { return b + 4; } else {};
+    if (b == 43) { return 62; } else {};
+    if (b == 47) { return 63; } else {};
+    return 0 - 1;
+};
+
+fun[exp] b64_decode_bytes(text: str): vec[int] = {
+    var src: vec[int] = .str_bytes(text);
+    var n: int = .len(src);
+    var[mut] out: vec[int] = {};
+    var[mut] acc: int = 0;
+    var[mut] bits: int = 0;
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var b: int = src[i];
+        if (b == 61) {
+            break;
+        } else {};
+        var v: int = b64_val(b);
+        if (v >= 0) {
+            acc = (acc * 64) + v;
+            bits = bits + 6;
+            if (bits >= 8) {
+                bits = bits - 8;
+                out.push(.bit_and(.shr(acc, bits), 255));
+            } else {};
+        } else {};
+        i = i + 1;
+    };
+    return out;
+};
+
+fun rgb_to_rgba(src[bor]: vec[int]): vec[int] = {
+    var[mut] out: vec[int] = {};
+    var n: int = .len(src);
+    var[mut] i: int = 0;
+    loop (i + 2 < n) {
+        out.push(src[i]);
+        out.push(src[i + 1]);
+        out.push(src[i + 2]);
+        out.push(255);
+        i = i + 3;
+    };
+    return out;
+};
+
+pro (Screen[mut, bor])dispatch_apc(): non = {
+    var raw: str = .str_from_bytes(self.apc_buf);
+    self.apc_buf = {};
+    if (not std::strn::starts_with(raw, "G")) {
+        return;
+    } else {};
+    var rest: str = std::strn::sub(raw, 1, .len(raw) - 1);
+    var sep: int = std::strn::find(rest, ";");
+    var[mut] header: str = rest;
+    var[mut] payload: str = "";
+    if (sep >= 0) {
+        header = std::strn::sub(rest, 0, sep);
+        payload = std::strn::sub(rest, sep + 1, .len(rest) - sep - 1);
+    } else {};
+
+    var[mut] action: str = "T";
+    var[mut] fmt: int = 32;
+    var[mut] trans: str = "d";
+    var[mut] img_w: int = 0;
+    var[mut] img_h: int = 0;
+    var[mut] img_id: int = 0;
+    var[mut] more: int = 0;
+    var[mut] quiet: int = 0;
+
+    var parts: vec[str] = std::strn::split(header, ",");
+    var[mut] pi: int = 0;
+    loop (pi < .len(parts)) {
+        var kv: str = parts[pi];
+        var eq: int = std::strn::find(kv, "=");
+        if (eq > 0) {
+            var k: str = std::strn::sub(kv, 0, eq);
+            var v: str = std::strn::sub(kv, eq + 1, .len(kv) - eq - 1);
+            if (k == "a") { action = v; } else {};
+            if (k == "f") { fmt = std::strn::to_int(v, 32); } else {};
+            if (k == "t") { trans = v; } else {};
+            if (k == "s") { img_w = std::strn::to_int(v, 0); } else {};
+            if (k == "v") { img_h = std::strn::to_int(v, 0); } else {};
+            if (k == "i") { img_id = std::strn::to_int(v, 0); } else {};
+            if (k == "m") { more = std::strn::to_int(v, 0); } else {};
+            if (k == "q") { quiet = std::strn::to_int(v, 0); } else {};
+        } else {};
+        pi = pi + 1;
+    };
+
+    if (action == "d") {
+        self.images = {};
+        self.mark_all_dirty();
+        return;
+    } else {};
+
+    var[mut] decoded: vec[int] = {};
+    if (trans == "s") {
+        var shm_name: str = std::codec::base64_decode(payload);
+        var shm_fd: int = std::unix::shm_open(shm_name, 0, 0);
+        if (shm_fd >= 0) {
+            var byte_len: int = img_w * img_h * (fmt / 8);
+            if (byte_len > 0) {
+                var map: int = std::unix::mmap_open(shm_fd, 0, byte_len, std::unix::PROT_READ, false);
+                if (map > 0) {
+                    decoded = std::unix::mmap_read_bytes(map, 0, byte_len);
+                    var mc: int = std::unix::mmap_close(map);
+                } else {};
+            } else {};
+            var fc: int = std::unix::close(shm_fd);
+            var ul: int = std::unix::shm_unlink(shm_name);
+        } else {};
+    } else {
+        if (trans == "f") {
+            var file_path: str = std::codec::base64_decode(payload);
+            decoded = .read_bytes(file_path);
+        } else {
+            decoded = b64_decode_bytes(payload);
+        };
+    };
+
+    if (not self.kitty_chunk_active and img_w > 0 and img_h > 0) {
+        self.kitty_chunk_w = img_w;
+        self.kitty_chunk_h = img_h;
+        self.kitty_chunk_fmt = fmt;
+        self.kitty_chunk_id = img_id;
+        self.kitty_chunk_buf = {};
+        self.kitty_chunk_active = true;
+    } else {};
+
+    var[mut] chunk_buf: vec[int] = self.kitty_chunk_buf;
+    var[mut] bi: int = 0;
+    loop (bi < .len(decoded)) {
+        chunk_buf.push(decoded[bi]);
+        bi = bi + 1;
+    };
+    self.kitty_chunk_buf = chunk_buf;
+
+    if (more == 1) {
+        return;
+    } else {};
+
+    var final_w: int = self.kitty_chunk_w;
+    var final_h: int = self.kitty_chunk_h;
+    var final_fmt: int = self.kitty_chunk_fmt;
+    var final_id: int = self.kitty_chunk_id;
+    var raw_pixels: vec[int] = self.kitty_chunk_buf;
+    self.kitty_chunk_buf = {};
+    self.kitty_chunk_active = false;
+
+    var[mut] rgba: vec[int] = {};
+    if (final_fmt == 24) {
+        rgba = rgb_to_rgba([bor]raw_pixels);
+    } else {
+        if (final_fmt == 32) {
+            rgba = raw_pixels;
+        } else {};
+    };
+
+    if (final_w > 0 and final_h > 0 and .len(rgba) >= final_w * final_h * 4) {
+        self.images.push({
+            id = final_id,
+            col = self.cur_col,
+            row = self.cur_row,
+            px_w = final_w,
+            px_h = final_h,
+            rgba = rgba,
+        });
+        self.mark_all_dirty();
+        if (quiet == 0 and final_id > 0) {
+            var ok_reply: str = .byte_to_str(27) + "_Gi=" + std::fmt::int_to_str(final_id) + ";OK" + .byte_to_str(27) + "\\";
+            self.push_reply(ok_reply);
+        } else {};
+    } else {};
+    return;
+};

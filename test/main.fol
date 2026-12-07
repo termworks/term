@@ -1,0 +1,244 @@
+use std: pkg = {"std"};
+use app: loc = {"../src/app"};
+use config: loc = {"../src/config"};
+use font: loc = {"../src/font"};
+use grid: loc = {"../src/grid"};
+use input: loc = {"../src/input"};
+use wayland: loc = {"../src/wayland"};
+
+pro[] expect_true(label: str, ok: bol): int = {
+    when(ok) {
+        case(true) {
+            std::io::echo_str("ok   " + label);
+            return 0;
+        }
+        * {
+            std::io::echo_str("FAIL " + label);
+            return 1;
+        }
+    }
+};
+
+pro[] main(): int = {
+    var[mut] bad: int = 0;
+    var esc: str = .byte_to_str(27);
+
+    bad = bad + expect_true(
+        "help text names the program",
+        std::strn::contains(app::help_text(), "term")
+    );
+    bad = bad + expect_true(
+        "version text includes version",
+        std::strn::contains(app::version_text(), app::VERSION)
+    );
+
+    var cfg: app::Config = app::default_config();
+    bad = bad + expect_true(
+        "default config matches default window size",
+        cfg.width == app::DEFAULT_WIDTH and cfg.height == app::DEFAULT_HEIGHT
+    );
+    bad = bad + expect_true(
+        "clamp_dim falls back on too-small input",
+        app::clamp_dim(10, 800) == 800
+    );
+    bad = bad + expect_true(
+        "clamp_dim caps oversized input",
+        app::clamp_dim(99999, 800) == app::MAX_DIM
+    );
+
+    var g: app::Grid = app::compute_grid(800, 520);
+    bad = bad + expect_true(
+        "compute_grid derives terminal columns and rows",
+        g.cols == 97 and g.rows == 31
+    );
+    var tiny: app::Grid = app::compute_grid(10, 10);
+    bad = bad + expect_true(
+        "compute_grid never drops below 1x1",
+        tiny.cols == 1 and tiny.rows == 1
+    );
+
+    // Config parser tests.
+    var parsed_cfg: app::Config = config::apply_text(
+        cfg,
+        "# comment\nfont = IosevkaTerm\nfont_size = 18\npadding = 16\nbg = #112233\nfg = #aabbcc\n"
+    );
+    bad = bad + expect_true(
+        "config parser applies font, size, padding, and hex colors",
+        parsed_cfg.font_family == "IosevkaTerm" and parsed_cfg.font_size == 18 and parsed_cfg.padding == 16 and parsed_cfg.bg_rgb == 0x112233 and parsed_cfg.fg_rgb == 0xaabbcc
+    );
+    bad = bad + expect_true(
+        "config_path_from prefers XDG_CONFIG_HOME over HOME",
+        config::config_path_from("/xdg", "/home/u") == "/xdg/term/config" and config::config_path_from("", "/home/u") == "/home/u/.config/term/config"
+    );
+
+    // VT parser + grid + SGR + truecolor + curly underline tests.
+    var[mut] t: grid::Screen = grid::new_screen(20, 5, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    var hello: vec[int] = .str_bytes("Hi" + esc + "[38;2;10;20;30;4:3;58;2;255;0;128mX" + esc + "[0m");
+    t.feed([bor]hello);
+    var cell_x: grid::Cell = t.cell_at(2, 0);
+    bad = bad + expect_true(
+        "VT SGR parses 24-bit fg, curly underline, and underline RGB",
+        cell_x.cp == 88 and cell_x.fg == ((10 * 65536) + (20 * 256) + 30) and .bit_and(cell_x.flags, grid::FLAG_CURLY_UL) != 0 and cell_x.ul_color == ((255 * 65536) + 128)
+    );
+
+    // Streaming UTF-8 split across feed() calls (U+2500 '─' = E2 94 80).
+    var u1: vec[int] = { 226, 148 };
+    var u2: vec[int] = { 128 };
+    t.feed([bor]u1);
+    t.feed([bor]u2);
+    bad = bad + expect_true(
+        "UTF-8 decoder reassembles split multi-byte sequences",
+        t.cell_at(3, 0).cp == 0x2500
+    );
+
+    // Alt screen save/restore and scrollback.
+    var alt_seq: vec[int] = .str_bytes(esc + "[?1049hALT" + esc + "[?1049l");
+    t.feed([bor]alt_seq);
+    bad = bad + expect_true(
+        "DEC 1049 alt screen restores primary buffer and cursor",
+        not t.in_alt and t.cell_at(0, 0).cp == 72 and t.cur_col == 4
+    );
+
+    // OSC routing (title, cwd, custom OSC 777, OSC 133).
+    var osc_seq: vec[int] = .str_bytes(
+        esc + "]2;my-term" + .byte_to_str(7) +
+        esc + "]7;file:///tmp" + .byte_to_str(7) +
+        esc + "]133;A" + .byte_to_str(7) +
+        esc + "]777;oslo;ready" + esc + "\\"
+    );
+    t.feed([bor]osc_seq);
+    bad = bad + expect_true(
+        "OSC router handles title, cwd, OSC 133, and custom OSCs",
+        t.title == "my-term" and t.cwd == "file:///tmp" and .len(t.custom_oscs) == 2 and t.custom_oscs[1] == "777;oslo;ready"
+    );
+    var osc_ext: vec[int] = .str_bytes(
+        esc + "]8;;https://example.org" + .byte_to_str(7) +
+        esc + "]10;#112233" + .byte_to_str(7) +
+        esc + "]11;#010203" + .byte_to_str(7) +
+        esc + "]52;c;aGVsbG8=" + .byte_to_str(7)
+    );
+    t.feed([bor]osc_ext);
+    bad = bad + expect_true(
+        "OSC 8, 10, 11, and 52 update hyperlink, colors, and clipboard",
+        t.hyperlink == "https://example.org" and t.default_fg == 0x112233 and t.default_bg == 0x010203 and t.clipboard_out == "hello" and t.clipboard_dirty
+    );
+
+    // DSR 6n reply & Kitty keyboard stack.
+    var dsr_kitty: vec[int] = .str_bytes(esc + "[2;3H" + esc + "[6n" + esc + "[>5u" + esc + "[?u" + esc + "[<u");
+    t.feed([bor]dsr_kitty);
+    var rep_text: str = .str_from_bytes(t.replies);
+    bad = bad + expect_true(
+        "DSR 6n and Kitty keyboard stack push/query/pop work",
+        std::strn::contains(rep_text, "[2;3R") and std::strn::contains(rep_text, "[?5u") and t.kitty_kbd_flags == 0
+    );
+
+    // Kitty graphics protocol (1x1 red RGBA pixel: FF 00 00 FF -> base64 "/wAA/w==").
+    var kitty_img: vec[int] = .str_bytes(esc + "_Ga=T,f=32,s=1,v=1,i=42;/wAA/w==" + esc + "\\");
+    t.feed([bor]kitty_img);
+    bad = bad + expect_true(
+        "Kitty graphics APC G decodes RGBA placement and sends OK",
+        .len(t.images) == 1 and t.images[0].id == 42 and t.images[0].rgba[0] == 255
+    );
+    var kitty_del: vec[int] = .str_bytes(esc + "_Ga=d" + esc + "\\");
+    t.feed([bor]kitty_del);
+    bad = bad + expect_true(
+        "Kitty graphics a=d clears image placements",
+        .len(t.images) == 0
+    );
+    var kitty_c1: vec[int] = .str_bytes(esc + "_Ga=T,f=24,s=2,v=1,i=7,m=1;AA8w" + esc + "\\");
+    var kitty_c2: vec[int] = .str_bytes(esc + "_Gm=0;AP8A" + esc + "\\");
+    t.feed([bor]kitty_c1);
+    t.feed([bor]kitty_c2);
+    bad = bad + expect_true(
+        "Kitty graphics reassembles chunked f=24 RGB into RGBA",
+        .len(t.images) == 1 and t.images[0].id == 7 and t.images[0].rgba[0] == 0 and t.images[0].rgba[1] == 15 and t.images[0].rgba[3] == 255 and t.images[0].rgba[5] == 255 and t.images[0].rgba[7] == 255
+    );
+
+    // Scrollback ring & selection extraction.
+    var[mut] sb_t: grid::Screen = grid::new_screen(10, 2, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    var lines_seq: vec[int] = .str_bytes("AAA\r\nBBB\r\nCCC");
+    sb_t.feed([bor]lines_seq);
+    sb_t.scroll_view(1);
+    bad = bad + expect_true(
+        "scrollback retains scrolled-off rows and supports scroll_view",
+        sb_t.sb_rows == 1 and sb_t.cell_at(0, 0).cp == 65
+    );
+    sb_t.sel_active = true;
+    sb_t.sel_start_col = 0;
+    sb_t.sel_start_row = 0;
+    sb_t.sel_end_col = 2;
+    sb_t.sel_end_row = 0;
+    bad = bad + expect_true(
+        "selected_text extracts highlighted cells",
+        sb_t.selected_text() == "AAA"
+    );
+
+    // Font rasterization tests.
+    var bm: font::BitmapFont = font::new_bitmap_font();
+    var ga: vec[int] = bm.glyph_alpha(65, false);
+    var gb: vec[int] = bm.glyph_alpha(0x2588, false);
+    bad = bad + expect_true(
+        "bitmap font rasterizes 8x16 ASCII and procedural block glyphs",
+        .len(ga) == 128 and .len(gb) == 128 and gb[0] == 255
+    );
+    var sized_box: vec[int] = font::box_alpha_sized(0x2500, 10, 20);
+    bad = bad + expect_true(
+        "box_alpha_sized scales procedural box drawing to arbitrary FreeType cell sizes",
+        .len(sized_box) == 200 and sized_box[100] == 255
+    );
+
+    // Input encoder tests (legacy, app cursor, Kitty CSI-u, SGR mouse, VT switch).
+    var up_norm: vec[int] = input::encode_key(input::KEY_UP, 0, 0, false, 0);
+    var up_app: vec[int] = input::encode_key(input::KEY_UP, 0, 0, true, 0);
+    var ctrl_c: vec[int] = input::encode_key(46, 0, input::MOD_CTRL, false, 0);
+    var kitty_ctrl_c: vec[int] = input::encode_key(46, 99, input::MOD_CTRL, false, 1);
+    var mouse_seq: vec[int] = input::encode_mouse_sgr(0, 4, 2, true);
+    bad = bad + expect_true(
+        "input encoder handles xterm arrows, Ctrl+C, Kitty CSI-u, and SGR mouse",
+        .str_from_bytes(up_norm) == (esc + "[A") and .str_from_bytes(up_app) == (esc + "OA") and .len(ctrl_c) == 1 and ctrl_c[0] == 3 and .str_from_bytes(kitty_ctrl_c) == (esc + "[99;5u") and .str_from_bytes(mouse_seq) == (esc + "[<0;5;3M")
+    );
+    bad = bad + expect_true(
+        "vt_switch_target decodes Ctrl+Alt+F3 to VT 3",
+        input::vt_switch_target(input::KEY_F1 + 2, input::MOD_CTRL + input::MOD_ALT) == 3
+    );
+    var caps_a: vec[int] = input::encode_key(30, 0, input::MOD_CAPS, false, 0);
+    var caps_1: vec[int] = input::encode_key(input::KEY_1, 0, input::MOD_CAPS, false, 0);
+    var paste_plain: vec[int] = input::wrap_paste("hi", false);
+    var paste_brk: vec[int] = input::wrap_paste("hi", true);
+    bad = bad + expect_true(
+        "MOD_CAPS uppercases letters only and wrap_paste handles bracketed mode",
+        .str_from_bytes(caps_a) == "A" and .str_from_bytes(caps_1) == "1" and .str_from_bytes(paste_plain) == "hi" and .str_from_bytes(paste_brk) == (esc + "[200~hi" + esc + "[201~")
+    );
+
+    // Wayland wire tests.
+    var[mut] wire: wayland::WireBuf = wayland::wire_buf();
+    wire.u32(0x12345678);
+    bad = bad + expect_true(
+        "u32 roundtrips in little endian",
+        wayland::read_u32([bor]wire.bytes, 0) == 0x12345678
+    );
+    var[mut] neg: wayland::WireBuf = wayland::wire_buf();
+    neg.u32(4294967291);
+    bad = bad + expect_true(
+        "i32 decodes signed negative values",
+        wayland::read_i32([bor]neg.bytes, 0) == (0 - 5)
+    );
+    var[mut] sbuf: wayland::WireBuf = wayland::wire_buf();
+    sbuf.text("term");
+    bad = bad + expect_true(
+        "wayland string pads to 4-byte alignment and decodes",
+        .len(sbuf.bytes) == 12 and wayland::read_wl_string([bor]sbuf.bytes, 0) == "term"
+    );
+    var msg: vec[int] = wayland::encode_msg(7, 3, [bor]wire.bytes);
+    bad = bad + expect_true(
+        "wayland message header packs object id, size, and opcode",
+        .len(msg) == 12 and wayland::read_u32([bor]msg, 0) == 7 and wayland::read_u32([bor]msg, 4) == (12 * 65536 + 3)
+    );
+    bad = bad + expect_true(
+        "socket_path joins XDG_RUNTIME_DIR and WAYLAND_DISPLAY",
+        wayland::socket_path("/run/user/1000", "wayland-1") == "/run/user/1000/wayland-1"
+    );
+
+    std::io::echo_str("failures: " + std::fmt::int_to_str(bad));
+    return bad;
+};

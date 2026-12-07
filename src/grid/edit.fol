@@ -1,0 +1,406 @@
+// Dirty tracking, cell access, scrolling, and line editing.
+
+pro[exp] (Screen[mut, bor])mark_row(row: int): non = {
+    if (row >= 0 and row < self.rows) {
+        self.dirty[row] = 1;
+    } else {};
+    return;
+};
+
+pro[exp] (Screen[mut, bor])mark_all_dirty(): non = {
+    self.dirty = make_dirty(self.rows, 1);
+    return;
+};
+
+pro[exp] (Screen[mut, bor])clear_dirty(): non = {
+    self.dirty = make_dirty(self.rows, 0);
+    return;
+};
+
+fun[exp] (Screen[bor])has_dirty(): bol = {
+    var d: vec[int] = self.dirty;
+    var n: int = .len(d);
+    var[mut] r: int = 0;
+    loop (r < n) {
+        if (d[r] != 0) {
+            return true;
+        } else {};
+        r = r + 1;
+    };
+    return false;
+};
+
+fun[exp] (Screen[bor])cell_at(col: int, row: int): Cell = {
+    if (col < 0 or col >= self.cols or row < 0 or row >= self.rows) {
+        return blank_cell(self.default_fg, self.default_bg);
+    } else {};
+    if (self.view_offset > 0 and not self.in_alt) {
+        var hist_index: int = self.sb_rows - self.view_offset + row;
+        if (hist_index >= 0 and hist_index < self.sb_rows) {
+            if (col < self.sb_cols) {
+                var sb: vec[Cell] = self.sb_cells;
+                var off: int = (hist_index * self.sb_cols) + col;
+                if (off >= 0 and off < .len(sb)) {
+                    return sb[off];
+                } else {};
+            } else {};
+            return blank_cell(self.default_fg, self.default_bg);
+        } else {
+            var live_row: int = row - self.view_offset;
+            if (live_row >= 0 and live_row < self.rows) {
+                var lc: vec[Cell] = self.cells;
+                return lc[(live_row * self.cols) + col];
+            } else {};
+            return blank_cell(self.default_fg, self.default_bg);
+        };
+    } else {};
+    var lc: vec[Cell] = self.cells;
+    return lc[(row * self.cols) + col];
+};
+
+pro (Screen[mut, bor])push_scrollback_rows(count: int): non = {
+    if (self.in_alt or count <= 0) {
+        return;
+    } else {};
+    var cols: int = self.cols;
+    if (self.sb_cols != cols) {
+        self.sb_cells = {};
+        self.sb_cols = cols;
+        self.sb_rows = 0;
+        self.view_offset = 0;
+    } else {};
+    var[mut] sb: vec[Cell] = self.sb_cells;
+    var[mut] sb_rows: int = self.sb_rows;
+    var live: vec[Cell] = self.cells;
+    var rows_to_push: int = .min(count, self.rows);
+    var total_after: int = sb_rows + rows_to_push;
+    if (total_after > MAX_SCROLLBACK) {
+        var drop_rows: int = total_after - MAX_SCROLLBACK;
+        var drop_cells: int = drop_rows * cols;
+        var old_len: int = .len(sb);
+        var[mut] trimmed: vec[Cell] = {};
+        var[mut] i: int = drop_cells;
+        loop (i < old_len) {
+            trimmed.push(sb[i]);
+            i = i + 1;
+        };
+        sb = trimmed;
+        sb_rows = sb_rows - drop_rows;
+        if (sb_rows < 0) { sb_rows = 0; } else {};
+    } else {};
+    var push_end: int = rows_to_push * cols;
+    var[mut] p: int = 0;
+    loop (p < push_end) {
+        sb.push(live[p]);
+        p = p + 1;
+    };
+    self.sb_cells = sb;
+    self.sb_rows = sb_rows + rows_to_push;
+    return;
+};
+
+pro[exp] (Screen[mut, bor])scroll_view(delta: int): non = {
+    if (self.in_alt) {
+        return;
+    } else {};
+    var[mut] next: int = self.view_offset + delta;
+    if (next < 0) { next = 0; } else {};
+    if (next > self.sb_rows) { next = self.sb_rows; } else {};
+    if (next != self.view_offset) {
+        self.view_offset = next;
+        self.mark_all_dirty();
+    } else {};
+    return;
+};
+
+pro[exp] (Screen[mut, bor])scroll_up(top: int, bottom: int, count: int): non = {
+    var[mut] n: int = count;
+    var span: int = bottom - top + 1;
+    if (n <= 0 or span <= 0) {
+        return;
+    } else {};
+    if (n > span) {
+        n = span;
+    } else {};
+    if (top == 0 and bottom == self.rows - 1) {
+        self.push_scrollback_rows(n);
+    } else {};
+    var cols: int = self.cols;
+    var[mut] buf: vec[Cell] = self.cells;
+    var[mut] d: vec[int] = self.dirty;
+    var[mut] r: int = top;
+    loop (r <= bottom - n) {
+        var dst: int = r * cols;
+        var src: int = (r + n) * cols;
+        var[mut] c: int = 0;
+        loop (c < cols) {
+            buf[dst + c] = buf[src + c];
+            c = c + 1;
+        };
+        d[r] = 1;
+        r = r + 1;
+    };
+    var blank: Cell = blank_cell(self.cur_fg, self.cur_bg);
+    var[mut] cr: int = bottom - n + 1;
+    loop (cr <= bottom) {
+        var base: int = cr * cols;
+        var[mut] c: int = 0;
+        loop (c < cols) {
+            buf[base + c] = blank;
+            c = c + 1;
+        };
+        d[cr] = 1;
+        cr = cr + 1;
+    };
+    self.cells = buf;
+    self.dirty = d;
+    return;
+};
+
+pro[exp] (Screen[mut, bor])scroll_down(top: int, bottom: int, count: int): non = {
+    var[mut] n: int = count;
+    var span: int = bottom - top + 1;
+    if (n <= 0 or span <= 0) {
+        return;
+    } else {};
+    if (n > span) {
+        n = span;
+    } else {};
+    var cols: int = self.cols;
+    var[mut] buf: vec[Cell] = self.cells;
+    var[mut] d: vec[int] = self.dirty;
+    var[mut] r: int = bottom;
+    loop (r >= top + n) {
+        var dst: int = r * cols;
+        var src: int = (r - n) * cols;
+        var[mut] c: int = 0;
+        loop (c < cols) {
+            buf[dst + c] = buf[src + c];
+            c = c + 1;
+        };
+        d[r] = 1;
+        r = r - 1;
+    };
+    var blank: Cell = blank_cell(self.cur_fg, self.cur_bg);
+    var[mut] cr: int = top;
+    loop (cr < top + n) {
+        var base: int = cr * cols;
+        var[mut] c: int = 0;
+        loop (c < cols) {
+            buf[base + c] = blank;
+            c = c + 1;
+        };
+        d[cr] = 1;
+        cr = cr + 1;
+    };
+    self.cells = buf;
+    self.dirty = d;
+    return;
+};
+
+pro[exp] (Screen[mut, bor])linefeed(): non = {
+    self.wrap_next = false;
+    if (self.cur_row == self.scroll_bottom) {
+        self.scroll_up(self.scroll_top, self.scroll_bottom, 1);
+    } else {
+        if (self.cur_row < self.rows - 1) {
+            self.cur_row = self.cur_row + 1;
+        } else {};
+    };
+    return;
+};
+
+pro[exp] (Screen[mut, bor])reverse_index(): non = {
+    self.wrap_next = false;
+    if (self.cur_row == self.scroll_top) {
+        self.scroll_down(self.scroll_top, self.scroll_bottom, 1);
+    } else {
+        if (self.cur_row > 0) {
+            self.cur_row = self.cur_row - 1;
+        } else {};
+    };
+    return;
+};
+
+pro[exp] (Screen[mut, bor])put_char(cp: int): non = {
+    if (self.view_offset > 0) {
+        self.view_offset = 0;
+        self.mark_all_dirty();
+    } else {};
+    if (self.wrap_next) {
+        if (self.auto_wrap) {
+            self.cur_col = 0;
+            self.linefeed();
+        } else {
+            self.cur_col = self.cols - 1;
+        };
+        self.wrap_next = false;
+    } else {};
+    var idx: int = (self.cur_row * self.cols) + self.cur_col;
+    self.cells[idx] = {
+        cp = cp,
+        fg = self.cur_fg,
+        bg = self.cur_bg,
+        flags = self.cur_flags,
+        ul_color = self.cur_ul_color,
+    };
+    self.dirty[self.cur_row] = 1;
+    if (self.cur_col + 1 >= self.cols) {
+        if (self.auto_wrap) {
+            self.wrap_next = true;
+        } else {};
+    } else {
+        self.cur_col = self.cur_col + 1;
+    };
+    return;
+};
+
+pro[exp] (Screen[mut, bor])move_to(col: int, row: int): non = {
+    self.wrap_next = false;
+    self.cur_col = app::clamp_cursor(col, self.cols);
+    self.cur_row = app::clamp_cursor(row, self.rows);
+    return;
+};
+
+pro[exp] (Screen[mut, bor])erase_line(mode: int): non = {
+    var blank: Cell = blank_cell(self.cur_fg, self.cur_bg);
+    var cols: int = self.cols;
+    var base: int = self.cur_row * cols;
+    var[mut] start: int = 0;
+    var[mut] stop: int = cols;
+    if (mode == 0) {
+        start = self.cur_col;
+    } else {
+        if (mode == 1) {
+            stop = self.cur_col + 1;
+            if (stop > cols) { stop = cols; } else {};
+        } else {};
+    };
+    var[mut] buf: vec[Cell] = self.cells;
+    var[mut] c: int = start;
+    loop (c < stop) {
+        buf[base + c] = blank;
+        c = c + 1;
+    };
+    self.cells = buf;
+    self.dirty[self.cur_row] = 1;
+    return;
+};
+
+pro[exp] (Screen[mut, bor])erase_display(mode: int): non = {
+    var blank: Cell = blank_cell(self.cur_fg, self.cur_bg);
+    var cols: int = self.cols;
+    var rows: int = self.rows;
+    if (mode == 0) {
+        self.erase_line(0);
+        var[mut] buf: vec[Cell] = self.cells;
+        var[mut] d: vec[int] = self.dirty;
+        var[mut] r: int = self.cur_row + 1;
+        loop (r < rows) {
+            var base: int = r * cols;
+            var[mut] c: int = 0;
+            loop (c < cols) {
+                buf[base + c] = blank;
+                c = c + 1;
+            };
+            d[r] = 1;
+            r = r + 1;
+        };
+        self.cells = buf;
+        self.dirty = d;
+    } else {
+        if (mode == 1) {
+            var[mut] buf: vec[Cell] = self.cells;
+            var[mut] d: vec[int] = self.dirty;
+            var[mut] r: int = 0;
+            loop (r < self.cur_row) {
+                var base: int = r * cols;
+                var[mut] c: int = 0;
+                loop (c < cols) {
+                    buf[base + c] = blank;
+                    c = c + 1;
+                };
+                d[r] = 1;
+                r = r + 1;
+            };
+            self.cells = buf;
+            self.dirty = d;
+            self.erase_line(1);
+        } else {
+            self.cells = make_cells(cols, rows, self.cur_fg, self.cur_bg);
+            self.dirty = make_dirty(rows, 1);
+            if (mode == 3) {
+                self.sb_cells = {};
+                self.sb_rows = 0;
+                self.view_offset = 0;
+            } else {};
+            self.images = {};
+        };
+    };
+    return;
+};
+
+pro[exp] (Screen[mut, bor])erase_chars(count: int): non = {
+    var blank: Cell = blank_cell(self.cur_fg, self.cur_bg);
+    var cols: int = self.cols;
+    var base: int = self.cur_row * cols;
+    var[mut] stop: int = self.cur_col + count;
+    if (stop > cols) { stop = cols; } else {};
+    var[mut] buf: vec[Cell] = self.cells;
+    var[mut] c: int = self.cur_col;
+    loop (c < stop) {
+        buf[base + c] = blank;
+        c = c + 1;
+    };
+    self.cells = buf;
+    self.dirty[self.cur_row] = 1;
+    return;
+};
+
+pro[exp] (Screen[mut, bor])insert_chars(count: int): non = {
+    var blank: Cell = blank_cell(self.cur_fg, self.cur_bg);
+    var cols: int = self.cols;
+    var base: int = self.cur_row * cols;
+    var[mut] n: int = count;
+    var avail: int = cols - self.cur_col;
+    if (n > avail) { n = avail; } else {};
+    if (n <= 0) { return; } else {};
+    var[mut] buf: vec[Cell] = self.cells;
+    var[mut] c: int = cols - 1;
+    loop (c >= self.cur_col + n) {
+        buf[base + c] = buf[base + c - n];
+        c = c - 1;
+    };
+    var[mut] k: int = 0;
+    loop (k < n) {
+        buf[base + self.cur_col + k] = blank;
+        k = k + 1;
+    };
+    self.cells = buf;
+    self.dirty[self.cur_row] = 1;
+    return;
+};
+
+pro[exp] (Screen[mut, bor])delete_chars(count: int): non = {
+    var blank: Cell = blank_cell(self.cur_fg, self.cur_bg);
+    var cols: int = self.cols;
+    var base: int = self.cur_row * cols;
+    var[mut] n: int = count;
+    var avail: int = cols - self.cur_col;
+    if (n > avail) { n = avail; } else {};
+    if (n <= 0) { return; } else {};
+    var[mut] buf: vec[Cell] = self.cells;
+    var[mut] c: int = self.cur_col;
+    loop (c < cols - n) {
+        buf[base + c] = buf[base + c + n];
+        c = c + 1;
+    };
+    var[mut] k: int = cols - n;
+    loop (k < cols) {
+        buf[base + k] = blank;
+        k = k + 1;
+    };
+    self.cells = buf;
+    self.dirty[self.cur_row] = 1;
+    return;
+};

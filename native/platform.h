@@ -1,0 +1,53 @@
+#ifndef TERM_PLATFORM_H
+#define TERM_PLATFORM_H
+
+struct term_font;
+struct term_xkb;
+struct term_kms;
+
+int term_font_open(const char *family, int px_size, struct term_font **out_font);
+void term_font_close(struct term_font *font);
+int term_font_cell_w(const struct term_font *font);
+int term_font_cell_h(const struct term_font *font);
+int term_font_rasterize(
+    struct term_font *font,
+    int codepoint,
+    int bold,
+    long *out_alpha,
+    unsigned long alpha_len
+);
+
+int term_xkb_open(struct term_xkb **out_xkb);
+void term_xkb_close(struct term_xkb *xkb);
+int term_xkb_load_keymap(struct term_xkb *xkb, const char *keymap_str);
+int term_xkb_key_utf32(struct term_xkb *xkb, int evdev_code, int mods_mask);
+
+int term_kms_open(int vt_num, struct term_kms **out_kms);
+void term_kms_close(struct term_kms *kms);
+int term_kms_width(const struct term_kms *kms);
+int term_kms_height(const struct term_kms *kms);
+int term_kms_active(const struct term_kms *kms);
+int term_kms_fd(const struct term_kms *kms);
+int term_kms_switch_vt(struct term_kms *kms, int vt_num);
+int term_kms_poll_event(struct term_kms *kms, int timeout_ms);
+int term_kms_event_a(const struct term_kms *kms);
+int term_kms_event_b(const struct term_kms *kms);
+void term_kms_clear(struct term_kms *kms, int xrgb);
+void term_kms_fill_rect(struct term_kms *kms, int x, int y, int w, int h, int xrgb);
+void term_kms_write_pixel(struct term_kms *kms, int x, int y, int xrgb);
+void term_kms_blit_alpha(
+    struct term_kms *kms,
+    int x,
+    int y,
+    int w,
+    int h,
+    const long *alpha,
+    unsigned long alpha_len,
+    int fg_rgb,
+    int bg_rgb
+);
+int term_kms_present(struct term_kms *kms);
+
+int term_pam_auth(const char *user, const char *password);
+
+#endif
