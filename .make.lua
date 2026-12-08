@@ -192,10 +192,31 @@ make.recipe{
   end,
 }
 
+local function runtime_rpath()
+  local dirs = { "/run/opengl-driver/lib", "/run/current-system/sw/lib" }
+  local seen = { ["/run/opengl-driver/lib"] = true, ["/run/current-system/sw/lib"] = true }
+  local pkgs = {
+    "xkbcommon", "freetype2", "fontconfig", "harfbuzz",
+    "egl", "glesv2", "gbm", "libdrm", "libseat", "libudev",
+    "zlib", "libturbojpeg",
+  }
+  for _, pkg in ipairs(pkgs) do
+    local res = oslo.run{ "pkg-config", "--variable=libdir", pkg, capture = true }
+    if res.ok then
+      local dir = (res.out or ""):match("^%s*(.-)%s*$")
+      if dir ~= "" and not seen[dir] and not oslo.fs.stat(dir .. "/libc.so.6") then
+        seen[dir] = true
+        dirs[#dirs + 1] = dir
+      end
+    end
+  end
+  return table.concat(dirs, ":")
+end
+
 local function make_portable(path)
   local has_pe = oslo.run{ "sh", "-c", "command -v patchelf", capture = true }
   if not has_pe.ok then return end
-  oslo.run{ "patchelf", "--set-interpreter", "/lib64/ld-linux-x86-64.so.2", "--remove-rpath", path }
+  oslo.run{ "patchelf", "--set-interpreter", "/lib64/ld-linux-x86-64.so.2", "--set-rpath", runtime_rpath(), path }
 end
 
 make.recipe{
