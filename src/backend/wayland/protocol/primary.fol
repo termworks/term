@@ -1,0 +1,187 @@
+// Pure-FOL Wayland zwp_primary_selection_v1 protocol (middle-click & OSC 52 p target).
+
+fun mime_text_prio(mime: str): int = {
+    if (mime == "text/plain;charset=utf-8") { return 3; } else {};
+    if (mime == "UTF8_STRING") { return 2; } else {};
+    if (mime == "text/plain") { return 1; } else {};
+    return 0;
+};
+
+pro (Client[mut, bor])primary_init(): non = {
+    if (self.sock < 0 or self.prim_mgr_id == 0 or self.seat_id == 0 or self.prim_dev_id != 0) {
+        return;
+    } else {};
+    var dev: int = self.alloc_id();
+    var[mut] req: WireBuf = wire_buf();
+    req.u32(dev);
+    req.u32(self.seat_id);
+    if (send_msg(self.sock, self.prim_mgr_id, 1, [bor]req.bytes) >= 0) {
+        self.prim_dev_id = dev;
+    } else {};
+    return;
+};
+
+pro (Client[mut, bor])primary_close(): non = {
+    if (self.sock < 0) { return; } else {};
+    var empty: vec[int] = {};
+    if (self.prim_src_id != 0) {
+        var s: int = send_msg(self.sock, self.prim_src_id, 1, [bor]empty);
+        self.prim_src_id = 0;
+    } else {};
+    if (self.prim_offer_id != 0) {
+        var s: int = send_msg(self.sock, self.prim_offer_id, 1, [bor]empty);
+        self.prim_offer_id = 0;
+    } else {};
+    if (self.prim_pending_offer_id != 0) {
+        var s: int = send_msg(self.sock, self.prim_pending_offer_id, 1, [bor]empty);
+        self.prim_pending_offer_id = 0;
+    } else {};
+    if (self.prim_dev_id != 0) {
+        var s: int = send_msg(self.sock, self.prim_dev_id, 1, [bor]empty);
+        self.prim_dev_id = 0;
+    } else {};
+    if (self.prim_mgr_id != 0) {
+        var s: int = send_msg(self.sock, self.prim_mgr_id, 2, [bor]empty);
+        self.prim_mgr_id = 0;
+    } else {};
+    return;
+};
+
+pro (Client[mut, bor])handle_primary_event_buf(buf[bor]: vec[int], obj_id: int, opcode: int, body_off: int, body_len: int): bol = {
+    if (obj_id == self.prim_dev_id and self.prim_dev_id != 0) {
+        if (opcode == 0 and body_len >= 4) {
+            var oid: int = read_u32(buf, body_off);
+            if (self.prim_pending_offer_id != 0 and self.prim_pending_offer_id != oid and self.sock >= 0) {
+                var empty: vec[int] = {};
+                var s: int = send_msg(self.sock, self.prim_pending_offer_id, 1, [bor]empty);
+            } else {};
+            self.prim_pending_offer_id = oid;
+            self.prim_pending_mime = "";
+        } else {
+            if (opcode == 1 and body_len >= 4) {
+                var new_offer: int = read_u32(buf, body_off);
+                if (self.prim_offer_id != 0 and self.prim_offer_id != new_offer and self.sock >= 0) {
+                    var empty: vec[int] = {};
+                    var s: int = send_msg(self.sock, self.prim_offer_id, 1, [bor]empty);
+                } else {};
+                if (self.prim_pending_offer_id == new_offer and new_offer != 0) {
+                    self.prim_offer_mime = self.prim_pending_mime;
+                    self.prim_pending_offer_id = 0;
+                    self.prim_pending_mime = "";
+                } else {
+                    if (self.prim_pending_offer_id != 0 and self.sock >= 0) {
+                        var empty2: vec[int] = {};
+                        var s2: int = send_msg(self.sock, self.prim_pending_offer_id, 1, [bor]empty2);
+                    } else {};
+                    self.prim_pending_offer_id = 0;
+                    self.prim_pending_mime = "";
+                    self.prim_offer_mime = "";
+                };
+                self.prim_offer_id = new_offer;
+            } else {};
+        };
+        return true;
+    } else {};
+    if ((obj_id == self.prim_pending_offer_id and self.prim_pending_offer_id != 0) or
+        (obj_id == self.prim_offer_id and self.prim_offer_id != 0)) {
+        if (opcode == 0 and body_len >= 4) {
+            var mime: str = read_wl_string(buf, body_off);
+            var pnew: int = mime_text_prio(mime);
+            if (obj_id == self.prim_pending_offer_id) {
+                if (pnew > mime_text_prio(self.prim_pending_mime)) { self.prim_pending_mime = mime; } else {};
+            } else {
+                if (pnew > mime_text_prio(self.prim_offer_mime)) { self.prim_offer_mime = mime; } else {};
+            };
+        } else {};
+        return true;
+    } else {};
+    if (obj_id == self.prim_src_id and self.prim_src_id != 0) {
+        if (opcode == 0) {
+            var pfd: int = self.pop_rx_fd();
+            if (pfd >= 0) {
+                var raw: vec[int] = .str_bytes(self.prim_owned);
+                if (.len(raw) > 0) { var w: int = std::unix::write(pfd, raw); } else {};
+                var cl: int = std::unix::close(pfd);
+            } else {};
+        } else {
+            if (opcode == 1) {
+                if (self.sock >= 0) {
+                    var empty: vec[int] = {};
+                    var s: int = send_msg(self.sock, self.prim_src_id, 1, [bor]empty);
+                } else {};
+                self.prim_src_id = 0;
+            } else {};
+        };
+        return true;
+    } else {};
+    return false;
+};
+
+pro (Client[mut, bor])handle_primary_event(obj_id: int, opcode: int, body_off: int, body_len: int): bol = {
+    var is_match: bol = (obj_id != 0) and (
+        obj_id == self.prim_dev_id or obj_id == self.prim_pending_offer_id or
+        obj_id == self.prim_offer_id or obj_id == self.prim_src_id
+    );
+    if (not is_match) { return false; } else {};
+    var rx_copy: vec[int] = self.rx;
+    return self.handle_primary_event_buf([bor]rx_copy, obj_id, opcode, body_off, body_len);
+};
+
+pro[exp] (Client[mut, bor])dispatch_primary_wire(obj_id: int, opcode: int, payload[bor]: vec[int]): bol = {
+    return self.handle_primary_event_buf(payload, obj_id, opcode, 0, .len(payload));
+};
+
+pro[exp] (Client[mut, bor])set_primary(text: str): non = {
+    self.prim_owned = text;
+    if (self.sock < 0 or self.prim_mgr_id == 0 or self.prim_dev_id == 0) { return; } else {};
+    if (self.prim_src_id != 0) {
+        var empty: vec[int] = {};
+        var d: int = send_msg(self.sock, self.prim_src_id, 1, [bor]empty);
+        self.prim_src_id = 0;
+    } else {};
+    var src_id: int = self.alloc_id();
+    var[mut] cr: WireBuf = wire_buf();
+    cr.u32(src_id);
+    if (send_msg(self.sock, self.prim_mgr_id, 0, [bor]cr.bytes) < 0) { return; } else {};
+    self.prim_src_id = src_id;
+
+    var[mut] m1: WireBuf = wire_buf();
+    m1.text("text/plain;charset=utf-8");
+    var s1: int = send_msg(self.sock, src_id, 0, [bor]m1.bytes);
+
+    var[mut] m2: WireBuf = wire_buf();
+    m2.text("UTF8_STRING");
+    var s2: int = send_msg(self.sock, src_id, 0, [bor]m2.bytes);
+
+    var[mut] m3: WireBuf = wire_buf();
+    m3.text("text/plain");
+    var s3: int = send_msg(self.sock, src_id, 0, [bor]m3.bytes);
+
+    var[mut] sel: WireBuf = wire_buf();
+    sel.u32(src_id);
+    sel.u32(self.last_serial);
+    var s4: int = send_msg(self.sock, self.prim_dev_id, 0, [bor]sel.bytes);
+    return;
+};
+
+pro[exp] (Client[mut, bor])read_primary(): str = {
+    if (self.prim_src_id != 0) { return self.prim_owned; } else {};
+    if (self.sock < 0 or self.prim_offer_id == 0) { return ""; } else {};
+    var pipe_fds: vec[int] = std::unix::socketpair(std::unix::SOCK_STREAM);
+    if (.len(pipe_fds) < 2 or pipe_fds[0] < 0 or pipe_fds[1] < 0) { return ""; } else {};
+    var rfd: int = pipe_fds[0];
+    var wfd: int = pipe_fds[1];
+    var[mut] mime: str = self.prim_offer_mime;
+    if (.len(mime) == 0) { mime = "text/plain;charset=utf-8"; } else {};
+    var[mut] req: WireBuf = wire_buf();
+    req.text(mime);
+    var sent: int = send_msg_fd(self.sock, self.prim_offer_id, 0, [bor]req.bytes, wfd);
+    var cw: int = std::unix::close(wfd);
+    if (sent < 0) {
+        var cr: int = std::unix::close(rfd);
+        return "";
+    } else {};
+    var res: str = read_fd_pipe(rfd);
+    var cr2: int = std::unix::close(rfd);
+    return res;
+};

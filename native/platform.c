@@ -550,7 +550,7 @@ static void load_style_variants(struct term_font *f) {
 }
 
 int term_font_open(const char *family, int px_size, struct term_font **out_font) {
-    if (!out_font || !family || px_size < 8 || px_size > 96) {
+    if (!out_font || !family || px_size < 8 || px_size > 256) {
         return 2;
     }
     *out_font = NULL;
@@ -588,7 +588,7 @@ int term_font_open(const char *family, int px_size, struct term_font **out_font)
 }
 
 int term_font_set_size(struct term_font *f, int px_size) {
-    if (!f || !f->faces[0] || px_size < 8 || px_size > 96) return -1;
+    if (!f || !f->faces[0] || px_size < 8 || px_size > 256) return -1;
     if (!apply_face_size(&f->api, f->faces[0], px_size)) return -1;
     f->px_size = px_size;
     sync_hb_font_size(f, f->hb_faces[0]);
@@ -855,6 +855,10 @@ int term_font_cell_w(const struct term_font *f) {
 
 int term_font_cell_h(const struct term_font *f) {
     return f ? f->cell_h : 16;
+}
+
+int term_font_px_size(const struct term_font *f) {
+    return f ? f->px_size : 15;
 }
 
 int term_font_has_harfbuzz(const struct term_font *f) {
@@ -1529,6 +1533,258 @@ int term_font_rasterize_cluster(
         }
     }
     return kind;
+}
+
+static int decode_utf8_next(const char *s, size_t *pos, uint32_t *out_cp) {
+    const unsigned char *p = (const unsigned char *)s + *pos;
+    unsigned char b0 = p[0];
+    if (b0 == 0) return 0;
+    if (b0 < 0x80) {
+        *out_cp = b0;
+        *pos += 1;
+        return 1;
+    }
+    if ((b0 & 0xE0) == 0xC0 && (p[1] & 0xC0) == 0x80) {
+        *out_cp = ((uint32_t)(b0 & 0x1F) << 6) | (uint32_t)(p[1] & 0x3F);
+        *pos += 2;
+        return 1;
+    }
+    if ((b0 & 0xF0) == 0xE0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
+        *out_cp = ((uint32_t)(b0 & 0x0F) << 12) | ((uint32_t)(p[1] & 0x3F) << 6) | (uint32_t)(p[2] & 0x3F);
+        *pos += 3;
+        return 1;
+    }
+    if ((b0 & 0xF8) == 0xF0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 && (p[3] & 0xC0) == 0x80) {
+        *out_cp = ((uint32_t)(b0 & 0x07) << 18) | ((uint32_t)(p[1] & 0x3F) << 12) |
+                  ((uint32_t)(p[2] & 0x3F) << 6) | (uint32_t)(p[3] & 0x3F);
+        *pos += 4;
+        return 1;
+    }
+    *out_cp = 0xFFFD;
+    *pos += 1;
+    return 1;
+}
+
+static void sized_blend_pixel(uint8_t *dst, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    if (a == 0) return;
+    if (a >= dst[3]) {
+        dst[0] = r;
+        dst[1] = g;
+        dst[2] = b;
+        dst[3] = a;
+    }
+}
+
+static void sized_fill_rect_rgba(uint8_t *rgba, int bw, int bh, int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > bw) w = bw - x;
+    if (y + h > bh) h = bh - y;
+    if (w <= 0 || h <= 0) return;
+    for (int row = y; row < y + h; row++) {
+        uint8_t *line = rgba + (size_t)row * (size_t)bw * 4u;
+        for (int col = x; col < x + w; col++) {
+            sized_blend_pixel(line + (size_t)col * 4u, r, g, b, a);
+        }
+    }
+}
+
+int term_font_rasterize_sized_rgba(
+    struct term_font *f,
+    const char *utf8_text,
+    int style,
+    int scale,
+    int frac_n,
+    int frac_d,
+    int valign,
+    int halign,
+    int fg_rgb,
+    int flags,
+    int faint_pct,
+    uint8_t *out_rgba,
+    int box_w,
+    int box_h
+) {
+    if (!f || !f->faces[0] || !utf8_text || !out_rgba || box_w < 1 || box_h < 1) return 0;
+    if (scale < 1) scale = 1;
+    if (scale > 7) scale = 7;
+
+    int scaled_px = (frac_n > 0 && frac_d > frac_n)
+        ? (f->px_size * scale * frac_n + frac_d / 2) / frac_d
+        : (f->px_size * scale);
+    if (scaled_px < 6) scaled_px = 6;
+    if (scaled_px > 512) scaled_px = 512;
+
+    uint32_t cps[256];
+    int ncp = 0;
+    size_t pos = 0;
+    uint32_t cp = 0;
+    while (ncp < 256 && decode_utf8_next(utf8_text, &pos, &cp)) {
+        cps[ncp++] = cp;
+    }
+    if (ncp == 0) return 0;
+
+    memset(out_rgba, 0, (size_t)box_w * (size_t)box_h * 4u);
+
+    FT_Face base = f->faces[0];
+    int slot = 0, syn_bold = 0, syn_italic = 0;
+    FT_Face primary = select_primary_face(f, style, &slot, &syn_bold, &syn_italic);
+    if (!primary) primary = base;
+    apply_face_size(&f->api, primary, scaled_px);
+
+    int asc = (int)((primary->size->metrics.ascender + 32) >> 6);
+    int desc = (int)(((-primary->size->metrics.descender) + 32) >> 6);
+    int line_h = asc + desc;
+    if (line_h < scaled_px) line_h = scaled_px;
+    int default_adv = (int)((primary->size->metrics.max_advance + 32) >> 6);
+    if (default_adv < scaled_px / 2) default_adv = scaled_px / 2;
+    if (default_adv < 1) default_adv = 1;
+
+    int total_adv = 0;
+    int advs[256];
+    for (int i = 0; i < ncp; i++) {
+        FT_UInt gidx = 0;
+        int sb = 0, si = 0;
+        FT_Face gf = select_glyph_face(f, (int)cps[i], style, &gidx, &sb, &si, NULL);
+        int adv = default_adv;
+        if (gf && gidx != 0) {
+            if (gf != primary) apply_face_size(&f->api, gf, scaled_px);
+            int is_col = FT_HAS_COLOR(gf);
+            FT_Int32 mlf = is_col ? (FT_LOAD_COLOR | FT_LOAD_DEFAULT) : (FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT);
+            if (f->api.load_glyph(gf, gidx, mlf) == 0) {
+                int ga = (int)((gf->glyph->advance.x + 32) >> 6);
+                if (ga > 0) adv = ga;
+                else if (is_col) adv = scaled_px;
+            }
+            if (gf != primary) apply_face_size(&f->api, gf, f->px_size);
+        }
+        advs[i] = adv;
+        total_adv += adv;
+    }
+
+    int ox = 0;
+    if (halign == 1) ox = box_w - total_adv;
+    else if (halign == 2) ox = (box_w - total_adv) / 2;
+    if (ox < 0) ox = 0;
+
+    int top_y = 0;
+    if (valign == 1) top_y = box_h - line_h;
+    else if (valign == 2) top_y = (box_h - line_h) / 2;
+    int baseline = top_y + asc;
+
+    uint8_t fr = (uint8_t)((fg_rgb >> 16) & 255);
+    uint8_t fg = (uint8_t)((fg_rgb >> 8) & 255);
+    uint8_t fb = (uint8_t)(fg_rgb & 255);
+    int dim_pct = (flags & 2) ? (faint_pct < 0 ? 0 : (faint_pct > 100 ? 100 : faint_pct)) : 100;
+
+    int pen_x = ox;
+    for (int i = 0; i < ncp; i++) {
+        if (cps[i] <= 32) {
+            pen_x += advs[i];
+            continue;
+        }
+        FT_UInt gidx = 0;
+        int sb = 0, si = 0;
+        hb_font_t *hbf = NULL;
+        FT_Face gf = select_glyph_face(f, (int)cps[i], style, &gidx, &sb, &si, &hbf);
+        if (!gf || gidx == 0) {
+            pen_x += advs[i];
+            continue;
+        }
+        if (gf != primary) apply_face_size(&f->api, gf, scaled_px);
+        int want_color = FT_HAS_COLOR(gf);
+        FT_Int32 lflags = want_color ? (FT_LOAD_COLOR | FT_LOAD_DEFAULT) : (FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT);
+        if (f->api.load_glyph(gf, gidx, lflags) == 0 &&
+            f->api.render_glyph(gf->glyph, FT_RENDER_MODE_NORMAL) == 0) {
+            FT_Bitmap *bm = &gf->glyph->bitmap;
+            int bw = (int)bm->width;
+            int bh = (int)bm->rows;
+            if (bm->pixel_mode == FT_PIXEL_MODE_BGRA && bw > 0 && bh > 0) {
+                int box_sz = scaled_px;
+                if (box_sz > box_h) box_sz = box_h;
+                if (box_sz < 1) box_sz = 1;
+                uint8_t *tmp = (uint8_t *)calloc((size_t)box_sz * (size_t)box_sz * 4u, 1);
+                if (tmp) {
+                    downscale_bgra_to_rgba(bm, tmp, NULL, box_sz, box_sz);
+                    int cy0 = baseline - asc;
+                    for (int r = 0; r < box_sz; r++) {
+                        int dy = cy0 + r;
+                        if (dy < 0 || dy >= box_h) continue;
+                        for (int c = 0; c < box_sz; c++) {
+                            int dx = pen_x + c;
+                            if (dx < 0 || dx >= box_w) continue;
+                            uint8_t *sp = tmp + ((size_t)r * (size_t)box_sz + (size_t)c) * 4u;
+                            uint8_t sa = sp[3];
+                            uint8_t a = (uint8_t)((sa * dim_pct) / 100);
+                            if (a > 0 && sa > 0) {
+                                uint32_t ur = ((uint32_t)sp[0] * 255u + sa / 2u) / sa;
+                                uint32_t ug = ((uint32_t)sp[1] * 255u + sa / 2u) / sa;
+                                uint32_t ub = ((uint32_t)sp[2] * 255u + sa / 2u) / sa;
+                                if (ur > 255u) ur = 255u;
+                                if (ug > 255u) ug = 255u;
+                                if (ub > 255u) ub = 255u;
+                                uint8_t *dp = out_rgba + ((size_t)dy * (size_t)box_w + (size_t)dx) * 4u;
+                                sized_blend_pixel(dp, (uint8_t)ur, (uint8_t)ug, (uint8_t)ub, a);
+                            }
+                        }
+                    }
+                    free(tmp);
+                }
+            } else if (bw > 0 && bh > 0 && bm->buffer) {
+                int pitch = bm->pitch < 0 ? -bm->pitch : bm->pitch;
+                int left = pen_x + gf->glyph->bitmap_left;
+                int top = baseline - gf->glyph->bitmap_top;
+                for (int r = 0; r < bh; r++) {
+                    int dy = top + r;
+                    if (dy < 0 || dy >= box_h) continue;
+                    int shear = si ? (baseline - dy) / 4 : 0;
+                    int src_row = bm->pitch < 0 ? (bh - 1 - r) : r;
+                    const unsigned char *src = bm->buffer + (size_t)src_row * (size_t)pitch;
+                    for (int c = 0; c < bw; c++) {
+                        int dx = left + c + shear;
+                        if (dx < 0 || dx >= box_w) continue;
+                        uint8_t v = (bm->pixel_mode == FT_PIXEL_MODE_MONO)
+                            ? ((src[c >> 3] & (0x80 >> (c & 7))) ? 255 : 0)
+                            : src[c];
+                        uint8_t a = (uint8_t)((v * dim_pct) / 100);
+                        if (a > 0) {
+                            uint8_t *dp = out_rgba + ((size_t)dy * (size_t)box_w + (size_t)dx) * 4u;
+                            sized_blend_pixel(dp, fr, fg, fb, a);
+                            if (sb && dx + 1 < box_w) {
+                                uint8_t ba = (uint8_t)((a * 3u) / 4u);
+                                sized_blend_pixel(dp + 4, fr, fg, fb, ba);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (gf != primary) {
+            apply_face_size(&f->api, gf, f->px_size);
+            if (hbf) sync_hb_font_size(f, hbf);
+        }
+        pen_x += advs[i];
+    }
+
+    int thick = scale > 1 ? scale : 1;
+    uint8_t da = (uint8_t)((255 * dim_pct) / 100);
+    if ((flags & 8) != 0) {
+        int uly = baseline + (desc > thick ? thick : 1);
+        if (uly + thick > box_h) uly = box_h - thick;
+        sized_fill_rect_rgba(out_rgba, box_w, box_h, ox, uly, total_adv, thick, fr, fg, fb, da);
+    }
+    if ((flags & 32) != 0) {
+        int sty = baseline - (asc / 2);
+        sized_fill_rect_rgba(out_rgba, box_w, box_h, ox, sty, total_adv, thick, fr, fg, fb, da);
+    }
+    if ((flags & 131072) != 0) {
+        int ovy = top_y < 0 ? 0 : top_y;
+        sized_fill_rect_rgba(out_rgba, box_w, box_h, ox, ovy, total_adv, thick, fr, fg, fb, da);
+    }
+
+    apply_face_size(&f->api, primary, f->px_size);
+    if (f->hb_faces[slot]) sync_hb_font_size(f, f->hb_faces[slot]);
+    return 1;
 }
 
 struct xkb_api {

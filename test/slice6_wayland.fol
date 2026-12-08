@@ -1,0 +1,125 @@
+// Slice 6 Wayland & config unit tests: HiDPI math, cursor shapes, primary selection FSM, DnD URIs.
+
+pro[] run_slice6_wayland_tests(): int = {
+    var[mut] bad: int = 0;
+
+    // 1. Fractional HiDPI scale math & viewport vs integer fallback.
+    var math_ok: bol = wayland::scale_px(800, 150) == 1000 and
+    wayland::unscale_px(1000, 150) == 800 and
+    wayland::scale_fixed_px(100 * 256, 180) == 150 and
+    wayland::scale_fixed_px(100 * 256, 120) == 100;
+    var[mut] c_vp: wayland::Client = wayland::new_test_client();
+    c_vp.viewport_id = 42;
+    c_vp.scale_120 = 150;
+    var[mut] c_int: wayland::Client = wayland::new_test_client();
+    c_int.viewport_id = 0;
+    c_int.compositor_ver = 4;
+    c_int.scale_120 = 180;
+    var[mut] c_old: wayland::Client = wayland::new_test_client();
+    c_old.viewport_id = 0;
+    c_old.compositor_ver = 2;
+    c_old.scale_120 = 240;
+    bad = bad + expect_true(
+        "Wayland HiDPI scaling math and viewport vs integer fallback work",
+        math_ok and c_vp.effective_scale_120() == 150 and c_int.effective_scale_120() == 240 and c_old.effective_scale_120() == 120
+    );
+
+    // 2. Verified wp_cursor_shape_device_v1::shape enum mappings (1..36 + aliases + none).
+    var shapes_ok: bol = wayland::cursor_shape_from_name("default") == 1 and
+    wayland::cursor_shape_from_name("pointer") == 4 and
+    wayland::cursor_shape_from_name("text") == 9 and
+    wayland::cursor_shape_from_name("nwse-resize") == 29 and
+    wayland::cursor_shape_from_name("col-resize") == 30 and
+    wayland::cursor_shape_from_name("row-resize") == 31 and
+    wayland::cursor_shape_from_name("all-scroll") == 32 and
+    wayland::cursor_shape_from_name("zoom-in") == 33 and
+    wayland::cursor_shape_from_name("zoom-out") == 34 and
+    wayland::cursor_shape_from_name("dnd-ask") == 35 and
+    wayland::cursor_shape_from_name("all-resize") == 36 and
+    wayland::cursor_shape_from_name("none") == wayland::SHAPE_NONE and
+    wayland::cursor_shape_from_name("bd_double_arrow") == 29 and
+    wayland::cursor_shape_from_name("unknown-shape") == 0;
+    bad = bad + expect_true(
+        "wp_cursor_shape enum maps verified values 1..36, aliases, and none",
+        shapes_ok
+    );
+
+    // 3. zwp_primary_selection_v1 wire FSM (data_offer -> offer MIME priority -> selection).
+    var[mut] cp: wayland::Client = wayland::new_test_client();
+    cp.prim_dev_id = 10;
+    var[mut] w_do: wayland::WireBuf = wayland::wire_buf();
+    w_do.u32(77);
+    var ok_do: bol = cp.dispatch_primary_wire(10, 0, [bor]w_do.bytes);
+    var[mut] w_m1: wayland::WireBuf = wayland::wire_buf();
+    w_m1.text("text/plain");
+    var ok_m1: bol = cp.dispatch_primary_wire(77, 0, [bor]w_m1.bytes);
+    var[mut] w_m2: wayland::WireBuf = wayland::wire_buf();
+    w_m2.text("text/plain;charset=utf-8");
+    var ok_m2: bol = cp.dispatch_primary_wire(77, 0, [bor]w_m2.bytes);
+    var[mut] w_m3: wayland::WireBuf = wayland::wire_buf();
+    w_m3.text("text/plain");
+    var ok_m3: bol = cp.dispatch_primary_wire(77, 0, [bor]w_m3.bytes);
+    var[mut] w_sel: wayland::WireBuf = wayland::wire_buf();
+    w_sel.u32(77);
+    var ok_sel: bol = cp.dispatch_primary_wire(10, 1, [bor]w_sel.bytes);
+    bad = bad + expect_true(
+        "zwp_primary_selection_v1 FSM adopts offer and keeps highest-priority UTF-8 MIME",
+        ok_do and ok_m1 and ok_m2 and ok_m3 and ok_sel and cp.prim_offer_id == 77 and cp.prim_offer_mime == "text/plain;charset=utf-8" and cp.prim_pending_offer_id == 0
+    );
+
+    // 4. Wayland DnD text/uri-list RFC 2483 decoding and POSIX shell quoting.
+    var raw_uris: str = "# comment line\r\nfile:///tmp/plain.txt\r\nfile:///tmp/my%20file.txt\r\nfile://localhost/tmp/it%27s%20ok.sh\r\nhttps://fol-lang.dev/a%20b\r\n";
+    var formatted: str = wayland::format_dnd_uris(raw_uris);
+    var expected: str = "/tmp/plain.txt '/tmp/my file.txt' '/tmp/it'\\''s ok.sh' 'https://fol-lang.dev/a%20b'";
+    bad = bad + expect_true(
+        "Wayland DnD format_dnd_uris decodes file:// URIs and quotes POSIX shell safely",
+        formatted == expected
+    );
+
+    // 5. Slice 6 config keys parsing.
+    var s6_cfg: app::Config = config::apply_text(
+        app::default_config(),
+        "progress-bar = bottom\nlink-previews = false\nclipboard-read = allow\nclipboard-write = deny\ncursor-click-to-move = false\nnotify-on-command-finish = 5s\nbackground-blur = false\n"
+    );
+    bad = bad + expect_true(
+        "Slice 6 config keys parse progress_bar, clipboard policy, notify threshold, and blur",
+        s6_cfg.progress_bar == app::PROG_BAR_BOTTOM and not s6_cfg.link_previews and s6_cfg.clipboard_read and not s6_cfg.clipboard_write and not s6_cfg.cursor_click_to_move and s6_cfg.notify_on_command_finish == 5000 and not s6_cfg.background_blur
+    );
+
+    // 6. Regression: wl_data_device UTF8_STRING MIME preservation and DnD action tracking.
+    var[mut] cd: wayland::Client = wayland::new_test_client();
+    cd.data_dev_id = 20;
+    var[mut] d_o1: wayland::WireBuf = wayland::wire_buf();
+    d_o1.u32(88);
+    var ok_d1: bol = cd.dispatch_data_wire(20, 0, [bor]d_o1.bytes);
+    var[mut] d_m1: wayland::WireBuf = wayland::wire_buf();
+    d_m1.text("UTF8_STRING");
+    var ok_d2: bol = cd.dispatch_data_wire(88, 0, [bor]d_m1.bytes);
+    var[mut] d_sel: wayland::WireBuf = wayland::wire_buf();
+    d_sel.u32(88);
+    var ok_d3: bol = cd.dispatch_data_wire(20, 5, [bor]d_sel.bytes);
+    var utf8_exact_ok: bol = ok_d1 and ok_d2 and ok_d3 and cd.sel_offer_id == 88 and cd.sel_offer_mime == "UTF8_STRING";
+
+    var[mut] d_o2: wayland::WireBuf = wayland::wire_buf();
+    d_o2.u32(99);
+    var ok_e0: bol = cd.dispatch_data_wire(20, 0, [bor]d_o2.bytes);
+    var[mut] d_mu: wayland::WireBuf = wayland::wire_buf();
+    d_mu.text("text/uri-list");
+    var ok_e1: bol = cd.dispatch_data_wire(99, 0, [bor]d_mu.bytes);
+    var[mut] d_ent: wayland::WireBuf = wayland::wire_buf();
+    d_ent.u32(5); d_ent.u32(1); d_ent.u32(0); d_ent.u32(0); d_ent.u32(99);
+    var ok_e2: bol = cd.dispatch_data_wire(20, 1, [bor]d_ent.bytes);
+    var act_zero_before: bol = cd.dnd_action == 0 and cd.dnd_accepted and cd.dnd_mime == "text/uri-list";
+    var[mut] d_act: wayland::WireBuf = wayland::wire_buf();
+    d_act.u32(1);
+    var ok_e3: bol = cd.dispatch_data_wire(99, 2, [bor]d_act.bytes);
+    var act_copy_ok: bol = cd.dnd_action == 1;
+    var empty_b: vec[int] = {};
+    var ok_e4: bol = cd.dispatch_data_wire(20, 2, [bor]empty_b);
+    bad = bad + expect_true(
+        "wl_data_device preserves exact UTF8_STRING MIME and tracks wl_data_offer.action",
+        utf8_exact_ok and ok_e0 and ok_e1 and ok_e2 and ok_e3 and ok_e4 and act_zero_before and act_copy_ok and cd.dnd_offer_id == 0 and cd.dnd_action == 0
+    );
+
+    return bad;
+};

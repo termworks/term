@@ -201,9 +201,13 @@ local function ensure_native()
     { "TERM_LIB_GBM", "gbm", "libgbm.so.1" },
     { "TERM_LIB_Z", "zlib", "libz.so.1" },
     { "TERM_LIB_PNG", "libpng", "libpng16.so.16" },
+    { "TERM_LIB_SYSTEMD", "libsystemd", "libsystemd.so.0" },
   }
   for _, entry in ipairs(lib_defs) do
     local path = pkg_lib_path(entry[2], entry[3])
+    if path == "" and entry[1] == "TERM_LIB_SYSTEMD" then
+      path = pkg_lib_path("libudev", entry[3])
+    end
     if path ~= "" then
       base[#base + 1] = "-D" .. entry[1] .. '="' .. path .. '"'
     end
@@ -211,7 +215,7 @@ local function ensure_native()
   for flag in (cflags_res.out or ""):gmatch("%S+") do
     base[#base + 1] = flag
   end
-  local sources = { "native/platform.c", "native/gpu.c", "native/sprites.c", "native/media.c" }
+  local sources = { "native/platform.c", "native/gpu.c", "native/sprites.c", "native/media.c", "native/dbus.c" }
   local objs = {}
   for _, src in ipairs(sources) do
     local obj = src:gsub("%.c$", ".o")
@@ -313,7 +317,7 @@ make.recipe{
   desc = "remove every build output",
   run = function()
     oslo.run{ "fol", "tool", "clean" }
-    sh.rm("-rf", ".fol", NAME, "native/libterm_platform.a", "native/platform.o", "native/gpu.o", "native/sprites.o", "native/media.o")
+    sh.rm("-rf", ".fol", NAME, "native/libterm_platform.a", "native/platform.o", "native/gpu.o", "native/sprites.o", "native/media.o", "native/dbus.o")
   end,
 }
 

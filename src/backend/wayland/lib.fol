@@ -3,6 +3,7 @@ use plat: pkg = {"plat"};
 use app: loc = {"../../core/app"};
 use config: loc = {"../../core/config"};
 use grid: loc = {"../../core/screen"};
+use osc: loc = {"../../core/screen/osc"};
 use kitty: loc = {"../../core/screen/kitty"};
 use input: loc = {"../../core/input"};
 use render: loc = {"../../render"};
@@ -90,6 +91,20 @@ pro wayland_event_loop(
         std::io::write_err("term: unable to open Wayland window (set WAYLAND_DISPLAY and XDG_RUNTIME_DIR)\n");
         return 1;
     } else {};
+    var init_es: int = client.effective_scale_120();
+    if (live_face and init_es > 120) {
+        var ipx: i32 = to_i32_w(scaled_font_px(cfg.font_size, init_es));
+        if (plat::term_font_set_size(face, ipx) == 0) {
+            atlas = render::build_atlas_ft(face);
+            cfg.cell_w = atlas.cell_w;
+            cfg.cell_h = atlas.cell_h;
+        } else {};
+    } else {};
+    client.set_blur(cfg.background_blur and cfg.opacity < 100);
+    var env_act_tok: str = std::os::env("XDG_ACTIVATION_TOKEN");
+    if (.len(env_act_tok) > 0) { client.activate_with_token(env_act_tok); } else {};
+    client.clear_scale_changed();
+    client.clear_resized();
 
     if (client.keymap_fd >= 0 and client.keymap_size > 1) {
         load_wayland_keymap(xkb, client.keymap_fd, client.keymap_size);
@@ -97,7 +112,8 @@ pro wayland_event_loop(
         client.keymap_fd = 0 - 1;
     } else {};
 
-    var g: app::Grid = app::compute_grid_sized(client.width, client.height, cfg.padding, cfg.cell_w, cfg.cell_h);
+    var init_pcfg: app::Config = cfg_for_phys(cfg, init_es);
+    var g: app::Grid = app::compute_grid_sized(client.width, client.height, init_pcfg.padding, cfg.cell_w, cfg.cell_h);
     var pty_fds: vec[int] = std::term::pty_open(g.cols, g.rows, client.width, client.height);
     if (.len(pty_fds) < 2 or pty_fds[0] < 0 or pty_fds[1] < 0) {
         client.close();
@@ -123,6 +139,8 @@ pro wayland_event_loop(
     var[mut] screen: grid::Screen = grid::new_screen(g.cols, g.rows, cfg.fg_rgb, cfg.bg_rgb);
     screen.set_pixel_size(g.cols * cfg.cell_w, g.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
     screen.cursor_shape = cfg.cursor_shape;
+    var dbus: plat::DbusClient = plat::term_dbus_open() || return 1;
+    var dbus_fd: int = render::adopt_dbus_handle([bor]dbus);
     var blink_fd: int = std::unix::timerfd_open(true);
     if (blink_fd >= 0) {
         var armed: int = std::unix::timerfd_arm(blink_fd, app::CURSOR_BLINK_MS, app::CURSOR_BLINK_MS);
@@ -137,6 +155,8 @@ pro wayland_event_loop(
         screen = screen,
         st = new_input_state(init_focused),
     };
+    ctx.sync_screen_config(cfg);
+    ctx.sync_initial_dbus_theme([bor]dbus);
     var[mut] sync_w: SyncWatch = { start_ms = 0, last_seq = 0 };
     var[mut] code: int = 0;
 
@@ -147,22 +167,42 @@ pro wayland_event_loop(
             ctx.client.clear_keymap_fd();
         } else {};
 
+        if (ctx.client.scale_changed) {
+            ctx.client.clear_scale_changed();
+            var es: int = ctx.client.effective_scale_120();
+            if (live_face) {
+                var spx32: i32 = to_i32_w(scaled_font_px(cfg.font_size, es));
+                if (plat::term_font_set_size(face, spx32) == 0) {
+                    atlas = render::build_atlas_ft(face);
+                    cfg.cell_w = atlas.cell_w;
+                    cfg.cell_h = atlas.cell_h;
+                } else {};
+            } else {};
+            if (not ctx.client.resized) {
+                var spcfg: app::Config = cfg_for_phys(cfg, es);
+                var sg: app::Grid = app::compute_grid_sized(ctx.client.width, ctx.client.height, spcfg.padding, cfg.cell_w, cfg.cell_h);
+                ctx.screen.resize(sg.cols, sg.rows);
+                ctx.screen.set_pixel_size(sg.cols * cfg.cell_w, sg.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
+                var rzs: int = std::term::pty_resize(master, sg.cols, sg.rows, ctx.client.width, ctx.client.height);
+            } else {};
+            ctx.client.mark_dirty();
+        } else {};
+
         if (ctx.client.resized) {
             ctx.client.clear_resized();
-            var ng: app::Grid = app::compute_grid_sized(ctx.client.width, ctx.client.height, cfg.padding, cfg.cell_w, cfg.cell_h);
+            var r_pcfg: app::Config = cfg_for_phys(cfg, ctx.client.effective_scale_120());
+            var ng: app::Grid = app::compute_grid_sized(ctx.client.width, ctx.client.height, r_pcfg.padding, cfg.cell_w, cfg.cell_h);
             ctx.screen.resize(ng.cols, ng.rows);
             ctx.screen.set_pixel_size(ng.cols * cfg.cell_w, ng.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
             var rz: int = std::term::pty_resize(master, ng.cols, ng.rows, ctx.client.width, ctx.client.height);
             ctx.client.mark_dirty();
         } else {};
 
-        if (ctx.screen.clipboard_dirty) {
-            var cb: str = ctx.screen.take_clipboard();
-            ctx.client.set_clipboard(cb);
-        } else {};
+        var pcfg: app::Config = cfg_for_phys(cfg, ctx.client.effective_scale_120());
+        ctx.sync_desktop_io([bor]dbus, master, pcfg);
 
-        ctx.dispatch_events(xkb, master, cfg, cfg.font_size, blink_fd, repeat_fd, false);
-        ctx.sync_ime(master, cfg);
+        ctx.dispatch_events(xkb, master, pcfg, cfg.font_size, blink_fd, repeat_fd, false);
+        ctx.sync_ime(master, pcfg);
 
         if (.len(ctx.screen.replies) > 0) {
             var rep: vec[int] = ctx.screen.take_replies();
@@ -195,9 +235,9 @@ pro wayland_event_loop(
                 var dfoc: bol = ctx.client.focused;
                 var dblk: bol = ctx.st.blink_on;
                 if (live_face) {
-                    render::draw_screen_mmap_ft(map, dw, dw, dh, cfg, [bor]ctx.screen, [bor]atlas, face, dfoc, dblk);
+                    render::draw_screen_mmap_ft(map, dw, dw, dh, pcfg, [bor]ctx.screen, [bor]atlas, face, dfoc, dblk);
                 } else {
-                    render::draw_screen_mmap(map, dw, dw, dh, cfg, [bor]ctx.screen, [bor]atlas, dfoc, dblk);
+                    render::draw_screen_mmap(map, dw, dw, dh, pcfg, [bor]ctx.screen, [bor]atlas, dfoc, dblk);
                 };
                 if (not ctx.client.present()) {
                     code = 1;
@@ -215,10 +255,15 @@ pro wayland_event_loop(
             if (repeat_fd >= 0) { handles.push(repeat_fd); events.push(std::unix::POLL_IN); } else {};
             if (sig_fd >= 0) { handles.push(sig_fd); events.push(std::unix::POLL_IN); } else {};
             if (ino_fd >= 0) { handles.push(ino_fd); events.push(std::unix::POLL_IN); } else {};
+            if (dbus_fd >= 0) { handles.push(dbus_fd); events.push(std::unix::POLL_IN); } else {};
 
             var[mut] poll_ms: int = sync_w.poll_timeout(ctx.screen.sync_output, 0 - 1);
             poll_ms = fold_timeout_ms(poll_ms, ctx.screen.next_kitty_anim_ms(std::time::now_ms()));
+            poll_ms = fold_progress_timeout(poll_ms, [bor]ctx.screen, cfg);
             var ready: vec[int] = std::unix::poll(handles, events, poll_ms);
+            if (.len(ready) == 0 and ctx.screen.progress_state == osc::PROG_INDETERMINATE and cfg.progress_bar != app::PROG_BAR_HIDDEN) {
+                ctx.client.mark_dirty();
+            } else {};
             var rlen: int = .len(ready);
             var[mut] r: int = 0;
             loop (r + 1 < rlen) {
@@ -265,22 +310,32 @@ pro wayland_event_loop(
                                         if (.len(changed) > 0) {
                                             var prev_cfg: app::Config = cfg;
                                             cfg = config::load_config(cfg, cfg_path);
+                                            var res: int = ctx.client.effective_scale_120();
                                             if (cfg.font_family != prev_cfg.font_family or cfg.font_size != prev_cfg.font_size or cfg.font_variation != prev_cfg.font_variation or cfg.symbol_map != prev_cfg.symbol_map or cfg.adjust_cell_w != prev_cfg.adjust_cell_w or cfg.adjust_cell_h != prev_cfg.adjust_cell_h or cfg.adjust_baseline != prev_cfg.adjust_baseline) {
-                                                atlas = render::load_font_atlas_cfg(cfg);
+                                                var[mut] fcfg: app::Config = cfg;
+                                                fcfg.font_size = scaled_font_px(cfg.font_size, res);
+                                                atlas = render::load_font_atlas_cfg(fcfg);
                                                 live_face = false;
                                                 cfg.cell_w = atlas.cell_w;
                                                 cfg.cell_h = atlas.cell_h;
                                             } else {};
                                             ctx.screen.apply_theme(cfg.fg_rgb, cfg.bg_rgb, cfg.cursor_shape);
+                                            ctx.sync_screen_config(cfg);
+                                            ctx.client.set_blur(cfg.background_blur and cfg.opacity < 100);
                                             notify_theme_if_flipped(master, [bor]ctx.screen, prev_cfg.bg_rgb, cfg.bg_rgb);
-                                            var rg: app::Grid = app::compute_grid_sized(ctx.client.width, ctx.client.height, cfg.padding, cfg.cell_w, cfg.cell_h);
+                                            var rpcfg: app::Config = cfg_for_phys(cfg, res);
+                                            var rg: app::Grid = app::compute_grid_sized(ctx.client.width, ctx.client.height, rpcfg.padding, cfg.cell_w, cfg.cell_h);
                                             ctx.screen.resize(rg.cols, rg.rows);
                                             ctx.screen.set_pixel_size(rg.cols * cfg.cell_w, rg.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
                                             var rzp: int = std::term::pty_resize(master, rg.cols, rg.rows, ctx.client.width, ctx.client.height);
                                             ctx.screen.mark_all_dirty();
                                             ctx.client.mark_dirty();
                                         } else {};
-                                    } else {};
+                                    } else {
+                                        if (fd == dbus_fd and dbus_fd >= 0) {
+                                            ctx.handle_dbus_poll([bor]dbus, master);
+                                        } else {};
+                                    };
                                 };
                             };
                         };
@@ -292,6 +347,8 @@ pro wayland_event_loop(
     };
 
     if (ino_fd >= 0) { var c1: int = std::unix::close(ino_fd); } else {};
+    if (dbus_fd >= 0) { var cd: int = std::unix::close(dbus_fd); } else {};
+    plat::term_dbus_close([mov]dbus);
     if (sig_fd >= 0) { var c2: int = std::unix::close(sig_fd); } else {};
     if (repeat_fd >= 0) { var c3: int = std::unix::close(repeat_fd); } else {};
     if (blink_fd >= 0) { var c4: int = std::unix::close(blink_fd); } else {};

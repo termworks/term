@@ -1,0 +1,146 @@
+// Shared Wayland desktop integration: HiDPI scaling, cursor shapes, DnD, BEL, OSC 52, and D-Bus.
+
+fun to_i32_w(v: int): i32 = {
+    return .narrow(v) || 0;
+};
+
+fun scaled_font_px(font_size: int, scale_120: int): int = {
+    var px: int = wayland::scale_px(font_size, scale_120);
+    if (px < 8) { return 8; } else {};
+    if (px > 256) { return 256; } else {};
+    return px;
+};
+
+fun cfg_for_phys(cfg: app::Config, scale_120: int): app::Config = {
+    var[mut] out: app::Config = cfg;
+    out.padding = wayland::scale_px(cfg.padding, scale_120);
+    return out;
+};
+
+pro (WaylandCtx[mut, bor])sync_screen_config(cfg: app::Config): non = {
+    self.screen.set_clipboard_policy(cfg.clipboard_read, cfg.clipboard_write);
+    self.screen.set_notify_cmd_threshold(cfg.notify_on_command_finish);
+    return;
+};
+
+pro (WaylandCtx[mut, bor])sync_initial_dbus_theme(dbus[bor]: plat::DbusClient): non = {
+    var scheme: int = .widen(plat::term_dbus_color_scheme(dbus));
+    if (scheme == 1 or scheme == 2) {
+        self.screen.set_portal_color_scheme(scheme);
+    } else {};
+    return;
+};
+
+pro (WaylandCtx[mut, bor])sync_pointer_shape(cfg: app::Config): non = {
+    var[mut] shape: int = wayland::SHAPE_TEXT;
+    var shift_bypass: bol = cfg.mouse_shift_capture and input::has_shift(self.client.mods);
+    if (self.screen.hover_row >= 0) {
+        shape = wayland::SHAPE_POINTER;
+    } else {
+        if (.len(self.screen.pointer_shape) > 0) {
+            var mapped: int = osc::cursor_shape_enum(self.screen.pointer_shape);
+            if (mapped != 0) {
+                shape = mapped;
+            } else {
+                if (self.screen.mouse_mode > 0 and not shift_bypass) { shape = wayland::SHAPE_DEFAULT; } else {};
+            };
+        } else {
+            if (self.screen.mouse_mode > 0 and not shift_bypass) {
+                shape = wayland::SHAPE_DEFAULT;
+            } else {};
+        };
+    };
+    if (self.screen.pointer_dirty) {
+        var ignored: str = self.screen.take_pointer_shape();
+    } else {};
+    self.client.set_cursor_shape(shape);
+    return;
+};
+
+pro (WaylandCtx[mut, bor])sync_desktop_io(dbus[bor]: plat::DbusClient, master: int, cfg: app::Config): non = {
+    if (.len(self.client.dnd_drop_out) > 0) {
+        var dropped: str = self.client.take_dnd_drop();
+        if (.len(dropped) > 0) {
+            var pasted: vec[int] = input::wrap_paste(dropped, self.screen.bracketed_paste);
+            write_all_pty(master, [bor]pasted);
+            self.client.mark_dirty();
+        } else {};
+    } else {};
+
+    if (self.screen.take_bell()) {
+        self.client.ring_bell();
+    } else {};
+
+    if (self.screen.clipboard_dirty) {
+        var cb: str = self.screen.take_clipboard();
+        self.client.set_clipboard(cb);
+    } else {};
+
+    if (self.screen.primary_dirty) {
+        var pr: str = self.screen.take_primary();
+        self.client.set_primary(pr);
+    } else {};
+
+    if (self.screen.clip_read_req) {
+        var req: grid::ClipReadReq = self.screen.take_clip_read_req();
+        if (req.active) {
+            var[mut] txt: str = "";
+            if (req.target_mask == osc::CLIP_TARGET_PRIMARY) {
+                txt = self.client.read_primary();
+            } else {
+                txt = self.client.read_clipboard();
+            };
+            self.screen.reply_clipboard_read(req.sel_str, txt, req.use_bel);
+        } else {};
+    } else {};
+
+    var notifs: vec[osc::NotifyEvent] = self.screen.take_notifications();
+    var nn: int = .len(notifs);
+    var[mut] ni: int = 0;
+    loop (ni < nn) {
+        var ev: osc::NotifyEvent = notifs[ni];
+        if (ev.kind == osc::NOTIFY_CLOSE) {
+            var nid: str = ev.id;
+            var rc: i32 = plat::term_dbus_close_notify(dbus, [bor]nid);
+        } else {
+            var skip: bol = (ev.occasion == osc::NOTIFY_OCC_UNFOCUSED or ev.occasion == osc::NOTIFY_OCC_INVISIBLE) and self.client.focused;
+            if (not skip) {
+                var nid: str = ev.id;
+                var ntitle: str = ev.title;
+                var nbody: str = ev.body;
+                var nicon: str = ev.icon_name;
+                var rc: i32 = plat::term_dbus_notify(
+                    dbus, [bor]nid, [bor]ntitle, [bor]nbody,
+                    to_i32_w(ev.urgency), [bor]nicon, to_i32_w(ev.timeout_ms),
+                );
+            } else {};
+        };
+        ni = ni + 1;
+    };
+
+    self.sync_pointer_shape(cfg);
+    return;
+};
+
+pro (WaylandCtx[mut, bor])handle_dbus_poll(dbus[bor]: plat::DbusClient, master: int): non = {
+    var mask: int = .widen(plat::term_dbus_poll(dbus));
+    if (.bit_and(mask, 1) != 0) {
+        var scheme: int = .widen(plat::term_dbus_color_scheme(dbus));
+        self.screen.set_portal_color_scheme(scheme);
+        if (self.screen.color_scheme_notify and (scheme == 1 or scheme == 2)) {
+            var seq: vec[int] = .str_bytes(.byte_to_str(27) + "[?997;" + std::fmt::int_to_str(scheme) + "n");
+            write_all_pty(master, [bor]seq);
+        } else {};
+    } else {};
+    if (.bit_and(mask, 2) != 0) {
+        self.client.request_activation();
+    } else {};
+    return;
+};
+
+fun fold_progress_timeout(base_ms: int, screen[bor]: grid::Screen, cfg: app::Config): int = {
+    if (screen.progress_state == osc::PROG_INDETERMINATE and cfg.progress_bar != app::PROG_BAR_HIDDEN) {
+        return fold_timeout_ms(base_ms, 33);
+    } else {};
+    return base_ms;
+};

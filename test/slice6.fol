@@ -1,0 +1,290 @@
+// Slice 6 unit tests: OSC 4/104/17/19/21/110-119/30001/30101, CSI # P/Q/R, OSC 22, 9;4, 99, 777, 8, 52, 133, 1337, 7501, 66.
+
+pro[] run_slice6_tests(): int = {
+    var[mut] bad: int = 0;
+    var esc: str = .byte_to_str(27);
+    var bel: str = .byte_to_str(7);
+    var st: str = esc + "\\";
+
+    // 1. Dynamic palette (OSC 4/104), selection colors (OSC 17/19), bare resets (110..119), OSC 21, and Color Stack.
+    var[mut] ps: grid::Screen = grid::new_screen(20, 4, 0xd8dee9, 0x0e1015);
+    var pseq1: vec[int] = .str_bytes(
+        esc + "[?2031h" +
+        esc + "]4;1;#ff0000;2;rgb:0/f/0" + st +
+        esc + "]4;1;?" + bel +
+        esc + "]17;#223344" + st +
+        esc + "]19;#ddeeff" + st +
+        esc + "]17;?" + st +
+        esc + "]19;?" + st
+    );
+    ps.feed([bor]pseq1);
+    var prep1: str = .str_from_bytes(ps.take_replies());
+    var pal_set_ok: bol = ps.resolve_palette(1) == 0xff0000 and ps.resolve_palette(2) == 0x00ff00;
+    var pal_rep_ok: bol = std::strn::contains(prep1, "]4;1;rgb:ffff/0000/0000" + bel) and
+    std::strn::contains(prep1, "]17;rgb:2222/3333/4444" + st) and
+    std::strn::contains(prep1, "]19;rgb:dddd/eeee/ffff" + st);
+    bad = bad + expect_true(
+        "OSC 4 multi-pair, XParseColor rgb:0/f/0, and OSC 17/19 set/query work",
+        pal_set_ok and pal_rep_ok and ps.sel_bg_override == 0x223344 and ps.sel_fg_override == 0xddeeff
+    );
+
+    var pseq2: vec[int] = .str_bytes(
+        esc + "]104;1" + st +
+        esc + "]11;#fafafa" + st +
+        esc + "]111" + st +
+        esc + "]117" + st +
+        esc + "]119" + st
+    );
+    ps.feed([bor]pseq2);
+    var prep2: str = .str_from_bytes(ps.take_replies());
+    var rst_one_ok: bol = ps.resolve_palette(1) == grid::ansi_color(1) and ps.resolve_palette(2) == 0x00ff00;
+    var bare104: vec[int] = .str_bytes(esc + "]104" + st);
+    ps.feed([bor]bare104);
+    bad = bad + expect_true(
+        "bare OSC 104/111/117/119 reset colors and emit Mode ?2031 flips",
+        rst_one_ok and ps.resolve_palette(2) == grid::ansi_color(2) and ps.default_bg == 0x0e1015 and ps.sel_bg_override < 0 and ps.sel_fg_override < 0 and std::strn::contains(prep2, "[?997;2n") and std::strn::contains(prep2, "[?997;1n")
+    );
+
+    var osc21_seq: vec[int] = .str_bytes(
+        esc + "]21;foreground=#112233;4=#445566;foreground=?;4=?;visual_bell=?" + st
+    );
+    ps.feed([bor]osc21_seq);
+    var r21: str = .str_from_bytes(ps.take_replies());
+    bad = bad + expect_true(
+        "OSC 21 batches queries and returns empty for unset optional colors",
+        ps.default_fg == 0x112233 and ps.resolve_palette(4) == 0x445566 and std::strn::contains(r21, "]21;foreground=rgb:1111/2222/3333;4=rgb:4444/5555/6666;visual_bell=" + st)
+    );
+
+    // Color stack: OSC 30001/30101 and CSI # P / Q / R.
+    var stack_seq: vec[int] = .str_bytes(
+        esc + "]30001" + st +
+        esc + "[#R" +
+        esc + "]4;4;#abcdef" + st +
+        esc + "]10;#010203" + st +
+        esc + "]30101" + st +
+        esc + "[#P" +
+        esc + "]4;5;#123456" + st +
+        esc + "[#Q"
+    );
+    ps.feed([bor]stack_seq);
+    var rstack: str = .str_from_bytes(ps.take_replies());
+    bad = bad + expect_true(
+        "OSC 30001/30101 and CSI # P/Q/R push, report depth, and restore palette",
+        std::strn::contains(rstack, "[1#Q") and ps.resolve_palette(4) == 0x445566 and ps.default_fg == 0x112233 and ps.resolve_palette(5) == grid::ansi_color(5)
+    );
+
+    // 2. OSC 22 Pointer shape stack, queries, verified enums, and alt-screen isolation.
+    var[mut] ptrs: grid::Screen = grid::new_screen(20, 4, 0xd8dee9, 0x0e1015);
+    var ptr_seq: vec[int] = .str_bytes(
+        esc + "]22;pointer" + st +
+        esc + "]22;>not-a-shape,grab,wait" + st +
+        esc + "]22;?__current__" + st +
+        esc + "]22;?pointer,bogus,ew-resize" + st +
+        esc + "[?1049h" +
+        esc + "]22;crosshair" + st
+    );
+    ptrs.feed([bor]ptr_seq);
+    var ptr_alt_shape: str = ptrs.pointer_shape;
+    var ptr_pop_seq: vec[int] = .str_bytes(esc + "[?1049l" + esc + "]22;<" + st);
+    ptrs.feed([bor]ptr_pop_seq);
+    var prep_ptr: str = .str_from_bytes(ptrs.take_replies());
+    var enums_ok: bol = osc::cursor_shape_enum("nwse-resize") == 29 and
+    osc::cursor_shape_enum("col-resize") == 30 and
+    osc::cursor_shape_enum("row-resize") == 31 and
+    osc::cursor_shape_enum("all-scroll") == 32 and
+    osc::cursor_shape_enum("zoom-in") == 33 and
+    osc::cursor_shape_enum("zoom-out") == 34 and
+    osc::cursor_shape_enum("left_ptr") == 1 and
+    osc::cursor_shape_enum("xterm") == 9;
+    bad = bad + expect_true(
+        "OSC 22 stack, queries, alt-screen isolation, and verified enums work",
+        ptr_alt_shape == "crosshair" and ptrs.pointer_shape == "pointer" and std::strn::contains(prep_ptr, "]22;grab" + st) and std::strn::contains(prep_ptr, "]22;1,0,1" + st) and enums_ok
+    );
+
+    // 3. OSC 9;4 progress bar, OSC 9, OSC 777, and chunked OSC 99 notifications.
+    var[mut] ns: grid::Screen = grid::new_screen(20, 4, 0xd8dee9, 0x0e1015);
+    var p1: vec[int] = .str_bytes(esc + "]9;4;1;75" + st);
+    ns.feed([bor]p1);
+    var pr1: bol = ns.progress_state == 1 and ns.progress_value == 75;
+    var p2: vec[int] = .str_bytes(esc + "]9;4;2" + st);
+    ns.feed([bor]p2);
+    var pr2: bol = ns.progress_state == 2 and ns.progress_value == 100;
+    var p3: vec[int] = .str_bytes(esc + "]9;4;3" + st);
+    ns.feed([bor]p3);
+    var pr3: bol = ns.progress_state == 3;
+    var p4: vec[int] = .str_bytes(esc + "]9;4;4;50" + st);
+    ns.feed([bor]p4);
+    var pr4: bol = ns.progress_state == 4 and ns.progress_value == 50;
+    var p0: vec[int] = .str_bytes(esc + "]9;4;0" + st);
+    ns.feed([bor]p0);
+    bad = bad + expect_true(
+        "OSC 9;4 progress bar transitions normal/error/indeterminate/paused/none",
+        pr1 and pr2 and pr3 and pr4 and ns.progress_state == 0 and ns.progress_value == 0
+    );
+
+    var nseq: vec[int] = .str_bytes(
+        esc + "]777;notify;Build;Done" + st +
+        esc + "]777;oslo;ready" + st +
+        esc + "]99;i=n1:d=0:p=title:a=focus,report:c=1;Alert" + st +
+        esc + "]99;i=n1:d=0:p=body:e=1;aGVsbG8=" + st +
+        esc + "]99;i=n1:d=0:p=buttons;Open" + st +
+        esc + "]99;i=n1:d=1:p=icon:g=ic1;AQID" + st +
+        esc + "]99;i=n2:d=1:p=title:g=ic1;Second" + st +
+        esc + "]99;p=?" + st +
+        esc + "]99;p=alive" + st +
+        esc + "]99;i=n1:p=close" + st
+    );
+    ns.feed([bor]nseq);
+    var notifs = ns.take_notifications();
+    ns.on_notification_activated("n1", 0);
+    ns.on_notification_closed("n1");
+    var nrep: str = .str_from_bytes(ns.take_replies());
+    var n_ok: bol = .len(notifs) == 4 and
+    notifs[0].title == "Build" and notifs[0].body == "Done" and
+    notifs[1].id == "n1" and notifs[1].title == "Alert" and notifs[1].body == "hello" and
+    .len(notifs[1].buttons) == 1 and notifs[1].buttons[0] == "Open" and
+    .len(notifs[1].icon_bytes) == 3 and notifs[1].icon_bytes[0] == 1 and
+    .len(notifs[2].icon_bytes) == 3 and notifs[3].kind == osc::NOTIFY_CLOSE and
+    .len(ns.custom_oscs) == 1 and ns.custom_oscs[0] == "777;oslo;ready";
+    var nrep_ok: bol = std::strn::contains(nrep, "]99;p=?;a=focus,report") and
+    std::strn::contains(nrep, "]99;p=alive;n1,n2") and
+    std::strn::contains(nrep, "]99;i=n1;0") and
+    std::strn::contains(nrep, "]99;i=n1:p=close;");
+    bad = bad + expect_true(
+        "OSC 777;notify, chunked OSC 99, icon cache g=, p=?, p=alive, and callbacks work",
+        n_ok and nrep_ok
+    );
+
+    // 4. OSC 8 per-cell interned hyperlinks + hover + compaction.
+    var[mut] ls: grid::Screen = grid::new_screen(10, 3, 0xd8dee9, 0x0e1015);
+    var lseq: vec[int] = .str_bytes(
+        esc + "]8;id=g1;https://a.dev" + st + "AB" + esc + "]8;;" + st + " " +
+        esc + "]8;id=g1;https://a.dev" + st + "CD" + esc + "]8;;" + st
+    );
+    ls.feed([bor]lseq);
+    var lid_a: int = ls.cell_at(0, 0).link_id;
+    var lid_sp: int = ls.cell_at(2, 0).link_id;
+    var lid_c: int = ls.cell_at(3, 0).link_id;
+    ls.set_hover_url(3, 0, false);
+    var hover_ok: bol = ls.hover_link_id == lid_a and ls.hover_url == "https://a.dev" and ls.url_at(0, 0) == "https://a.dev";
+    ls.compact_hyperlinks();
+    bad = bad + expect_true(
+        "OSC 8 interns id= across spans, hovers multi-span, and compacts cleanly",
+        lid_a > 0 and lid_sp == 0 and lid_c == lid_a and hover_ok and ls.url_at(3, 0) == "https://a.dev"
+    );
+
+    // 5. OSC 52 read/write/primary/policy + pure-FOL base64 reply.
+    var[mut] cs: grid::Screen = grid::new_screen(12, 2, 0xd8dee9, 0x0e1015);
+    var cseq1: vec[int] = .str_bytes(
+        esc + "]52;c;aGVsbG8=" + st +
+        esc + "]52;p;d29ybGQ=" + st +
+        esc + "]52;c;?" + bel
+    );
+    cs.feed([bor]cseq1);
+    var denied_read: bol = not cs.clip_read_req;
+    var got_c: str = cs.take_clipboard();
+    var got_p: str = cs.take_primary();
+    cs.set_clipboard_policy(true, true);
+    var cseq2: vec[int] = .str_bytes(esc + "]52;cp;aGk=" + st + esc + "]52;p;?" + bel);
+    cs.feed([bor]cseq2);
+    var creq: grid::ClipReadReq = cs.take_clip_read_req();
+    cs.reply_clipboard_read(creq.sel_str, "abc", creq.use_bel);
+    var crep: str = .str_from_bytes(cs.take_replies());
+    bad = bad + expect_true(
+        "OSC 52 handles c/p/cp targets, read policy gating, and base64 reply",
+        denied_read and got_c == "hello" and got_p == "world" and cs.take_clipboard() == "hi" and cs.take_primary() == "hi" and creq.active and creq.target_mask == osc::CLIP_TARGET_PRIMARY and crep == (esc + "]52;p;YWJj" + bel)
+    );
+
+    // 6. OSC 133;A/B/C/D/P + prompt click-to-move + select_output + OSC 1337 + OSC 7501.
+    var[mut] ss: grid::Screen = grid::new_screen(30, 5, 0xd8dee9, 0x0e1015);
+    var sseq1: vec[int] = .str_bytes(
+        esc + "]133;A;k=i;cl=line" + st + "$ " + esc + "]133;B" + st + "echo hi" +
+        esc + "]133;C;cmdline_url=echo%20hi" + st + "\r\nOUT1\r\nOUT2" +
+        esc + "]133;D;0" + st + "\r\n" +
+        esc + "]133;A;k=i;cl=line" + st + "$ " + esc + "]133;B" + st + "abcdef" +
+        esc + "]1337;SetUserVar=foo=YmFy" + st +
+        esc + "]7501;working" + st
+    );
+    ss.feed([bor]sseq1);
+    var move_seq: vec[int] = ss.prompt_click_move_seq(4, 3);
+    var sel_ok: bol = ss.select_output_at(1);
+    var out_txt: str = ss.last_command_output();
+    bad = bad + expect_true(
+        "OSC 133 prompt/output/click-to-move, 1337 SetUserVar, and 7501 work",
+        .str_from_bytes(move_seq) == (esc + "[D" + esc + "[D" + esc + "[D" + esc + "[D") and sel_ok and std::strn::contains(out_txt, "OUT1") and std::strn::contains(out_txt, "OUT2") and ss.shell.last_cmdline == "echo hi" and ss.get_user_var("foo") == "bar" and ss.shell.program_status == "working"
+    );
+
+    // 7. OSC 66 Kitty text sizing & exact hexe probes (w=1 and s=2).
+    var[mut] hs: grid::Screen = grid::new_screen(20, 6, 0xd8dee9, 0x0e1015);
+    var hprobe: vec[int] = .str_bytes(
+        esc + "]66;w=1; " + st + esc + "[6n" +
+        esc + "]66;s=2; " + st + esc + "[6n"
+    );
+    hs.feed([bor]hprobe);
+    var hrep: str = .str_from_bytes(hs.take_replies());
+    bad = bad + expect_true(
+        "OSC 66 matches exact hexe probes (w=1 advances +1, s=2 advances +2)",
+        std::strn::contains(hrep, "[1;2R") and std::strn::contains(hrep, "[1;4R")
+    );
+
+    var[mut] sz: grid::Screen = grid::new_screen(30, 6, 0xd8dee9, 0x0e1015);
+    var szseq: vec[int] = .str_bytes(esc + "]66;s=3:n=2:d=3:v=2:h=2;Hello" + st);
+    sz.feed([bor]szseq);
+    var spans: vec[grid::VisibleSizedSpan] = sz.visible_sized_spans();
+    sz.sel_active = true;
+    sz.sel_start_col = 0;
+    sz.sel_start_row = 0;
+    sz.sel_end_col = 14;
+    sz.sel_end_row = 0;
+    var copied: str = sz.selected_text();
+    var c0_sized: bol = .bit_and(sz.cell_at(0, 0).flags, grid::FLAG_SIZED_TEXT) != 0;
+    var ed2: vec[int] = .str_bytes(esc + "[2J");
+    sz.feed([bor]ed2);
+    bad = bad + expect_true(
+        "OSC 66 records SizedTextSpan, stamps FLAG_SIZED_TEXT, copies text, and clears on ED 2",
+        .len(spans) == 1 and spans[0].span_cols == 15 and spans[0].span_rows == 3 and spans[0].frac_n == 2 and spans[0].frac_d == 3 and c0_sized and copied == "Hello" and .len(sz.visible_sized_spans()) == 0
+    );
+
+    // 8. Regression: BCE color_meta preservation, OSC 4 live BCE repaint, OSC 66 reflow, OSC 52 b64 guard, URL safety.
+    var[mut] bce: grid::Screen = grid::new_screen(12, 3, 0xd8dee9, 0x0e1015);
+    var bce_seq: vec[int] = .str_bytes(
+        esc + "[44m" + esc + "[2J" +
+        esc + "[48;2;10;20;30m" + esc + "[2;1H" + esc + "[K"
+    );
+    bce.feed([bor]bce_seq);
+    var bce_pal0: int = bce.resolve_cell_bg(bce.cell_at(0, 0));
+    var bce_rgb: int = bce.resolve_cell_bg(bce.cell_at(0, 1));
+    var bce_mut: vec[int] = .str_bytes(esc + "]4;4;#112233" + st);
+    bce.feed([bor]bce_mut);
+    var bce_pal1: int = bce.resolve_cell_bg(bce.cell_at(0, 0));
+    bad = bad + expect_true(
+        "BCE erase preserves ANSI palette and truecolor backgrounds for live resolution",
+        bce_pal0 == grid::ansi_color(4) and bce_pal1 == 0x112233 and bce_rgb == 0x0a141e
+    );
+
+    var[mut] rf: grid::Screen = grid::new_screen(20, 4, 0xd8dee9, 0x0e1015);
+    var rf_seq: vec[int] = .str_bytes(esc + "]66;s=2;Big" + st);
+    rf.feed([bor]rf_seq);
+    rf.resize(14, 4);
+    var rf_flag_cleared: bol = .bit_and(rf.cell_at(0, 0).flags, grid::FLAG_SIZED_TEXT) == 0;
+    bad = bad + expect_true(
+        "OSC 66 strips FLAG_SIZED_TEXT and clears stale spans on width reflow",
+        rf_flag_cleared and .len(rf.visible_sized_spans()) == 0
+    );
+
+    var[mut] b64s: grid::Screen = grid::new_screen(10, 2, 0xd8dee9, 0x0e1015);
+    var bad_b64: vec[int] = .str_bytes(esc + "]52;c;not!valid*base64" + st);
+    b64s.feed([bor]bad_b64);
+    var url_safe_ok: bol = osc::is_safe_open_url("https://fol-lang.dev/docs") and
+    osc::is_safe_open_url("http://localhost:8080") and
+    osc::is_safe_open_url("file:///tmp/readme.md") and
+    not osc::is_safe_open_url("javascript:alert(1)") and
+    not osc::is_safe_open_url("--option") and
+    not osc::is_safe_open_url("https://bad\nurl");
+    bad = bad + expect_true(
+        "OSC 52 rejects malformed base64 and URL opener rejects unsafe schemes",
+        not b64s.clipboard_dirty and url_safe_ok
+    );
+
+    return bad;
+};

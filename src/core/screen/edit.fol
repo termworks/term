@@ -44,7 +44,7 @@ pro (Screen[mut, bor])scroll_up_region(top: int, bottom: int, count: int, push_s
     var[mut] buf: vec[Cell] = self.cells;
     var[mut] d: vec[int] = self.dirty;
     var[mut] w: vec[int] = self.wrapped;
-    var blank: Cell = blank_cell(self.cur_fg, self.cur_bg);
+    var blank: Cell = self.cur_blank_cell();
     var[mut] r: int = top;
     loop (r <= bottom - n) {
         var dst: int = r * cols;
@@ -91,6 +91,7 @@ pro (Screen[mut, bor])scroll_up_region(top: int, bottom: int, count: int, push_s
     } else {
         self.kitty_main.on_scroll_up(top, bottom, n, push_sb, self.sb_rows, self.rows, false);
     };
+    self.sized_on_scroll_up(top, bottom, n, push_sb);
     return;
 };
 
@@ -112,7 +113,7 @@ pro[exp] (Screen[mut, bor])scroll_down(top: int, bottom: int, count: int): non =
     var[mut] buf: vec[Cell] = self.cells;
     var[mut] d: vec[int] = self.dirty;
     var[mut] w: vec[int] = self.wrapped;
-    var blank: Cell = blank_cell(self.cur_fg, self.cur_bg);
+    var blank: Cell = self.cur_blank_cell();
     var[mut] r: int = bottom;
     loop (r >= top + n) {
         var dst: int = r * cols;
@@ -160,6 +161,7 @@ pro[exp] (Screen[mut, bor])scroll_down(top: int, bottom: int, count: int): non =
     } else {
         self.kitty_main.on_scroll_down(top, bottom, n, self.sb_rows, false);
     };
+    self.sized_on_scroll_down(top, bottom, n);
     return;
 };
 
@@ -233,7 +235,7 @@ pro[exp] (Screen[mut, bor])put_char(cp: int): non = {
     if (w == 2 and self.cur_col + 1 > rlim and self.cur_col > self.eff_left()) {
         if (self.auto_wrap) {
             var pad_idx: int = (self.cur_row * self.cols) + self.cur_col;
-            self.cells[pad_idx] = wide_spacer_cell(self.cur_fg, self.cur_bg);
+            self.cells[pad_idx] = self.cur_wide_spacer_cell();
             self.dirty[self.cur_row] = 1;
             self.soft_wrap();
             rlim = self.eff_right();
@@ -249,22 +251,29 @@ pro[exp] (Screen[mut, bor])put_char(cp: int): non = {
     var written_col: int = self.cur_col;
     var idx: int = base + written_col;
     var prev: Cell = self.cells[idx];
+    if (.bit_and(prev.flags, FLAG_SIZED_TEXT) != 0) {
+        self.sized_on_overwrite(self.cur_row, written_col);
+    } else {};
     if (.bit_and(prev.flags, FLAG_WIDE_TAIL) != 0 and written_col > 0) {
-        self.cells[idx - 1] = blank_cell(self.cur_fg, self.cur_bg);
+        self.cells[idx - 1] = self.cur_blank_cell();
     } else {};
     if (.bit_and(prev.flags, FLAG_WIDE_LEAD) != 0 and written_col + 1 < self.cols) {
-        self.cells[idx + 1] = blank_cell(self.cur_fg, self.cur_bg);
+        self.cells[idx + 1] = self.cur_blank_cell();
     } else {};
 
     var[mut] cell_flags: int = self.cur_flags;
     if (self.cur_fg_idx >= 0 and self.cur_fg_idx <= 7) {
         cell_flags = .bit_or(cell_flags, FLAG_FG_ANSI8 + .shl(self.cur_fg_idx, FLAG_FG_IDX_SHIFT));
     } else {};
+    var cmeta: int = pack_color_meta(self.cur_fg_pal, self.cur_bg_pal);
 
     if (w == 2 and written_col + 1 <= rlim) {
         var nxt: Cell = self.cells[idx + 1];
+        if (.bit_and(nxt.flags, FLAG_SIZED_TEXT) != 0) {
+            self.sized_on_overwrite(self.cur_row, written_col + 1);
+        } else {};
         if (.bit_and(nxt.flags, FLAG_WIDE_LEAD) != 0 and written_col + 2 < self.cols) {
-            self.cells[idx + 2] = blank_cell(self.cur_fg, self.cur_bg);
+            self.cells[idx + 2] = self.cur_blank_cell();
         } else {};
         self.cells[idx] = {
             cp = cp,
@@ -273,6 +282,8 @@ pro[exp] (Screen[mut, bor])put_char(cp: int): non = {
             flags = .bit_or(cell_flags, FLAG_WIDE_LEAD),
             ul_color = self.cur_ul_color,
             cluster_id = 0,
+            link_id = self.cur_link_id,
+            color_meta = cmeta,
         };
         self.cells[idx + 1] = {
             cp = 32,
@@ -281,6 +292,8 @@ pro[exp] (Screen[mut, bor])put_char(cp: int): non = {
             flags = .bit_or(cell_flags, FLAG_WIDE_TAIL),
             ul_color = self.cur_ul_color,
             cluster_id = 0,
+            link_id = self.cur_link_id,
+            color_meta = cmeta,
         };
         self.last_cell_row = self.cur_row;
         self.last_cell_col = written_col;
@@ -312,6 +325,8 @@ pro[exp] (Screen[mut, bor])put_char(cp: int): non = {
         flags = cell_flags,
         ul_color = out_ul,
         cluster_id = 0,
+        link_id = self.cur_link_id,
+        color_meta = cmeta,
     };
     self.last_cell_row = self.cur_row;
     self.last_cell_col = written_col;
@@ -337,7 +352,7 @@ pro[exp] (Screen[mut, bor])insert_chars(count: int): non = {
     var lm: int = self.eff_left();
     var rm: int = self.eff_right();
     if (self.cur_col < lm or self.cur_col > rm) { return; } else {};
-    var blank: Cell = blank_cell(self.cur_fg, self.cur_bg);
+    var blank: Cell = self.cur_blank_cell();
     var cols: int = self.cols;
     var base: int = self.cur_row * cols;
     var[mut] n: int = count;
@@ -371,7 +386,7 @@ pro[exp] (Screen[mut, bor])delete_chars(count: int): non = {
     var lm: int = self.eff_left();
     var rm: int = self.eff_right();
     if (self.cur_col < lm or self.cur_col > rm) { return; } else {};
-    var blank: Cell = blank_cell(self.cur_fg, self.cur_bg);
+    var blank: Cell = self.cur_blank_cell();
     var cols: int = self.cols;
     var base: int = self.cur_row * cols;
     var[mut] n: int = count;

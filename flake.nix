@@ -62,6 +62,7 @@
         guiLibs = with pkgs; [
           alsa-lib
           udev
+          systemdLibs
           vulkan-loader
           libxkbcommon
           wayland

@@ -24,7 +24,11 @@ con[exp] FLAG_WIDE_SPACER: int = 262144;
 con[exp] FLAG_FG_ANSI8: int = 524288;
 con[exp] FLAG_FG_IDX_SHIFT: int = 20;
 con[exp] FLAG_FG_IDX_MASK: int = 7340032;
+con[exp] FLAG_SIZED_TEXT: int = 8388608;
 con[exp] FLAG_UL_MASK: int = 28744;
+
+con[exp] COLOR_TAG_RGB: int = 0;
+con[exp] COLOR_TAG_DEFAULT: int = 257;
 
 con[exp] CURSOR_BLOCK: int = 0;
 con[exp] CURSOR_UNDERLINE: int = 1;
@@ -39,6 +43,8 @@ typ[exp] Cell: rec = {
     flags: int,
     ul_color: int,
     cluster_id: int,
+    link_id: int,
+    color_meta: int,
 };
 
 typ[exp] SavedCursor: rec = {
@@ -51,6 +57,8 @@ typ[exp] SavedCursor: rec = {
     fg_idx: int,
     fg_sgr_idx: int,
     ul_sgr_idx: int,
+    fg_pal: int,
+    bg_pal: int,
     wrap_next: bol,
     origin_mode: bol,
     g0: int,
@@ -69,6 +77,8 @@ typ[exp] SgrEntry: rec = {
     fg_idx: int,
     fg_sgr_idx: int,
     ul_sgr_idx: int,
+    fg_pal: int,
+    bg_pal: int,
 };
 
 typ[exp] Screen: rec = {
@@ -111,6 +121,8 @@ typ[exp] Screen: rec = {
     cur_fg_idx: int,
     cur_fg_sgr_idx: int,
     cur_ul_sgr_idx: int,
+    cur_fg_pal: int,
+    cur_bg_pal: int,
     cluster_cps: vec[int],
     cluster_off: vec[int],
     cluster_len: vec[int],
@@ -118,6 +130,17 @@ typ[exp] Screen: rec = {
     last_cell_col: int,
     default_fg: int,
     default_bg: int,
+    theme_fg: int,
+    theme_bg: int,
+    palette_overrides: vec[int],
+    cursor_text_rgb: int,
+    sel_bg_override: int,
+    sel_fg_override: int,
+    visual_bell_rgb: int,
+    trans_bg_colors: vec[int],
+    color_stack: vec[ColorSnapshot],
+    portal_color_scheme: int,
+    bell_pending: bol,
     px_w: int,
     px_h: int,
     cell_w: int,
@@ -171,6 +194,9 @@ typ[exp] Screen: rec = {
     hover_row: int,
     hover_col0: int,
     hover_col1: int,
+    hover_link_id: int,
+    hover_url: str,
+    hover_toast_row: int,
     search_active: bol,
     search_query: str,
     search_matches: vec[int],
@@ -181,8 +207,34 @@ typ[exp] Screen: rec = {
     title_dirty: bol,
     cwd: str,
     hyperlink: str,
+    link_uris: vec[str],
+    link_ids: vec[str],
+    cur_link_id: int,
+    cur_link_anon_seq: int,
+    pointer_shape: str,
+    pointer_stack: vec[str],
+    alt_pointer_shape: str,
+    alt_pointer_stack: vec[str],
+    pointer_dirty: bol,
+    progress_state: int,
+    progress_value: int,
+    notify_state: osc::NotifyState,
+    notify_cmd_threshold_ms: int,
     clipboard_out: str,
     clipboard_dirty: bol,
+    primary_out: str,
+    primary_dirty: bol,
+    clipboard_write_allow: bol,
+    clipboard_read_allow: bol,
+    clip_read_req: bol,
+    clip_read_sel: str,
+    clip_read_target: int,
+    clip_read_bel: bol,
+    shell: ShellState,
+    user_var_keys: vec[str],
+    user_var_vals: vec[str],
+    sized_main: vec[SizedTextSpan],
+    sized_alt: vec[SizedTextSpan],
     custom_oscs: vec[str],
     replies: vec[int],
     kitty_main: kitty::KittyState,
@@ -211,33 +263,44 @@ typ[exp] Screen: rec = {
     dcs_buf: vec[int],
 };
 
+fun[exp] pack_color_meta(fg_tag: int, bg_tag: int): int = {
+    return .bit_and(fg_tag, 511) + .shl(.bit_and(bg_tag, 511), 9);
+};
+
+fun[exp] blank_cell_meta(fg: int, bg: int, meta: int): Cell = {
+    return { cp = 32, fg = fg, bg = bg, flags = 0, ul_color = 0 - 1, cluster_id = 0, link_id = 0, color_meta = meta };
+};
+
 fun[exp] blank_cell(fg: int, bg: int): Cell = {
-    return { cp = 32, fg = fg, bg = bg, flags = 0, ul_color = 0 - 1, cluster_id = 0 };
+    return blank_cell_meta(fg, bg, pack_color_meta(COLOR_TAG_DEFAULT, COLOR_TAG_DEFAULT));
+};
+
+fun[exp] wide_spacer_cell_meta(fg: int, bg: int, meta: int): Cell = {
+    return {
+        cp = 32, fg = fg, bg = bg, flags = FLAG_WIDE_SPACER, ul_color = 0 - 1,
+        cluster_id = 0, link_id = 0, color_meta = meta,
+    };
 };
 
 fun[exp] wide_spacer_cell(fg: int, bg: int): Cell = {
-    return { cp = 32, fg = fg, bg = bg, flags = FLAG_WIDE_SPACER, ul_color = 0 - 1, cluster_id = 0 };
+    return wide_spacer_cell_meta(fg, bg, pack_color_meta(COLOR_TAG_DEFAULT, COLOR_TAG_DEFAULT));
+};
+
+fun (Screen[bor])cur_blank_cell(): Cell = {
+    return blank_cell_meta(self.cur_fg, self.cur_bg, pack_color_meta(self.cur_fg_pal, self.cur_bg_pal));
+};
+
+fun (Screen[bor])cur_wide_spacer_cell(): Cell = {
+    return wide_spacer_cell_meta(self.cur_fg, self.cur_bg, pack_color_meta(self.cur_fg_pal, self.cur_bg_pal));
 };
 
 fun default_saved_cursor(fg: int, bg: int): SavedCursor = {
     return {
-        col = 0,
-        row = 0,
-        fg = fg,
-        bg = bg,
-        flags = 0,
-        ul_color = 0 - 1,
-        fg_idx = 0 - 1,
-        fg_sgr_idx = 0 - 1,
-        ul_sgr_idx = 0 - 1,
-        wrap_next = false,
-        origin_mode = false,
-        g0 = 0,
-        g1 = 0,
-        g2 = 0,
-        g3 = 0,
-        charset_gl = 0,
-        charset_single_shift = 0,
+        col = 0, row = 0, fg = fg, bg = bg, flags = 0, ul_color = 0 - 1,
+        fg_idx = 0 - 1, fg_sgr_idx = 0 - 1, ul_sgr_idx = 0 - 1,
+        fg_pal = COLOR_TAG_DEFAULT, bg_pal = COLOR_TAG_DEFAULT,
+        wrap_next = false, origin_mode = false,
+        g0 = 0, g1 = 0, g2 = 0, g3 = 0, charset_gl = 0, charset_single_shift = 0,
     };
 };
 
@@ -245,25 +308,26 @@ fun make_tab_stops(cols: int): vec[int] = {
     var[mut] out: vec[int] = {};
     var[mut] c: int = 0;
     loop (c < cols) {
-        if (c > 0 and (c % 8) == 0) {
-            out.push(1);
-        } else {
-            out.push(0);
-        };
+        if (c > 0 and (c % 8) == 0) { out.push(1); } else { out.push(0); };
         c = c + 1;
     };
     return out;
 };
 
-fun make_cells(cols: int, rows: int, fg: int, bg: int): vec[Cell] = {
+fun make_cells_meta(cols: int, rows: int, fg: int, bg: int, meta: int): vec[Cell] = {
     var[mut] out: vec[Cell] = {};
     var total: int = cols * rows;
+    var cell: Cell = blank_cell_meta(fg, bg, meta);
     var[mut] i: int = 0;
     loop (i < total) {
-        out.push(blank_cell(fg, bg));
+        out.push(cell);
         i = i + 1;
     };
     return out;
+};
+
+fun make_cells(cols: int, rows: int, fg: int, bg: int): vec[Cell] = {
+    return make_cells_meta(cols, rows, fg, bg, pack_color_meta(COLOR_TAG_DEFAULT, COLOR_TAG_DEFAULT));
 };
 
 fun make_dirty(rows: int, flag: int): vec[int] = {
@@ -284,142 +348,58 @@ fun[exp] new_screen(cols: int, rows: int, fg: int, bg: int): Screen = {
     var cw: int = app::DEFAULT_CELL_WIDTH;
     var ch: int = app::DEFAULT_CELL_HEIGHT;
     return {
-        cols = c,
-        rows = r,
-        cells = make_cells(c, r, fg, bg),
-        wrapped = make_dirty(r, 0),
-        alt_cells = {},
-        alt_wrapped = {},
-        alt_cols = 0,
-        alt_rows = 0,
-        alt_cur_col = 0,
-        alt_cur_row = 0,
-        in_alt = false,
-        sb_cells = {},
-        sb_wrapped = {},
-        sb_cols = c,
-        sb_rows = 0,
-        sb_head = 0,
-        view_offset = 0,
-        dirty = make_dirty(r, 1),
-        cur_col = 0,
-        cur_row = 0,
-        cur_visible = true,
-        cursor_shape = CURSOR_BLOCK,
-        cursor_blink = true,
-        wrap_next = false,
-        saved_main = default_saved_cursor(fg, bg),
-        saved_alt = default_saved_cursor(fg, bg),
-        scroll_top = 0,
-        scroll_bottom = r - 1,
-        declrmm = false,
-        margin_left = 0,
-        margin_right = c - 1,
+        cols = c, rows = r,
+        cells = make_cells(c, r, fg, bg), wrapped = make_dirty(r, 0),
+        alt_cells = {}, alt_wrapped = {}, alt_cols = 0, alt_rows = 0,
+        alt_cur_col = 0, alt_cur_row = 0, in_alt = false,
+        sb_cells = {}, sb_wrapped = {}, sb_cols = c, sb_rows = 0, sb_head = 0, view_offset = 0,
+        dirty = make_dirty(r, 1), cur_col = 0, cur_row = 0, cur_visible = true,
+        cursor_shape = CURSOR_BLOCK, cursor_blink = true, wrap_next = false,
+        saved_main = default_saved_cursor(fg, bg), saved_alt = default_saved_cursor(fg, bg),
+        scroll_top = 0, scroll_bottom = r - 1, declrmm = false, margin_left = 0, margin_right = c - 1,
         tab_stops = make_tab_stops(c),
-        cur_fg = fg,
-        cur_bg = bg,
-        cur_flags = 0,
-        cur_ul_color = 0 - 1,
-        cur_fg_idx = 0 - 1,
-        cur_fg_sgr_idx = 0 - 1,
-        cur_ul_sgr_idx = 0 - 1,
-        cluster_cps = {},
-        cluster_off = {},
-        cluster_len = {},
-        last_cell_row = 0 - 1,
-        last_cell_col = 0 - 1,
-        default_fg = fg,
-        default_bg = bg,
-        px_w = c * cw,
-        px_h = r * ch,
-        cell_w = cw,
-        cell_h = ch,
-        insert_mode = false,
-        lnm = false,
-        reverse_video = false,
-        origin_mode = false,
-        reverse_wrap = false,
-        app_cursor_keys = false,
-        app_keypad = false,
-        backarrow_bs = false,
-        auto_wrap = true,
-        alt_scroll = true,
-        meta_sends_esc = true,
-        bracketed_paste = false,
-        sync_output = false,
-        sync_seq = 0,
-        grapheme_mode = false,
-        color_scheme_notify = false,
-        focus_reporting = false,
-        inband_resize = false,
-        modify_other_keys = 0,
-        last_cp = 32,
-        mouse_mode = 0,
-        mouse_sgr = false,
-        mouse_sgr_pixels = false,
-        mouse_utf8 = false,
-        mouse_urxvt = false,
-        kitty_kbd_flags = 0,
-        kitty_kbd_stack = {},
-        alt_kitty_kbd_flags = 0,
-        alt_kitty_kbd_stack = {},
-        ime_preedit = "",
-        ime_cursor_begin = 0,
-        ime_cursor_end = 0,
-        saved_dec_modes = {},
-        sgr_stack = {},
-        title_stack = {},
-        g0 = 0,
-        g1 = 0,
-        g2 = 0,
-        g3 = 0,
-        charset_gl = 0,
-        charset_single_shift = 0,
-        sel_active = false,
-        sel_start_col = 0,
-        sel_start_row = 0,
-        sel_end_col = 0,
-        sel_end_row = 0,
-        hover_row = 0 - 1,
-        hover_col0 = 0,
-        hover_col1 = 0 - 1,
-        search_active = false,
-        search_query = "",
-        search_matches = {},
-        search_index = 0,
-        prompt_marks = {},
-        cursor_rgb_override = 0 - 1,
-        title = app::DEFAULT_TITLE,
-        title_dirty = false,
-        cwd = "",
-        hyperlink = "",
-        clipboard_out = "",
-        clipboard_dirty = false,
-        custom_oscs = {},
-        replies = {},
-        kitty_main = kitty::new_kitty_state(),
-        kitty_alt = kitty::new_kitty_state(),
-        kitty_next_storage_id = 1,
-        vt_state = 0,
-        esc_inter = 0,
-        utf8_cp = 0,
-        utf8_need = 0,
-        utf8_lo = 128,
-        utf8_hi = 191,
-        csi_prefix = 0,
-        csi_inter = 0,
-        csi_params = {},
-        csi_cur = 0,
-        csi_has_param = false,
-        csi_in_sub = false,
-        csi_sub_vals = {},
-        csi_sub_off = {},
-        csi_sub_len = {},
-        csi_cur_sub_off = 0,
-        csi_cur_sub_len = 0,
-        osc_buf = {},
-        osc_term_bel = false,
-        apc_buf = {},
-        dcs_buf = {},
+        cur_fg = fg, cur_bg = bg, cur_flags = 0, cur_ul_color = 0 - 1,
+        cur_fg_idx = 0 - 1, cur_fg_sgr_idx = 0 - 1, cur_ul_sgr_idx = 0 - 1,
+        cur_fg_pal = COLOR_TAG_DEFAULT, cur_bg_pal = COLOR_TAG_DEFAULT,
+        cluster_cps = {}, cluster_off = {}, cluster_len = {},
+        last_cell_row = 0 - 1, last_cell_col = 0 - 1,
+        default_fg = fg, default_bg = bg, theme_fg = fg, theme_bg = bg,
+        palette_overrides = make_palette_overrides(),
+        cursor_text_rgb = 0 - 1, sel_bg_override = 0 - 1, sel_fg_override = 0 - 1,
+        visual_bell_rgb = 0 - 1, trans_bg_colors = make_trans_bg(), color_stack = {},
+        portal_color_scheme = 0, bell_pending = false,
+        px_w = c * cw, px_h = r * ch, cell_w = cw, cell_h = ch,
+        insert_mode = false, lnm = false, reverse_video = false, origin_mode = false,
+        reverse_wrap = false, app_cursor_keys = false, app_keypad = false, backarrow_bs = false,
+        auto_wrap = true, alt_scroll = true, meta_sends_esc = true, bracketed_paste = false,
+        sync_output = false, sync_seq = 0, grapheme_mode = false, color_scheme_notify = false,
+        focus_reporting = false, inband_resize = false, modify_other_keys = 0, last_cp = 32,
+        mouse_mode = 0, mouse_sgr = false, mouse_sgr_pixels = false, mouse_utf8 = false, mouse_urxvt = false,
+        kitty_kbd_flags = 0, kitty_kbd_stack = {}, alt_kitty_kbd_flags = 0, alt_kitty_kbd_stack = {},
+        ime_preedit = "", ime_cursor_begin = 0, ime_cursor_end = 0,
+        saved_dec_modes = {}, sgr_stack = {}, title_stack = {},
+        g0 = 0, g1 = 0, g2 = 0, g3 = 0, charset_gl = 0, charset_single_shift = 0,
+        sel_active = false, sel_start_col = 0, sel_start_row = 0, sel_end_col = 0, sel_end_row = 0,
+        hover_row = 0 - 1, hover_col0 = 0, hover_col1 = 0 - 1,
+        hover_link_id = 0, hover_url = "", hover_toast_row = 0 - 1,
+        search_active = false, search_query = "", search_matches = {}, search_index = 0,
+        prompt_marks = {}, cursor_rgb_override = 0 - 1,
+        title = app::DEFAULT_TITLE, title_dirty = false, cwd = "", hyperlink = "",
+        link_uris = {}, link_ids = {}, cur_link_id = 0, cur_link_anon_seq = 0,
+        pointer_shape = "", pointer_stack = {}, alt_pointer_shape = "", alt_pointer_stack = {},
+        pointer_dirty = false, progress_state = 0, progress_value = 0,
+        notify_state = osc::new_notify_state(), notify_cmd_threshold_ms = 0,
+        clipboard_out = "", clipboard_dirty = false, primary_out = "", primary_dirty = false,
+        clipboard_write_allow = true, clipboard_read_allow = false,
+        clip_read_req = false, clip_read_sel = "", clip_read_target = 0, clip_read_bel = false,
+        shell = new_shell_state(), user_var_keys = {}, user_var_vals = {},
+        sized_main = {}, sized_alt = {},
+        custom_oscs = {}, replies = {},
+        kitty_main = kitty::new_kitty_state(), kitty_alt = kitty::new_kitty_state(), kitty_next_storage_id = 1,
+        vt_state = 0, esc_inter = 0, utf8_cp = 0, utf8_need = 0, utf8_lo = 128, utf8_hi = 191,
+        csi_prefix = 0, csi_inter = 0, csi_params = {}, csi_cur = 0, csi_has_param = false,
+        csi_in_sub = false, csi_sub_vals = {}, csi_sub_off = {}, csi_sub_len = {},
+        csi_cur_sub_off = 0, csi_cur_sub_len = 0,
+        osc_buf = {}, osc_term_bel = false, apc_buf = {}, dcs_buf = {},
     };
 };

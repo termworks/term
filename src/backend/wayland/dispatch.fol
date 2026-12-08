@@ -123,13 +123,16 @@ pro (WaylandCtx[mut, bor])sync_ime(master: int, cfg: app::Config): non = {
         self.screen.set_ime_preedit(ptext, pc0, pc1);
         self.client.mark_dirty();
     } else {};
-    var pr: app::PadRect = app::compute_padding(
-        self.client.width, self.client.height, cfg.padding, cfg.cell_w, cfg.cell_h,
-        self.screen.cols, self.screen.rows, cfg.window_padding_balance,
-    );
-    var cx: int = app::cell_x(self.screen.cur_col, pr.left, cfg.cell_w);
-    var cy: int = app::cell_y(self.screen.cur_row, pr.top, cfg.cell_h);
-    self.client.ime_update_cursor_rect(cx, cy, cfg.cell_w, cfg.cell_h);
+    if (self.client.text_input_id == 0 or not self.client.ime_entered) { return; } else {};
+    var cw: int = self.client.width;
+    var ch: int = self.client.height;
+    var xy: vec[int] = self.screen.cursor_pixel_xy(cw, ch, cfg.padding, cfg.cell_w, cfg.cell_h, cfg.window_padding_balance);
+    var es: int = self.client.effective_scale_120();
+    var lx: int = wayland::unscale_px(xy[0], es);
+    var ly: int = wayland::unscale_px(xy[1], es);
+    var lw: int = .max(1, wayland::unscale_px(cfg.cell_w, es));
+    var lh: int = .max(1, wayland::unscale_px(cfg.cell_h, es));
+    self.client.ime_update_cursor_rect(lx, ly, lw, lh);
     return;
 };
 
@@ -165,24 +168,58 @@ pro (WaylandCtx[mut, bor])handle_mouse_button(
         return;
     } else {};
 
+    if (code == 274 and pressed) {
+        var ptxt: str = self.client.read_primary();
+        if (.len(ptxt) > 0) {
+            var pasted: vec[int] = input::wrap_paste(ptxt, self.screen.bracketed_paste);
+            write_all_pty(master, [bor]pasted);
+            self.client.mark_dirty();
+        } else {};
+        return;
+    } else {};
+
     if (code == 272) {
         if (pressed) {
             if (input::has_ctrl(mods)) {
                 var clicked_url: str = self.screen.url_at(col, row);
-                if (.len(clicked_url) > 0) { open_url_bg(clicked_url); } else {};
+                if (.len(clicked_url) > 0) {
+                    open_url_bg(clicked_url);
+                } else {
+                    if (input::has_shift(mods) and self.screen.select_output_at(row)) {
+                        var out_t: str = self.screen.selected_text();
+                        if (.len(out_t) > 0) {
+                            self.client.set_clipboard(out_t);
+                            self.client.set_primary(out_t);
+                        } else {};
+                        self.st.set_full_upload(true);
+                        self.client.mark_dirty();
+                    } else {};
+                };
             } else {
                 var cc: int = self.st.record_click(std::time::now_ms(), col, row);
                 self.screen.handle_click(col, row, cc);
-                if (cc >= 2) { self.client.set_clipboard(self.screen.selected_text()); } else {};
+                if (cc >= 2) {
+                    var sel_t: str = self.screen.selected_text();
+                    self.client.set_clipboard(sel_t);
+                    self.client.set_primary(sel_t);
+                } else {};
                 self.client.mark_dirty();
             };
         } else {
             self.st.set_local_drag(false);
             if (self.st.click_count == 1 and self.screen.sel_start_col == self.screen.sel_end_col and self.screen.sel_start_row == self.screen.sel_end_row) {
                 self.screen.clear_selection();
+                if (cfg.cursor_click_to_move) {
+                    var mseq: vec[int] = self.screen.prompt_click_move_seq(col, row);
+                    if (.len(mseq) > 0) { write_all_pty(master, [bor]mseq); } else {};
+                } else {};
                 self.client.mark_dirty();
             } else {
-                if (self.screen.sel_active) { self.client.set_clipboard(self.screen.selected_text()); } else {};
+                if (self.screen.sel_active) {
+                    var sel_t: str = self.screen.selected_text();
+                    self.client.set_clipboard(sel_t);
+                    self.client.set_primary(sel_t);
+                } else {};
             };
         };
     } else {};
@@ -299,6 +336,18 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                         self.screen.jump_prompt(pdir);
                         self.st.set_full_upload(true);
                         self.client.mark_dirty();
+                        handled = true;
+                    } else {};
+                    if (not handled and input::has_ctrl(b) and input::has_shift(b) and a == 34) {
+                        if (self.screen.select_output_at(self.screen.cur_row)) {
+                            var out_t: str = self.screen.selected_text();
+                            if (.len(out_t) > 0) {
+                                self.client.set_clipboard(out_t);
+                                self.client.set_primary(out_t);
+                            } else {};
+                            self.st.set_full_upload(true);
+                            self.client.mark_dirty();
+                        } else {};
                         handled = true;
                     } else {};
                 } else {};

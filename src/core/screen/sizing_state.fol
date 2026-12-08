@@ -1,0 +1,354 @@
+// OSC 66 Kitty text sizing state, grid placement, lifecycle hooks, and visible span resolver.
+
+con MAX_SIZED_SPANS: int = 256;
+
+typ[exp] SizedTextSpan: rec = {
+    abs_row: int,
+    col: int,
+    span_cols: int,
+    span_rows: int,
+    scale: int,
+    frac_n: int,
+    frac_d: int,
+    valign: int,
+    halign: int,
+    fg: int,
+    bg: int,
+    flags: int,
+    color_meta: int,
+    text: str,
+};
+
+typ[exp] VisibleSizedSpan: rec = {
+    vis_row: int,
+    col: int,
+    span_cols: int,
+    span_rows: int,
+    scale: int,
+    frac_n: int,
+    frac_d: int,
+    valign: int,
+    halign: int,
+    fg: int,
+    bg: int,
+    flags: int,
+    color_meta: int,
+    text: str,
+};
+
+fun spans_overlap(a: SizedTextSpan, r0: int, r1: int, c0: int, c1: int): bol = {
+    var ar1: int = a.abs_row + a.span_rows - 1;
+    var ac1: int = a.col + a.span_cols - 1;
+    if (ar1 < r0 or a.abs_row > r1) { return false; } else {};
+    if (ac1 < c0 or a.col > c1) { return false; } else {};
+    return true;
+};
+
+pro (Screen[mut, bor])sized_prune_box(r0: int, r1: int, c0: int, c1: int): non = {
+    var[mut] list: vec[SizedTextSpan] = self.sized_main;
+    if (self.in_alt) { list = self.sized_alt; } else {};
+    var n: int = .len(list);
+    if (n == 0) { return; } else {};
+    var[mut] next: vec[SizedTextSpan] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (not spans_overlap(list[i], r0, r1, c0, c1)) {
+            next.push(list[i]);
+        } else {};
+        i = i + 1;
+    };
+    if (self.in_alt) { self.sized_alt = next; } else { self.sized_main = next; };
+    return;
+};
+
+pro (Screen[mut, bor])apply_osc66(body: str): non = {
+    var cmd: osc::SizingCmd = osc::parse_osc66(body);
+    if (not cmd.valid or cmd.span_cols <= 0 or cmd.span_rows <= 0) { return; } else {};
+    self.clear_last_cell();
+    if (self.view_offset > 0) {
+        self.view_offset = 0;
+        self.mark_all_dirty();
+    } else {};
+    var lm: int = self.eff_left();
+    var rm: int = self.eff_right();
+    var line_w: int = .max(1, rm - lm + 1);
+    if (self.wrap_next) {
+        if (self.auto_wrap) {
+            self.soft_wrap();
+        } else {
+            self.cur_col = rm;
+            self.wrap_next = false;
+        };
+    } else {};
+
+    var[mut] span_cols: int = cmd.span_cols;
+    if (span_cols > line_w) { span_cols = line_w; } else {};
+    if (self.cur_col + span_cols > rm + 1 and self.auto_wrap and self.cur_col > lm) {
+        self.cur_col = lm;
+        if (self.cur_row == self.scroll_bottom) {
+            self.scroll_up(self.scroll_top, self.scroll_bottom, 1);
+        } else {
+            if (self.cur_row < self.rows - 1) { self.cur_row = self.cur_row + 1; } else {};
+        };
+    } else {};
+
+    var[mut] span_rows: int = cmd.span_rows;
+    var reg_h: int = .max(1, self.scroll_bottom - self.scroll_top + 1);
+    if (self.cur_row >= self.scroll_top and self.cur_row <= self.scroll_bottom) {
+        if (span_rows > reg_h) { span_rows = reg_h; } else {};
+        if (self.cur_row + span_rows - 1 > self.scroll_bottom) {
+            var need: int = (self.cur_row + span_rows - 1) - self.scroll_bottom;
+            self.scroll_up(self.scroll_top, self.scroll_bottom, need);
+            self.cur_row = .max(self.scroll_top, self.cur_row - need);
+        } else {};
+    } else {
+        if (self.cur_row + span_rows > self.rows) {
+            span_rows = .max(1, self.rows - self.cur_row);
+        } else {};
+    };
+
+    var start_col: int = self.cur_col;
+    var start_row: int = self.cur_row;
+    if (start_col + span_cols > self.cols) {
+        span_cols = .max(1, self.cols - start_col);
+    } else {};
+    var[mut] base_abs: int = self.sb_rows;
+    if (self.in_alt) { base_abs = 0; } else {};
+    var abs_r0: int = base_abs + start_row;
+    var abs_r1: int = abs_r0 + span_rows - 1;
+    self.sized_prune_box(abs_r0, abs_r1, start_col, start_col + span_cols - 1);
+
+    var[mut] cell_flags: int = .bit_or(self.cur_flags, FLAG_SIZED_TEXT);
+    if (self.cur_fg_idx >= 0 and self.cur_fg_idx <= 7) {
+        cell_flags = .bit_or(cell_flags, FLAG_FG_ANSI8 + .shl(self.cur_fg_idx, FLAG_FG_IDX_SHIFT));
+    } else {};
+    var cmeta: int = pack_color_meta(self.cur_fg_pal, self.cur_bg_pal);
+    var cps: vec[int] = cmd.cps;
+    var ncps: int = .len(cps);
+    var cols: int = self.cols;
+    var[mut] buf: vec[Cell] = self.cells;
+    var[mut] d: vec[int] = self.dirty;
+    var[mut] dr: int = 0;
+    loop (dr < span_rows) {
+        var r: int = start_row + dr;
+        var rbase: int = r * cols;
+        var[mut] dc: int = 0;
+        loop (dc < span_cols) {
+            var[mut] cp: int = 32;
+            if (dr == 0 and dc < ncps) { cp = cps[dc]; } else {};
+            buf[rbase + start_col + dc] = {
+                cp = cp,
+                fg = self.cur_fg,
+                bg = self.cur_bg,
+                flags = cell_flags,
+                ul_color = self.cur_ul_color,
+                cluster_id = 0,
+                link_id = self.cur_link_id,
+                color_meta = cmeta,
+            };
+            dc = dc + 1;
+        };
+        d[r] = 1;
+        dr = dr + 1;
+    };
+    self.cells = buf;
+    self.dirty = d;
+
+    var span: SizedTextSpan = {
+        abs_row = abs_r0,
+        col = start_col,
+        span_cols = span_cols,
+        span_rows = span_rows,
+        scale = cmd.scale,
+        frac_n = cmd.frac_n,
+        frac_d = cmd.frac_d,
+        valign = cmd.valign,
+        halign = cmd.halign,
+        fg = self.cur_fg,
+        bg = self.cur_bg,
+        flags = cell_flags,
+        color_meta = cmeta,
+        text = cmd.text,
+    };
+    if (self.in_alt) {
+        if (.len(self.sized_alt) >= MAX_SIZED_SPANS) {
+            var old_a: vec[SizedTextSpan] = self.sized_alt;
+            var[mut] tr: vec[SizedTextSpan] = {};
+            var[mut] i: int = 1;
+            loop (i < .len(old_a)) { tr.push(old_a[i]); i = i + 1; };
+            self.sized_alt = tr;
+        } else {};
+        self.sized_alt.push(span);
+    } else {
+        if (.len(self.sized_main) >= MAX_SIZED_SPANS) {
+            var old_m: vec[SizedTextSpan] = self.sized_main;
+            var[mut] tr: vec[SizedTextSpan] = {};
+            var[mut] i: int = 1;
+            loop (i < .len(old_m)) { tr.push(old_m[i]); i = i + 1; };
+            self.sized_main = tr;
+        } else {};
+        self.sized_main.push(span);
+    };
+
+    if (start_col + span_cols > rm) {
+        self.cur_col = rm;
+        self.wrap_next = self.auto_wrap;
+    } else {
+        self.cur_col = start_col + span_cols;
+        self.wrap_next = false;
+    };
+    return;
+};
+
+pro (Screen[mut, bor])sized_on_scroll_up(top: int, bottom: int, count: int, push_sb: bol): non = {
+    if (count <= 0) { return; } else {};
+    if (push_sb and not self.in_alt and top == 0 and bottom == self.rows - 1) { return; } else {};
+    var[mut] base_row: int = self.sb_rows;
+    if (self.in_alt) { base_row = 0; } else {};
+    var list: vec[SizedTextSpan] = self.sized_main;
+    var[mut] src: vec[SizedTextSpan] = list;
+    if (self.in_alt) { src = self.sized_alt; } else {};
+    var n: int = .len(src);
+    if (n == 0) { return; } else {};
+    var[mut] next: vec[SizedTextSpan] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var[mut] s: SizedTextSpan = src[i];
+        var vr0: int = s.abs_row - base_row;
+        var vr1: int = vr0 + s.span_rows - 1;
+        if (vr1 >= top and vr0 <= bottom) {
+            if (vr0 >= top and vr1 <= bottom and vr0 - count >= top) {
+                s.abs_row = s.abs_row - count;
+                next.push(s);
+            } else {};
+        } else {
+            next.push(s);
+        };
+        i = i + 1;
+    };
+    if (self.in_alt) { self.sized_alt = next; } else { self.sized_main = next; };
+    return;
+};
+
+pro (Screen[mut, bor])sized_on_scroll_down(top: int, bottom: int, count: int): non = {
+    if (count <= 0) { return; } else {};
+    var[mut] base_row: int = self.sb_rows;
+    if (self.in_alt) { base_row = 0; } else {};
+    var[mut] src: vec[SizedTextSpan] = self.sized_main;
+    if (self.in_alt) { src = self.sized_alt; } else {};
+    var n: int = .len(src);
+    if (n == 0) { return; } else {};
+    var[mut] next: vec[SizedTextSpan] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var[mut] s: SizedTextSpan = src[i];
+        var vr0: int = s.abs_row - base_row;
+        var vr1: int = vr0 + s.span_rows - 1;
+        if (vr1 >= top and vr0 <= bottom) {
+            if (vr0 >= top and vr1 <= bottom and vr1 + count <= bottom) {
+                s.abs_row = s.abs_row + count;
+                next.push(s);
+            } else {};
+        } else {
+            next.push(s);
+        };
+        i = i + 1;
+    };
+    if (self.in_alt) { self.sized_alt = next; } else { self.sized_main = next; };
+    return;
+};
+
+pro (Screen[mut, bor])sized_on_scrollback_drop(dropped: int): non = {
+    if (dropped <= 0 or .len(self.sized_main) == 0) { return; } else {};
+    var src: vec[SizedTextSpan] = self.sized_main;
+    var n: int = .len(src);
+    var[mut] next: vec[SizedTextSpan] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var[mut] s: SizedTextSpan = src[i];
+        s.abs_row = s.abs_row - dropped;
+        if (s.abs_row + s.span_rows > 0) { next.push(s); } else {};
+        i = i + 1;
+    };
+    self.sized_main = next;
+    return;
+};
+
+pro (Screen[mut, bor])sized_on_erase_display(mode: int): non = {
+    if (mode == 22) { return; } else {};
+    if (mode == 3) {
+        if (self.in_alt) { self.sized_alt = {}; } else { self.sized_main = {}; };
+        return;
+    } else {};
+    var[mut] base_row: int = self.sb_rows;
+    if (self.in_alt) { base_row = 0; } else {};
+    if (mode == 2) {
+        self.sized_prune_box(base_row, base_row + self.rows - 1, 0, self.cols - 1);
+        return;
+    } else {};
+    if (mode == 0) {
+        self.sized_prune_box(base_row + self.cur_row, base_row + self.cur_row, self.cur_col, self.cols - 1);
+        if (self.cur_row + 1 < self.rows) {
+            self.sized_prune_box(base_row + self.cur_row + 1, base_row + self.rows - 1, 0, self.cols - 1);
+        } else {};
+        return;
+    } else {};
+    if (mode == 1) {
+        if (self.cur_row > 0) {
+            self.sized_prune_box(base_row, base_row + self.cur_row - 1, 0, self.cols - 1);
+        } else {};
+        self.sized_prune_box(base_row + self.cur_row, base_row + self.cur_row, 0, self.cur_col);
+    } else {};
+    return;
+};
+
+pro (Screen[mut, bor])sized_on_erase_line(row: int, c0: int, c1: int): non = {
+    var[mut] base_row: int = self.sb_rows;
+    if (self.in_alt) { base_row = 0; } else {};
+    self.sized_prune_box(base_row + row, base_row + row, c0, c1);
+    return;
+};
+
+pro (Screen[mut, bor])sized_on_overwrite(row: int, col: int): non = {
+    var[mut] base_row: int = self.sb_rows;
+    if (self.in_alt) { base_row = 0; } else {};
+    self.sized_prune_box(base_row + row, base_row + row, col, col);
+    return;
+};
+
+fun[exp] (Screen[bor])visible_sized_spans(): vec[VisibleSizedSpan] = {
+    var[mut] out: vec[VisibleSizedSpan] = {};
+    var[mut] src: vec[SizedTextSpan] = self.sized_main;
+    var[mut] top_abs: int = self.sb_rows - self.view_offset;
+    if (self.in_alt) {
+        src = self.sized_alt;
+        top_abs = 0;
+    } else {};
+    var n: int = .len(src);
+    var bot_abs: int = top_abs + self.rows - 1;
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var s: SizedTextSpan = src[i];
+        var s_end: int = s.abs_row + s.span_rows - 1;
+        if (s_end >= top_abs and s.abs_row <= bot_abs) {
+            out.push({
+                vis_row = s.abs_row - top_abs,
+                col = s.col,
+                span_cols = s.span_cols,
+                span_rows = s.span_rows,
+                scale = s.scale,
+                frac_n = s.frac_n,
+                frac_d = s.frac_d,
+                valign = s.valign,
+                halign = s.halign,
+                fg = s.fg,
+                bg = s.bg,
+                flags = s.flags,
+                color_meta = s.color_meta,
+                text = s.text,
+            });
+        } else {};
+        i = i + 1;
+    };
+    return out;
+};

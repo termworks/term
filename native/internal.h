@@ -70,6 +70,23 @@ int term_font_rasterize_shaped_u8(
     int out_w,
     int out_h
 );
+int term_font_px_size(const struct term_font *font);
+int term_font_rasterize_sized_rgba(
+    struct term_font *font,
+    const char *utf8_text,
+    int style,
+    int scale,
+    int frac_n,
+    int frac_d,
+    int valign,
+    int halign,
+    int fg_rgb,
+    int flags,
+    int faint_pct,
+    uint8_t *out_rgba,
+    int box_w,
+    int box_h
+);
 
 int term_sprite_has(int cp);
 int term_sprite_rasterize_u8(int cp, uint8_t *out, int w, int h);

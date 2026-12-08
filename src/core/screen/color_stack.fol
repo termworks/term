@@ -1,0 +1,205 @@
+// OSC 21 unified color control and color stack (OSC 30001/30101 + CSI # P/Q/R).
+
+con MAX_COLOR_STACK: int = 10;
+
+typ[exp] ColorSnapshot: rec = {
+    palette: vec[int],
+    default_fg: int,
+    default_bg: int,
+    cursor_rgb: int,
+    cursor_text_rgb: int,
+    sel_bg: int,
+    sel_fg: int,
+    visual_bell_rgb: int,
+    trans_bg: vec[int],
+};
+
+fun parse_trans_bg_slot(k: str): int = {
+    if (std::strn::starts_with(k, "transparent_background_color") and .len(k) == 29) {
+        var n: int = std::strn::to_int(std::strn::sub(k, 28, 1), 0);
+        if (n >= 1 and n <= 7) { return n - 1; } else {};
+    } else {};
+    return 0 - 1;
+};
+
+pro (Screen[mut, bor])apply_osc21(body: str): non = {
+    var parts: vec[str] = osc::split_by(body, ";");
+    var n: int = .len(parts);
+    var[mut] pal: vec[int] = self.palette_overrides;
+    var[mut] tbg: vec[int] = self.trans_bg_colors;
+    var[mut] replies: vec[str] = {};
+    var[mut] changed: bol = false;
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var tok: str = parts[i];
+        var eq: int = std::strn::find(tok, "=");
+        if (eq > 0) {
+            var k: str = std::strn::trim(std::strn::sub(tok, 0, eq));
+            var v: str = std::strn::trim(std::strn::sub(tok, eq + 1, .len(tok) - eq - 1));
+            var idx: int = std::strn::to_int(k, 0 - 1);
+            var tb_slot: int = parse_trans_bg_slot(k);
+            if (v == "?") {
+                if (idx >= 0 and idx < 256) {
+                    replies.push(k + "=" + osc::format_rgb_spec(resolve_palette_in([bor]pal, idx)));
+                } else {
+                    if (k == "foreground") { replies.push(k + "=" + osc::format_rgb_spec(self.default_fg)); } else {};
+                    if (k == "background") { replies.push(k + "=" + osc::format_rgb_spec(self.default_bg)); } else {};
+                    if (k == "cursor") {
+                        var[mut] cr: int = self.default_fg;
+                        if (self.cursor_rgb_override >= 0) { cr = self.cursor_rgb_override; } else {};
+                        replies.push(k + "=" + osc::format_rgb_spec(cr));
+                    } else {};
+                    if (k == "cursor_text") {
+                        if (self.cursor_text_rgb >= 0) { replies.push(k + "=" + osc::format_rgb_spec(self.cursor_text_rgb)); } else { replies.push(k + "="); };
+                    } else {};
+                    if (k == "selection_foreground") {
+                        if (self.sel_fg_override >= 0) { replies.push(k + "=" + osc::format_rgb_spec(self.sel_fg_override)); } else { replies.push(k + "="); };
+                    } else {};
+                    if (k == "selection_background") {
+                        var[mut] sb: int = app::DEFAULT_SEL_BG_RGB;
+                        if (self.sel_bg_override >= 0) { sb = self.sel_bg_override; } else {};
+                        replies.push(k + "=" + osc::format_rgb_spec(sb));
+                    } else {};
+                    if (k == "visual_bell") {
+                        if (self.visual_bell_rgb >= 0) { replies.push(k + "=" + osc::format_rgb_spec(self.visual_bell_rgb)); } else { replies.push(k + "="); };
+                    } else {};
+                    if (tb_slot >= 0 and tb_slot < .len(tbg)) {
+                        var tv: int = tbg[tb_slot];
+                        if (tv >= 0) { replies.push(k + "=" + osc::format_rgb_spec(tv)); } else { replies.push(k + "="); };
+                    } else {};
+                };
+            } else {
+                var[mut] rgb: int = 0 - 1;
+                var is_reset: bol = .len(v) == 0;
+                if (not is_reset) { rgb = osc::parse_hex_color(v); } else {};
+                if (is_reset or rgb >= 0) {
+                    if (idx >= 0 and idx < 256) {
+                        if (is_reset) { pal[idx] = 0 - 1; } else { pal[idx] = rgb; };
+                        changed = true;
+                    } else {
+                        if (k == "foreground") {
+                            if (is_reset) { self.default_fg = self.theme_fg; } else { self.default_fg = rgb; };
+                            changed = true;
+                        } else {};
+                        if (k == "background") {
+                            var was_dark: bol = self.is_dark_theme();
+                            if (is_reset) { self.default_bg = self.theme_bg; } else { self.default_bg = rgb; };
+                            self.maybe_notify_dark_flip(was_dark);
+                            changed = true;
+                        } else {};
+                        if (k == "cursor") {
+                            if (is_reset) { self.cursor_rgb_override = 0 - 1; } else { self.cursor_rgb_override = rgb; };
+                            changed = true;
+                        } else {};
+                        if (k == "cursor_text") {
+                            if (is_reset) { self.cursor_text_rgb = 0 - 1; } else { self.cursor_text_rgb = rgb; };
+                            changed = true;
+                        } else {};
+                        if (k == "selection_foreground") {
+                            if (is_reset) { self.sel_fg_override = 0 - 1; } else { self.sel_fg_override = rgb; };
+                            changed = true;
+                        } else {};
+                        if (k == "selection_background") {
+                            if (is_reset) { self.sel_bg_override = 0 - 1; } else { self.sel_bg_override = rgb; };
+                            changed = true;
+                        } else {};
+                        if (k == "visual_bell") {
+                            if (is_reset) { self.visual_bell_rgb = 0 - 1; } else { self.visual_bell_rgb = rgb; };
+                        } else {};
+                        if (tb_slot >= 0 and tb_slot < .len(tbg)) {
+                            if (is_reset) { tbg[tb_slot] = 0 - 1; } else { tbg[tb_slot] = rgb; };
+                            changed = true;
+                        } else {};
+                    };
+                } else {};
+            };
+        } else {};
+        i = i + 1;
+    };
+    if (changed) {
+        self.palette_overrides = pal;
+        self.trans_bg_colors = tbg;
+        self.sync_cur_colors();
+        self.mark_all_dirty();
+    } else {};
+    if (.len(replies) > 0) {
+        self.push_reply(osc::format_osc21_reply([bor]replies, self.osc_term_bel));
+    } else {};
+    return;
+};
+
+fun (Screen[bor])snapshot_colors(): ColorSnapshot = {
+    return {
+        palette = self.palette_overrides,
+        default_fg = self.default_fg,
+        default_bg = self.default_bg,
+        cursor_rgb = self.cursor_rgb_override,
+        cursor_text_rgb = self.cursor_text_rgb,
+        sel_bg = self.sel_bg_override,
+        sel_fg = self.sel_fg_override,
+        visual_bell_rgb = self.visual_bell_rgb,
+        trans_bg = self.trans_bg_colors,
+    };
+};
+
+pro (Screen[mut, bor])restore_colors(snap: ColorSnapshot): non = {
+    var was_dark: bol = self.is_dark_theme();
+    self.palette_overrides = snap.palette;
+    self.default_fg = snap.default_fg;
+    self.default_bg = snap.default_bg;
+    self.cursor_rgb_override = snap.cursor_rgb;
+    self.cursor_text_rgb = snap.cursor_text_rgb;
+    self.sel_bg_override = snap.sel_bg;
+    self.sel_fg_override = snap.sel_fg;
+    self.visual_bell_rgb = snap.visual_bell_rgb;
+    self.trans_bg_colors = snap.trans_bg;
+    self.sync_cur_colors();
+    self.mark_all_dirty();
+    self.maybe_notify_dark_flip(was_dark);
+    return;
+};
+
+pro[exp] (Screen[mut, bor])push_colors(slot: int): non = {
+    var snap: ColorSnapshot = self.snapshot_colors();
+    if (slot <= 0) {
+        if (.len(self.color_stack) >= MAX_COLOR_STACK) {
+            var old_st: vec[ColorSnapshot] = self.color_stack;
+            var[mut] trimmed: vec[ColorSnapshot] = {};
+            var[mut] i: int = 1;
+            loop (i < .len(old_st)) { trimmed.push(old_st[i]); i = i + 1; };
+            self.color_stack = trimmed;
+        } else {};
+        self.color_stack.push(snap);
+        return;
+    } else {};
+    if (slot <= MAX_COLOR_STACK) {
+        var idx: int = slot - 1;
+        loop (.len(self.color_stack) <= idx) {
+            self.color_stack.push(snap);
+        };
+        self.color_stack[idx] = snap;
+    } else {};
+    return;
+};
+
+pro[exp] (Screen[mut, bor])pop_colors(slot: int): non = {
+    var n: int = .len(self.color_stack);
+    if (n == 0) { return; } else {};
+    if (slot <= 0) {
+        var snap: ColorSnapshot = self.color_stack[n - 1];
+        self.color_stack.pop();
+        self.restore_colors(snap);
+        return;
+    } else {};
+    if (slot <= n) {
+        var snap: ColorSnapshot = self.color_stack[slot - 1];
+        self.restore_colors(snap);
+    } else {};
+    return;
+};
+
+pro[exp] (Screen[mut, bor])report_colors(): non = {
+    var depth: int = .len(self.color_stack);
+    self.push_reply(.byte_to_str(27) + "[" + std::fmt::int_to_str(depth) + "#Q");
+    return;
+};

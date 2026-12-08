@@ -6,6 +6,7 @@ struct term_xkb;
 struct term_kms;
 struct term_gpu;
 struct term_media;
+struct term_dbus;
 
 int term_font_open(const char *family, int px_size, struct term_font **out_font);
 void term_font_close(struct term_font *font);
@@ -82,6 +83,7 @@ void term_gpu_set_typography(
     int pad_extend
 );
 void term_gpu_set_cursor_pos(struct term_gpu *gpu, int cur_col, int cur_row);
+void term_gpu_set_sel_colors(struct term_gpu *gpu, int sel_bg_rgb, int sel_fg_rgb);
 void term_gpu_clear_atlas(struct term_gpu *gpu);
 void term_gpu_upload_row(
     struct term_gpu *gpu,
@@ -126,6 +128,22 @@ void term_gpu_draw_kitty(
 );
 void term_gpu_kitty_evict(struct term_gpu *gpu, int storage_id);
 void term_gpu_kitty_clear(struct term_gpu *gpu);
+void term_gpu_draw_sized_text(
+    struct term_gpu *gpu,
+    struct term_font *font,
+    int dst_x,
+    int dst_y,
+    int box_w,
+    int box_h,
+    int scale,
+    int frac_n,
+    int frac_d,
+    int valign,
+    int halign,
+    int fg_rgb,
+    int flags,
+    const char *utf8_text
+);
 int term_gpu_end_frame(struct term_gpu *gpu, int slot);
 int term_gpu_present_kms(struct term_gpu *gpu, struct term_kms *kms);
 
@@ -182,5 +200,21 @@ void term_media_blit_kms(
 );
 
 int term_pam_auth(const char *user, const char *password);
+
+int term_dbus_open(struct term_dbus **out_dbus);
+void term_dbus_close(struct term_dbus *dbus);
+int term_dbus_send_fd(const struct term_dbus *dbus, const char *abstract_name);
+int term_dbus_poll(struct term_dbus *dbus);
+int term_dbus_color_scheme(const struct term_dbus *dbus);
+int term_dbus_notify(
+    struct term_dbus *dbus,
+    const char *id_str,
+    const char *title,
+    const char *body,
+    int urgency,
+    const char *icon_name,
+    int timeout_ms
+);
+int term_dbus_close_notify(struct term_dbus *dbus, const char *id_str);
 
 #endif

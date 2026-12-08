@@ -1,12 +1,158 @@
-// OSC 7 working directory and OSC 133 shell prompt mark parsing.
+// OSC 133 shell integration, OSC 1337 SetUserVar, and OSC 7501 status parsers.
 
-fun parse_osc_cwd(body: str): Action = {
-    return { kind = ACT_CWD, code = 7, rgb = 0 - 1, text = body };
+con[exp] SHELL_NONE: int = 0;
+con[exp] SHELL_PROMPT_START: int = 1;
+con[exp] SHELL_PROMPT_END: int = 2;
+con[exp] SHELL_CMD_START: int = 3;
+con[exp] SHELL_CMD_END: int = 4;
+con[exp] SHELL_PROMPT_KIND: int = 5;
+
+con[exp] CLICK_NONE: int = 0;
+con[exp] CLICK_LINE: int = 1;
+con[exp] CLICK_MULTI: int = 2;
+con[exp] CLICK_VERT: int = 3;
+
+typ[exp] ShellCmd: rec = {
+    kind: int,
+    prompt_kind: str,
+    redraw: str,
+    click_mode: int,
+    has_click_mode: bol,
+    aid: str,
+    cmdline: str,
+    exit_code: int,
+    has_exit_code: bol,
 };
 
-fun parse_osc_shell(body: str): Action = {
-    if (std::strn::starts_with(body, "A")) {
-        return { kind = ACT_PROMPT_MARK, code = 133, rgb = 0 - 1, text = body };
+typ[exp] UserVarCmd: rec = {
+    valid: bol,
+    key: str,
+    val: str,
+};
+
+fun[exp] percent_decode(s: str): str = {
+    var bytes: vec[int] = .str_bytes(s);
+    var n: int = .len(bytes);
+    var[mut] out: vec[int] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var b: int = bytes[i];
+        if (b == 37 and i + 2 < n) {
+            var hi: int = hex_val(bytes[i + 1]);
+            var lo: int = hex_val(bytes[i + 2]);
+            if (hi >= 0 and lo >= 0) {
+                out.push((hi * 16) + lo);
+                i = i + 3;
+            } else {
+                out.push(b);
+                i = i + 1;
+            };
+        } else {
+            out.push(b);
+            i = i + 1;
+        };
+    };
+    return .str_from_bytes(out);
+};
+
+fun parse_click_mode(v: str): int = {
+    if (v == "line") { return CLICK_LINE; } else {};
+    if (v == "m") { return CLICK_MULTI; } else {};
+    if (v == "v") { return CLICK_VERT; } else {};
+    return CLICK_NONE;
+};
+
+fun[exp] parse_osc133(body: str): ShellCmd = {
+    var parts: vec[str] = split_by(body, ";");
+    var n: int = .len(parts);
+    var[mut] res: ShellCmd = {
+        kind = SHELL_NONE,
+        prompt_kind = "",
+        redraw = "",
+        click_mode = CLICK_NONE,
+        has_click_mode = false,
+        aid = "",
+        cmdline = "",
+        exit_code = 0,
+        has_exit_code = false,
+    };
+    if (n == 0) { return res; } else {};
+    var tag: str = parts[0];
+    if (tag == "A") { res.kind = SHELL_PROMPT_START; } else {};
+    if (tag == "B") { res.kind = SHELL_PROMPT_END; } else {};
+    if (tag == "C") { res.kind = SHELL_CMD_START; } else {};
+    if (tag == "D") { res.kind = SHELL_CMD_END; } else {};
+    if (tag == "P") { res.kind = SHELL_PROMPT_KIND; } else {};
+    if (res.kind == SHELL_NONE) { return res; } else {};
+
+    var[mut] i: int = 1;
+    loop (i < n) {
+        var tok: str = parts[i];
+        var eq: int = std::strn::find(tok, "=");
+        if (eq > 0) {
+            var k: str = std::strn::sub(tok, 0, eq);
+            var v: str = std::strn::sub(tok, eq + 1, .len(tok) - eq - 1);
+            if (k == "k") { res.prompt_kind = v; } else {};
+            if (k == "redraw") { res.redraw = v; } else {};
+            if (k == "cl") {
+                res.click_mode = parse_click_mode(v);
+                res.has_click_mode = true;
+            } else {};
+            if (k == "aid") { res.aid = v; } else {};
+            if (k == "cmdline_url") { res.cmdline = percent_decode(v); } else {};
+            if (k == "cmdline" and .len(res.cmdline) == 0) { res.cmdline = v; } else {};
+            if (k == "err") {
+                var ec: int = std::strn::to_int(v, 0 - 1);
+                if (ec >= 0) {
+                    res.exit_code = ec;
+                    res.has_exit_code = true;
+                } else {};
+            } else {};
+        } else {
+            if (res.kind == SHELL_CMD_END and i == 1 and .len(tok) > 0) {
+                var ec: int = std::strn::to_int(tok, 0 - 1);
+                if (ec >= 0) {
+                    res.exit_code = ec;
+                    res.has_exit_code = true;
+                } else {};
+            } else {};
+        };
+        i = i + 1;
+    };
+    return res;
+};
+
+fun[exp] parse_osc1337_user_var(body: str): UserVarCmd = {
+    var empty: UserVarCmd = { valid = false, key = "", val = "" };
+    if (not std::strn::starts_with(body, "SetUserVar=")) {
+        return empty;
     } else {};
-    return { kind = ACT_CUSTOM, code = 133, rgb = 0 - 1, text = "133;" + body };
+    var rest: str = std::strn::sub(body, 11, .len(body) - 11);
+    var eq: int = std::strn::find(rest, "=");
+    if (eq <= 0) {
+        return empty;
+    } else {};
+    var key: str = std::strn::sub(rest, 0, eq);
+    var b64: str = std::strn::sub(rest, eq + 1, .len(rest) - eq - 1);
+    var out: UserVarCmd = { valid = true, key = key, val = std::codec::base64_decode(b64) };
+    return out;
+};
+
+fun[exp] parse_osc7501_status(body: str): str = {
+    var trimmed: str = std::strn::trim(body);
+    if (.len(trimmed) == 0) { return ""; } else {};
+    if (std::strn::find(trimmed, "=") < 0) {
+        return trimmed;
+    } else {};
+    var parts: vec[str] = split_by(trimmed, ";");
+    var n: int = .len(parts);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var tok: str = std::strn::trim(parts[i]);
+        if (std::strn::starts_with(tok, "status=")) {
+            return std::strn::sub(tok, 7, .len(tok) - 7);
+        } else {};
+        i = i + 1;
+    };
+    return trimmed;
 };

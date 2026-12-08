@@ -1,0 +1,317 @@
+// Pure-FOL Wayland drag-and-drop (wl_data_device / wl_data_offer) and RFC 2483 URI quoting.
+
+fun dnd_hex_val(b: int): int = {
+    if (b >= 48 and b <= 57) { return b - 48; } else {};
+    if (b >= 97 and b <= 102) { return b - 87; } else {};
+    if (b >= 65 and b <= 70) { return b - 55; } else {};
+    return 0 - 1;
+};
+
+fun[exp] percent_decode_uri(s: str): str = {
+    var bytes: vec[int] = .str_bytes(s);
+    var n: int = .len(bytes);
+    var[mut] out: vec[int] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var b: int = bytes[i];
+        if (b == 37 and i + 2 < n) {
+            var hi: int = dnd_hex_val(bytes[i + 1]);
+            var lo: int = dnd_hex_val(bytes[i + 2]);
+            if (hi >= 0 and lo >= 0) {
+                out.push((hi * 16) + lo);
+                i = i + 3;
+            } else {
+                out.push(b);
+                i = i + 1;
+            };
+        } else {
+            out.push(b);
+            i = i + 1;
+        };
+    };
+    return .str_from_bytes(out);
+};
+
+fun is_shell_safe_byte(b: int): bol = {
+    if ((b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122)) { return true; } else {};
+    if (b == 47 or b == 46 or b == 45 or b == 95 or b == 58 or b == 43 or b == 61 or b == 64 or b == 44) { return true; } else {};
+    return false;
+};
+
+fun[exp] shell_quote_posix(s: str): str = {
+    var bytes: vec[int] = .str_bytes(s);
+    var n: int = .len(bytes);
+    if (n == 0) { return "''"; } else {};
+    var[mut] need: bol = false;
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (not is_shell_safe_byte(bytes[i])) {
+            need = true;
+            break;
+        } else {};
+        i = i + 1;
+    };
+    if (not need) { return s; } else {};
+    var[mut] out: vec[int] = { 39 };
+    var[mut] k: int = 0;
+    loop (k < n) {
+        var b: int = bytes[k];
+        if (b == 39) {
+            out.push(39);
+            out.push(92);
+            out.push(39);
+            out.push(39);
+        } else {
+            out.push(b);
+        };
+        k = k + 1;
+    };
+    out.push(39);
+    return .str_from_bytes(out);
+};
+
+fun[exp] format_dnd_uris(raw: str): str = {
+    var lines: vec[str] = std::strn::lines(raw);
+    var n: int = .len(lines);
+    var[mut] out: str = "";
+    var[mut] count: int = 0;
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var[mut] line: str = lines[i];
+        var llen: int = .len(line);
+        if (llen > 0 and std::strn::ends_with(line, "\r")) {
+            line = std::strn::sub(line, 0, llen - 1);
+        } else {};
+        if (.len(line) > 0 and not std::strn::starts_with(line, "#")) {
+            var[mut] item: str = line;
+            if (std::strn::starts_with(line, "file://")) {
+                var rest: str = std::strn::sub(line, 7, .len(line) - 7);
+                if (std::strn::starts_with(rest, "/")) {
+                    item = percent_decode_uri(rest);
+                } else {
+                    var sl: int = std::strn::find(rest, "/");
+                    if (sl >= 0) {
+                        item = percent_decode_uri(std::strn::sub(rest, sl, .len(rest) - sl));
+                    } else {
+                        item = percent_decode_uri(rest);
+                    };
+                };
+            } else {};
+            var quoted: str = shell_quote_posix(item);
+            if (count > 0) { out = out + " "; } else {};
+            out = out + quoted;
+            count = count + 1;
+        } else {};
+        i = i + 1;
+    };
+    return out;
+};
+
+fun (Client[bor])choose_pending_dnd_mime(): str = {
+    if (self.pending_data_has_uri) { return "text/uri-list"; } else {};
+    return self.pending_data_text_mime;
+};
+
+fun (Client[bor])choose_pending_sel_mime(): str = {
+    return self.pending_data_text_mime;
+};
+
+pro (Client[mut, bor])send_dnd_accept(offer_id: int, serial: int, mime: str): non = {
+    if (self.sock < 0 or offer_id == 0) { return; } else {};
+    var[mut] acc: WireBuf = wire_buf();
+    acc.u32(serial);
+    if (.len(mime) > 0) {
+        acc.text(mime);
+        var s1: int = send_msg(self.sock, offer_id, 0, [bor]acc.bytes);
+        if (self.data_mgr_ver >= 3) {
+            var[mut] act: WireBuf = wire_buf();
+            act.u32(1);
+            act.u32(1);
+            var s2: int = send_msg(self.sock, offer_id, 4, [bor]act.bytes);
+        } else {};
+    } else {
+        acc.null_text();
+        var s1: int = send_msg(self.sock, offer_id, 0, [bor]acc.bytes);
+        if (self.data_mgr_ver >= 3) {
+            var[mut] act: WireBuf = wire_buf();
+            act.u32(0);
+            act.u32(0);
+            var s2: int = send_msg(self.sock, offer_id, 4, [bor]act.bytes);
+        } else {};
+    };
+    return;
+};
+
+pro (Client[mut, bor])handle_data_device_event_buf(buf[bor]: vec[int], opcode: int, body_off: int, body_len: int): non = {
+    if (opcode == 0 and body_len >= 4) {
+        var oid: int = read_u32(buf, body_off);
+        if (self.pending_data_offer_id != 0 and self.pending_data_offer_id != oid and self.sock >= 0) {
+            var empty: vec[int] = {};
+            var s: int = send_msg(self.sock, self.pending_data_offer_id, 2, [bor]empty);
+        } else {};
+        self.pending_data_offer_id = oid;
+        self.pending_data_has_uri = false;
+        self.pending_data_text_mime = "";
+        return;
+    } else {};
+    if (opcode == 1 and body_len >= 20) {
+        var serial: int = read_u32(buf, body_off);
+        var offer_id: int = read_u32(buf, body_off + 16);
+        if (self.dnd_offer_id != 0 and self.dnd_offer_id != offer_id and self.sock >= 0) {
+            var empty: vec[int] = {};
+            var s: int = send_msg(self.sock, self.dnd_offer_id, 2, [bor]empty);
+        } else {};
+        var[mut] chosen: str = "";
+        if (self.pending_data_offer_id == offer_id and offer_id != 0) {
+            chosen = self.choose_pending_dnd_mime();
+            self.pending_data_offer_id = 0;
+            self.pending_data_has_uri = false;
+            self.pending_data_text_mime = "";
+        } else {};
+        self.dnd_offer_id = offer_id;
+        self.dnd_serial = serial;
+        self.dnd_mime = chosen;
+        self.dnd_action = 0;
+        self.dnd_accepted = .len(chosen) > 0;
+        if (offer_id != 0) {
+            self.send_dnd_accept(offer_id, serial, chosen);
+        } else {};
+        return;
+    } else {};
+    if (opcode == 2) {
+        if (self.dnd_offer_id != 0 and self.sock >= 0) {
+            var empty: vec[int] = {};
+            var s: int = send_msg(self.sock, self.dnd_offer_id, 2, [bor]empty);
+        } else {};
+        self.dnd_offer_id = 0;
+        self.dnd_mime = "";
+        self.dnd_action = 0;
+        self.dnd_accepted = false;
+        return;
+    } else {};
+    if (opcode == 3 and body_len >= 12) {
+        if (self.dnd_offer_id != 0 and self.dnd_accepted and .len(self.dnd_mime) > 0) {
+            self.send_dnd_accept(self.dnd_offer_id, self.dnd_serial, self.dnd_mime);
+        } else {};
+        return;
+    } else {};
+    if (opcode == 4) {
+        if (self.dnd_offer_id != 0 and self.dnd_accepted and .len(self.dnd_mime) > 0 and self.sock >= 0) {
+            var pipe_fds: vec[int] = std::unix::socketpair(std::unix::SOCK_STREAM);
+            if (.len(pipe_fds) >= 2 and pipe_fds[0] >= 0 and pipe_fds[1] >= 0) {
+                var rfd: int = pipe_fds[0];
+                var wfd: int = pipe_fds[1];
+                var[mut] req: WireBuf = wire_buf();
+                req.text(self.dnd_mime);
+                var sent: int = send_msg_fd(self.sock, self.dnd_offer_id, 1, [bor]req.bytes, wfd);
+                var cw: int = std::unix::close(wfd);
+                if (sent >= 0) {
+                    var raw: str = read_fd_pipe(rfd);
+                    if (.len(raw) > 0) {
+                        if (self.dnd_mime == "text/uri-list") {
+                            self.dnd_drop_out = self.dnd_drop_out + format_dnd_uris(raw);
+                        } else {
+                            self.dnd_drop_out = self.dnd_drop_out + raw;
+                        };
+                    } else {};
+                } else {};
+                var cr: int = std::unix::close(rfd);
+            } else {};
+            var empty: vec[int] = {};
+            if (self.data_mgr_ver >= 3 and self.dnd_action != 0) {
+                var sf: int = send_msg(self.sock, self.dnd_offer_id, 3, [bor]empty);
+            } else {};
+            var sd: int = send_msg(self.sock, self.dnd_offer_id, 2, [bor]empty);
+        } else {
+            if (self.dnd_offer_id != 0 and self.sock >= 0) {
+                var empty: vec[int] = {};
+                var sd: int = send_msg(self.sock, self.dnd_offer_id, 2, [bor]empty);
+            } else {};
+        };
+        self.dnd_offer_id = 0;
+        self.dnd_mime = "";
+        self.dnd_action = 0;
+        self.dnd_accepted = false;
+        return;
+    } else {};
+    if (opcode == 5 and body_len >= 4) {
+        var new_offer: int = read_u32(buf, body_off);
+        if (self.sel_offer_id != 0 and self.sel_offer_id != new_offer and self.sock >= 0) {
+            var empty: vec[int] = {};
+            var s: int = send_msg(self.sock, self.sel_offer_id, 2, [bor]empty);
+        } else {};
+        if (self.pending_data_offer_id == new_offer and new_offer != 0) {
+            self.sel_offer_mime = self.choose_pending_sel_mime();
+            self.pending_data_offer_id = 0;
+            self.pending_data_has_uri = false;
+            self.pending_data_text_mime = "";
+        } else {
+            if (self.pending_data_offer_id != 0 and self.sock >= 0) {
+                var empty2: vec[int] = {};
+                var s2: int = send_msg(self.sock, self.pending_data_offer_id, 2, [bor]empty2);
+            } else {};
+            self.pending_data_offer_id = 0;
+            self.pending_data_has_uri = false;
+            self.pending_data_text_mime = "";
+            self.sel_offer_mime = "";
+        };
+        self.sel_offer_id = new_offer;
+        return;
+    } else {};
+    return;
+};
+
+pro (Client[mut, bor])handle_data_device_event(opcode: int, body_off: int, body_len: int): non = {
+    var rx_copy: vec[int] = self.rx;
+    self.handle_data_device_event_buf([bor]rx_copy, opcode, body_off, body_len);
+    return;
+};
+
+pro (Client[mut, bor])handle_data_offer_event_buf(buf[bor]: vec[int], obj_id: int, opcode: int, body_off: int, body_len: int): bol = {
+    var is_pend: bol = obj_id == self.pending_data_offer_id and self.pending_data_offer_id != 0;
+    var is_dnd: bol = obj_id == self.dnd_offer_id and self.dnd_offer_id != 0;
+    if (not is_pend and not is_dnd) { return false; } else {};
+    if (opcode == 0 and body_len >= 4) {
+        var mime: str = read_wl_string(buf, body_off);
+        if (is_pend) {
+            if (mime == "text/uri-list") { self.pending_data_has_uri = true; } else {};
+            if (mime_text_prio(mime) > mime_text_prio(self.pending_data_text_mime)) {
+                self.pending_data_text_mime = mime;
+            } else {};
+        } else {
+            if (mime == "text/uri-list" and self.dnd_mime != "text/uri-list") {
+                self.dnd_mime = mime;
+                self.dnd_accepted = true;
+                self.send_dnd_accept(self.dnd_offer_id, self.dnd_serial, mime);
+            } else {
+                if (self.dnd_mime != "text/uri-list" and mime_text_prio(mime) > mime_text_prio(self.dnd_mime)) {
+                    self.dnd_mime = mime;
+                    self.dnd_accepted = true;
+                    self.send_dnd_accept(self.dnd_offer_id, self.dnd_serial, mime);
+                } else {};
+            };
+        };
+        return true;
+    } else {};
+    if (is_dnd and opcode == 2 and body_len >= 4) {
+        self.dnd_action = read_u32(buf, body_off);
+        return true;
+    } else {};
+    return true;
+};
+
+pro (Client[mut, bor])handle_data_offer_event(obj_id: int, opcode: int, body_off: int, body_len: int): bol = {
+    var is_pend: bol = obj_id == self.pending_data_offer_id and self.pending_data_offer_id != 0;
+    var is_dnd: bol = obj_id == self.dnd_offer_id and self.dnd_offer_id != 0;
+    if (not is_pend and not is_dnd) { return false; } else {};
+    var rx_copy: vec[int] = self.rx;
+    return self.handle_data_offer_event_buf([bor]rx_copy, obj_id, opcode, body_off, body_len);
+};
+
+pro[exp] (Client[mut, bor])dispatch_data_wire(obj_id: int, opcode: int, payload[bor]: vec[int]): bol = {
+    if (obj_id == self.data_dev_id and self.data_dev_id != 0) {
+        self.handle_data_device_event_buf(payload, opcode, 0, .len(payload));
+        return true;
+    } else {};
+    return self.handle_data_offer_event_buf(payload, obj_id, opcode, 0, .len(payload));
+};

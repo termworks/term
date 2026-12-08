@@ -1,0 +1,184 @@
+// Render overlays for OSC 9;4 progress bar, OSC 66 sized text spans, and OSC 8 URL toast.
+
+fun build_url_toast_bytes(url: str, cols: int): vec[int] = {
+    var max_u: int = .min(cols - 4, 96);
+    if (max_u < 4) { return {}; } else {};
+    var[mut] shown: str = url;
+    if (.len(shown) > max_u) {
+        shown = std::strn::sub(shown, 0, max_u - 3) + "...";
+    } else {};
+    return .str_bytes(" " + shown + " ");
+};
+
+fun progress_color(state: int): int = {
+    if (state == 2) { return 0xf7768e; } else {};
+    if (state == 4) { return 0xe0af68; } else {};
+    return 0x7aa2f7;
+};
+
+typ ProgBarRect: rec = {
+    tx: int,
+    ty: int,
+    tw: int,
+    th: int,
+    bx: int,
+    by: int,
+    bw: int,
+    bh: int,
+};
+
+fun compute_progress_rect(fb_w: int, fb_h: int, pos_mode: int, state: int, val: int, now_ms: int): ProgBarRect = {
+    var t: int = 3;
+    var horiz: bol = (pos_mode == app::PROG_BAR_TOP or pos_mode == app::PROG_BAR_BOTTOM);
+    var[mut] edge_len: int = fb_w;
+    if (not horiz) { edge_len = fb_h; } else {};
+    var[mut] seg_start: int = 0;
+    var[mut] seg_len: int = 0;
+    if (state == 3) {
+        var seg: int = .max(32, edge_len / 4);
+        var travel: int = .max(1, edge_len + seg);
+        var raw_p: int = ((now_ms / 12) % travel) - seg;
+        var s0: int = .max(0, raw_p);
+        var s1: int = .min(edge_len, raw_p + seg);
+        seg_start = s0;
+        seg_len = .max(0, s1 - s0);
+    } else {
+        seg_len = (edge_len * val) / 100;
+    };
+    if (pos_mode == app::PROG_BAR_TOP) {
+        return { tx = 0, ty = 0, tw = fb_w, th = t, bx = seg_start, by = 0, bw = seg_len, bh = t };
+    } else {};
+    if (pos_mode == app::PROG_BAR_BOTTOM) {
+        var y: int = .max(0, fb_h - t);
+        return { tx = 0, ty = y, tw = fb_w, th = t, bx = seg_start, by = y, bw = seg_len, bh = t };
+    } else {};
+    if (pos_mode == app::PROG_BAR_LEFT) {
+        return { tx = 0, ty = 0, tw = t, th = fb_h, bx = 0, by = seg_start, bw = t, bh = seg_len };
+    } else {};
+    var x: int = .max(0, fb_w - t);
+    return { tx = x, ty = 0, tw = t, th = fb_h, bx = x, by = seg_start, bw = t, bh = seg_len };
+};
+
+pro draw_progress_gpu(
+    gpu[bor]: plat::GpuRenderer,
+    fb_w: int,
+    fb_h: int,
+    cfg: app::Config,
+    screen[bor]: grid::Screen,
+): non = {
+    if (screen.progress_state <= 0 or cfg.progress_bar == app::PROG_BAR_HIDDEN) { return; } else {};
+    var r: ProgBarRect = compute_progress_rect(fb_w, fb_h, cfg.progress_bar, screen.progress_state, screen.progress_value, std::time::now_ms());
+    var rgb: int = progress_color(screen.progress_state);
+    plat::term_gpu_draw_rect(gpu, to_i32(r.tx), to_i32(r.ty), to_i32(r.tw), to_i32(r.th), to_i32(0x1a1e2a), 140);
+    if (r.bw > 0 and r.bh > 0) {
+        plat::term_gpu_draw_rect(gpu, to_i32(r.bx), to_i32(r.by), to_i32(r.bw), to_i32(r.bh), to_i32(rgb), 235);
+    } else {};
+    return;
+};
+
+pro draw_progress_mmap(
+    map: int,
+    stride: int,
+    fb_w: int,
+    fb_h: int,
+    cfg: app::Config,
+    screen[bor]: grid::Screen,
+): non = {
+    if (screen.progress_state <= 0 or cfg.progress_bar == app::PROG_BAR_HIDDEN) { return; } else {};
+    var r: ProgBarRect = compute_progress_rect(fb_w, fb_h, cfg.progress_bar, screen.progress_state, screen.progress_value, std::time::now_ms());
+    var rgb: int = progress_color(screen.progress_state);
+    var t1: int = std::unix::mmap_fill_rect_u32(map, stride, r.tx, r.ty, r.tw, r.th, app::rgb_to_xrgb(0x1a1e2a));
+    if (r.bw > 0 and r.bh > 0) {
+        var t2: int = std::unix::mmap_fill_rect_u32(map, stride, r.bx, r.by, r.bw, r.bh, app::rgb_to_xrgb(rgb));
+    } else {};
+    return;
+};
+
+pro draw_progress_kms(
+    kms[bor]: plat::KmsSession,
+    fb_w: int,
+    fb_h: int,
+    cfg: app::Config,
+    screen[bor]: grid::Screen,
+): non = {
+    if (screen.progress_state <= 0 or cfg.progress_bar == app::PROG_BAR_HIDDEN) { return; } else {};
+    var r: ProgBarRect = compute_progress_rect(fb_w, fb_h, cfg.progress_bar, screen.progress_state, screen.progress_value, std::time::now_ms());
+    var rgb: int = progress_color(screen.progress_state);
+    plat::term_kms_fill_rect(kms, to_i32(r.tx), to_i32(r.ty), to_i32(r.tw), to_i32(r.th), to_i32(0x1a1e2a));
+    if (r.bw > 0 and r.bh > 0) {
+        plat::term_kms_fill_rect(kms, to_i32(r.bx), to_i32(r.by), to_i32(r.bw), to_i32(r.bh), to_i32(rgb));
+    } else {};
+    return;
+};
+
+pro draw_sized_spans_gpu(
+    gpu[bor]: plat::GpuRenderer,
+    face[bor]: plat::FontFace,
+    pr: app::PadRect,
+    cw: int,
+    ch: int,
+    cfg: app::Config,
+    screen[bor]: grid::Screen,
+): non = {
+    var spans: vec[grid::VisibleSizedSpan] = screen.visible_sized_spans();
+    var n: int = .len(spans);
+    if (n == 0) { return; } else {};
+    var rev: bol = screen.reverse_video;
+    var pal: vec[int] = screen.palette_overrides;
+    var def_fg: int = screen.default_fg;
+    var def_bg: int = screen.default_bg;
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var s: grid::VisibleSizedSpan = spans[i];
+        var[mut] fg: int = grid::resolve_cell_fg_raw([bor]pal, def_fg, s.fg, s.flags, s.color_meta, cfg.bold_is_bright, cfg.bold_color);
+        var[mut] bg: int = grid::resolve_cell_bg_raw([bor]pal, def_bg, s.bg, s.color_meta);
+        var inv: bol = (.bit_and(s.flags, grid::FLAG_INVERSE) != 0) != rev;
+        if (inv) {
+            var tmp: int = fg;
+            fg = bg;
+            bg = tmp;
+        } else {};
+        var dx: int = pr.left + (s.col * cw);
+        var dy: int = pr.top + (s.vis_row * ch);
+        var bw: int = s.span_cols * cw;
+        var bh: int = s.span_rows * ch;
+        var txt: str = s.text;
+        plat::term_gpu_draw_sized_text(
+            gpu, face, to_i32(dx), to_i32(dy), to_i32(bw), to_i32(bh),
+            to_i32(s.scale), to_i32(s.frac_n), to_i32(s.frac_d),
+            to_i32(s.valign), to_i32(s.halign), to_i32(fg), to_i32(s.flags), [bor]txt,
+        );
+        i = i + 1;
+    };
+    return;
+};
+
+pro[exp] adopt_dbus_handle(dbus[bor]: plat::DbusClient): int = {
+    var name: str = "term-dbus-" + std::fmt::int_to_str(std::os::ppid()) + "-" + std::fmt::int_to_str(std::time::now_ms());
+    var srv: int = std::unix::listen("@" + name, std::unix::SOCK_STREAM, 1);
+    if (srv < 0) {
+        return 0 - 1;
+    } else {};
+    var sent: int = .widen(plat::term_dbus_send_fd(dbus, [bor]name));
+    if (sent != 0) {
+        var cs: int = std::unix::close(srv);
+        return 0 - 1;
+    } else {};
+    var conn: int = std::unix::accept(srv);
+    var cs2: int = std::unix::close(srv);
+    if (conn < 0) {
+        return 0 - 1;
+    } else {};
+    var chunk: vec[int] = std::unix::recv_fds(conn, 1, 1);
+    var cc: int = std::unix::close(conn);
+    var total: int = .len(chunk);
+    if (total < 3) {
+        return 0 - 1;
+    } else {};
+    var byte_count: int = chunk[0];
+    var fd_idx: int = 1 + byte_count;
+    if (fd_idx + 1 >= total or chunk[fd_idx] < 1) {
+        return 0 - 1;
+    } else {};
+    return chunk[fd_idx + 1];
+};

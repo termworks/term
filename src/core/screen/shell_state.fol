@@ -1,0 +1,311 @@
+// OSC 133 shell state, command output selection, prompt click-to-move, and OSC 1337 user vars.
+
+typ[exp] CmdBlock: rec = {
+    out_start_row: int,
+    out_end_row: int,
+    exit_code: int,
+    cmdline: str,
+};
+
+typ[exp] ShellState: rec = {
+    in_prompt: bol,
+    cmd_running: bol,
+    prompt_kind: str,
+    prompt_redraw: str,
+    click_mode: int,
+    aid: str,
+    prompt_start_row: int,
+    prompt_start_col: int,
+    prompt_end_row: int,
+    prompt_end_col: int,
+    cmd_out_start_row: int,
+    cmd_start_ms: int,
+    last_cmdline: str,
+    last_exit_code: int,
+    cmd_blocks: vec[CmdBlock],
+    program_status: str,
+};
+
+fun new_shell_state(): ShellState = {
+    var out: ShellState = {
+        in_prompt = false,
+        cmd_running = false,
+        prompt_kind = "",
+        prompt_redraw = "",
+        click_mode = 0,
+        aid = "",
+        prompt_start_row = 0 - 1,
+        prompt_start_col = 0,
+        prompt_end_row = 0 - 1,
+        prompt_end_col = 0,
+        cmd_out_start_row = 0 - 1,
+        cmd_start_ms = 0,
+        last_cmdline = "",
+        last_exit_code = 0,
+        cmd_blocks = {},
+        program_status = "",
+    };
+    return out;
+};
+
+pro (Screen[mut, bor])set_user_var(key: str, val: str): non = {
+    if (.len(key) == 0) { return; } else {};
+    var[mut] ks: vec[str] = self.user_var_keys;
+    var[mut] vs: vec[str] = self.user_var_vals;
+    var n: int = .len(ks);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (ks[i] == key) {
+            vs[i] = val;
+            self.user_var_vals = vs;
+            return;
+        } else {};
+        i = i + 1;
+    };
+    if (n >= 64) {
+        var[mut] nk: vec[str] = {};
+        var[mut] nv: vec[str] = {};
+        var[mut] k: int = 1;
+        loop (k < n) { nk.push(ks[k]); nv.push(vs[k]); k = k + 1; };
+        ks = nk;
+        vs = nv;
+    } else {};
+    ks.push(key);
+    vs.push(val);
+    self.user_var_keys = ks;
+    self.user_var_vals = vs;
+    return;
+};
+
+fun[exp] (Screen[bor])get_user_var(key: str): str = {
+    var ks: vec[str] = self.user_var_keys;
+    var vs: vec[str] = self.user_var_vals;
+    var n: int = .len(ks);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (ks[i] == key) { return vs[i]; } else {};
+        i = i + 1;
+    };
+    return "";
+};
+
+pro (Screen[mut, bor])set_program_status(st: str): non = {
+    var[mut] sh: ShellState = self.shell;
+    sh.program_status = st;
+    self.shell = sh;
+    return;
+};
+
+pro (Screen[mut, bor])clear_cmd_blocks(): non = {
+    var[mut] sh: ShellState = self.shell;
+    sh.cmd_blocks = {};
+    self.shell = sh;
+    return;
+};
+
+pro (Screen[mut, bor])apply_osc133(body: str): non = {
+    var cmd: osc::ShellCmd = osc::parse_osc133(body);
+    var abs_r: int = self.sb_rows + self.cur_row;
+    var[mut] sh: ShellState = self.shell;
+    if (cmd.kind == osc::SHELL_PROMPT_START) {
+        self.record_prompt_mark();
+        self.custom_oscs.push("133;" + body);
+        sh.in_prompt = true;
+        sh.cmd_running = false;
+        if (.len(cmd.prompt_kind) > 0) { sh.prompt_kind = cmd.prompt_kind; } else {};
+        if (.len(cmd.redraw) > 0) { sh.prompt_redraw = cmd.redraw; } else {};
+        if (cmd.has_click_mode) { sh.click_mode = cmd.click_mode; } else {};
+        if (.len(cmd.aid) > 0) { sh.aid = cmd.aid; } else {};
+        sh.prompt_start_row = abs_r;
+        sh.prompt_start_col = self.cur_col;
+        sh.prompt_end_row = 0 - 1;
+        self.shell = sh;
+        return;
+    } else {};
+    if (cmd.kind == osc::SHELL_PROMPT_KIND) {
+        if (.len(cmd.prompt_kind) > 0) { sh.prompt_kind = cmd.prompt_kind; } else {};
+        if (.len(cmd.redraw) > 0) { sh.prompt_redraw = cmd.redraw; } else {};
+        if (cmd.has_click_mode) { sh.click_mode = cmd.click_mode; } else {};
+        if (.len(cmd.aid) > 0) { sh.aid = cmd.aid; } else {};
+        self.shell = sh;
+        return;
+    } else {};
+    if (cmd.kind == osc::SHELL_PROMPT_END) {
+        sh.in_prompt = true;
+        sh.prompt_end_row = abs_r;
+        sh.prompt_end_col = self.cur_col;
+        self.shell = sh;
+        return;
+    } else {};
+    if (cmd.kind == osc::SHELL_CMD_START) {
+        sh.in_prompt = false;
+        sh.cmd_running = true;
+        sh.cmd_out_start_row = abs_r;
+        sh.cmd_start_ms = std::time::now_ms();
+        sh.last_cmdline = cmd.cmdline;
+        self.shell = sh;
+        return;
+    } else {};
+    if (cmd.kind == osc::SHELL_CMD_END) {
+        var ec: int = cmd.exit_code;
+        sh.cmd_running = false;
+        sh.last_exit_code = ec;
+        if (sh.cmd_out_start_row >= 0) {
+            var blk: CmdBlock = {
+                out_start_row = sh.cmd_out_start_row,
+                out_end_row = abs_r,
+                exit_code = ec,
+                cmdline = sh.last_cmdline,
+            };
+            var[mut] blks: vec[CmdBlock] = sh.cmd_blocks;
+            if (.len(blks) >= 64) {
+                var[mut] trimmed: vec[CmdBlock] = {};
+                var[mut] bi: int = 1;
+                loop (bi < .len(blks)) { trimmed.push(blks[bi]); bi = bi + 1; };
+                blks = trimmed;
+            } else {};
+            blks.push(blk);
+            sh.cmd_blocks = blks;
+        } else {};
+        if (self.notify_cmd_threshold_ms > 0 and sh.cmd_start_ms > 0) {
+            var elapsed: int = std::time::now_ms() - sh.cmd_start_ms;
+            if (elapsed >= self.notify_cmd_threshold_ms) {
+                var[mut] ev: osc::NotifyEvent = osc::empty_notify_event(osc::NOTIFY_SHOW, "");
+                ev.occasion = osc::NOTIFY_OCC_UNFOCUSED;
+                if (ec != 0) { ev.urgency = 2; } else { ev.urgency = 1; };
+                ev.title = "Command finished";
+                var secs: int = elapsed / 1000;
+                var[mut] msg: str = "Exit " + std::fmt::int_to_str(ec) + " (" + std::fmt::int_to_str(secs) + "s)";
+                if (.len(sh.last_cmdline) > 0) { msg = sh.last_cmdline + " - " + msg; } else {};
+                ev.body = msg;
+                self.notify_state.push_pending(ev);
+            } else {};
+        } else {};
+        sh.cmd_start_ms = 0;
+        self.shell = sh;
+        return;
+    } else {};
+    self.custom_oscs.push("133;" + body);
+    return;
+};
+
+pro (Screen[mut, bor])shell_on_scrollback_drop(dropped: int): non = {
+    if (dropped <= 0) { return; } else {};
+    var[mut] sh: ShellState = self.shell;
+    if (sh.prompt_start_row >= 0) { sh.prompt_start_row = .max(0, sh.prompt_start_row - dropped); } else {};
+    if (sh.prompt_end_row >= 0) { sh.prompt_end_row = .max(0, sh.prompt_end_row - dropped); } else {};
+    if (sh.cmd_out_start_row >= 0) { sh.cmd_out_start_row = .max(0, sh.cmd_out_start_row - dropped); } else {};
+    var old_b: vec[CmdBlock] = sh.cmd_blocks;
+    var n: int = .len(old_b);
+    var[mut] next: vec[CmdBlock] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var[mut] b: CmdBlock = old_b[i];
+        b.out_start_row = b.out_start_row - dropped;
+        b.out_end_row = b.out_end_row - dropped;
+        if (b.out_end_row >= 0) {
+            if (b.out_start_row < 0) { b.out_start_row = 0; } else {};
+            next.push(b);
+        } else {};
+        i = i + 1;
+    };
+    sh.cmd_blocks = next;
+    self.shell = sh;
+    return;
+};
+
+fun[exp] (Screen[bor])prompt_click_move_seq(col: int, row: int): vec[int] = {
+    if (self.in_alt or self.view_offset != 0 or not self.shell.in_prompt or self.shell.cmd_running) { return {}; } else {};
+    if (self.shell.click_mode <= 0 or self.shell.prompt_end_row < 0) { return {}; } else {};
+    var target_abs: int = self.sb_rows + row;
+    var cur_abs: int = self.sb_rows + self.cur_row;
+    if (target_abs < self.shell.prompt_end_row) { return {}; } else {};
+    if (target_abs == self.shell.prompt_end_row and col < self.shell.prompt_end_col) { return {}; } else {};
+    if (self.shell.click_mode == osc::CLICK_LINE and target_abs != cur_abs) { return {}; } else {};
+    var[mut] prefix: int = 91;
+    if (self.app_cursor_keys) { prefix = 79; } else {};
+    var[mut] out: vec[int] = {};
+    var dy: int = target_abs - cur_abs;
+    var[mut] ystep: int = dy;
+    var[mut] ycode: int = 66;
+    if (ystep < 0) { ystep = 0 - ystep; ycode = 65; } else {};
+    loop (ystep > 0) {
+        out.push(27); out.push(prefix); out.push(ycode);
+        ystep = ystep - 1;
+    };
+    var dx: int = col - self.cur_col;
+    var[mut] xstep: int = dx;
+    var[mut] xcode: int = 67;
+    if (xstep < 0) { xstep = 0 - xstep; xcode = 68; } else {};
+    loop (xstep > 0) {
+        out.push(27); out.push(prefix); out.push(xcode);
+        xstep = xstep - 1;
+    };
+    return out;
+};
+
+pro[exp] (Screen[mut, bor])select_output_at(vis_row: int): bol = {
+    if (self.in_alt) { return false; } else {};
+    var blks: vec[CmdBlock] = self.shell.cmd_blocks;
+    var n: int = .len(blks);
+    if (n == 0) { return false; } else {};
+    var target_abs: int = self.sb_rows - self.view_offset + vis_row;
+    var[mut] found: int = 0 - 1;
+    var[mut] i: int = n - 1;
+    loop (i >= 0) {
+        if (target_abs >= blks[i].out_start_row and target_abs <= blks[i].out_end_row) {
+            found = i;
+            break;
+        } else {};
+        i = i - 1;
+    };
+    if (found < 0) { found = n - 1; } else {};
+    var blk: CmdBlock = blks[found];
+    var top_abs: int = self.sb_rows - self.view_offset;
+    var[mut] r0: int = blk.out_start_row - top_abs;
+    var[mut] r1: int = blk.out_end_row - top_abs;
+    if (r1 < 0 or r0 >= self.rows) { return false; } else {};
+    if (r0 < 0) { r0 = 0; } else {};
+    if (r1 >= self.rows) { r1 = self.rows - 1; } else {};
+    self.sel_active = true;
+    self.sel_start_col = 0;
+    self.sel_start_row = r0;
+    self.sel_end_col = self.cols - 1;
+    self.sel_end_row = r1;
+    self.mark_all_dirty();
+    return true;
+};
+
+fun[exp] (Screen[bor])last_command_output(): str = {
+    var blks: vec[CmdBlock] = self.shell.cmd_blocks;
+    var n: int = .len(blks);
+    if (n == 0 or self.in_alt) { return ""; } else {};
+    var blk: CmdBlock = blks[n - 1];
+    var live: vec[Cell] = self.cells;
+    var sb: vec[Cell] = self.sb_cells;
+    var cols: int = self.cols;
+    var[mut] out: str = "";
+    var[mut] r: int = blk.out_start_row;
+    loop (r <= blk.out_end_row) {
+        var[mut] line_b: vec[int] = {};
+        var[mut] last_ns: int = 0 - 1;
+        var[mut] c: int = 0;
+        loop (c < cols) {
+            var cp: int = self.abs_row_cp([bor]live, [bor]sb, r, c);
+            var ub: vec[int] = encode_utf8_cp(cp);
+            var[mut] ui: int = 0;
+            loop (ui < .len(ub)) { line_b.push(ub[ui]); ui = ui + 1; };
+            if (cp > 32) { last_ns = .len(line_b) - 1; } else {};
+            c = c + 1;
+        };
+        if (r > blk.out_start_row) { out = out + "\n"; } else {};
+        if (last_ns >= 0) {
+            var[mut] trimmed: vec[int] = {};
+            var[mut] ti: int = 0;
+            loop (ti <= last_ns) { trimmed.push(line_b[ti]); ti = ti + 1; };
+            out = out + .str_from_bytes(trimmed);
+        } else {};
+        r = r + 1;
+    };
+    return out;
+};

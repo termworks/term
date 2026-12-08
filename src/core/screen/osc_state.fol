@@ -1,0 +1,312 @@
+// Screen state for hyperlinks, pointer shape stack, notifications, clipboard policy, bell, and portal theme.
+
+con LINK_COMPACT_THRESH: int = 4096;
+
+// Hyperlink interning and compaction.
+
+fun[exp] (Screen[bor])link_uri_of(link_id: int): str = {
+    if (link_id <= 0 or link_id > .len(self.link_uris)) { return ""; } else {};
+    return self.link_uris[link_id - 1];
+};
+
+typ[exp] ClipReadReq: rec = {
+    active: bol,
+    sel_str: str,
+    target_mask: int,
+    use_bel: bol,
+};
+
+pro[exp] (Screen[mut, bor])compact_hyperlinks(): non = {
+    var old_uris: vec[str] = self.link_uris;
+    var old_ids: vec[str] = self.link_ids;
+    var n_old: int = .len(old_uris);
+    var[mut] remap: vec[int] = {};
+    var[mut] i: int = 0;
+    loop (i <= n_old) { remap.push(0); i = i + 1; };
+    var[mut] new_uris: vec[str] = {};
+    var[mut] new_ids: vec[str] = {};
+
+    var[mut] c1: vec[Cell] = self.cells;
+    var n1: int = .len(c1);
+    var[mut] k1: int = 0;
+    loop (k1 < n1) {
+        var lid: int = c1[k1].link_id;
+        if (lid > 0 and lid <= n_old) {
+            if (remap[lid] == 0) {
+                new_uris.push(old_uris[lid - 1]);
+                new_ids.push(old_ids[lid - 1]);
+                remap[lid] = .len(new_uris);
+            } else {};
+            var[mut] cell: Cell = c1[k1];
+            cell.link_id = remap[lid];
+            c1[k1] = cell;
+        } else {};
+        k1 = k1 + 1;
+    };
+    self.cells = c1;
+
+    var[mut] c2: vec[Cell] = self.sb_cells;
+    var n2: int = .len(c2);
+    var[mut] k2: int = 0;
+    loop (k2 < n2) {
+        var lid: int = c2[k2].link_id;
+        if (lid > 0 and lid <= n_old) {
+            if (remap[lid] == 0) {
+                new_uris.push(old_uris[lid - 1]);
+                new_ids.push(old_ids[lid - 1]);
+                remap[lid] = .len(new_uris);
+            } else {};
+            var[mut] cell: Cell = c2[k2];
+            cell.link_id = remap[lid];
+            c2[k2] = cell;
+        } else {};
+        k2 = k2 + 1;
+    };
+    self.sb_cells = c2;
+
+    var[mut] c3: vec[Cell] = self.alt_cells;
+    var n3: int = .len(c3);
+    var[mut] k3: int = 0;
+    loop (k3 < n3) {
+        var lid: int = c3[k3].link_id;
+        if (lid > 0 and lid <= n_old) {
+            if (remap[lid] == 0) {
+                new_uris.push(old_uris[lid - 1]);
+                new_ids.push(old_ids[lid - 1]);
+                remap[lid] = .len(new_uris);
+            } else {};
+            var[mut] cell: Cell = c3[k3];
+            cell.link_id = remap[lid];
+            c3[k3] = cell;
+        } else {};
+        k3 = k3 + 1;
+    };
+    self.alt_cells = c3;
+
+    if (self.cur_link_id > 0 and self.cur_link_id <= n_old) {
+        var cl: int = self.cur_link_id;
+        if (remap[cl] == 0) {
+            new_uris.push(old_uris[cl - 1]);
+            new_ids.push(old_ids[cl - 1]);
+            remap[cl] = .len(new_uris);
+        } else {};
+        self.cur_link_id = remap[cl];
+    } else {};
+    if (self.hover_link_id > 0 and self.hover_link_id <= n_old) {
+        self.hover_link_id = remap[self.hover_link_id];
+    } else {};
+    self.link_uris = new_uris;
+    self.link_ids = new_ids;
+    return;
+};
+
+pro (Screen[mut, bor])apply_osc8(body: str): non = {
+    var cmd: osc::HyperlinkCmd = osc::parse_osc8(body);
+    self.hyperlink = cmd.uri;
+    if (.len(cmd.uri) == 0) {
+        self.cur_link_id = 0;
+        return;
+    } else {};
+    var[mut] key_id: str = cmd.id;
+    if (.len(key_id) > 0) {
+        var uris: vec[str] = self.link_uris;
+        var ids: vec[str] = self.link_ids;
+        var n: int = .len(uris);
+        var[mut] i: int = 0;
+        loop (i < n) {
+            if (ids[i] == key_id and uris[i] == cmd.uri) {
+                self.cur_link_id = i + 1;
+                return;
+            } else {};
+            i = i + 1;
+        };
+    } else {
+        self.cur_link_anon_seq = self.cur_link_anon_seq + 1;
+        key_id = "#anon:" + std::fmt::int_to_str(self.cur_link_anon_seq);
+    };
+    self.link_uris.push(cmd.uri);
+    self.link_ids.push(key_id);
+    self.cur_link_id = .len(self.link_uris);
+    if (.len(self.link_uris) > LINK_COMPACT_THRESH) {
+        self.compact_hyperlinks();
+    } else {};
+    return;
+};
+
+// OSC 22 mouse pointer shape stack.
+
+fun pick_supported_shape(names[bor]: vec[str]): str = {
+    var n: int = .len(names);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var canon: str = osc::canonical_cursor_name(names[i]);
+        if (.len(canon) > 0) { return canon; } else {};
+        i = i + 1;
+    };
+    return "";
+};
+
+pro (Screen[mut, bor])apply_osc22(body: str): non = {
+    var op: osc::PointerOp = osc::parse_osc22(body);
+    if (op.kind == osc::PTR_RESET) {
+        self.pointer_shape = "";
+        self.pointer_dirty = true;
+        return;
+    } else {};
+    if (op.kind == osc::PTR_SET) {
+        var picked: str = pick_supported_shape([bor]op.names);
+        if (.len(picked) > 0) {
+            self.pointer_shape = picked;
+            self.pointer_dirty = true;
+        } else {};
+        return;
+    } else {};
+    if (op.kind == osc::PTR_PUSH) {
+        if (.len(self.pointer_stack) >= 64) {
+            var old_s: vec[str] = self.pointer_stack;
+            var[mut] trimmed: vec[str] = {};
+            var[mut] ti: int = 1;
+            loop (ti < .len(old_s)) { trimmed.push(old_s[ti]); ti = ti + 1; };
+            self.pointer_stack = trimmed;
+        } else {};
+        self.pointer_stack.push(self.pointer_shape);
+        var picked: str = pick_supported_shape([bor]op.names);
+        if (.len(picked) > 0) {
+            self.pointer_shape = picked;
+            self.pointer_dirty = true;
+        } else {};
+        return;
+    } else {};
+    if (op.kind == osc::PTR_POP) {
+        var n: int = .len(self.pointer_stack);
+        if (n > 0) {
+            self.pointer_shape = self.pointer_stack[n - 1];
+            self.pointer_stack.pop();
+        } else {
+            self.pointer_shape = "";
+        };
+        self.pointer_dirty = true;
+        return;
+    } else {};
+    if (op.kind == osc::PTR_QUERY) {
+        var n: int = .len(op.names);
+        if (n == 1 and std::strn::trim(op.names[0]) == "__current__") {
+            var[mut] cur: str = self.pointer_shape;
+            if (.len(cur) == 0) { cur = "default"; } else {};
+            self.push_reply(.byte_to_str(27) + "]22;" + cur + osc::osc_term(self.osc_term_bel));
+            return;
+        } else {};
+        var[mut] bits: str = "";
+        var[mut] i: int = 0;
+        loop (i < n) {
+            if (i > 0) { bits = bits + ","; } else {};
+            if (.len(osc::canonical_cursor_name(op.names[i])) > 0) {
+                bits = bits + "1";
+            } else {
+                bits = bits + "0";
+            };
+            i = i + 1;
+        };
+        self.push_reply(.byte_to_str(27) + "]22;" + bits + osc::osc_term(self.osc_term_bel));
+    } else {};
+    return;
+};
+
+pro[exp] (Screen[mut, bor])take_pointer_shape(): str = {
+    self.pointer_dirty = false;
+    return self.pointer_shape;
+};
+
+// Notifications, clipboard policy, bell, and portal theme hooks.
+
+pro[exp] (Screen[mut, bor])take_notifications(): vec[osc::NotifyEvent] = {
+    return self.notify_state.take_pending();
+};
+
+pro[exp] (Screen[mut, bor])notify_mark_alive(id: str): non = {
+    self.notify_state.mark_alive(id);
+    return;
+};
+
+pro[exp] (Screen[mut, bor])on_notification_activated(id: str, btn_idx: int): non = {
+    var rep: str = self.notify_state.on_activated(id, btn_idx);
+    if (.len(rep) > 0) { self.push_reply(rep); } else {};
+    return;
+};
+
+pro[exp] (Screen[mut, bor])on_notification_closed(id: str): non = {
+    var rep: str = self.notify_state.on_closed(id);
+    if (.len(rep) > 0) { self.push_reply(rep); } else {};
+    return;
+};
+
+pro[exp] (Screen[mut, bor])set_clipboard_policy(read_allow: bol, write_allow: bol): non = {
+    self.clipboard_read_allow = read_allow;
+    self.clipboard_write_allow = write_allow;
+    return;
+};
+
+pro[exp] (Screen[mut, bor])set_notify_cmd_threshold(ms: int): non = {
+    self.notify_cmd_threshold_ms = ms;
+    return;
+};
+
+pro[exp] (Screen[mut, bor])take_primary(): str = {
+    self.primary_dirty = false;
+    return self.primary_out;
+};
+
+pro[exp] (Screen[mut, bor])take_clip_read_req(): ClipReadReq = {
+    var out: ClipReadReq = {
+        active = self.clip_read_req,
+        sel_str = self.clip_read_sel,
+        target_mask = self.clip_read_target,
+        use_bel = self.clip_read_bel,
+    };
+    self.clip_read_req = false;
+    self.clip_read_sel = "";
+    self.clip_read_target = 0;
+    return out;
+};
+
+pro[exp] (Screen[mut, bor])reply_clipboard_read(sel_str: str, text: str, use_bel: bol): non = {
+    self.push_reply(osc::format_osc52_reply(sel_str, text, use_bel));
+    return;
+};
+
+pro[exp] (Screen[mut, bor])take_bell(): bol = {
+    var b: bol = self.bell_pending;
+    self.bell_pending = false;
+    return b;
+};
+
+pro[exp] (Screen[mut, bor])set_portal_color_scheme(scheme: int): non = {
+    if (scheme >= 0 and scheme <= 2) {
+        self.portal_color_scheme = scheme;
+    } else {};
+    return;
+};
+
+pro (Screen[mut, bor])apply_osc52(body: str): non = {
+    var cmd: osc::ClipboardCmd = osc::parse_osc52(body);
+    if (cmd.op == osc::CLIP_OP_READ) {
+        if (self.clipboard_read_allow) {
+            self.clip_read_req = true;
+            self.clip_read_sel = cmd.sel_str;
+            self.clip_read_target = cmd.target_mask;
+            self.clip_read_bel = self.osc_term_bel;
+        } else {};
+        return;
+    } else {};
+    if ((cmd.op == osc::CLIP_OP_WRITE or cmd.op == osc::CLIP_OP_CLEAR) and self.clipboard_write_allow) {
+        if (.bit_and(cmd.target_mask, osc::CLIP_TARGET_CLIPBOARD) != 0) {
+            self.clipboard_out = cmd.text;
+            self.clipboard_dirty = true;
+        } else {};
+        if (.bit_and(cmd.target_mask, osc::CLIP_TARGET_PRIMARY) != 0) {
+            self.primary_out = cmd.text;
+            self.primary_dirty = true;
+        } else {};
+    } else {};
+    return;
+};

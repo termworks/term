@@ -17,6 +17,7 @@ let
     pkgs.seatd
     pkgs.udev
     pkgs.linux-pam
+    pkgs.systemd
   ];
   args = lib.concatStringsSep " " (
     [ "--kms" "--login" "--vt" vtStr "--font" cfg.font "--font-size" (toString cfg.fontSize) ]
