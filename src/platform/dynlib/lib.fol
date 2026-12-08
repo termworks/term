@@ -1,0 +1,349 @@
+// Dynamic C library resolution across FHS Linux, Nix profiles, and NixOS RUNPATH seeds.
+
+use std: pkg = {"std"};
+use zlib: pkg = {"zlib"};
+use tjpeg: pkg = {"tjpeg"};
+use xkb: pkg = {"xkb"};
+use ft: pkg = {"ft"};
+use fc: pkg = {"fc"};
+use hb: pkg = {"hb"};
+use drm: pkg = {"drm"};
+use drmcore: pkg = {"drmcore"};
+use seat: pkg = {"seat"};
+use udev: pkg = {"udev"};
+use gbm: pkg = {"gbm"};
+use egl: pkg = {"egl"};
+use gl: pkg = {"gl"};
+
+fun dl_u8_i(b: u8): int = {
+    var v: int = .widen(b);
+    return v;
+};
+
+fun dl_slice_str(bs[bor]: vec[u8], start: int, end: int): str = {
+    var[mut] out: vec[u8] = {};
+    var[mut] i: int = start;
+    loop (i < end) {
+        out.push(bs[i]);
+        i = i + 1;
+    };
+    return .str_from_bytes(out);
+};
+
+fun dl_split_colon(raw: str): vec[str] = {
+    var bs: vec[u8] = .str_bytes(raw);
+    var n: int = .len(bs);
+    var[mut] out: vec[str] = {};
+    var[mut] start: int = 0;
+    var[mut] i: int = 0;
+    loop (i <= n) {
+        if (i == n or dl_u8_i(bs[i]) == 58) {
+            if (i > start) { out.push(dl_slice_str([bor]bs, start, i)); } else {};
+            start = i + 1;
+        } else {};
+        i = i + 1;
+    };
+    return out;
+};
+
+fun dl_contains(xs[bor]: vec[str], val: str): bol = {
+    var n: int = .len(xs);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (xs[i] == val) { return true; } else {};
+        i = i + 1;
+    };
+    return false;
+};
+
+pro dl_cache_path(): str = {
+    var xdg: str = std::os::env("XDG_CACHE_HOME");
+    if (.len(xdg) > 0 and .is_dir(xdg)) { return xdg + "/term-nix-libdirs"; } else {};
+    var home: str = std::os::env("HOME");
+    if (.len(home) > 0 and .is_dir(home + "/.cache")) { return home + "/.cache/term-nix-libdirs"; } else {};
+    return "";
+};
+
+pro dl_read_cache(): vec[str] = {
+    var p: str = dl_cache_path();
+    if (.len(p) == 0 or not .file_exists(p)) { return {}; } else {};
+    var raw: str = std::fs::read_file(p);
+    var lines: vec[str] = std::strn::lines(raw);
+    var[mut] out: vec[str] = {};
+    var n: int = .len(lines);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var d: str = lines[i];
+        if (.len(d) > 0 and .is_dir(d) and not dl_contains([bor]out, d)) { out.push(d); } else {};
+        i = i + 1;
+    };
+    return out;
+};
+
+pro dl_save_cache(dirs[bor]: vec[str]): non = {
+    var p: str = dl_cache_path();
+    if (.len(p) == 0 or .len(dirs) == 0) { return; } else {};
+    var[mut] body: str = "";
+    var n: int = .len(dirs);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        body = body + dirs[i] + "\n";
+        i = i + 1;
+    };
+    var rc: int = std::fs::write_file(p, body);
+    return;
+};
+
+fun dl_is_path_char(c: int): bol = {
+    return c > 32 and c < 127 and c != 58 and c != 34 and c != 39 and c != 59 and c != 44;
+};
+
+fun dl_match_nix_prefix(bs[bor]: vec[u8], i: int, n: int): bol = {
+    if (i + 44 >= n) { return false; } else {};
+    return dl_u8_i(bs[i]) == 47
+    and dl_u8_i(bs[i + 1]) == 110
+    and dl_u8_i(bs[i + 2]) == 105
+    and dl_u8_i(bs[i + 3]) == 120
+    and dl_u8_i(bs[i + 4]) == 47
+    and dl_u8_i(bs[i + 5]) == 115
+    and dl_u8_i(bs[i + 6]) == 116
+    and dl_u8_i(bs[i + 7]) == 111
+    and dl_u8_i(bs[i + 8]) == 114
+    and dl_u8_i(bs[i + 9]) == 101
+    and dl_u8_i(bs[i + 10]) == 47;
+};
+
+fun dl_ends_with_lib(bs[bor]: vec[u8], s: int, e: int): bol = {
+    if (e - s < 48) { return false; } else {};
+    return dl_u8_i(bs[e - 4]) == 47
+    and dl_u8_i(bs[e - 3]) == 108
+    and dl_u8_i(bs[e - 2]) == 105
+    and dl_u8_i(bs[e - 1]) == 98;
+};
+
+// Extract `/nix/store/<hash>-<pkg>/lib` entries from the leading header of a binary or wrapper.
+pro dl_harvest_file(path: str, soname: str, dirs[mut, bor]: vec[str]): str = {
+    if (not .file_exists(path)) { return ""; } else {};
+    var h: int = std::fs::open_read(path);
+    if (h < 0) { return ""; } else {};
+    var bs: vec[u8] = std::fs::read_chunk(h, 65536);
+    var cl: int = std::fs::close(h);
+    var n: int = .len(bs);
+    if (n < 48) { return ""; } else {};
+    var is_elf: bol = dl_u8_i(bs[0]) == 127 and dl_u8_i(bs[1]) == 69 and dl_u8_i(bs[2]) == 76 and dl_u8_i(bs[3]) == 70;
+    var is_sh: bol = dl_u8_i(bs[0]) == 35 and dl_u8_i(bs[1]) == 33;
+    if (not is_elf and not is_sh) { return ""; } else {};
+
+    var[mut] found: str = "";
+    var[mut] i: int = 0;
+    loop (i + 48 < n) {
+        if (dl_u8_i(bs[i]) == 47 and dl_match_nix_prefix([bor]bs, i, n)) {
+            var[mut] j: int = i + 11;
+            loop (j < n and dl_is_path_char(dl_u8_i(bs[j]))) { j = j + 1; };
+            if (dl_ends_with_lib([bor]bs, i, j)) {
+                var cand_dir: str = dl_slice_str([bor]bs, i, j);
+                if (not dl_contains([bor]dirs, cand_dir)) {
+                    dirs.push(cand_dir);
+                    if (.len(found) == 0) {
+                        var full: str = cand_dir + "/" + soname;
+                        if (.file_exists(full)) { found = full; } else {};
+                    } else {};
+                } else {};
+            } else {};
+            i = j;
+        } else {
+            i = i + 1;
+        };
+    };
+    return found;
+};
+
+pro dl_try_dirs(dirs[bor]: vec[str], soname: str): str = {
+    var n: int = .len(dirs);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var full: str = dirs[i] + "/" + soname;
+        if (.file_exists(full)) { return full; } else {};
+        i = i + 1;
+    };
+    return "";
+};
+
+pro dl_scan_bin_dir(dir: str, soname: str, dirs[mut, bor]: vec[str]): str = {
+    if (not .is_dir(dir)) { return ""; } else {};
+    var names: vec[str] = std::strn::lines(std::fs::dir_list(dir));
+    var n: int = .len(names);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var name: str = names[i];
+        if (.len(name) > 0) {
+            var hit: str = dl_harvest_file(dir + "/" + name, soname, dirs);
+            if (.len(hit) > 0) { return hit; } else {};
+        } else {};
+        i = i + 1;
+    };
+    return "";
+};
+
+// Locate a shared library in runtime library dirs, NixOS cache, or live NixOS RUNPATHs.
+pro[exp] find_library(soname: str): str = {
+    var[mut] rt_dirs: vec[str] = dl_split_colon(std::os::env("LD_LIBRARY_PATH"));
+    var nix_ld: vec[str] = dl_split_colon(std::os::env("NIX_LD_LIBRARY_PATH"));
+    var nn: int = .len(nix_ld);
+    var[mut] ni: int = 0;
+    loop (ni < nn) {
+        rt_dirs.push(nix_ld[ni]);
+        ni = ni + 1;
+    };
+    rt_dirs.push("/run/current-system/sw/lib");
+    rt_dirs.push("/run/opengl-driver/lib");
+    var user: str = std::os::env("USER");
+    if (.len(user) > 0) { rt_dirs.push("/etc/profiles/per-user/" + user + "/lib"); } else {};
+    var home: str = std::os::env("HOME");
+    if (.len(home) > 0) {
+        rt_dirs.push(home + "/.nix-profile/lib");
+        rt_dirs.push(home + "/.local/state/nix/profiles/home-manager/home-path/lib");
+    } else {};
+    rt_dirs.push("/usr/lib");
+    rt_dirs.push("/usr/lib64");
+    rt_dirs.push("/usr/lib/x86_64-linux-gnu");
+    rt_dirs.push("/lib/x86_64-linux-gnu");
+
+    var hit_rt: str = dl_try_dirs([bor]rt_dirs, soname);
+    if (.len(hit_rt) > 0) { return hit_rt; } else {};
+    if (not .is_dir("/nix/store")) { return ""; } else {};
+
+    var[mut] cached: vec[str] = dl_read_cache();
+    var hit_c: str = dl_try_dirs([bor]cached, soname);
+    if (.len(hit_c) > 0) { return hit_c; } else {};
+
+    var before_n: int = .len(cached);
+    var seeds: vec[str] = {
+        "/run/opengl-driver/lib/libEGL_mesa.so.0",
+        "/run/opengl-driver/lib/libGLX_mesa.so.0",
+        "/run/current-system/sw/bin/fc-match",
+        "/run/current-system/sw/bin/alacritty",
+        "/run/current-system/sw/bin/kitty",
+        "/run/current-system/sw/bin/ghostty",
+        "/run/current-system/sw/bin/foot",
+        "/run/current-system/sw/bin/waybar",
+        "/run/current-system/sw/bin/Hyprland",
+        "/run/current-system/sw/bin/sway",
+        "/run/current-system/sw/bin/niri",
+        "/run/current-system/sw/bin/grim",
+        "/run/current-system/sw/bin/seatd",
+        "/run/current-system/sw/bin/ffmpeg",
+        "/run/current-system/sw/bin/gpu-screen-recorder",
+    };
+    var sn: int = .len(seeds);
+    var[mut] si: int = 0;
+    var[mut] hit: str = "";
+    loop (si < sn and .len(hit) == 0) {
+        hit = dl_harvest_file(seeds[si], soname, [mut, bor]cached);
+        si = si + 1;
+    };
+    if (.len(hit) == 0 and .len(user) > 0) {
+        hit = dl_scan_bin_dir("/etc/profiles/per-user/" + user + "/bin", soname, [mut, bor]cached);
+    } else {};
+    if (.len(hit) == 0 and .len(home) > 0) {
+        hit = dl_scan_bin_dir(home + "/.nix-profile/bin", soname, [mut, bor]cached);
+    } else {};
+    if (.len(hit) == 0) {
+        hit = dl_scan_bin_dir("/run/current-system/sw/bin", soname, [mut, bor]cached);
+    } else {};
+    if (.len(cached) > before_n) { dl_save_cache([bor]cached); } else {};
+    return hit;
+};
+
+pro[exp] ensure_xkb(): bol = {
+    if (xkb::available()) { return true; } else {};
+    var p: str = find_library("libxkbcommon.so.0");
+    if (.len(p) > 0 and xkb::load([bor]p)) { return true; } else {};
+    return false;
+};
+
+pro[exp] ensure_ft(): bol = {
+    if (ft::available()) { return true; } else {};
+    var p: str = find_library("libfreetype.so.6");
+    if (.len(p) > 0 and ft::load([bor]p)) { return true; } else {};
+    return false;
+};
+
+pro[exp] ensure_fc(): bol = {
+    if (fc::available()) { return true; } else {};
+    var p: str = find_library("libfontconfig.so.1");
+    if (.len(p) > 0 and fc::load([bor]p)) { return true; } else {};
+    return false;
+};
+
+pro[exp] ensure_hb(): bol = {
+    if (hb::available()) { return true; } else {};
+    var p: str = find_library("libharfbuzz.so.0");
+    if (.len(p) > 0 and hb::load([bor]p)) { return true; } else {};
+    return false;
+};
+
+pro[exp] ensure_egl(): bol = {
+    if (egl::available()) { return true; } else {};
+    var p: str = find_library("libEGL.so.1");
+    if (.len(p) > 0 and egl::load([bor]p)) { return true; } else {};
+    var p2: str = find_library("libEGL_mesa.so.0");
+    if (.len(p2) > 0 and egl::load([bor]p2)) { return true; } else {};
+    return false;
+};
+
+pro[exp] ensure_gl(): bol = {
+    if (gl::available()) { return true; } else {};
+    var p: str = find_library("libGLESv2.so.2");
+    if (.len(p) > 0 and gl::load([bor]p)) { return true; } else {};
+    return false;
+};
+
+pro[exp] ensure_gbm(): bol = {
+    if (gbm::available()) { return true; } else {};
+    var p: str = find_library("libgbm.so.1");
+    if (.len(p) > 0 and gbm::load([bor]p)) { return true; } else {};
+    return false;
+};
+
+pro[exp] ensure_drm(): bol = {
+    if (drm::available()) { return true; } else {};
+    var p: str = find_library("libdrm.so.2");
+    if (.len(p) > 0 and drm::load([bor]p)) { return true; } else {};
+    return false;
+};
+
+pro[exp] ensure_drmcore(): bol = {
+    if (drmcore::available()) { return true; } else {};
+    var p: str = find_library("libdrm.so.2");
+    if (.len(p) > 0 and drmcore::load([bor]p)) { return true; } else {};
+    return false;
+};
+
+pro[exp] ensure_seat(): bol = {
+    if (seat::available()) { return true; } else {};
+    var p: str = find_library("libseat.so.1");
+    if (.len(p) > 0 and seat::load([bor]p)) { return true; } else {};
+    return false;
+};
+
+pro[exp] ensure_udev(): bol = {
+    if (udev::available()) { return true; } else {};
+    var p: str = find_library("libudev.so.1");
+    if (.len(p) > 0 and udev::load([bor]p)) { return true; } else {};
+    return false;
+};
+
+pro[exp] ensure_zlib(): bol = {
+    if (zlib::available()) { return true; } else {};
+    var p: str = find_library("libz.so.1");
+    if (.len(p) > 0 and zlib::load([bor]p)) { return true; } else {};
+    return false;
+};
+
+pro[exp] ensure_tjpeg(): bol = {
+    if (tjpeg::available()) { return true; } else {};
+    var p: str = find_library("libturbojpeg.so.0");
+    if (.len(p) > 0 and tjpeg::load([bor]p)) { return true; } else {};
+    return false;
+};
