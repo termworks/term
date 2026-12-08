@@ -89,7 +89,7 @@ local function need(tool, why)
 end
 
 local function fol_sources()
-  local found = oslo.run{ "find", "build.fol", "src", "test", "-type", "f", "-name", "*.fol", capture = true }
+  local found = oslo.run{ "find", "build.fol", "binds.fol", "src", "test", "-type", "f", "-name", "*.fol", capture = true }
   local files = {}
   for path in (found.out or ""):gmatch("[^\n]+") do
     files[#files + 1] = path
