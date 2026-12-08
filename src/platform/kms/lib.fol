@@ -1,0 +1,439 @@
+// DRM/KMS + libseat + libudev + evdev boot VT session and dumb-buffer drawing API.
+
+use std: pkg = {"std"};
+use drm: pkg = {"drm"};
+use drmcore: pkg = {"drmcore"};
+use seat: pkg = {"seat"};
+use udev: pkg = {"udev"};
+use rawfd: loc = {"../rawfd"};
+
+con[exp] KMS_EV_NONE: int = 0;
+con[exp] KMS_EV_KEY_PRESS: int = 1;
+con[exp] KMS_EV_KEY_RELEASE: int = 2;
+con[exp] KMS_EV_SEAT_ENABLED: int = 3;
+con[exp] KMS_EV_SEAT_DISABLED: int = 4;
+con[exp] KMS_EV_CLOSED: int = 5;
+con[exp] KMS_EV_RESIZED: int = 6;
+con[exp] KMS_EV_KEY_REPEAT: int = 7;
+
+con[exp] MOD_SHIFT: int = 1;
+con[exp] MOD_CTRL: int = 2;
+con[exp] MOD_ALT: int = 4;
+con[exp] MOD_SUPER: int = 8;
+con[exp] MOD_CAPS: int = 16;
+con[exp] MOD_NUM: int = 32;
+con[exp] MOD_HYPER: int = 64;
+con[exp] MOD_META: int = 128;
+
+con KMS_MAX_INPUTS: int = 16;
+con KMS_EV_CAP: int = 128;
+con XRGB_OPAQUE: int = 4278190080;
+con RGB_MASK: int = 16777215;
+
+typ[exp] KmsEvent: rec = {
+    kind: int,
+    a: int,
+    b: int,
+};
+
+typ[exp] KmsFb: rec = {
+    fb_id: int,
+    handle: int,
+    pitch: int,
+    size: int,
+    map: int,
+};
+
+typ[exp] KmsSession: rec = {
+    ok: bol,
+    seat_handle: opt[seat::Seat],
+    seat_cb_rd: int,
+    seat_cb_wr: int,
+    seat_active: int,
+    seat_fd_handle: int,
+    drm_raw_fd: int,
+    drm_handle: int,
+    drm_dev_id: int,
+    conn_id: int,
+    crtc_id: int,
+    mode: opt[drm::drmModeModeInfo],
+    saved_crtc: opt[drm::DrmCrtc],
+    fb0: KmsFb,
+    fb1: KmsFb,
+    front: int,
+    width: int,
+    height: int,
+    dpi: int,
+    stride_px: int,
+    udev_ctx: opt[udev::Udev],
+    udev_mon: opt[udev::UdevMon],
+    udev_fd_handle: int,
+    input_handles: vec[int],
+    input_dev_ids: vec[int],
+    epoll_fd: int,
+    mods: int,
+    queue: vec[KmsEvent],
+    q_head: int,
+    current: KmsEvent,
+};
+
+fun kms_to_i32(v: int): i32 = {
+    var out: i32 = .narrow(v) || 0;
+    return out;
+};
+
+fun kms_to_u32(v: int): u32 = {
+    if (v <= 0) { return 0; } else {};
+    var out: u32 = .narrow(v) || 0;
+    return out;
+};
+
+fun kms_to_u8(v: int): u8 = {
+    if (v <= 0) { return 0; } else {};
+    if (v >= 255) { return 255; } else {};
+    var out: u8 = .narrow(v) || 0;
+    return out;
+};
+
+fun kms_u64_to_int(v: u64): int = {
+    var out: int = .narrow(v) || 0;
+    return out;
+};
+
+fun empty_fb(): KmsFb = {
+    return { fb_id = 0, handle = 0, pitch = 0, size = 0, map = 0 };
+};
+
+fun empty_event(): KmsEvent = {
+    return { kind = KMS_EV_NONE, a = 0, b = 0 };
+};
+
+fun empty_session(): KmsSession = {
+    return {
+        ok = false,
+        seat_handle = nil,
+        seat_cb_rd = 0 - 1,
+        seat_cb_wr = 0 - 1,
+        seat_active = 0,
+        seat_fd_handle = 0 - 1,
+        drm_raw_fd = 0 - 1,
+        drm_handle = 0 - 1,
+        drm_dev_id = 0 - 1,
+        conn_id = 0,
+        crtc_id = 0,
+        mode = nil,
+        saved_crtc = nil,
+        fb0 = empty_fb(),
+        fb1 = empty_fb(),
+        front = 0,
+        width = 0,
+        height = 0,
+        dpi = 96,
+        stride_px = 0,
+        udev_ctx = nil,
+        udev_mon = nil,
+        udev_fd_handle = 0 - 1,
+        input_handles = {},
+        input_dev_ids = {},
+        epoll_fd = 0 - 1,
+        mods = 0,
+        queue = {},
+        q_head = 0,
+        current = empty_event(),
+    };
+};
+
+// Bounded FIFO event queue helpers.
+
+pro kms_push_ev(k[mut, bor]: KmsSession, kind: int, a: int, b: int): non = {
+    if (.len(k.queue) - k.q_head >= KMS_EV_CAP) {
+        k.q_head = k.q_head + 1;
+    } else {};
+    k.queue.push({ kind = kind, a = a, b = b });
+    if (k.q_head >= KMS_EV_CAP) {
+        var[mut] next: vec[KmsEvent] = {};
+        var[mut] i: int = k.q_head;
+        loop (i < .len(k.queue)) {
+            next.push(k.queue[i]);
+            i = i + 1;
+        };
+        k.queue = next;
+        k.q_head = 0;
+    } else {};
+    return;
+};
+
+pro kms_pop_ev(k[mut, bor]: KmsSession): int = {
+    if (k.q_head < .len(k.queue)) {
+        k.current = k.queue[k.q_head];
+        k.q_head = k.q_head + 1;
+        if (k.q_head >= .len(k.queue)) {
+            k.queue = {};
+            k.q_head = 0;
+        } else {};
+        return k.current.kind;
+    } else {};
+    k.current = empty_event();
+    return KMS_EV_NONE;
+};
+
+fun kms_back_map(k[bor]: KmsSession): int = {
+    if (k.front == 0) { return k.fb1.map; } else {};
+    return k.fb0.map;
+};
+
+fun kms_front_fb_id(k[bor]: KmsSession): int = {
+    if (k.front == 0) { return k.fb0.fb_id; } else {};
+    return k.fb1.fb_id;
+};
+
+fun kms_back_fb_id(k[bor]: KmsSession): int = {
+    if (k.front == 0) { return k.fb1.fb_id; } else {};
+    return k.fb0.fb_id;
+};
+
+// Session lifecycle and metadata queries.
+
+pro[exp] open(vt_num: int): KmsSession = {
+    var unused_vt: int = vt_num;
+    var[mut] k: KmsSession = empty_session();
+    if (not drm::available()) { return [mov]k; } else {};
+    seat_init([mut, bor]k);
+    if (not drm_open_card([mut, bor]k)) {
+        close([mut, bor]k);
+        return [mov]k;
+    } else {};
+    if (not drm_probe_display([mut, bor]k)) {
+        close([mut, bor]k);
+        return [mov]k;
+    } else {};
+    k.fb0 = drm_alloc_fb([bor]k);
+    k.fb1 = drm_alloc_fb([bor]k);
+    if (k.fb0.fb_id == 0 or k.fb1.fb_id == 0) {
+        close([mut, bor]k);
+        return [mov]k;
+    } else {};
+    k.stride_px = k.fb0.pitch / 4;
+    k.front = 0;
+    k.seat_active = 1;
+    var init_crtc: int = k.crtc_id;
+    var init_fb: int = k.fb0.fb_id;
+    if (drm_set_crtc_fb([bor]k, init_crtc, init_fb, 0, 0) != 0) {
+        close([mut, bor]k);
+        return [mov]k;
+    } else {};
+    seat_open_keyboards([mut, bor]k);
+    seat_setup_monitor_and_epoll([mut, bor]k);
+    k.ok = true;
+    return [mov]k;
+};
+
+pro[exp] close(k[mut, bor]: KmsSession): non = {
+    drm_restore_saved_crtc(k);
+    var[mut] f0: KmsFb = k.fb0;
+    drm_free_fb(k, [mut, bor]f0);
+    k.fb0 = f0;
+    var[mut] f1: KmsFb = k.fb1;
+    drm_free_fb(k, [mut, bor]f1);
+    k.fb1 = f1;
+    seat_close_all(k);
+    k.ok = false;
+    return;
+};
+
+fun[exp] width(k[bor]: KmsSession): int = { return k.width; };
+fun[exp] height(k[bor]: KmsSession): int = { return k.height; };
+fun[exp] dpi(k[bor]: KmsSession): int = { return k.dpi; };
+fun[exp] active(k[bor]: KmsSession): int = { return k.seat_active; };
+fun[exp] fd(k[bor]: KmsSession): int = { return k.epoll_fd; };
+fun[exp] drm_fd(k[bor]: KmsSession): int = { return k.drm_raw_fd; };
+fun[exp] event_a(k[bor]: KmsSession): int = { return k.current.a; };
+fun[exp] event_b(k[bor]: KmsSession): int = { return k.current.b; };
+
+pro[exp] switch_vt(k[mut, bor]: KmsSession, vt_num: int): int = {
+    if (vt_num < 1) { return 0 - 1; } else {};
+    when (k.seat_handle) {
+        on (sh) {
+            return .widen(seat::libseat_switch_session([bor]sh, kms_to_i32(vt_num)));
+        }
+        * {}
+    };
+    return 0 - 1;
+};
+
+pro[exp] poll_event(k[mut, bor]: KmsSession, timeout_ms: int): int = {
+    if (k.q_head < .len(k.queue)) {
+        return kms_pop_ev(k);
+    } else {};
+    seat_poll_once(k, timeout_ms);
+    return kms_pop_ev(k);
+};
+
+// Dumb-buffer pixel drawing and page-flip presentation.
+
+pro[exp] clear(k[mut, bor]: KmsSession, xrgb: int): non = {
+    var map: int = kms_back_map(k);
+    if (map <= 0 or k.width <= 0 or k.height <= 0 or k.stride_px <= 0) { return; } else {};
+    var color: int = .bit_or(XRGB_OPAQUE, .bit_and(xrgb, RGB_MASK));
+    var ign: int = std::unix::mmap_fill_rect_u32(map, k.stride_px, 0, 0, k.width, k.height, color);
+    return;
+};
+
+pro[exp] fill_rect(k[mut, bor]: KmsSession, x: int, y: int, w: int, h: int, xrgb: int): non = {
+    if (w <= 0 or h <= 0 or k.stride_px <= 0) { return; } else {};
+    var map: int = kms_back_map(k);
+    if (map <= 0) { return; } else {};
+    var x0: int = .max(0, x);
+    var y0: int = .max(0, y);
+    var x1: int = .min(k.width, x + w);
+    var y1: int = .min(k.height, y + h);
+    if (x0 >= x1 or y0 >= y1) { return; } else {};
+    var color: int = .bit_or(XRGB_OPAQUE, .bit_and(xrgb, RGB_MASK));
+    var ign: int = std::unix::mmap_fill_rect_u32(map, k.stride_px, x0, y0, x1 - x0, y1 - y0, color);
+    return;
+};
+
+pro[exp] write_pixel(k[mut, bor]: KmsSession, x: int, y: int, xrgb: int): non = {
+    if (x < 0 or y < 0 or x >= k.width or y >= k.height or k.stride_px <= 0) { return; } else {};
+    var map: int = kms_back_map(k);
+    if (map <= 0) { return; } else {};
+    var color: int = .bit_or(XRGB_OPAQUE, .bit_and(xrgb, RGB_MASK));
+    var off: int = ((y * k.stride_px) + x) * 4;
+    var ign: int = std::unix::mmap_write_u32(map, off, color);
+    return;
+};
+
+pro[exp] blit_alpha(
+    k[mut, bor]: KmsSession,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    alpha: vec[int],
+    fg_rgb: int,
+    bg_rgb: int,
+): non = {
+    if (w <= 0 or h <= 0 or k.stride_px <= 0 or .len(alpha) < w * h) { return; } else {};
+    var map: int = kms_back_map(k);
+    if (map <= 0) { return; } else {};
+    var x0: int = .max(0, x);
+    var y0: int = .max(0, y);
+    var x1: int = .min(k.width, x + w);
+    var y1: int = .min(k.height, y + h);
+    if (x0 >= x1 or y0 >= y1) { return; } else {};
+    var cw: int = x1 - x0;
+    var ch: int = y1 - y0;
+    var sx0: int = x0 - x;
+    var sy0: int = y0 - y;
+    var[mut] a8: vec[u8] = {};
+    var[mut] gy: int = 0;
+    loop (gy < ch) {
+        var row_base: int = (sy0 + gy) * w;
+        var[mut] gx: int = 0;
+        loop (gx < cw) {
+            a8.push(kms_to_u8(alpha[row_base + sx0 + gx]));
+            gx = gx + 1;
+        };
+        gy = gy + 1;
+    };
+    var ign: int = std::unix::mmap_blit_alpha(map, k.stride_px, x0, y0, cw, ch, a8, fg_rgb, bg_rgb);
+    return;
+};
+
+pro[exp] blit_rgba(
+    k[mut, bor]: KmsSession,
+    rgba: vec[u8],
+    img_w: int,
+    img_h: int,
+    src_x: int,
+    src_y: int,
+    src_w: int,
+    src_h: int,
+    dst_x: int,
+    dst_y: int,
+    dst_w: int,
+    dst_h: int,
+): non = {
+    if (img_w < 1 or img_h < 1 or src_w < 1 or src_h < 1 or dst_w < 1 or dst_h < 1) { return; } else {};
+    if (.len(rgba) < img_w * img_h * 4 or k.stride_px <= 0) { return; } else {};
+    var map: int = kms_back_map(k);
+    if (map <= 0) { return; } else {};
+    var[mut] dy: int = 0;
+    loop (dy < dst_h) {
+        var ty: int = dst_y + dy;
+        if (ty >= 0 and ty < k.height) {
+            var sy: int = src_y + ((dy * src_h) / dst_h);
+            if (sy >= 0 and sy < img_h) {
+                var row_off: int = ty * k.stride_px;
+                var src_row: int = sy * img_w;
+                var[mut] dx: int = 0;
+                loop (dx < dst_w) {
+                    var tx: int = dst_x + dx;
+                    if (tx >= 0 and tx < k.width) {
+                        var sx: int = src_x + ((dx * src_w) / dst_w);
+                        if (sx >= 0 and sx < img_w) {
+                            var sp: int = (src_row + sx) * 4;
+                            var a: int = .widen(rgba[sp + 3]);
+                            if (a > 0) {
+                                var sr: int = .widen(rgba[sp]);
+                                var sg: int = .widen(rgba[sp + 1]);
+                                var sb: int = .widen(rgba[sp + 2]);
+                                var off: int = (row_off + tx) * 4;
+                                if (a == 255) {
+                                    var px: int = .bit_or(XRGB_OPAQUE, .bit_or(.shl(sr, 16), .bit_or(.shl(sg, 8), sb)));
+                                    var w0: int = std::unix::mmap_write_u32(map, off, px);
+                                } else {
+                                    var dp: int = std::unix::mmap_read_u32(map, off);
+                                    var dr: int = .bit_and(.shr(dp, 16), 255);
+                                    var dg: int = .bit_and(.shr(dp, 8), 255);
+                                    var db: int = .bit_and(dp, 255);
+                                    var inv: int = 255 - a;
+                                    var rr: int = ((sr * a) + (dr * inv) + 127) / 255;
+                                    var gg: int = ((sg * a) + (dg * inv) + 127) / 255;
+                                    var bb: int = ((sb * a) + (db * inv) + 127) / 255;
+                                    var px: int = .bit_or(XRGB_OPAQUE, .bit_or(.shl(rr, 16), .bit_or(.shl(gg, 8), bb)));
+                                    var w1: int = std::unix::mmap_write_u32(map, off, px);
+                                };
+                            } else {};
+                        } else {};
+                    } else {};
+                    dx = dx + 1;
+                };
+            } else {};
+        } else {};
+        dy = dy + 1;
+    };
+    return;
+};
+
+pro[exp] add_fb_handle(k[mut, bor]: KmsSession, w: int, h: int, stride: int, handle: int): int = {
+    if (k.drm_raw_fd < 0 or w <= 0 or h <= 0 or stride <= 0 or handle == 0) { return 0; } else {};
+    var[mut] out_id: vec[u32] = { 0 };
+    var rc: i32 = drm::drmModeAddFB(
+        kms_to_i32(k.drm_raw_fd), kms_to_u32(w), kms_to_u32(h),
+        24, 32, kms_to_u32(stride), kms_to_u32(handle), [mut, bor]out_id,
+    );
+    if (rc != 0) { return 0; } else {};
+    return .widen(out_id[0]);
+};
+
+pro[exp] rm_fb_id(k[mut, bor]: KmsSession, fb_id: int): non = {
+    if (k.drm_raw_fd >= 0 and fb_id > 0) {
+        var rc: i32 = drm::drmModeRmFB(kms_to_i32(k.drm_raw_fd), kms_to_u32(fb_id));
+    } else {};
+    return;
+};
+
+pro[exp] flip_fb(k[mut, bor]: KmsSession, fb_id: int): int = {
+    return drm_flip_fb_impl(k, fb_id);
+};
+
+pro[exp] present(k[mut, bor]: KmsSession): int = {
+    if (k.seat_active == 0 or k.drm_raw_fd < 0) { return 0; } else {};
+    var back_id: int = kms_back_fb_id(k);
+    if (drm_flip_fb_impl(k, back_id) != 0) {
+        return 0 - 1;
+    } else {};
+    k.front = 1 - k.front;
+    return 0;
+};

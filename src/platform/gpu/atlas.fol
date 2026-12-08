@@ -1,0 +1,499 @@
+// Dual R8/RGBA8 glyph atlas packing, HarfBuzz run shaping, and cell VBO row upload.
+
+con HASH_MASK48: int = 281474976710655;
+con HASH_INIT: int = 14695981039346;
+
+typ CellInst: rec = {
+    col_row: int,
+    atlas_xy: int,
+    fg_rgb: int,
+    bg_rgb: int,
+    flags: int,
+    ul_rgb: int,
+    has_glyph: int,
+};
+
+typ GlyphLookup: rec = {
+    kind: int,
+    ax: int,
+    ay: int,
+};
+
+typ AtlasPlacement: rec = {
+    idx: int,
+    gx: int,
+    gy: int,
+};
+
+fun hash_step(h: int, v: int): int = {
+    var x: int = .bit_and(.bit_xor(h, .bit_and(v, HASH_MASK48)), HASH_MASK48);
+    return .bit_and(x * 4099, HASH_MASK48);
+};
+
+fun is_nerd_pua(cp: int): bol = {
+    if (cp >= 0xE000 and cp <= 0xF8FF) { return not sprites::sprite_has(cp); } else {};
+    if (cp >= 0xF0000 and cp <= 0xFFFFD) { return true; } else {};
+    if (cp >= 0x23FB and cp <= 0x23FE) { return true; } else {};
+    if (cp == 0x2B58) { return true; } else {};
+    return false;
+};
+
+pro push_le32(buf[mut, bor]: vec[u8], v: int): non = {
+    buf.push(to_u8(v));
+    buf.push(to_u8(.shr(v, 8)));
+    buf.push(to_u8(.shr(v, 16)));
+    buf.push(to_u8(.shr(v, 24)));
+    return;
+};
+
+fun pack_atlas_xy(ax: int, ay: int): int = {
+    return .bit_or(.shl(.bit_and(ay, 65535), 16), .bit_and(ax, 65535));
+};
+
+pro upload_atlas_slot(
+    g[mut, bor]: GpuRenderer,
+    kind: int,
+    gw: int,
+    slot: int,
+    idx_in: int,
+    mono[bor]: vec[u8],
+    rgba[bor]: vec[u8],
+): AtlasPlacement = {
+    var[mut] idx: int = idx_in;
+    if (kind == font::GLYPH_COLOR) {
+        if (g.color_atlas_x + gw > COLOR_ATLAS_SIZE) {
+            g.color_atlas_x = 0;
+            g.color_atlas_y = g.color_atlas_y + g.color_atlas_row_h;
+            g.color_atlas_row_h = 0;
+        } else {};
+        if (g.color_atlas_y + g.cell_h > COLOR_ATLAS_SIZE) {
+            clear_atlas(g);
+            idx = slot;
+        } else {};
+        var gx: int = g.color_atlas_x;
+        var gy: int = g.color_atlas_y;
+        g.color_atlas_x = g.color_atlas_x + gw;
+        if (g.cell_h > g.color_atlas_row_h) { g.color_atlas_row_h = g.cell_h; } else {};
+        gl::glBindTexture(GL_TEXTURE_2D, g.color_atlas_tex);
+        gl::glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        gl::glTexSubImage2D(GL_TEXTURE_2D, 0, to_i32(gx), to_i32(gy), to_i32(gw), to_i32(g.cell_h), GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+        return { idx = idx, gx = gx, gy = gy };
+    } else {};
+    if (g.atlas_x + gw > ATLAS_SIZE) {
+        g.atlas_x = 0;
+        g.atlas_y = g.atlas_y + g.atlas_row_h;
+        g.atlas_row_h = 0;
+    } else {};
+    if (g.atlas_y + g.cell_h > ATLAS_SIZE) {
+        clear_atlas(g);
+        idx = slot;
+    } else {};
+    var gx: int = g.atlas_x;
+    var gy: int = g.atlas_y;
+    g.atlas_x = g.atlas_x + gw;
+    if (g.cell_h > g.atlas_row_h) { g.atlas_row_h = g.cell_h; } else {};
+    gl::glBindTexture(GL_TEXTURE_2D, g.atlas_tex);
+    gl::glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    gl::glTexSubImage2D(GL_TEXTURE_2D, 0, to_i32(gx), to_i32(gy), to_i32(gw), to_i32(g.cell_h), GL_RED, GL_UNSIGNED_BYTE, mono);
+    return { idx = idx, gx = gx, gy = gy };
+};
+
+pro ensure_glyph(
+    g[mut, bor]: GpuRenderer,
+    f[mut, bor]: font::FontFace,
+    cp: int,
+    style: int,
+    wide: bol,
+    pua_norm: bol,
+): GlyphLookup = {
+    var[mut] bits: int = .bit_and(style, 3);
+    if (wide) { bits = .bit_or(bits, 4); } else {};
+    if (pua_norm) { bits = .bit_or(bits, 8); } else {};
+    var key: int = .bit_or(.shl(.bit_and(cp, 0x1FFFFF), 4), bits);
+    var slot: int = .bit_and(.bit_xor(key, .shr(key, 11)) * 2654435, GLYPH_MASK);
+    var[mut] gw: int = g.cell_w;
+    if (wide) { gw = g.cell_w * 2; } else {};
+    var[mut] probe: int = 0;
+    loop (probe < 32) {
+        var idx: int = .bit_and(slot + probe, GLYPH_MASK);
+        var ent: GlyphEntry = g.glyph_tab[idx];
+        if (not ent.used) {
+            if (gw < 1 or g.cell_h < 1) { return { kind = font::GLYPH_NONE, ax = 0, ay = 0 }; } else {};
+            var[mut] kind: int = font::GLYPH_NONE;
+            var[mut] mono: vec[u8] = {};
+            var[mut] rgba: vec[u8] = {};
+            if (not wide and sprites::sprite_has(cp)) {
+                var sp: vec[u8] = sprites::sprite_rasterize_u8(cp, gw, g.cell_h);
+                if (.len(sp) >= gw * g.cell_h) { kind = font::GLYPH_MONO; mono = sp; } else {};
+            } else {};
+            if (kind == font::GLYPH_NONE) {
+                var rr: font::RasterResult = font::rasterize_cell(f, cp, style, gw, g.cell_h, true, pua_norm);
+                kind = rr.kind;
+                mono = rr.mono;
+                rgba = rr.rgba;
+            } else {};
+            if (kind == font::GLYPH_NONE) { return { kind = font::GLYPH_NONE, ax = 0, ay = 0 }; } else {};
+            var pl: AtlasPlacement = upload_atlas_slot(g, kind, gw, slot, idx, [bor]mono, [bor]rgba);
+            g.glyph_tab[pl.idx] = { key = key, ax = pl.gx, ay = pl.gy, used = true, kind = kind };
+            return { kind = kind, ax = pl.gx, ay = pl.gy };
+        } else {};
+        if (ent.key == key) { return { kind = ent.kind, ax = ent.ax, ay = ent.ay }; } else {};
+        probe = probe + 1;
+    };
+    return { kind = font::GLYPH_NONE, ax = 0, ay = 0 };
+};
+
+pro ensure_cluster(
+    g[mut, bor]: GpuRenderer,
+    f[mut, bor]: font::FontFace,
+    cps: vec[int],
+    style: int,
+    wide: bol,
+): GlyphLookup = {
+    var clen: int = .len(cps);
+    var[mut] bits: int = .bit_and(style, 3);
+    if (wide) { bits = .bit_or(bits, 4); } else {};
+    var[mut] h: int = hash_step(HASH_INIT, bits);
+    h = hash_step(h, clen);
+    var[mut] i: int = 0;
+    loop (i < clen) { h = hash_step(h, cps[i]); i = i + 1; };
+    var key: int = .bit_or(.shl(1, 52), h);
+    var slot: int = .bit_and(h, GLYPH_MASK);
+    var[mut] gw: int = g.cell_w;
+    if (wide) { gw = g.cell_w * 2; } else {};
+    var[mut] probe: int = 0;
+    loop (probe < 32) {
+        var idx: int = .bit_and(slot + probe, GLYPH_MASK);
+        var ent: GlyphEntry = g.glyph_tab[idx];
+        if (not ent.used) {
+            if (gw < 1 or g.cell_h < 1) { return { kind = font::GLYPH_NONE, ax = 0, ay = 0 }; } else {};
+            var rr: font::RasterResult = font::rasterize_cluster(f, cps, style, gw, g.cell_h, true);
+            if (rr.kind == font::GLYPH_NONE) { return { kind = font::GLYPH_NONE, ax = 0, ay = 0 }; } else {};
+            var r_kind: int = rr.kind;
+            var r_mono: vec[u8] = rr.mono;
+            var r_rgba: vec[u8] = rr.rgba;
+            var pl: AtlasPlacement = upload_atlas_slot(g, r_kind, gw, slot, idx, [bor]r_mono, [bor]r_rgba);
+            g.glyph_tab[pl.idx] = { key = key, ax = pl.gx, ay = pl.gy, used = true, kind = r_kind };
+            return { kind = r_kind, ax = pl.gx, ay = pl.gy };
+        } else {};
+        if (ent.key == key) { return { kind = ent.kind, ax = ent.ax, ay = ent.ay }; } else {};
+        probe = probe + 1;
+    };
+    return { kind = font::GLYPH_NONE, ax = 0, ay = 0 };
+};
+
+pro ensure_shaped_strip(
+    g[mut, bor]: GpuRenderer,
+    f[mut, bor]: font::FontFace,
+    style: int,
+    glyphs: vec[font::ShapedGlyph],
+    span: int,
+): GlyphLookup = {
+    if (span < 1 or span > font::MAX_LIGATURE_SPAN) { return { kind = font::GLYPH_NONE, ax = 0, ay = 0 }; } else {};
+    var gw: int = g.cell_w * span;
+    if (gw < 1 or gw > ATLAS_SIZE or g.cell_h < 1) { return { kind = font::GLYPH_NONE, ax = 0, ay = 0 }; } else {};
+    var ng: int = .len(glyphs);
+    var[mut] h: int = hash_step(HASH_INIT, .bit_and(style, 3));
+    h = hash_step(h, span);
+    h = hash_step(h, ng);
+    var[mut] i: int = 0;
+    loop (i < ng) {
+        var sg: font::ShapedGlyph = glyphs[i];
+        h = hash_step(h, sg.glyph_id);
+        h = hash_step(h, sg.x_offset);
+        h = hash_step(h, sg.y_offset);
+        h = hash_step(h, sg.x_advance);
+        i = i + 1;
+    };
+    var key: int = .bit_or(.shl(2, 52), h);
+    var slot: int = .bit_and(h, GLYPH_MASK);
+    var[mut] probe: int = 0;
+    loop (probe < 32) {
+        var idx: int = .bit_and(slot + probe, GLYPH_MASK);
+        var ent: GlyphEntry = g.glyph_tab[idx];
+        if (not ent.used) {
+            var mono: vec[u8] = font::rasterize_shaped_u8(f, style, glyphs, gw, g.cell_h);
+            if (.len(mono) < gw * g.cell_h) { return { kind = font::GLYPH_NONE, ax = 0, ay = 0 }; } else {};
+            var empty_rgba: vec[u8] = {};
+            var pl: AtlasPlacement = upload_atlas_slot(g, font::GLYPH_MONO, gw, slot, idx, [bor]mono, [bor]empty_rgba);
+            g.glyph_tab[pl.idx] = { key = key, ax = pl.gx, ay = pl.gy, used = true, kind = font::GLYPH_MONO };
+            return { kind = font::GLYPH_MONO, ax = pl.gx, ay = pl.gy };
+        } else {};
+        if (ent.key == key) { return { kind = ent.kind, ax = ent.ax, ay = ent.ay }; } else {};
+        probe = probe + 1;
+    };
+    return { kind = font::GLYPH_NONE, ax = 0, ay = 0 };
+};
+
+pro emit_shaped_run(
+    g[mut, bor]: GpuRenderer,
+    f[mut, bor]: font::FontFace,
+    insts[mut, bor]: vec[CellInst],
+    run_start: int,
+    run_cps: vec[int],
+    run_gids[bor]: vec[int],
+    style: int,
+    allow_lig: bol,
+): non = {
+    var run_len: int = .len(run_cps);
+    var shaped: vec[font::ShapedGlyph] = font::shape_run(f, style, run_cps, allow_lig);
+    var ng: int = .len(shaped);
+    if (ng <= 0) {
+        var[mut] i: int = 0;
+        loop (i < run_len) {
+            var glk: GlyphLookup = ensure_glyph(g, f, run_cps[i], style, false, false);
+            var[mut] ci: CellInst = insts[run_start + i];
+            ci.atlas_xy = pack_atlas_xy(glk.ax, glk.ay);
+            ci.has_glyph = glk.kind;
+            insts[run_start + i] = ci;
+            i = i + 1;
+        };
+        return;
+    } else {};
+
+    var[mut] k: int = 0;
+    loop (k < ng) {
+        var sg: font::ShapedGlyph = shaped[k];
+        var cl: int = sg.cluster;
+        var[mut] next_cl: int = run_len;
+        if (k + 1 < ng) { next_cl = shaped[k + 1].cluster; } else {};
+        var unchanged: bol = (cl >= 0 and cl < run_len)
+        and (sg.glyph_id == run_gids[cl])
+        and (sg.x_offset == 0 and sg.y_offset == 0)
+        and (next_cl == cl + 1);
+        if (unchanged) {
+            var glk: GlyphLookup = ensure_glyph(g, f, run_cps[cl], style, false, false);
+            var[mut] ci: CellInst = insts[run_start + cl];
+            ci.atlas_xy = pack_atlas_xy(glk.ax, glk.ay);
+            ci.has_glyph = glk.kind;
+            insts[run_start + cl] = ci;
+            k = k + 1;
+        } else {
+            var g0: int = k;
+            var c0: int = cl;
+            var[mut] g1: int = k + 1;
+            var[mut] scanning: bol = true;
+            loop (g1 < ng and scanning) {
+                var sg1: font::ShapedGlyph = shaped[g1];
+                var gcl: int = sg1.cluster;
+                var[mut] gncl: int = run_len;
+                if (g1 + 1 < ng) { gncl = shaped[g1 + 1].cluster; } else {};
+                if (gcl > c0 and (gncl - c0) > font::MAX_LIGATURE_SPAN) {
+                    scanning = false;
+                } else {
+                    var g_plain: bol = (gcl >= 0 and gcl < run_len)
+                    and (sg1.glyph_id == run_gids[gcl])
+                    and (sg1.x_offset == 0 and sg1.y_offset == 0)
+                    and (gncl == gcl + 1)
+                    and (gcl > shaped[g1 - 1].cluster);
+                    if (g_plain) { scanning = false; } else { g1 = g1 + 1; };
+                };
+            };
+            if (c0 >= 0 and c0 < run_len) {
+                var[mut] c1: int = run_len;
+                if (g1 < ng) { c1 = shaped[g1].cluster; } else {};
+                if (c1 <= c0) { c1 = c0 + 1; } else {};
+                if (c1 > run_len) { c1 = run_len; } else {};
+                var span: int = .min(c1 - c0, font::MAX_LIGATURE_SPAN);
+                var[mut] sub: vec[font::ShapedGlyph] = {};
+                var[mut] si: int = g0;
+                loop (si < g1) { sub.push(shaped[si]); si = si + 1; };
+                var glk: GlyphLookup = ensure_shaped_strip(g, f, style, sub, span);
+                if (glk.kind != font::GLYPH_NONE) {
+                    var[mut] m: int = 0;
+                    loop (m < span) {
+                        var[mut] ci: CellInst = insts[run_start + c0 + m];
+                        ci.atlas_xy = pack_atlas_xy(glk.ax + (m * g.cell_w), glk.ay);
+                        ci.has_glyph = glk.kind;
+                        insts[run_start + c0 + m] = ci;
+                        m = m + 1;
+                    };
+                } else {};
+            } else {};
+            k = g1;
+        };
+    };
+    return;
+};
+
+pro[exp] upload_row(g[mut, bor]: GpuRenderer, f[mut, bor]: font::FontFace, row: int, row_data: vec[int]): non = {
+    if (not g.ok or row < 0 or row >= g.rows or .len(row_data) < g.cols * 5) { return; } else {};
+    var cols: int = g.cols;
+    var rlen: int = .len(row_data);
+    var[mut] insts: vec[CellInst] = {};
+    var[mut] ci_i: int = 0;
+    loop (ci_i < cols) {
+        var base: int = ci_i * 5;
+        var ul_raw: int = row_data[base + 4];
+        var[mut] ul: int = ul_raw;
+        if (ul_raw < 0) { ul = 4294967295; } else {};
+        insts.push({
+            col_row = pack_atlas_xy(ci_i, row),
+            atlas_xy = 0,
+            fg_rgb = row_data[base + 1],
+            bg_rgb = row_data[base + 2],
+            flags = row_data[base + 3],
+            ul_rgb = ul,
+            has_glyph = 0,
+        });
+        ci_i = ci_i + 1;
+    };
+
+    var use_hb: bol = font::has_harfbuzz(f) and (g.disable_ligatures != 2 or font::has_custom_features(f));
+    var run_attr_mask: int = FLAG_INVERSE + FLAG_SELECTED + FLAG_SEARCH_MATCH + FLAG_SEARCH_CUR;
+    var wide_mask: int = FLAG_WIDE_LEAD + FLAG_WIDE_TAIL + FLAG_WIDE_SPACER;
+    var pua_match_mask: int = FLAG_SELECTED + FLAG_SEARCH_MATCH + FLAG_SEARCH_CUR + FLAG_UNDERLINE + FLAG_INVERSE;
+    var pua_copy_mask: int = FLAG_DIM + FLAG_BLINK + FLAG_CONCEAL;
+
+    var[mut] c: int = 0;
+    loop (c < cols) {
+        var raw_cp: int = row_data[c * 5];
+        var flags: int = insts[c].flags;
+        if (.bit_and(flags, FLAG_WIDE_TAIL) != 0) {
+            c = c + 1;
+        } else {
+            var[mut] style: int = 0;
+            if (.bit_and(flags, FLAG_BOLD) != 0) { style = .bit_or(style, 1); } else {};
+            if (.bit_and(flags, FLAG_ITALIC) != 0) { style = .bit_or(style, 2); } else {};
+            var wide: bol = .bit_and(flags, FLAG_WIDE_LEAD) != 0;
+            if (raw_cp < 0) {
+                var toff: int = (cols * 5) + (0 - (raw_cp + 1));
+                if (toff < rlen) {
+                    var clen: int = row_data[toff];
+                    if (clen >= 1 and clen <= 16 and toff + 1 + clen <= rlen) {
+                        var[mut] cps: vec[int] = {};
+                        var[mut] ck: int = 0;
+                        loop (ck < clen) { cps.push(row_data[toff + 1 + ck]); ck = ck + 1; };
+                        if (cps[0] != 0x10EEEE) {
+                            var glk: GlyphLookup = ensure_cluster(g, f, cps, style, wide);
+                            var[mut] ci: CellInst = insts[c];
+                            ci.atlas_xy = pack_atlas_xy(glk.ax, glk.ay);
+                            ci.has_glyph = glk.kind;
+                            insts[c] = ci;
+                        } else {};
+                    } else {};
+                } else {};
+                c = c + 1;
+            } else {
+                if (raw_cp <= 32 or raw_cp == 0x10EEEE) {
+                    c = c + 1;
+                } else {
+                    if (not wide and is_nerd_pua(raw_cp)) {
+                        var[mut] can_ov: bol = false;
+                        if (not font::is_narrow_symbol(f, raw_cp) and c + 1 < cols and not (row == g.cur_row and (c == g.cur_col or c + 1 == g.cur_col))) {
+                            var next_cp: int = row_data[(c + 1) * 5];
+                            var nf: int = insts[c + 1].flags;
+                            if ((next_cp == 32 or next_cp == 0) and insts[c + 1].bg_rgb == insts[c].bg_rgb and .bit_and(nf, wide_mask) == 0 and .bit_and(nf, pua_match_mask) == .bit_and(flags, pua_match_mask)) {
+                                can_ov = true;
+                            } else {};
+                        } else {};
+                        var[mut] did_ov: bol = false;
+                        if (can_ov) {
+                            var glk2: GlyphLookup = ensure_glyph(g, f, raw_cp, style, true, true);
+                            if (glk2.kind != font::GLYPH_NONE) {
+                                var[mut] ci0: CellInst = insts[c];
+                                ci0.atlas_xy = pack_atlas_xy(glk2.ax, glk2.ay);
+                                ci0.has_glyph = glk2.kind;
+                                insts[c] = ci0;
+                                var[mut] ci1: CellInst = insts[c + 1];
+                                ci1.atlas_xy = pack_atlas_xy(glk2.ax + g.cell_w, glk2.ay);
+                                ci1.fg_rgb = ci0.fg_rgb;
+                                ci1.flags = .bit_or(.bit_and(ci1.flags, .bit_not(pua_copy_mask)), .bit_and(flags, pua_copy_mask));
+                                ci1.has_glyph = glk2.kind;
+                                insts[c + 1] = ci1;
+                                did_ov = true;
+                            } else {};
+                        } else {};
+                        if (did_ov) {
+                            c = c + 2;
+                        } else {
+                            var glk1: GlyphLookup = ensure_glyph(g, f, raw_cp, style, false, true);
+                            var[mut] ci: CellInst = insts[c];
+                            ci.atlas_xy = pack_atlas_xy(glk1.ax, glk1.ay);
+                            ci.has_glyph = glk1.kind;
+                            insts[c] = ci;
+                            c = c + 1;
+                        };
+                    } else {
+                        var[mut] first_gid: int = 0;
+                        if (use_hb and .bit_and(flags, wide_mask) == 0 and not sprites::sprite_has(raw_cp)) {
+                            first_gid = font::primary_has_cp(f, raw_cp, style);
+                        } else {};
+                        if (first_gid != 0) {
+                            var run_start: int = c;
+                            var fg0: int = insts[c].fg_rgb;
+                            var bg0: int = insts[c].bg_rgb;
+                            var attr0: int = .bit_and(flags, run_attr_mask);
+                            var solo_cur: bol = (g.disable_ligatures == 1) and (row == g.cur_row) and (c == g.cur_col);
+                            var[mut] run_cps: vec[int] = {};
+                            var[mut] run_gids: vec[int] = {};
+                            var[mut] scanning: bol = true;
+                            loop (c < cols and scanning) {
+                                if (.len(run_cps) > 0 and g.disable_ligatures == 1 and row == g.cur_row and c == g.cur_col) {
+                                    scanning = false;
+                                } else {
+                                    var rcp: int = row_data[c * 5];
+                                    var rf: int = insts[c].flags;
+                                    var[mut] rst: int = 0;
+                                    if (.bit_and(rf, FLAG_BOLD) != 0) { rst = .bit_or(rst, 1); } else {};
+                                    if (.bit_and(rf, FLAG_ITALIC) != 0) { rst = .bit_or(rst, 2); } else {};
+                                    if (rcp <= 32 or .bit_and(rf, wide_mask) != 0 or rst != style or insts[c].fg_rgb != fg0 or insts[c].bg_rgb != bg0 or .bit_and(rf, run_attr_mask) != attr0 or sprites::sprite_has(rcp) or is_nerd_pua(rcp)) {
+                                        scanning = false;
+                                    } else {
+                                        var gid: int = font::primary_has_cp(f, rcp, style);
+                                        if (gid == 0) {
+                                            scanning = false;
+                                        } else {
+                                            run_cps.push(rcp);
+                                            run_gids.push(gid);
+                                            c = c + 1;
+                                            if (solo_cur) { scanning = false; } else {};
+                                        };
+                                    };
+                                };
+                            };
+                            var rlen_run: int = .len(run_cps);
+                            if (rlen_run >= 2 or (rlen_run == 1 and font::has_custom_features(f))) {
+                                var allow_lig: bol = (g.disable_ligatures != 2) and (not solo_cur);
+                                emit_shaped_run(g, f, [mut, bor]insts, run_start, run_cps, [bor]run_gids, style, allow_lig);
+                            } else {
+                                if (rlen_run == 1) {
+                                    var glk: GlyphLookup = ensure_glyph(g, f, run_cps[0], style, false, false);
+                                    var[mut] ci: CellInst = insts[run_start];
+                                    ci.atlas_xy = pack_atlas_xy(glk.ax, glk.ay);
+                                    ci.has_glyph = glk.kind;
+                                    insts[run_start] = ci;
+                                } else {};
+                            };
+                        } else {
+                            var glk: GlyphLookup = ensure_glyph(g, f, raw_cp, style, wide, false);
+                            var[mut] ci: CellInst = insts[c];
+                            ci.atlas_xy = pack_atlas_xy(glk.ax, glk.ay);
+                            ci.has_glyph = glk.kind;
+                            insts[c] = ci;
+                            c = c + 1;
+                        };
+                    };
+                };
+            };
+        };
+    };
+
+    var[mut] vbo_bytes: vec[u8] = {};
+    var[mut] bi: int = 0;
+    loop (bi < cols) {
+        var ci: CellInst = insts[bi];
+        push_le32([mut, bor]vbo_bytes, ci.col_row);
+        push_le32([mut, bor]vbo_bytes, ci.atlas_xy);
+        push_le32([mut, bor]vbo_bytes, ci.fg_rgb);
+        push_le32([mut, bor]vbo_bytes, ci.bg_rgb);
+        push_le32([mut, bor]vbo_bytes, ci.flags);
+        push_le32([mut, bor]vbo_bytes, ci.ul_rgb);
+        push_le32([mut, bor]vbo_bytes, ci.has_glyph);
+        push_le32([mut, bor]vbo_bytes, 0);
+        bi = bi + 1;
+    };
+    gl::glBindBuffer(GL_ARRAY_BUFFER, g.cell_vbo);
+    gl::glBufferSubData(GL_ARRAY_BUFFER, row * cols * 32, cols * 32, [bor]vbo_bytes);
+    return;
+};

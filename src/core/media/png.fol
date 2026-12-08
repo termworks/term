@@ -1,0 +1,491 @@
+// Pure-FOL PNG chunk parser and RGBA8 scanline/Adam7 decoder.
+
+typ[exp] PngHeader: rec = {
+    ok: bol,
+    width: int,
+    height: int,
+    bit_depth: int,
+    color_type: int,
+    interlace: int,
+    idat: vec[u8],
+    plte: vec[u8],
+    trns: vec[u8],
+};
+
+typ[exp] DecodedImage: rec = {
+    ok: bol,
+    width: int,
+    height: int,
+    rgba: vec[u8],
+};
+
+fun invalid_png_header(): PngHeader = {
+    return {
+        ok = false, width = 0, height = 0, bit_depth = 0, color_type = 0, interlace = 0,
+        idat = {}, plte = {}, trns = {},
+    };
+};
+
+fun invalid_decoded_image(): DecodedImage = {
+    return { ok = false, width = 0, height = 0, rgba = {} };
+};
+
+fun png_be16(src[bor]: vec[u8], off: int): int = {
+    return (media_u8_i(src[off]) * 256) + media_u8_i(src[off + 1]);
+};
+
+fun png_be32(src[bor]: vec[u8], off: int): int = {
+    var b0: int = media_u8_i(src[off]);
+    var b1: int = media_u8_i(src[off + 1]);
+    var b2: int = media_u8_i(src[off + 2]);
+    var b3: int = media_u8_i(src[off + 3]);
+    return (b0 * 16777216) + (b1 * 65536) + (b2 * 256) + b3;
+};
+
+fun copy_u8_range(src[bor]: vec[u8], off: int, count: int): vec[u8] = {
+    var[mut] out: vec[u8] = {};
+    var[mut] i: int = 0;
+    loop (i < count) {
+        out.push(src[off + i]);
+        i = i + 1;
+    };
+    return out;
+};
+
+fun png_valid_format(ct: int, bd: int): bol = {
+    if (ct == 0) { return bd == 1 or bd == 2 or bd == 4 or bd == 8 or bd == 16; } else {};
+    if (ct == 2 or ct == 4 or ct == 6) { return bd == 8 or bd == 16; } else {};
+    if (ct == 3) { return bd == 1 or bd == 2 or bd == 4 or bd == 8; } else {};
+    return false;
+};
+
+fun png_channels(ct: int): int = {
+    if (ct == 0 or ct == 3) { return 1; } else {};
+    if (ct == 2) { return 3; } else {};
+    if (ct == 4) { return 2; } else {};
+    if (ct == 6) { return 4; } else {};
+    return 0;
+};
+
+fun png_adam7_x0(p: int): int = {
+    if (p == 1) { return 4; } else {};
+    if (p == 3) { return 2; } else {};
+    if (p == 5) { return 1; } else {};
+    return 0;
+};
+
+fun png_adam7_y0(p: int): int = {
+    if (p == 2) { return 4; } else {};
+    if (p == 4) { return 2; } else {};
+    if (p == 6) { return 1; } else {};
+    return 0;
+};
+
+fun png_adam7_dx(p: int): int = {
+    if (p <= 1) { return 8; } else {};
+    if (p <= 3) { return 4; } else {};
+    if (p <= 5) { return 2; } else {};
+    return 1;
+};
+
+fun png_adam7_dy(p: int): int = {
+    if (p <= 2) { return 8; } else {};
+    if (p <= 4) { return 4; } else {};
+    return 2;
+};
+
+fun png_row_bytes(pw: int, bpp_bits: int): int = {
+    return ((pw * bpp_bits) + 7) / 8;
+};
+
+fun[exp] png_parse_chunks(src[bor]: vec[u8]): PngHeader = {
+    var n: int = .len(src);
+    if (n < 33) { return invalid_png_header(); } else {};
+    if (media_u8_i(src[0]) != 137 or media_u8_i(src[1]) != 80 or media_u8_i(src[2]) != 78 or media_u8_i(src[3]) != 71
+        or media_u8_i(src[4]) != 13 or media_u8_i(src[5]) != 10 or media_u8_i(src[6]) != 26 or media_u8_i(src[7]) != 10) {
+        return invalid_png_header();
+    } else {};
+
+    var[mut] has_ihdr: bol = false;
+    var[mut] saw_iend: bol = false;
+    var[mut] w: int = 0;
+    var[mut] h: int = 0;
+    var[mut] bd: int = 0;
+    var[mut] ct: int = 0;
+    var[mut] interlace: int = 0;
+    var[mut] idat: vec[u8] = {};
+    var[mut] plte: vec[u8] = {};
+    var[mut] trns: vec[u8] = {};
+
+    var[mut] pos: int = 8;
+    loop (pos + 12 <= n) {
+        var clen: int = png_be32(src, pos);
+        if (clen < 0 or clen > 2147483647 or clen > n - pos - 12) {
+            return invalid_png_header();
+        } else {};
+        var t0: int = media_u8_i(src[pos + 4]);
+        var t1: int = media_u8_i(src[pos + 5]);
+        var t2: int = media_u8_i(src[pos + 6]);
+        var t3: int = media_u8_i(src[pos + 7]);
+        var dpos: int = pos + 8;
+        pos = dpos + clen + 4;
+
+        if (t0 == 73 and t1 == 72 and t2 == 68 and t3 == 82) {
+            if (has_ihdr or clen != 13) { return invalid_png_header(); } else {};
+            w = png_be32(src, dpos);
+            h = png_be32(src, dpos + 4);
+            bd = media_u8_i(src[dpos + 8]);
+            ct = media_u8_i(src[dpos + 9]);
+            var comp: int = media_u8_i(src[dpos + 10]);
+            var filt: int = media_u8_i(src[dpos + 11]);
+            interlace = media_u8_i(src[dpos + 12]);
+            if (w < 1 or w > MEDIA_MAX_DIM or h < 1 or h > MEDIA_MAX_DIM) { return invalid_png_header(); } else {};
+            if (w * h * 4 > MEDIA_MAX_BYTES) { return invalid_png_header(); } else {};
+            if (comp != 0 or filt != 0 or (interlace != 0 and interlace != 1)) { return invalid_png_header(); } else {};
+            if (not png_valid_format(ct, bd)) { return invalid_png_header(); } else {};
+            has_ihdr = true;
+        } else {
+            if (not has_ihdr) { return invalid_png_header(); } else {};
+            if (t0 == 80 and t1 == 76 and t2 == 84 and t3 == 69) {
+                if (clen < 3 or clen > 768 or (clen % 3) != 0) { return invalid_png_header(); } else {};
+                plte = copy_u8_range(src, dpos, clen);
+            } else {
+                if (t0 == 116 and t1 == 82 and t2 == 78 and t3 == 83) {
+                    if (clen <= 1024) { trns = copy_u8_range(src, dpos, clen); } else {};
+                } else {
+                    if (t0 == 73 and t1 == 68 and t2 == 65 and t3 == 84) {
+                        if (.len(idat) + clen > MEDIA_MAX_BYTES) { return invalid_png_header(); } else {};
+                        var[mut] di: int = 0;
+                        loop (di < clen) {
+                            idat.push(src[dpos + di]);
+                            di = di + 1;
+                        };
+                    } else {
+                        if (t0 == 73 and t1 == 69 and t2 == 78 and t3 == 68) {
+                            saw_iend = true;
+                            break;
+                        } else {};
+                    };
+                };
+            };
+        };
+    };
+
+    if (not has_ihdr or .len(idat) == 0) { return invalid_png_header(); } else {};
+    if (not saw_iend and pos < n) { return invalid_png_header(); } else {};
+    if (ct == 3 and .len(plte) < 3) { return invalid_png_header(); } else {};
+    return {
+        ok = true, width = w, height = h, bit_depth = bd, color_type = ct, interlace = interlace,
+        idat = idat, plte = plte, trns = trns,
+    };
+};
+
+fun[exp] png_expected_raw_len(hdr[bor]: PngHeader): int = {
+    if (not hdr.ok or hdr.width < 1 or hdr.height < 1) { return 0; } else {};
+    var ch: int = png_channels(hdr.color_type);
+    if (ch <= 0) { return 0; } else {};
+    var bpp_bits: int = ch * hdr.bit_depth;
+    if (hdr.interlace == 0) {
+        return hdr.height * (1 + png_row_bytes(hdr.width, bpp_bits));
+    } else {};
+    if (hdr.interlace == 1) {
+        var[mut] total: int = 0;
+        var[mut] p: int = 0;
+        loop (p < 7) {
+            var x0: int = png_adam7_x0(p);
+            var y0: int = png_adam7_y0(p);
+            if (hdr.width > x0 and hdr.height > y0) {
+                var dx: int = png_adam7_dx(p);
+                var dy: int = png_adam7_dy(p);
+                var pw: int = ((hdr.width - x0) + dx - 1) / dx;
+                var ph: int = ((hdr.height - y0) + dy - 1) / dy;
+                total = total + (ph * (1 + png_row_bytes(pw, bpp_bits)));
+            } else {};
+            p = p + 1;
+        };
+        return total;
+    } else {};
+    return 0;
+};
+
+fun png_abs(x: int): int = {
+    if (x < 0) { return 0 - x; } else {};
+    return x;
+};
+
+fun png_paeth(a: int, b: int, c: int): int = {
+    var p: int = a + b - c;
+    var pa: int = png_abs(p - a);
+    var pb: int = png_abs(p - b);
+    var pc: int = png_abs(p - c);
+    if (pa <= pb and pa <= pc) { return a; } else {};
+    if (pb <= pc) { return b; } else {};
+    return c;
+};
+
+fun make_zero_ints(count: int): vec[int] = {
+    var[mut] out: vec[int] = {};
+    var[mut] i: int = 0;
+    loop (i < count) {
+        out.push(0);
+        i = i + 1;
+    };
+    return out;
+};
+
+fun make_zero_u8(count: int): vec[u8] = {
+    var z: u8 = media_i_u8(0);
+    var[mut] out: vec[u8] = {};
+    var[mut] i: int = 0;
+    loop (i < count) {
+        out.push(z);
+        i = i + 1;
+    };
+    return out;
+};
+
+// Reconstruct a single PNG scanline using filter 0..4 against the previous scanline.
+
+fun png_unfilter_row(
+    raw[bor]: vec[u8],
+    row_off: int,
+    ftype: int,
+    stride: int,
+    bpp: int,
+    prev[bor]: vec[int],
+): vec[int] = {
+    var[mut] cur: vec[int] = {};
+    var[mut] x: int = 0;
+    if (ftype == 0) {
+        loop (x < stride) {
+            cur.push(media_u8_i(raw[row_off + x]));
+            x = x + 1;
+        };
+        return cur;
+    } else {};
+    loop (x < stride) {
+        var rb: int = media_u8_i(raw[row_off + x]);
+        var[mut] a: int = 0;
+        var[mut] c: int = 0;
+        if (x >= bpp) {
+            a = cur[x - bpp];
+            c = prev[x - bpp];
+        } else {};
+        var b: int = prev[x];
+        var[mut] pred: int = 0;
+        if (ftype == 1) {
+            pred = a;
+        } else {
+            if (ftype == 2) {
+                pred = b;
+            } else {
+                if (ftype == 3) {
+                    pred = (a + b) / 2;
+                } else {
+                    pred = png_paeth(a, b, c);
+                };
+            };
+        };
+        cur.push(.bit_and(rb + pred, 255));
+        x = x + 1;
+    };
+    return cur;
+};
+
+fun png_subbyte_sample(cur[bor]: vec[int], px: int, bd: int): int = {
+    if (bd == 8) { return cur[px]; } else {};
+    if (bd == 4) {
+        var bv: int = cur[px / 2];
+        if ((px % 2) == 0) { return .bit_and(.shr(bv, 4), 15); } else {};
+        return .bit_and(bv, 15);
+    } else {};
+    if (bd == 2) {
+        var bv: int = cur[px / 4];
+        var sh: int = (3 - (px % 4)) * 2;
+        return .bit_and(.shr(bv, sh), 3);
+    } else {};
+    var bv: int = cur[px / 8];
+    var sh: int = 7 - (px % 8);
+    return .bit_and(.shr(bv, sh), 1);
+};
+
+fun png_gray_expand(v: int, bd: int): int = {
+    if (bd == 1) { return v * 255; } else {};
+    if (bd == 2) { return v * 85; } else {};
+    if (bd == 4) { return v * 17; } else {};
+    return v;
+};
+
+fun png_pack_rgba(r: int, g: int, b: int, a: int): int = {
+    return (r * 16777216) + (g * 65536) + (b * 256) + a;
+};
+
+// Decode one pixel at column px from a reconstructed scanline into packed RGBA8.
+
+fun png_sample_rgba(
+    cur[bor]: vec[int],
+    px: int,
+    ct: int,
+    bd: int,
+    plte[bor]: vec[u8],
+    trns[bor]: vec[u8],
+): int = {
+    if (ct == 6) {
+        if (bd == 16) {
+            var o16: int = px * 8;
+            return png_pack_rgba(cur[o16], cur[o16 + 2], cur[o16 + 4], cur[o16 + 6]);
+        } else {};
+        var o8: int = px * 4;
+        return png_pack_rgba(cur[o8], cur[o8 + 1], cur[o8 + 2], cur[o8 + 3]);
+    } else {};
+    if (ct == 2) {
+        var[mut] a: int = 255;
+        if (bd == 16) {
+            var o16: int = px * 6;
+            var r: int = cur[o16];
+            var g: int = cur[o16 + 2];
+            var b: int = cur[o16 + 4];
+            if (.len(trns) >= 6) {
+                var r16: int = (r * 256) + cur[o16 + 1];
+                var g16: int = (g * 256) + cur[o16 + 3];
+                var b16: int = (b * 256) + cur[o16 + 5];
+                if (r16 == png_be16(trns, 0) and g16 == png_be16(trns, 2) and b16 == png_be16(trns, 4)) { a = 0; } else {};
+            } else {};
+            return png_pack_rgba(r, g, b, a);
+        } else {};
+        var o8: int = px * 3;
+        var r: int = cur[o8];
+        var g: int = cur[o8 + 1];
+        var b: int = cur[o8 + 2];
+        if (.len(trns) >= 6 and r == png_be16(trns, 0) and g == png_be16(trns, 2) and b == png_be16(trns, 4)) {
+            a = 0;
+        } else {};
+        return png_pack_rgba(r, g, b, a);
+    } else {};
+    if (ct == 3) {
+        var pidx: int = png_subbyte_sample(cur, px, bd);
+        var poff: int = pidx * 3;
+        var[mut] r: int = 0;
+        var[mut] g: int = 0;
+        var[mut] b: int = 0;
+        if (poff + 2 < .len(plte)) {
+            r = media_u8_i(plte[poff]);
+            g = media_u8_i(plte[poff + 1]);
+            b = media_u8_i(plte[poff + 2]);
+        } else {};
+        var[mut] a: int = 255;
+        if (pidx < .len(trns)) { a = media_u8_i(trns[pidx]); } else {};
+        return png_pack_rgba(r, g, b, a);
+    } else {};
+    if (ct == 4) {
+        if (bd == 16) {
+            var o16: int = px * 4;
+            var g: int = cur[o16];
+            return png_pack_rgba(g, g, g, cur[o16 + 2]);
+        } else {};
+        var o8: int = px * 2;
+        var g: int = cur[o8];
+        return png_pack_rgba(g, g, g, cur[o8 + 1]);
+    } else {};
+    var[mut] a: int = 255;
+    if (bd == 16) {
+        var o16: int = px * 2;
+        var hi: int = cur[o16];
+        if (.len(trns) >= 2 and ((hi * 256) + cur[o16 + 1]) == png_be16(trns, 0)) { a = 0; } else {};
+        return png_pack_rgba(hi, hi, hi, a);
+    } else {};
+    var rv: int = png_subbyte_sample(cur, px, bd);
+    if (.len(trns) >= 2 and rv == png_be16(trns, 0)) { a = 0; } else {};
+    var gv: int = png_gray_expand(rv, bd);
+    return png_pack_rgba(gv, gv, gv, a);
+};
+
+fun[exp] png_decode_inflated(hdr[bor]: PngHeader, raw[bor]: vec[u8]): DecodedImage = {
+    if (not hdr.ok or hdr.width < 1 or hdr.height < 1) { return invalid_decoded_image(); } else {};
+    if (hdr.width > MEDIA_MAX_DIM or hdr.height > MEDIA_MAX_DIM) { return invalid_decoded_image(); } else {};
+    var w: int = hdr.width;
+    var h: int = hdr.height;
+    var total_out: int = w * h * 4;
+    if (total_out > MEDIA_MAX_BYTES) { return invalid_decoded_image(); } else {};
+    if (not png_valid_format(hdr.color_type, hdr.bit_depth)) { return invalid_decoded_image(); } else {};
+    if (hdr.color_type == 3 and .len(hdr.plte) < 3) { return invalid_decoded_image(); } else {};
+
+    var expected: int = png_expected_raw_len(hdr);
+    if (expected <= 0 or .len(raw) < expected) { return invalid_decoded_image(); } else {};
+
+    var ct: int = hdr.color_type;
+    var bd: int = hdr.bit_depth;
+    var bpp_bits: int = png_channels(ct) * bd;
+    var bpp_bytes: int = (bpp_bits + 7) / 8;
+    var plte: vec[u8] = hdr.plte;
+    var trns: vec[u8] = hdr.trns;
+
+    if (hdr.interlace == 0) {
+        var stride: int = png_row_bytes(w, bpp_bits);
+        var[mut] prev: vec[int] = make_zero_ints(stride);
+        var[mut] out: vec[u8] = {};
+        var[mut] raw_off: int = 0;
+        var[mut] y: int = 0;
+        loop (y < h) {
+            var ftype: int = media_u8_i(raw[raw_off]);
+            if (ftype < 0 or ftype > 4) { return invalid_decoded_image(); } else {};
+            var cur: vec[int] = png_unfilter_row(raw, raw_off + 1, ftype, stride, bpp_bytes, [bor]prev);
+            raw_off = raw_off + 1 + stride;
+            var[mut] x: int = 0;
+            loop (x < w) {
+                var px: int = png_sample_rgba([bor]cur, x, ct, bd, [bor]plte, [bor]trns);
+                out.push(media_i_u8(.shr(px, 24)));
+                out.push(media_i_u8(.shr(px, 16)));
+                out.push(media_i_u8(.shr(px, 8)));
+                out.push(media_i_u8(px));
+                x = x + 1;
+            };
+            prev = cur;
+            y = y + 1;
+        };
+        return { ok = true, width = w, height = h, rgba = out };
+    } else {};
+
+    if (hdr.interlace == 1) {
+        var[mut] out: vec[u8] = make_zero_u8(total_out);
+        var[mut] raw_off: int = 0;
+        var[mut] p: int = 0;
+        loop (p < 7) {
+            var x0: int = png_adam7_x0(p);
+            var y0: int = png_adam7_y0(p);
+            if (w > x0 and h > y0) {
+                var dx: int = png_adam7_dx(p);
+                var dy: int = png_adam7_dy(p);
+                var pw: int = ((w - x0) + dx - 1) / dx;
+                var ph: int = ((h - y0) + dy - 1) / dy;
+                var stride: int = png_row_bytes(pw, bpp_bits);
+                var[mut] prev: vec[int] = make_zero_ints(stride);
+                var[mut] ry: int = 0;
+                loop (ry < ph) {
+                    var ftype: int = media_u8_i(raw[raw_off]);
+                    if (ftype < 0 or ftype > 4) { return invalid_decoded_image(); } else {};
+                    var cur: vec[int] = png_unfilter_row(raw, raw_off + 1, ftype, stride, bpp_bytes, [bor]prev);
+                    raw_off = raw_off + 1 + stride;
+                    var img_y: int = y0 + (ry * dy);
+                    var row_base: int = img_y * w;
+                    var[mut] rx: int = 0;
+                    loop (rx < pw) {
+                        var px: int = png_sample_rgba([bor]cur, rx, ct, bd, [bor]plte, [bor]trns);
+                        var doff: int = (row_base + x0 + (rx * dx)) * 4;
+                        out[doff] = media_i_u8(.shr(px, 24));
+                        out[doff + 1] = media_i_u8(.shr(px, 16));
+                        out[doff + 2] = media_i_u8(.shr(px, 8));
+                        out[doff + 3] = media_i_u8(px);
+                        rx = rx + 1;
+                    };
+                    prev = cur;
+                    ry = ry + 1;
+                };
+            } else {};
+            p = p + 1;
+        };
+        return { ok = true, width = w, height = h, rgba = out };
+    } else {};
+
+    return invalid_decoded_image();
+};

@@ -1,0 +1,437 @@
+// Frame rendering, instanced cell passes, rectangles, images, Kitty textures, sized text, and KMS flip.
+
+fun rgb_ch_flt(rgb: int, shift: int): flt = {
+    return .int_to_flt(.bit_and(.shr(rgb, shift), 255)) / 255.0;
+};
+
+pro[exp] begin_frame(g[mut, bor]: GpuRenderer, slot: int, bg_rgb: int, opacity: int): non = {
+    if (not g.ok) { return; } else {};
+    var ign: int = begin_scene_target(g, slot);
+    gl::glViewport(0, 0, to_i32(g.width), to_i32(g.height));
+    g.def_bg_rgb = bg_rgb;
+    var[mut] a: flt = 1.0;
+    if (not g.is_kms and opacity < 100) {
+        if (opacity <= 0) { a = 0.0; } else { a = .int_to_flt(opacity) / 100.0; };
+    } else {};
+    g.bg_alpha = a;
+    var r: flt = rgb_ch_flt(bg_rgb, 16) * a;
+    var gr: flt = rgb_ch_flt(bg_rgb, 8) * a;
+    var b: flt = rgb_ch_flt(bg_rgb, 0) * a;
+    gl::glClearColor(to_f32(r), to_f32(gr), to_f32(b), to_f32(a));
+    gl::glClear(GL_COLOR_BUFFER_BIT);
+    draw_bg_image(g);
+    return;
+};
+
+pro[exp] draw_cells_pass(
+    g[mut, bor]: GpuRenderer,
+    cur_col: int,
+    cur_row: int,
+    cur_rgb: int,
+    cur_mode: int,
+    pass: int,
+): non = {
+    if (not g.ok or g.cols < 1 or g.rows < 1) { return; } else {};
+    if (pass == 1) {
+        gl::glEnable(GL_BLEND);
+        gl::glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    } else {
+        gl::glDisable(GL_BLEND);
+    };
+    gl::glUseProgram(g.cell_prog);
+    var extra_w: int = .max(0, g.width - (g.cols * g.cell_w));
+    var extra_h: int = .max(0, g.height - (g.rows * g.cell_h));
+    var[mut] pad_x: int = g.pad;
+    var[mut] pad_y: int = g.pad;
+    if (g.pad_balance != 0) {
+        pad_x = extra_w / 2;
+        pad_y = extra_h / 2;
+    } else {};
+
+    if (pass == 1 or pass == 2) {
+        update_cursor_and_trail(g, cur_col, cur_row, cur_rgb, cur_mode, pad_x, pad_y, pass == 1);
+        gl::glUseProgram(g.cell_prog);
+        if (pass == 1) {
+            gl::glEnable(GL_BLEND);
+            gl::glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        } else {
+            gl::glDisable(GL_BLEND);
+        };
+    } else {};
+
+    gl::glUniform2f(g.u_fb_size, i_to_f32(g.width), i_to_f32(g.height));
+    gl::glUniform2f(g.u_cell_size, i_to_f32(g.cell_w), i_to_f32(g.cell_h));
+    gl::glUniform2f(g.u_pad_origin, i_to_f32(pad_x), i_to_f32(pad_y));
+    gl::glUniform2f(g.u_grid_size, i_to_f32(g.cols), i_to_f32(g.rows));
+
+    var min_cr: f32 = to_f32(.int_to_flt(g.min_contrast_x10) / 10.0);
+    var faint: f32 = to_f32(.int_to_flt(g.faint_pct) / 100.0);
+    var gamma_exp: f32 = to_f32(100.0 / .int_to_flt(g.gamma_x100));
+    var[mut] pe: f32 = to_f32(0.0);
+    if (g.pad_extend != 0) { pe = to_f32(1.0); } else {};
+    gl::glUniform4f(g.u_render_opts, min_cr, faint, gamma_exp, pe);
+
+    gl::glUniform1i(g.u_atlas_tex, 0);
+    gl::glUniform1i(g.u_color_atlas_tex, 1);
+    gl::glUniform1i(g.u_pass, to_i32(pass));
+    var cm: int = .bit_and(cur_mode, 15);
+    var[mut] blink_vis: f32 = to_f32(0.0);
+    if (.bit_and(cur_mode, 16) != 0) { blink_vis = to_f32(1.0); } else {};
+    gl::glUniform4f(g.u_cursor, i_to_f32(cur_col), i_to_f32(cur_row), i_to_f32(cm), blink_vis);
+    gl::glUniform4f(g.u_cursor_rgb, rgb_ch_f32(cur_rgb, 16), rgb_ch_f32(cur_rgb, 8), rgb_ch_f32(cur_rgb, 0), to_f32(1.0));
+    gl::glUniform4f(g.u_default_bg, rgb_ch_f32(g.def_bg_rgb, 16), rgb_ch_f32(g.def_bg_rgb, 8), rgb_ch_f32(g.def_bg_rgb, 0), to_f32(g.bg_alpha));
+    gl::glUniform4f(g.u_sel_bg, rgb_ch_f32(g.sel_bg_rgb, 16), rgb_ch_f32(g.sel_bg_rgb, 8), rgb_ch_f32(g.sel_bg_rgb, 0), to_f32(1.0));
+    if (g.sel_fg_rgb >= 0) {
+        gl::glUniform4f(g.u_sel_fg, rgb_ch_f32(g.sel_fg_rgb, 16), rgb_ch_f32(g.sel_fg_rgb, 8), rgb_ch_f32(g.sel_fg_rgb, 0), to_f32(1.0));
+    } else {
+        gl::glUniform4f(g.u_sel_fg, to_f32(0.0), to_f32(0.0), to_f32(0.0), to_f32(0.0));
+    };
+
+    if (g.u_mark_bg >= 0) {
+        var[mut] mb: vec[f32] = {};
+        var[mut] mi: int = 0;
+        loop (mi < 3) {
+            var mc: int = g.mark_rgb[mi];
+            mb.push(rgb_ch_f32(mc, 16));
+            mb.push(rgb_ch_f32(mc, 8));
+            mb.push(rgb_ch_f32(mc, 0));
+            mb.push(to_f32(1.0));
+            mi = mi + 1;
+        };
+        gl::glUniform4fv(g.u_mark_bg, 3, [bor]mb);
+    } else {};
+
+    if (g.u_trans_bg >= 0) {
+        var[mut] tb: vec[f32] = {};
+        var[mut] ti: int = 0;
+        loop (ti < 7) {
+            var tc: int = g.trans_bg[ti];
+            if (tc >= 0) {
+                tb.push(rgb_ch_f32(tc, 16));
+                tb.push(rgb_ch_f32(tc, 8));
+                tb.push(rgb_ch_f32(tc, 0));
+                tb.push(to_f32(1.0));
+            } else {
+                tb.push(to_f32(0.0));
+                tb.push(to_f32(0.0));
+                tb.push(to_f32(0.0));
+                tb.push(to_f32(0.0));
+            };
+            ti = ti + 1;
+        };
+        gl::glUniform4fv(g.u_trans_bg, 7, [bor]tb);
+    } else {};
+
+    if (g.u_visual_opts >= 0) {
+        var[mut] t_alpha: f32 = to_f32(1.0);
+        if (g.focused == 0) { t_alpha = to_f32(.int_to_flt(g.inactive_text_alpha_pct) / 100.0); } else {};
+        var c_op: f32 = to_f32(.int_to_flt(g.cursor_opacity_pct) / 100.0);
+        var[mut] inv_f: f32 = to_f32(0.0);
+        if (g.cursor_invert_fg_bg != 0) { inv_f = to_f32(1.0); } else {};
+        var[mut] bg_f: f32 = to_f32(0.0);
+        if (g.bg_tex != 0) { bg_f = to_f32(1.0); } else {};
+        gl::glUniform4f(g.u_visual_opts, t_alpha, c_op, inv_f, bg_f);
+    } else {};
+
+    if (g.u_cursor_text >= 0) {
+        if (g.cursor_text_rgb >= 0) {
+            gl::glUniform4f(g.u_cursor_text, rgb_ch_f32(g.cursor_text_rgb, 16), rgb_ch_f32(g.cursor_text_rgb, 8), rgb_ch_f32(g.cursor_text_rgb, 0), to_f32(1.0));
+        } else {
+            gl::glUniform4f(g.u_cursor_text, to_f32(0.0), to_f32(0.0), to_f32(0.0), to_f32(0.0));
+        };
+    } else {};
+
+    gl::glUniform1f(g.u_flip_y, effective_flip_y(g));
+    gl::glActiveTexture(GL_TEXTURE0);
+    gl::glBindTexture(GL_TEXTURE_2D, g.atlas_tex);
+    gl::glActiveTexture(GL_TEXTURE1);
+    gl::glBindTexture(GL_TEXTURE_2D, g.color_atlas_tex);
+    gl::glActiveTexture(GL_TEXTURE0);
+    gl::glBindVertexArray(g.cell_vao);
+    gl::glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, to_i32(g.cols * g.rows));
+    if (pass == 1) { gl::glDisable(GL_BLEND); } else {};
+    return;
+};
+
+pro[exp] draw_cells(g[mut, bor]: GpuRenderer, cur_col: int, cur_row: int, cur_rgb: int, cur_mode: int): non = {
+    draw_cells_pass(g, cur_col, cur_row, cur_rgb, cur_mode, 2);
+    return;
+};
+
+pro[exp] draw_rect(g[mut, bor]: GpuRenderer, x: int, y: int, w: int, h: int, rgb: int, alpha_255: int): non = {
+    if (not g.ok or w < 1 or h < 1) { return; } else {};
+    var[mut] sy: int = y;
+    if (.len(g.shaders) > 0 and g.fbo_scene != 0) { sy = (g.height - y) - h; } else {};
+    var[mut] a: flt = 1.0;
+    if (alpha_255 <= 0) { a = 0.0; } else {
+        if (alpha_255 < 255) { a = .int_to_flt(alpha_255) / 255.0; } else {};
+    };
+    var r: flt = rgb_ch_flt(rgb, 16) * a;
+    var gr: flt = rgb_ch_flt(rgb, 8) * a;
+    var b: flt = rgb_ch_flt(rgb, 0) * a;
+    gl::glEnable(GL_SCISSOR_TEST);
+    gl::glScissor(to_i32(x), to_i32(sy), to_i32(w), to_i32(h));
+    gl::glClearColor(to_f32(r), to_f32(gr), to_f32(b), to_f32(a));
+    gl::glClear(GL_COLOR_BUFFER_BIT);
+    gl::glDisable(GL_SCISSOR_TEST);
+    return;
+};
+
+pro[exp] draw_rect_blend(g[mut, bor]: GpuRenderer, x: int, y: int, w: int, h: int, rgb: int, alpha_255: int): non = {
+    if (not g.ok or g.blend_rect_prog == 0 or w < 1 or h < 1 or alpha_255 <= 0) { return; } else {};
+    var[mut] a: flt = 1.0;
+    if (alpha_255 < 255) { a = .int_to_flt(alpha_255) / 255.0; } else {};
+    gl::glEnable(GL_BLEND);
+    gl::glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    gl::glUseProgram(g.blend_rect_prog);
+    gl::glUniform4f(g.u_br_rect, i_to_f32(x), i_to_f32(y), i_to_f32(w), i_to_f32(h));
+    gl::glUniform2f(g.u_br_fb, i_to_f32(g.width), i_to_f32(g.height));
+    gl::glUniform1f(g.u_br_flip, effective_flip_y(g));
+    gl::glUniform4f(g.u_br_color, rgb_ch_f32(rgb, 16), rgb_ch_f32(rgb, 8), rgb_ch_f32(rgb, 0), to_f32(a));
+    gl::glBindVertexArray(g.img_vao);
+    gl::glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    gl::glDisable(GL_BLEND);
+    return;
+};
+
+pro draw_bound_quad(g[bor]: GpuRenderer, dx: int, dy: int, dw: int, dh: int, u0: f32, v0: f32, du: f32, dv: f32): non = {
+    gl::glEnable(GL_BLEND);
+    gl::glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    gl::glUseProgram(g.img_prog);
+    gl::glUniform4f(g.u_img_rect, i_to_f32(dx), i_to_f32(dy), i_to_f32(dw), i_to_f32(dh));
+    gl::glUniform4f(g.u_img_uv, u0, v0, du, dv);
+    gl::glUniform2f(g.u_img_fb, i_to_f32(g.width), i_to_f32(g.height));
+    gl::glUniform1i(g.u_img_tex, 0);
+    gl::glUniform1f(g.u_img_flip, effective_flip_y(g));
+    gl::glBindVertexArray(g.img_vao);
+    gl::glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    gl::glDisable(GL_BLEND);
+    return;
+};
+
+pro[exp] draw_image(g[mut, bor]: GpuRenderer, x: int, y: int, w: int, h: int, rgba: vec[int]): non = {
+    if (not g.ok or w < 1 or h < 1) { return; } else {};
+    var needed: int = w * h * 4;
+    if (.len(rgba) < needed) { return; } else {};
+    var[mut] px: vec[u8] = {};
+    var[mut] i: int = 0;
+    loop (i < needed) {
+        px.push(to_u8(clamp_i(rgba[i], 0, 255)));
+        i = i + 1;
+    };
+    gl::glActiveTexture(GL_TEXTURE0);
+    gl::glBindTexture(GL_TEXTURE_2D, g.img_tex);
+    gl::glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    gl::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, to_i32(w), to_i32(h), 0, GL_RGBA, GL_UNSIGNED_BYTE, [bor]px);
+    draw_bound_quad(g, x, y, w, h, to_f32(0.0), to_f32(0.0), to_f32(1.0), to_f32(1.0));
+    return;
+};
+
+pro[exp] kitty_evict(g[mut, bor]: GpuRenderer, storage_id: int): non = {
+    if (storage_id <= 0) { return; } else {};
+    var[mut] i: int = 0;
+    loop (i < GPU_KITTY_TEX_CAP) {
+        if (g.kitty_tex[i].storage_id == storage_id) {
+            if (g.kitty_tex[i].tex != 0) { del_one_tex(g.kitty_tex[i].tex); } else {};
+            g.kitty_tex[i] = empty_kitty_tex();
+        } else {};
+        i = i + 1;
+    };
+    return;
+};
+
+pro[exp] kitty_clear(g[mut, bor]: GpuRenderer): non = {
+    var[mut] i: int = 0;
+    loop (i < GPU_KITTY_TEX_CAP) {
+        if (g.kitty_tex[i].tex != 0) { del_one_tex(g.kitty_tex[i].tex); } else {};
+        g.kitty_tex[i] = empty_kitty_tex();
+        i = i + 1;
+    };
+    return;
+};
+
+pro[exp] draw_kitty(
+    g[mut, bor]: GpuRenderer,
+    storage_id: int,
+    frame_idx: int,
+    img_w: int,
+    img_h: int,
+    generation: int,
+    rgba: vec[u8],
+    src_x: int,
+    src_y: int,
+    src_w: int,
+    src_h: int,
+    dst_x: int,
+    dst_y: int,
+    dst_w: int,
+    dst_h: int,
+): non = {
+    if (not g.ok or storage_id <= 0 or img_w < 1 or img_h < 1 or src_w <= 0 or src_h <= 0 or dst_w <= 0 or dst_h <= 0) {
+        return;
+    } else {};
+    var fidx: int = .max(1, frame_idx);
+    var[mut] sx: int = src_x;
+    var[mut] sy: int = src_y;
+    var[mut] sw: int = src_w;
+    var[mut] sh: int = src_h;
+    if (sx < 0) { sw = sw + sx; sx = 0; } else {};
+    if (sy < 0) { sh = sh + sy; sy = 0; } else {};
+    if (sx >= img_w or sy >= img_h) { return; } else {};
+    if (sw > img_w - sx) { sw = img_w - sx; } else {};
+    if (sh > img_h - sy) { sh = img_h - sy; } else {};
+    if (sw <= 0 or sh <= 0) { return; } else {};
+
+    var[mut] found: int = 0 - 1;
+    var[mut] free_i: int = 0 - 1;
+    var[mut] lru_i: int = 0;
+    var[mut] lru_t: int = g.kitty_use_clock + 1;
+    var[mut] i: int = 0;
+    loop (i < GPU_KITTY_TEX_CAP and found < 0) {
+        var kt: KittyTex = g.kitty_tex[i];
+        if (kt.storage_id == storage_id and kt.frame_idx == fidx) {
+            found = i;
+        } else {
+            if (kt.storage_id == 0 and free_i < 0) { free_i = i; } else {};
+            if (kt.last_use < lru_t) { lru_t = kt.last_use; lru_i = i; } else {};
+        };
+        i = i + 1;
+    };
+
+    var[mut] idx: int = found;
+    if (idx < 0) {
+        if (free_i >= 0) { idx = free_i; } else { idx = lru_i; };
+        if (g.kitty_tex[idx].tex != 0) { del_one_tex(g.kitty_tex[idx].tex); } else {};
+        g.kitty_tex[idx] = { storage_id = storage_id, frame_idx = fidx, w = 0, h = 0, generation = 0, last_use = 0, tex = 0 };
+    } else {};
+
+    g.kitty_use_clock = g.kitty_use_clock + 1;
+    var[mut] slot: KittyTex = g.kitty_tex[idx];
+    slot.last_use = g.kitty_use_clock;
+    gl::glActiveTexture(GL_TEXTURE0);
+    if (slot.tex == 0 or slot.generation != generation or slot.w != img_w or slot.h != img_h) {
+        if (.len(rgba) < img_w * img_h * 4) { return; } else {};
+        if (slot.tex == 0) { slot.tex = gen_one_tex(); } else {};
+        set_tex_clamp(slot.tex, GL_NEAREST);
+        gl::glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        gl::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, to_i32(img_w), to_i32(img_h), 0, GL_RGBA, GL_UNSIGNED_BYTE, [bor]rgba);
+        slot.generation = generation;
+        slot.w = img_w;
+        slot.h = img_h;
+    } else {
+        gl::glBindTexture(GL_TEXTURE_2D, slot.tex);
+    };
+    g.kitty_tex[idx] = slot;
+
+    var u0: f32 = to_f32(.int_to_flt(sx) / .int_to_flt(img_w));
+    var v0: f32 = to_f32(.int_to_flt(sy) / .int_to_flt(img_h));
+    var du: f32 = to_f32(.int_to_flt(sw) / .int_to_flt(img_w));
+    var dv: f32 = to_f32(.int_to_flt(sh) / .int_to_flt(img_h));
+    draw_bound_quad(g, dst_x, dst_y, dst_w, dst_h, u0, v0, du, dv);
+    return;
+};
+
+pro[exp] draw_sized_text(
+    g[mut, bor]: GpuRenderer,
+    f[mut, bor]: font::FontFace,
+    dst_x: int,
+    dst_y: int,
+    box_w: int,
+    box_h: int,
+    scale: int,
+    frac_n: int,
+    frac_d: int,
+    valign: int,
+    halign: int,
+    fg_rgb: int,
+    flags: int,
+    utf8_text: str,
+): non = {
+    if (not g.ok or .len(utf8_text) == 0 or box_w < 1 or box_h < 1) { return; } else {};
+    var bw: int = .min(box_w, 4096);
+    var bh: int = .min(box_h, 2048);
+    var[mut] h: int = hash_step(HASH_INIT, bw);
+    h = hash_step(h, bh);
+    h = hash_step(h, scale);
+    h = hash_step(h, frac_n);
+    h = hash_step(h, frac_d);
+    h = hash_step(h, valign);
+    h = hash_step(h, halign);
+    h = hash_step(h, fg_rgb);
+    h = hash_step(h, flags);
+    h = hash_step(h, g.faint_pct);
+    h = hash_step(h, font::px_size(f));
+    h = hash_step(h, g.cell_w);
+    h = hash_step(h, g.cell_h);
+    var tb: vec[u8] = .str_bytes(utf8_text);
+    var[mut] ti: int = 0;
+    loop (ti < .len(tb)) { h = hash_step(h, .widen(tb[ti])); ti = ti + 1; };
+
+    var[mut] found: int = 0 - 1;
+    var[mut] free_i: int = 0 - 1;
+    var[mut] lru_i: int = 0;
+    var[mut] lru_t: int = g.sized_use_clock + 1;
+    var[mut] i: int = 0;
+    loop (i < GPU_SIZED_TEX_CAP and found < 0) {
+        var st: SizedTex = g.sized_tex[i];
+        if (st.used and st.key == h and st.w == bw and st.h == bh and st.text == utf8_text) {
+            found = i;
+        } else {
+            if (not st.used and free_i < 0) { free_i = i; } else {};
+            if (st.last_use < lru_t) { lru_t = st.last_use; lru_i = i; } else {};
+        };
+        i = i + 1;
+    };
+
+    var[mut] idx: int = found;
+    if (idx < 0) {
+        var[mut] style: int = 0;
+        if (.bit_and(flags, FLAG_BOLD) != 0) { style = .bit_or(style, 1); } else {};
+        if (.bit_and(flags, FLAG_ITALIC) != 0) { style = .bit_or(style, 2); } else {};
+        var rgba: vec[u8] = font::rasterize_sized_rgba(
+            f, utf8_text, style, scale, frac_n, frac_d, valign, halign, fg_rgb, flags, g.faint_pct, bw, bh,
+        );
+        if (.len(rgba) < bw * bh * 4) { return; } else {};
+        if (free_i >= 0) { idx = free_i; } else { idx = lru_i; };
+        var[mut] slot: SizedTex = g.sized_tex[idx];
+        if (slot.tex == 0) { slot.tex = gen_one_tex(); } else {};
+        gl::glActiveTexture(GL_TEXTURE0);
+        set_tex_clamp(slot.tex, GL_NEAREST);
+        gl::glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        gl::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, to_i32(bw), to_i32(bh), 0, GL_RGBA, GL_UNSIGNED_BYTE, [bor]rgba);
+        slot.key = h;
+        slot.w = bw;
+        slot.h = bh;
+        slot.used = true;
+        slot.text = utf8_text;
+        g.sized_tex[idx] = slot;
+    } else {
+        gl::glActiveTexture(GL_TEXTURE0);
+        gl::glBindTexture(GL_TEXTURE_2D, g.sized_tex[idx].tex);
+    };
+
+    g.sized_use_clock = g.sized_use_clock + 1;
+    var[mut] done_s: SizedTex = g.sized_tex[idx];
+    done_s.last_use = g.sized_use_clock;
+    g.sized_tex[idx] = done_s;
+    draw_bound_quad(g, dst_x, dst_y, bw, bh, to_f32(0.0), to_f32(0.0), to_f32(1.0), to_f32(1.0));
+    return;
+};
+
+pro[exp] end_frame(g[mut, bor]: GpuRenderer, slot: int): int = {
+    if (not g.ok) { return 0 - 1; } else {};
+    finish_post_shaders(g, slot);
+    gl::glFinish();
+    return 0;
+};
+
+pro[exp] present_kms(g[mut, bor]: GpuRenderer, k[mut, bor]: kms::KmsSession): int = {
+    if (not g.ok or not g.is_kms) { return 0 - 1; } else {};
+    gl::glFinish();
+    var[mut] fb_id: int = g.slot0.kms_fb_id;
+    if (g.active_slot != 0) { fb_id = g.slot1.kms_fb_id; } else {};
+    if (fb_id <= 0) { return 0 - 1; } else {};
+    var rc: int = kms::flip_fb(k, fb_id);
+    g.active_slot = 1 - g.active_slot;
+    return rc;
+};

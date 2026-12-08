@@ -27,12 +27,17 @@ fun hex_u32(v: int): str = {
     return out;
 };
 
-fun format_escaped_bytes(bs[bor]: vec[int]): str = {
+fun inspect_u8(v: int): u8 = {
+    var b: u8 = .narrow(.bit_and(v, 255)) || 0;
+    return b;
+};
+
+fun format_escaped_bytes(bs[bor]: vec[u8]): str = {
     var n: int = .len(bs);
     var[mut] out: str = "";
     var[mut] i: int = 0;
     loop (i < n) {
-        var b: int = bs[i];
+        var b: int = .widen(bs[i]);
         if (b == 27) {
             out = out + "\\e";
         } else {
@@ -53,38 +58,32 @@ fun format_escaped_bytes(bs[bor]: vec[int]): str = {
     return out;
 };
 
-fun format_hex_bytes(bs[bor]: vec[int]): str = {
+fun format_hex_bytes(bs[bor]: vec[u8]): str = {
     var n: int = .len(bs);
     var[mut] out: str = "";
     var[mut] i: int = 0;
     loop (i < n) {
         if (i > 0) { out = out + " "; } else {};
-        out = out + hex_byte(bs[i]);
+        var b: int = .widen(bs[i]);
+        out = out + hex_byte(b);
         i = i + 1;
     };
     return out;
 };
 
 pro cmd_list_fonts(): int = {
-    var cap: int = 65536;
-    var[mut] buf: vec[int] = {};
-    var[mut] i: int = 0;
-    loop (i < cap) {
-        buf.push(0);
-        i = i + 1;
-    };
-    var got: int = .widen(plat::term_font_list_families([mut, bor]buf));
-    if (got <= 0) {
+    var out: str = pfont::list_families();
+    if (.len(out) == 0) {
         std::io::write_err("term +list-fonts: no fonts discovered (fontconfig unavailable)\n");
         return 1;
     } else {};
-    std::io::echo_str(cli_bytes_to_str([bor]buf, got));
+    std::io::echo_str(out);
     return 0;
 };
 
 pro cmd_show_key(): int = {
-    var rc: i32 = plat::term_tty_raw_mode(0, 1);
-    if (rc != 0) {
+    var ok: bol = std::term::raw_mode(true);
+    if (not ok) {
         std::io::write_err("term +show-key: stdin is not a TTY\n");
         return 1;
     } else {};
@@ -95,14 +94,15 @@ pro cmd_show_key(): int = {
     loop (running) {
         var ready: vec[int] = std::unix::poll({ 0 }, { std::unix::POLL_IN }, 0 - 1);
         if (.len(ready) >= 2) {
-            var data: vec[int] = std::unix::read(0, 64);
+            var data: vec[u8] = std::unix::read(0, 64);
             var dn: int = .len(data);
             if (dn == 0) {
                 running = false;
             } else {
                 std::io::echo_str("hex: " + format_hex_bytes([bor]data) + "  seq: \"" + format_escaped_bytes([bor]data) + "\"\r\n");
-                if (dn == 1 and data[0] == 4) {
-                    running = false;
+                if (dn == 1) {
+                    var b0: int = .widen(data[0]);
+                    if (b0 == 4) { running = false; } else {};
                 } else {};
             };
         } else {
@@ -110,13 +110,21 @@ pro cmd_show_key(): int = {
         };
     };
     std::io::echo_str(esc + "[<u");
-    var rc2: i32 = plat::term_tty_raw_mode(0, 0);
+    var ok2: bol = std::term::raw_mode(false);
     return 0;
 };
 
-fun is_png_magic(bs[bor]: vec[int]): bol = {
+fun is_png_magic(bs[bor]: vec[u8]): bol = {
     if (.len(bs) < 8) { return false; } else {};
-    return bs[0] == 137 and bs[1] == 80 and bs[2] == 78 and bs[3] == 71 and bs[4] == 13 and bs[5] == 10 and bs[6] == 26 and bs[7] == 10;
+    var b0: int = .widen(bs[0]);
+    var b1: int = .widen(bs[1]);
+    var b2: int = .widen(bs[2]);
+    var b3: int = .widen(bs[3]);
+    var b4: int = .widen(bs[4]);
+    var b5: int = .widen(bs[5]);
+    var b6: int = .widen(bs[6]);
+    var b7: int = .widen(bs[7]);
+    return b0 == 137 and b1 == 80 and b2 == 78 and b3 == 71 and b4 == 13 and b5 == 10 and b6 == 26 and b7 == 10;
 };
 
 pro cmd_icat(args[bor]: vec[str]): int = {
@@ -148,7 +156,7 @@ pro cmd_icat(args[bor]: vec[str]): int = {
         std::io::write_err("term +icat: file not found: " + path + "\n");
         return 1;
     } else {};
-    var raw: vec[int] = .read_bytes(path);
+    var raw: vec[u8] = .read_bytes(path);
     if (not is_png_magic([bor]raw)) {
         std::io::write_err("term +icat: file is not a valid PNG: " + path + "\n");
         return 1;
@@ -163,28 +171,34 @@ pro cmd_icat(args[bor]: vec[str]): int = {
 };
 
 fun decode_utf8_cps(text: str): vec[int] = {
-    var bs: vec[int] = .str_bytes(text);
+    var bs: vec[u8] = .str_bytes(text);
     var n: int = .len(bs);
     var[mut] out: vec[int] = {};
     var[mut] i: int = 0;
     loop (i < n) {
-        var b0: int = bs[i];
+        var b0: int = .widen(bs[i]);
         if (b0 < 128) {
             out.push(b0);
             i = i + 1;
         } else {
             if (b0 >= 192 and b0 < 224 and i + 1 < n) {
-                var cp2: int = (.bit_and(b0, 31) * 64) + .bit_and(bs[i + 1], 63);
+                var b1: int = .widen(bs[i + 1]);
+                var cp2: int = (.bit_and(b0, 31) * 64) + .bit_and(b1, 63);
                 out.push(cp2);
                 i = i + 2;
             } else {
                 if (b0 >= 224 and b0 < 240 and i + 2 < n) {
-                    var cp3: int = (.bit_and(b0, 15) * 4096) + (.bit_and(bs[i + 1], 63) * 64) + .bit_and(bs[i + 2], 63);
+                    var b1: int = .widen(bs[i + 1]);
+                    var b2: int = .widen(bs[i + 2]);
+                    var cp3: int = (.bit_and(b0, 15) * 4096) + (.bit_and(b1, 63) * 64) + .bit_and(b2, 63);
                     out.push(cp3);
                     i = i + 3;
                 } else {
                     if (b0 >= 240 and b0 < 248 and i + 3 < n) {
-                        var cp4: int = (.bit_and(b0, 7) * 262144) + (.bit_and(bs[i + 1], 63) * 4096) + (.bit_and(bs[i + 2], 63) * 64) + .bit_and(bs[i + 3], 63);
+                        var b1: int = .widen(bs[i + 1]);
+                        var b2: int = .widen(bs[i + 2]);
+                        var b3: int = .widen(bs[i + 3]);
+                        var cp4: int = (.bit_and(b0, 7) * 262144) + (.bit_and(b1, 63) * 4096) + (.bit_and(b2, 63) * 64) + .bit_and(b3, 63);
                         out.push(cp4);
                         i = i + 4;
                     } else {
@@ -198,14 +212,20 @@ fun decode_utf8_cps(text: str): vec[int] = {
 };
 
 fun encode_utf8_cp(cp: int): str = {
-    if (cp < 128) { return .str_from_bytes({ cp }); } else {};
+    if (cp < 128) {
+        var bs1: vec[u8] = { inspect_u8(cp) };
+        return .str_from_bytes(bs1);
+    } else {};
     if (cp < 2048) {
-        return .str_from_bytes({ 192 + (cp / 64), 128 + .bit_and(cp, 63) });
+        var bs2: vec[u8] = { inspect_u8(192 + (cp / 64)), inspect_u8(128 + .bit_and(cp, 63)) };
+        return .str_from_bytes(bs2);
     } else {};
     if (cp < 65536) {
-        return .str_from_bytes({ 224 + (cp / 4096), 128 + .bit_and(cp / 64, 63), 128 + .bit_and(cp, 63) });
+        var bs3: vec[u8] = { inspect_u8(224 + (cp / 4096)), inspect_u8(128 + .bit_and(cp / 64, 63)), inspect_u8(128 + .bit_and(cp, 63)) };
+        return .str_from_bytes(bs3);
     } else {};
-    return .str_from_bytes({ 240 + (cp / 262144), 128 + .bit_and(cp / 4096, 63), 128 + .bit_and(cp / 64, 63), 128 + .bit_and(cp, 63) });
+    var bs4: vec[u8] = { inspect_u8(240 + (cp / 262144)), inspect_u8(128 + .bit_and(cp / 4096, 63)), inspect_u8(128 + .bit_and(cp / 64, 63)), inspect_u8(128 + .bit_and(cp, 63)) };
+    return .str_from_bytes(bs4);
 };
 
 pro cmd_show_face(args[bor]: vec[str]): int = {
@@ -234,22 +254,17 @@ pro cmd_show_face(args[bor]: vec[str]): int = {
         std::io::write_err("usage: term +show-face [--font NAME] [--size N] <text>\n");
         return 2;
     } else {};
-    var sz32: i32 = .narrow(fsz) || 15;
-    var face: plat::FontFace = plat::term_font_open([bor]fam, sz32) || return 1;
+    var[mut] face: pfont::FontFace = pfont::open(fam, fsz);
+    if (not face.ok) { return 1; } else {};
     var cps: vec[int] = decode_utf8_cps(text);
-    var[mut] buf: vec[int] = {};
-    var[mut] bi: int = 0;
-    loop (bi < 512) { buf.push(0); bi = bi + 1; };
     var cn: int = .len(cps);
     var[mut] ci: int = 0;
     loop (ci < cn) {
         var cp: int = cps[ci];
-        var cp32: i32 = .narrow(cp) || 32;
-        var got: int = .widen(plat::term_font_debug_face([bor]face, cp32, [mut, bor]buf));
-        var desc: str = cli_bytes_to_str([bor]buf, got);
+        var desc: str = pfont::debug_face([mut, bor]face, cp);
         std::io::echo_str("U+" + hex_u32(cp) + " '" + encode_utf8_cp(cp) + "' -> " + desc);
         ci = ci + 1;
     };
-    plat::term_font_close([mov]face);
+    pfont::close([mut, bor]face);
     return 0;
 };

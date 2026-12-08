@@ -1,0 +1,456 @@
+// libseat session management, libudev keyboard enumeration/hotplug, evdev decoding, and epoll/poll.
+
+con EV_KEY: int = 1;
+con EV_KEY_LCTRL: int = 29;
+con EV_KEY_LSHIFT: int = 42;
+con EV_KEY_RSHIFT: int = 54;
+con EV_KEY_LALT: int = 56;
+con EV_KEY_CAPSLOCK: int = 58;
+con EV_KEY_NUMLOCK: int = 69;
+con EV_KEY_RCTRL: int = 97;
+con EV_KEY_RALT: int = 100;
+con EV_KEY_LMETA: int = 125;
+con EV_KEY_RMETA: int = 126;
+
+con SEAT_CB_NONE: int = 0;
+con SEAT_CB_ENABLED: int = 1;
+con SEAT_CB_DISABLED: int = 2;
+
+fun ev_le_u16(buf[bor]: vec[u8], off: int): int = {
+    var b0: int = .widen(buf[off]);
+    var b1: int = .widen(buf[off + 1]);
+    return b0 + .shl(b1, 8);
+};
+
+fun ev_le_i32(buf[bor]: vec[u8], off: int): int = {
+    var b0: int = .widen(buf[off]);
+    var b1: int = .widen(buf[off + 1]);
+    var b2: int = .widen(buf[off + 2]);
+    var b3: int = .widen(buf[off + 3]);
+    var u: int = b0 + .shl(b1, 8) + .shl(b2, 16) + .shl(b3, 24);
+    if (u >= 2147483648) { return u - 4294967296; } else {};
+    return u;
+};
+
+// libseat session initialization and callback pipe synchronization.
+
+pro seat_sync_events(k[mut, bor]: KmsSession): non = {
+    if (k.seat_cb_rd < 0) { return; } else {};
+    var bytes: vec[u8] = std::unix::read(k.seat_cb_rd, 32);
+    var n: int = .len(bytes);
+    if (n <= 0) { return; } else {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var ev: int = .widen(bytes[i]);
+        if (ev == SEAT_CB_ENABLED) {
+            k.seat_active = 1;
+            var front_id: int = kms_front_fb_id(k);
+            if (k.drm_raw_fd >= 0 and front_id != 0) {
+                var cid: int = k.crtc_id;
+                var rc: int = drm_set_crtc_fb(k, cid, front_id, 0, 0);
+            } else {};
+            kms_push_ev(k, KMS_EV_SEAT_ENABLED, 0, 0);
+        } else {
+            if (ev == SEAT_CB_DISABLED) {
+                k.seat_active = 0;
+                kms_push_ev(k, KMS_EV_SEAT_DISABLED, 0, 0);
+            } else {};
+        };
+        i = i + 1;
+    };
+    return;
+};
+
+pro seat_dispatch_once(k[bor]: KmsSession, timeout_ms: int): int = {
+    var[mut] rc: int = 0 - 1;
+    when (k.seat_handle) {
+        on (sh) { rc = .widen(seat::libseat_dispatch([bor]sh, kms_to_i32(timeout_ms))); }
+        * {}
+    };
+    return rc;
+};
+
+pro seat_init(k[mut, bor]: KmsSession): non = {
+    if (not seat::available()) { return; } else {};
+    var p: vec[int] = std::fs::pipe();
+    if (.len(p) < 2) { return; } else {};
+    k.seat_cb_rd = p[0];
+    k.seat_cb_wr = p[1];
+    var nb0: int = std::unix::set_nonblock(k.seat_cb_rd, true);
+    var nb1: int = std::unix::set_nonblock(k.seat_cb_wr, true);
+    var wr: int = k.seat_cb_wr;
+    var sh_opt: opt[seat::Seat] = seat::libseat_open_seat(
+        pro(s: seat::Seat[bor])[wr[cpy]] = {
+        var b: vec[u8] = { 1 };
+        var wn: int = std::unix::write(wr, b);
+        return;
+    },
+    pro(s: seat::Seat[bor])[wr[cpy]] = {
+        var b: vec[u8] = { 2 };
+        var wn: int = std::unix::write(wr, b);
+        var rc: i32 = seat::libseat_disable_seat(s);
+        return;
+    },
+    );
+    k.seat_handle = sh_opt;
+    var[mut] have_seat: bol = false;
+    when (k.seat_handle) { on (sh) { have_seat = true; } * {} };
+    if (have_seat) {
+        var[mut] tries: int = 0;
+        loop (k.seat_active == 0 and tries < 10) {
+            var rc: int = seat_dispatch_once(k, 100);
+            seat_sync_events(k);
+            if (rc < 0) { tries = 10; } else { tries = tries + 1; };
+        };
+    } else {};
+    return;
+};
+
+// Keyboard discovery, hotplug monitor, and epoll registration.
+
+pro seat_open_input_node(k[mut, bor]: KmsSession, node: str, register_epoll: bol): non = {
+    if (.len(node) == 0 or .len(k.input_handles) >= KMS_MAX_INPUTS) { return; } else {};
+    var[mut] h: int = 0 - 1;
+    var[mut] dev_id: int = 0 - 1;
+    var[mut] used_seat: bol = false;
+    when (k.seat_handle) {
+        on (sh) {
+            used_seat = true;
+            var neg1: i32 = kms_to_i32(0 - 1);
+            var[mut] out_fd: vec[i32] = { neg1 };
+            dev_id = .widen(seat::libseat_open_device([bor]sh, [bor]node, [mut, bor]out_fd));
+            var rfd: int = .widen(out_fd[0]);
+            if (rfd >= 0) { h = rawfd::adopt_fd(rfd); } else {};
+        }
+        * {}
+    };
+    if (not used_seat) {
+        h = std::fs::open_read(node);
+    } else {};
+    if (h >= 0) {
+        var nb: int = std::unix::set_nonblock(h, true);
+        k.input_handles.push(h);
+        k.input_dev_ids.push(dev_id);
+        if (register_epoll and k.epoll_fd >= 0) {
+            var er: int = std::unix::epoll_ctl(k.epoll_fd, std::unix::EPOLL_ADD, h, std::unix::EPOLL_IN);
+        } else {};
+    } else {};
+    return;
+};
+
+pro seat_open_keyboards(k[mut, bor]: KmsSession): non = {
+    if (not udev::available()) { return; } else {};
+    var u_opt: opt[udev::Udev] = udev::udev_new();
+    when (u_opt) {
+        on (u) {
+            var en_opt: opt[udev::UdevEnum] = udev::udev_enumerate_new([bor]u);
+            when (en_opt) {
+                on (en) {
+                    var sub_in: str = "input";
+                    var m0: i32 = udev::udev_enumerate_add_match_subsystem([bor]en, [bor]sub_in);
+                    var s0: i32 = udev::udev_enumerate_scan_devices([bor]en);
+                    var[mut] entry: opt[udev::UdevEntry] = udev::udev_enumerate_get_list_entry([bor]en);
+                    var[mut] more: bol = true;
+                    loop (more and .len(k.input_handles) < KMS_MAX_INPUTS) {
+                        more = false;
+                        var[mut] next_entry: opt[udev::UdevEntry] = nil;
+                        when (entry) {
+                            on (e) {
+                                more = true;
+                                var syspath: str = udev::udev_list_entry_get_name([bor]e);
+                                if (.len(syspath) > 0) {
+                                    var dev_opt: opt[udev::UdevDev] = udev::udev_device_new_from_syspath([bor]u, [bor]syspath);
+                                    when (dev_opt) {
+                                        on (dev) {
+                                            var node: str = udev::udev_device_get_devnode([bor]dev);
+                                            var kb_key: str = "ID_INPUT_KEYBOARD";
+                                            var is_kb: str = udev::udev_device_get_property_value([bor]dev, [bor]kb_key);
+                                            if (.len(node) > 0 and is_kb == "1") {
+                                                seat_open_input_node(k, node, false);
+                                            } else {};
+                                            var du: opt[udev::UdevDev] = udev::udev_device_unref([bor]dev);
+                                        }
+                                        * {}
+                                    };
+                                } else {};
+                                next_entry = udev::udev_list_entry_get_next([bor]e);
+                            }
+                            * {}
+                        };
+                        entry = [mov]next_entry;
+                    };
+                    var eu: opt[udev::UdevEnum] = udev::udev_enumerate_unref([bor]en);
+                }
+                * {}
+            };
+            var uu: opt[udev::Udev] = udev::udev_unref([bor]u);
+        }
+        * {}
+    };
+    return;
+};
+
+pro seat_setup_monitor_and_epoll(k[mut, bor]: KmsSession): non = {
+    if (udev::available()) {
+        k.udev_ctx = udev::udev_new();
+        when (k.udev_ctx) {
+            on (u) {
+                var mon_name: str = "udev";
+                k.udev_mon = udev::udev_monitor_new_from_netlink([bor]u, [bor]mon_name);
+                when (k.udev_mon) {
+                    on (mon) {
+                        var sub_in: str = "input";
+                        var sub_drm: str = "drm";
+                        var f0: i32 = udev::udev_monitor_filter_add_match_subsystem_devtype([bor]mon, [bor]sub_in);
+                        var f1: i32 = udev::udev_monitor_filter_add_match_subsystem_devtype([bor]mon, [bor]sub_drm);
+                        var e0: i32 = udev::udev_monitor_enable_receiving([bor]mon);
+                        var ufd: int = .widen(udev::udev_monitor_get_fd([bor]mon));
+                        if (ufd >= 0) {
+                            k.udev_fd_handle = rawfd::adopt_fd(ufd);
+                            var nb: int = std::unix::set_nonblock(k.udev_fd_handle, true);
+                        } else {};
+                    }
+                    * {}
+                };
+            }
+            * {}
+        };
+    } else {};
+    when (k.seat_handle) {
+        on (sh) {
+            var sfd: int = .widen(seat::libseat_get_fd([bor]sh));
+            if (sfd >= 0) { k.seat_fd_handle = rawfd::adopt_fd(sfd); } else {};
+        }
+        * {}
+    };
+    k.epoll_fd = std::unix::epoll_open();
+    if (k.epoll_fd >= 0) {
+        if (k.seat_fd_handle >= 0) {
+            var r0: int = std::unix::epoll_ctl(k.epoll_fd, std::unix::EPOLL_ADD, k.seat_fd_handle, std::unix::EPOLL_IN);
+        } else {};
+        if (k.udev_fd_handle >= 0) {
+            var r1: int = std::unix::epoll_ctl(k.epoll_fd, std::unix::EPOLL_ADD, k.udev_fd_handle, std::unix::EPOLL_IN);
+        } else {};
+        var[mut] i: int = 0;
+        loop (i < .len(k.input_handles)) {
+            var r2: int = std::unix::epoll_ctl(k.epoll_fd, std::unix::EPOLL_ADD, k.input_handles[i], std::unix::EPOLL_IN);
+            i = i + 1;
+        };
+    } else {};
+    return;
+};
+
+// Evdev modifier tracking, hotplug dispatch, and event polling.
+
+pro seat_toggle_mod(k[mut, bor]: KmsSession, bit: int): non = {
+    if (.bit_and(k.mods, bit) != 0) {
+        k.mods = k.mods - bit;
+    } else {
+        k.mods = .bit_or(k.mods, bit);
+    };
+    return;
+};
+
+pro seat_update_mod(k[mut, bor]: KmsSession, code: int, val: int): non = {
+    var[mut] bit: int = 0;
+    if (code == EV_KEY_LSHIFT or code == EV_KEY_RSHIFT) { bit = MOD_SHIFT; } else {};
+    if (code == EV_KEY_LCTRL or code == EV_KEY_RCTRL) { bit = MOD_CTRL; } else {};
+    if (code == EV_KEY_LALT or code == EV_KEY_RALT) { bit = MOD_ALT; } else {};
+    if (code == EV_KEY_LMETA or code == EV_KEY_RMETA) { bit = MOD_SUPER; } else {};
+    if (code == EV_KEY_CAPSLOCK and val == 1) {
+        seat_toggle_mod(k, MOD_CAPS);
+        return;
+    } else {};
+    if (code == EV_KEY_NUMLOCK and val == 1) {
+        seat_toggle_mod(k, MOD_NUM);
+        return;
+    } else {};
+    if (bit != 0) {
+        if (val != 0) {
+            k.mods = .bit_or(k.mods, bit);
+        } else {
+            if (.bit_and(k.mods, bit) != 0) { k.mods = k.mods - bit; } else {};
+        };
+    } else {};
+    return;
+};
+
+pro seat_handle_udev(k[mut, bor]: KmsSession): non = {
+    var[mut] add_nodes: vec[str] = {};
+    var[mut] drm_changed: bol = false;
+    when (k.udev_mon) {
+        on (mon) {
+            var[mut] more: bol = true;
+            var[mut] limit: int = 0;
+            loop (more and limit < 32) {
+                var dev_opt: opt[udev::UdevDev] = udev::udev_monitor_receive_device([bor]mon);
+                more = false;
+                when (dev_opt) {
+                    on (dev) {
+                        more = true;
+                        var subsys: str = udev::udev_device_get_subsystem([bor]dev);
+                        var action: str = udev::udev_device_get_action([bor]dev);
+                        if (subsys == "input" and action == "add") {
+                            var node: str = udev::udev_device_get_devnode([bor]dev);
+                            var kb_key: str = "ID_INPUT_KEYBOARD";
+                            var is_kb: str = udev::udev_device_get_property_value([bor]dev, [bor]kb_key);
+                            if (.len(node) > 0 and is_kb == "1") {
+                                add_nodes.push(node);
+                            } else {};
+                        } else {
+                            if (subsys == "drm" and action == "change") {
+                                drm_changed = true;
+                            } else {};
+                        };
+                        var du: opt[udev::UdevDev] = udev::udev_device_unref([bor]dev);
+                    }
+                    * {}
+                };
+                limit = limit + 1;
+            };
+        }
+        * {}
+    };
+    var[mut] ni: int = 0;
+    loop (ni < .len(add_nodes)) {
+        seat_open_input_node(k, add_nodes[ni], true);
+        ni = ni + 1;
+    };
+    if (drm_changed) { drm_handle_change(k); } else {};
+    return;
+};
+
+pro seat_drain_input(k[mut, bor]: KmsSession, handle: int): non = {
+    var[mut] reads: int = 0;
+    loop (reads < 16) {
+        var buf: vec[u8] = std::unix::read(handle, 384);
+        var n: int = .len(buf);
+        if (n < 24) {
+            reads = 16;
+        } else {
+            var[mut] off: int = 0;
+            loop (off + 24 <= n) {
+                var ev_type: int = ev_le_u16([bor]buf, off + 16);
+                var ev_code: int = ev_le_u16([bor]buf, off + 18);
+                var ev_val: int = ev_le_i32([bor]buf, off + 20);
+                if (ev_type == EV_KEY) {
+                    seat_update_mod(k, ev_code, ev_val);
+                    var mods: int = k.mods;
+                    if (ev_val == 1) {
+                        kms_push_ev(k, KMS_EV_KEY_PRESS, ev_code, mods);
+                    } else {
+                        if (ev_val == 2) {
+                            kms_push_ev(k, KMS_EV_KEY_REPEAT, ev_code, mods);
+                        } else {
+                            if (ev_val == 0) {
+                                kms_push_ev(k, KMS_EV_KEY_RELEASE, ev_code, mods);
+                            } else {};
+                        };
+                    };
+                } else {};
+                off = off + 24;
+            };
+            reads = reads + 1;
+        };
+    };
+    return;
+};
+
+pro seat_poll_once(k[mut, bor]: KmsSession, timeout_ms: int): non = {
+    var[mut] handles: vec[int] = {};
+    var[mut] events: vec[int] = {};
+    if (k.seat_fd_handle >= 0) {
+        handles.push(k.seat_fd_handle);
+        events.push(std::unix::POLL_IN);
+    } else {};
+    if (k.udev_fd_handle >= 0) {
+        handles.push(k.udev_fd_handle);
+        events.push(std::unix::POLL_IN);
+    } else {};
+    var[mut] i: int = 0;
+    loop (i < .len(k.input_handles)) {
+        handles.push(k.input_handles[i]);
+        events.push(std::unix::POLL_IN);
+        i = i + 1;
+    };
+    if (.len(handles) == 0) { return; } else {};
+    var ready: vec[int] = std::unix::poll(handles, events, timeout_ms);
+    var[mut] ri: int = 0;
+    loop (ri + 1 < .len(ready)) {
+        var fd: int = ready[ri];
+        var rev: int = ready[ri + 1];
+        if (.bit_and(rev, std::unix::POLL_IN) != 0) {
+            if (fd == k.seat_fd_handle and k.seat_fd_handle >= 0) {
+                when (k.seat_handle) {
+                    on (sh) {
+                        var drc: i32 = seat::libseat_dispatch([bor]sh, 0);
+                    }
+                    * {}
+                };
+                seat_sync_events(k);
+            } else {
+                if (fd == k.udev_fd_handle and k.udev_fd_handle >= 0) {
+                    seat_handle_udev(k);
+                } else {
+                    seat_drain_input(k, fd);
+                };
+            };
+        } else {};
+        ri = ri + 2;
+    };
+    return;
+};
+
+pro seat_close_all(k[mut, bor]: KmsSession): non = {
+    if (k.epoll_fd >= 0) {
+        var ce: int = std::unix::close(k.epoll_fd);
+        k.epoll_fd = 0 - 1;
+    } else {};
+    when (k.udev_mon) {
+        on (mon) { var mu: opt[udev::UdevMon] = udev::udev_monitor_unref([bor]mon); }
+        * {}
+    };
+    k.udev_mon = nil;
+    k.udev_fd_handle = 0 - 1;
+    when (k.udev_ctx) {
+        on (u) { var uu: opt[udev::Udev] = udev::udev_unref([bor]u); }
+        * {}
+    };
+    k.udev_ctx = nil;
+    var[mut] i: int = 0;
+    loop (i < .len(k.input_handles)) {
+        var dev_id: int = k.input_dev_ids[i];
+        if (dev_id >= 0) {
+            when (k.seat_handle) {
+                on (sh) { var cd: i32 = seat::libseat_close_device([bor]sh, kms_to_i32(dev_id)); }
+                * {}
+            };
+        } else {};
+        var ih: int = k.input_handles[i];
+        if (ih >= 0) { var ci: int = std::unix::close(ih); } else {};
+        i = i + 1;
+    };
+    k.input_handles = {};
+    k.input_dev_ids = {};
+    if (k.drm_dev_id >= 0) {
+        when (k.seat_handle) {
+            on (sh) { var cdr: i32 = seat::libseat_close_device([bor]sh, kms_to_i32(k.drm_dev_id)); }
+            * {}
+        };
+        k.drm_dev_id = 0 - 1;
+    } else {};
+    if (k.drm_handle >= 0) {
+        var ch: int = std::unix::close(k.drm_handle);
+        k.drm_handle = 0 - 1;
+    } else {};
+    k.drm_raw_fd = 0 - 1;
+    when (k.seat_handle) {
+        on (sh) { var cs: i32 = seat::libseat_close_seat([bor]sh); }
+        * {}
+    };
+    k.seat_handle = nil;
+    k.seat_fd_handle = 0 - 1;
+    if (k.seat_cb_rd >= 0) { var cr: int = std::unix::close(k.seat_cb_rd); k.seat_cb_rd = 0 - 1; } else {};
+    if (k.seat_cb_wr >= 0) { var cw: int = std::unix::close(k.seat_cb_wr); k.seat_cb_wr = 0 - 1; } else {};
+    return;
+};

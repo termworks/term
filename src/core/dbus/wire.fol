@@ -1,0 +1,461 @@
+// D-Bus 1.0 binary wire codec, body reader, and session bus address parser.
+
+con[exp] DBUS_MSG_METHOD_CALL: int = 1;
+con[exp] DBUS_MSG_METHOD_RETURN: int = 2;
+con[exp] DBUS_MSG_ERROR: int = 3;
+con[exp] DBUS_MSG_SIGNAL: int = 4;
+
+con[exp] HDR_PATH: int = 1;
+con[exp] HDR_INTERFACE: int = 2;
+con[exp] HDR_MEMBER: int = 3;
+con[exp] HDR_ERROR_NAME: int = 4;
+con[exp] HDR_REPLY_SERIAL: int = 5;
+con[exp] HDR_DESTINATION: int = 6;
+con[exp] HDR_SENDER: int = 7;
+con[exp] HDR_SIGNATURE: int = 8;
+
+typ[exp] DbusBuf: rec = {
+    data: vec[u8],
+};
+
+typ[exp] DbusMsg: rec = {
+    ok: bol,
+    consumed: int,
+    msg_type: int,
+    serial: int,
+    reply_serial: int,
+    path: str,
+    iface: str,
+    member: str,
+    sig: str,
+    body: vec[u8],
+};
+
+typ[exp] DbusReader: rec = {
+    data: vec[u8],
+    pos: int,
+};
+
+fun dbus_u8_i(b: u8): int = {
+    var v: int = .widen(b);
+    return v;
+};
+
+fun dbus_i_u8(v: int): u8 = {
+    var b: u8 = .narrow(.bit_and(v, 255)) || 0;
+    return b;
+};
+
+fun dbus_align_up(n: int, align: int): int = {
+    if (align <= 1) { return n; } else {};
+    var rem: int = n % align;
+    if (rem == 0) { return n; } else {};
+    return n + (align - rem);
+};
+
+fun dbus_read_u32_at(buf[bor]: vec[u8], off: int, be: bol): int = {
+    var b0: int = dbus_u8_i(buf[off]);
+    var b1: int = dbus_u8_i(buf[off + 1]);
+    var b2: int = dbus_u8_i(buf[off + 2]);
+    var b3: int = dbus_u8_i(buf[off + 3]);
+    if (be) {
+        return (b0 * 16777216) + (b1 * 65536) + (b2 * 256) + b3;
+    } else {};
+    return b0 + (b1 * 256) + (b2 * 65536) + (b3 * 16777216);
+};
+
+fun dbus_slice_str(buf[bor]: vec[u8], off: int, count: int): str = {
+    if (count <= 0) { return ""; } else {};
+    var[mut] out: vec[u8] = {};
+    var[mut] i: int = 0;
+    loop (i < count) {
+        out.push(buf[off + i]);
+        i = i + 1;
+    };
+    return .str_from_bytes(out);
+};
+
+fun dbus_hex_nib(b: int): int = {
+    if (b >= 48 and b <= 57) { return b - 48; } else {};
+    if (b >= 97 and b <= 102) { return b - 87; } else {};
+    if (b >= 65 and b <= 70) { return b - 55; } else {};
+    return 0 - 1;
+};
+
+fun dbus_hex_char(v: int): int = {
+    if (v >= 0 and v <= 9) { return 48 + v; } else {};
+    return 87 + v;
+};
+
+fun[exp] dbus_buf(): DbusBuf = {
+    return { data = {} };
+};
+
+pro[exp] (DbusBuf[mut, bor])align(n: int): non = {
+    if (n <= 1) { return; } else {};
+    var rem: int = .len(self.data) % n;
+    if (rem == 0) { return; } else {};
+    var pad: int = n - rem;
+    var[mut] i: int = 0;
+    loop (i < pad) {
+        self.data.push(dbus_i_u8(0));
+        i = i + 1;
+    };
+    return;
+};
+
+pro[exp] (DbusBuf[mut, bor])u8_val(v: int): non = {
+    self.data.push(dbus_i_u8(v));
+    return;
+};
+
+pro[exp] (DbusBuf[mut, bor])u32_le(v: int): non = {
+    self.align(4);
+    self.data.push(dbus_i_u8(v));
+    self.data.push(dbus_i_u8(.shr(v, 8)));
+    self.data.push(dbus_i_u8(.shr(v, 16)));
+    self.data.push(dbus_i_u8(.shr(v, 24)));
+    return;
+};
+
+pro[exp] (DbusBuf[mut, bor])i32_le(v: int): non = {
+    var[mut] u: int = v;
+    if (u < 0) { u = u + 4294967296; } else {};
+    self.u32_le(u);
+    return;
+};
+
+pro[exp] (DbusBuf[mut, bor])patch_u32_le(off: int, v: int): non = {
+    var[mut] d: vec[u8] = self.data;
+    d[off] = dbus_i_u8(v);
+    d[off + 1] = dbus_i_u8(.shr(v, 8));
+    d[off + 2] = dbus_i_u8(.shr(v, 16));
+    d[off + 3] = dbus_i_u8(.shr(v, 24));
+    self.data = d;
+    return;
+};
+
+pro[exp] (DbusBuf[mut, bor])string_val(s: str): non = {
+    var raw: vec[u8] = .str_bytes(s);
+    var n: int = .len(raw);
+    self.u32_le(n);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        self.data.push(raw[i]);
+        i = i + 1;
+    };
+    self.data.push(dbus_i_u8(0));
+    return;
+};
+
+pro[exp] (DbusBuf[mut, bor])object_path(s: str): non = {
+    self.string_val(s);
+    return;
+};
+
+pro[exp] (DbusBuf[mut, bor])signature(s: str): non = {
+    var raw: vec[u8] = .str_bytes(s);
+    var n: int = .len(raw);
+    self.u8_val(n);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        self.data.push(raw[i]);
+        i = i + 1;
+    };
+    self.data.push(dbus_i_u8(0));
+    return;
+};
+
+pro[exp] build_message(
+    msg_type: int,
+    serial: int,
+    dest: str,
+    path: str,
+    iface: str,
+    member: str,
+    sig: str,
+    body[bor]: vec[u8],
+): vec[u8] = {
+    var[mut] b: DbusBuf = dbus_buf();
+    b.u8_val(108);
+    b.u8_val(msg_type);
+    b.u8_val(0);
+    b.u8_val(1);
+    b.u32_le(.len(body));
+    b.u32_le(serial);
+    b.u32_le(0);
+
+    if (.len(path) > 0) {
+        b.align(8);
+        b.u8_val(HDR_PATH);
+        b.signature("o");
+        b.object_path(path);
+    } else {};
+    if (.len(iface) > 0) {
+        b.align(8);
+        b.u8_val(HDR_INTERFACE);
+        b.signature("s");
+        b.string_val(iface);
+    } else {};
+    if (.len(member) > 0) {
+        b.align(8);
+        b.u8_val(HDR_MEMBER);
+        b.signature("s");
+        b.string_val(member);
+    } else {};
+    if (.len(dest) > 0) {
+        b.align(8);
+        b.u8_val(HDR_DESTINATION);
+        b.signature("s");
+        b.string_val(dest);
+    } else {};
+    if (.len(sig) > 0) {
+        b.align(8);
+        b.u8_val(HDR_SIGNATURE);
+        b.signature("g");
+        b.signature(sig);
+    } else {};
+
+    var fields_len: int = .len(b.data) - 16;
+    b.patch_u32_le(12, fields_len);
+    b.align(8);
+
+    var n: int = .len(body);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        b.data.push(body[i]);
+        i = i + 1;
+    };
+    return b.data;
+};
+
+fun empty_dbus_msg(consumed: int): DbusMsg = {
+    return {
+        ok = false, consumed = consumed, msg_type = 0, serial = 0, reply_serial = 0,
+        path = "", iface = "", member = "", sig = "", body = {},
+    };
+};
+
+fun[exp] parse_message(buf[bor]: vec[u8], start: int): DbusMsg = {
+    var avail: int = .len(buf) - start;
+    if (start < 0 or avail < 16) { return empty_dbus_msg(0); } else {};
+    var endian: int = dbus_u8_i(buf[start]);
+    var[mut] be: bol = false;
+    if (endian == 66) {
+        be = true;
+    } else {
+        if (endian != 108) { return empty_dbus_msg(0 - 1); } else {};
+    };
+    var msg_type: int = dbus_u8_i(buf[start + 1]);
+    var proto_ver: int = dbus_u8_i(buf[start + 3]);
+    if (proto_ver != 1) { return empty_dbus_msg(0 - 1); } else {};
+
+    var body_len: int = dbus_read_u32_at(buf, start + 4, be);
+    var serial: int = dbus_read_u32_at(buf, start + 8, be);
+    var fields_len: int = dbus_read_u32_at(buf, start + 12, be);
+    if (fields_len < 0 or fields_len > 1048576 or body_len < 0 or body_len > 16777216) {
+        return empty_dbus_msg(0 - 1);
+    } else {};
+
+    var body_rel: int = dbus_align_up(16 + fields_len, 8);
+    var total: int = body_rel + body_len;
+    if (avail < total) { return empty_dbus_msg(0); } else {};
+
+    var[mut] path: str = "";
+    var[mut] iface: str = "";
+    var[mut] member: str = "";
+    var[mut] sig: str = "";
+    var[mut] reply_serial: int = 0;
+
+    var fields_end: int = 16 + fields_len;
+    var[mut] rel: int = 16;
+    loop (rel < fields_end) {
+        rel = dbus_align_up(rel, 8);
+        if (rel >= fields_end) { break; } else {};
+        var code: int = dbus_u8_i(buf[start + rel]);
+        rel = rel + 1;
+        if (rel >= fields_end) { break; } else {};
+        var vsig_len: int = dbus_u8_i(buf[start + rel]);
+        rel = rel + 1;
+        if (rel + vsig_len + 1 > fields_end) { break; } else {};
+        var vsig: str = dbus_slice_str(buf, start + rel, vsig_len);
+        rel = rel + vsig_len + 1;
+
+        if (vsig == "s" or vsig == "o") {
+            rel = dbus_align_up(rel, 4);
+            if (rel + 4 > fields_end) { break; } else {};
+            var slen: int = dbus_read_u32_at(buf, start + rel, be);
+            rel = rel + 4;
+            if (slen < 0 or rel + slen + 1 > fields_end) { break; } else {};
+            var sval: str = dbus_slice_str(buf, start + rel, slen);
+            rel = rel + slen + 1;
+            if (code == HDR_PATH) { path = sval; } else {
+                if (code == HDR_INTERFACE) { iface = sval; } else {
+                    if (code == HDR_MEMBER) { member = sval; } else {};
+                };
+            };
+        } else {
+            if (vsig == "u") {
+                rel = dbus_align_up(rel, 4);
+                if (rel + 4 > fields_end) { break; } else {};
+                var uval: int = dbus_read_u32_at(buf, start + rel, be);
+                rel = rel + 4;
+                if (code == HDR_REPLY_SERIAL) { reply_serial = uval; } else {};
+            } else {
+                if (vsig == "g") {
+                    if (rel >= fields_end) { break; } else {};
+                    var glen: int = dbus_u8_i(buf[start + rel]);
+                    rel = rel + 1;
+                    if (rel + glen + 1 > fields_end) { break; } else {};
+                    var gval: str = dbus_slice_str(buf, start + rel, glen);
+                    rel = rel + glen + 1;
+                    if (code == HDR_SIGNATURE) { sig = gval; } else {};
+                } else {
+                    if (vsig == "y") {
+                        rel = rel + 1;
+                    } else {
+                        if (vsig == "n" or vsig == "q") {
+                            rel = dbus_align_up(rel, 2) + 2;
+                        } else {
+                            if (vsig == "b" or vsig == "i" or vsig == "h") {
+                                rel = dbus_align_up(rel, 4) + 4;
+                            } else {
+                                if (vsig == "x" or vsig == "t" or vsig == "d") {
+                                    rel = dbus_align_up(rel, 8) + 8;
+                                } else {
+                                    break;
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+
+    var[mut] body: vec[u8] = {};
+    var[mut] bi: int = 0;
+    loop (bi < body_len) {
+        body.push(buf[start + body_rel + bi]);
+        bi = bi + 1;
+    };
+    return {
+        ok = true, consumed = total, msg_type = msg_type, serial = serial,
+        reply_serial = reply_serial, path = path, iface = iface, member = member,
+        sig = sig, body = body,
+    };
+};
+
+fun[exp] dbus_reader(data: vec[u8]): DbusReader = {
+    return { data = data, pos = 0 };
+};
+
+pro[exp] (DbusReader[mut, bor])read_u32(): int = {
+    var aligned: int = dbus_align_up(self.pos, 4);
+    if (aligned + 4 > .len(self.data)) { return 0 - 1; } else {};
+    var v: int = dbus_read_u32_at([bor]self.data, aligned, false);
+    self.pos = aligned + 4;
+    return v;
+};
+
+pro[exp] (DbusReader[mut, bor])read_string(): str = {
+    var slen: int = self.read_u32();
+    var p: int = self.pos;
+    if (slen < 0 or p + slen + 1 > .len(self.data)) { return ""; } else {};
+    var s: str = dbus_slice_str([bor]self.data, p, slen);
+    self.pos = p + slen + 1;
+    return s;
+};
+
+pro[exp] (DbusReader[mut, bor])read_variant_u32(): int = {
+    var[mut] depth: int = 0;
+    loop (depth < 4) {
+        var p: int = self.pos;
+        if (p >= .len(self.data)) { return 0 - 1; } else {};
+        var slen: int = dbus_u8_i(self.data[p]);
+        if (p + 1 + slen + 1 > .len(self.data)) { return 0 - 1; } else {};
+        var vsig: str = dbus_slice_str([bor]self.data, p + 1, slen);
+        self.pos = p + 1 + slen + 1;
+        if (vsig == "u") { return self.read_u32(); } else {};
+        if (vsig != "v") { return 0 - 1; } else {};
+        depth = depth + 1;
+    };
+    return 0 - 1;
+};
+
+fun dbus_unescape_addr(raw: str): str = {
+    var bs: vec[u8] = .str_bytes(raw);
+    var n: int = .len(bs);
+    var[mut] out: vec[u8] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var b: int = dbus_u8_i(bs[i]);
+        if (b == 37 and i + 2 < n) {
+            var hi: int = dbus_hex_nib(dbus_u8_i(bs[i + 1]));
+            var lo: int = dbus_hex_nib(dbus_u8_i(bs[i + 2]));
+            if (hi >= 0 and lo >= 0) {
+                out.push(dbus_i_u8((hi * 16) + lo));
+                i = i + 3;
+            } else {
+                out.push(bs[i]);
+                i = i + 1;
+            };
+        } else {
+            out.push(bs[i]);
+            i = i + 1;
+        };
+    };
+    return .str_from_bytes(out);
+};
+
+fun dbus_split_str(s: str, delim: str): vec[str] = {
+    var[mut] out: vec[str] = {};
+    var[mut] rest: str = s;
+    var dlen: int = .len(delim);
+    if (dlen <= 0) {
+        out.push(s);
+        return out;
+    } else {};
+    loop (true) {
+        var pos: int = std::strn::find(rest, delim);
+        if (pos < 0) {
+            out.push(rest);
+            break;
+        } else {};
+        out.push(std::strn::sub(rest, 0, pos));
+        rest = std::strn::sub(rest, pos + dlen, .len(rest) - pos - dlen);
+    };
+    return out;
+};
+
+fun[exp] parse_bus_address(addr: str): str = {
+    var entries: vec[str] = dbus_split_str(addr, ";");
+    var en: int = .len(entries);
+    var[mut] ei: int = 0;
+    loop (ei < en) {
+        var ent: str = std::strn::trim(entries[ei]);
+        if (std::strn::starts_with(ent, "unix:")) {
+            var opts_raw: str = std::strn::sub(ent, 5, .len(ent) - 5);
+            var opts: vec[str] = dbus_split_str(opts_raw, ",");
+            var[mut] found_path: str = "";
+            var[mut] found_abs: str = "";
+            var[mut] oi: int = 0;
+            loop (oi < .len(opts)) {
+                var opt: str = opts[oi];
+                var eq: int = std::strn::find(opt, "=");
+                if (eq > 0) {
+                    var k: str = std::strn::sub(opt, 0, eq);
+                    var v: str = dbus_unescape_addr(std::strn::sub(opt, eq + 1, .len(opt) - eq - 1));
+                    if (k == "path" and .len(v) > 0) { found_path = v; } else {
+                        if (k == "abstract" and .len(v) > 0) { found_abs = v; } else {};
+                    };
+                } else {};
+                oi = oi + 1;
+            };
+            if (.len(found_path) > 0) { return found_path; } else {};
+            if (.len(found_abs) > 0) { return "@" + found_abs; } else {};
+        } else {};
+        ei = ei + 1;
+    };
+    return "";
+};

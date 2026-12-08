@@ -23,26 +23,26 @@ fun[exp] visual_bell_alpha_255(now_ms: int, start_ms: int, duration_ms: int): in
 };
 
 pro[exp] sync_gpu_visuals(
-    gpu[bor]: plat::GpuRenderer,
+    gpu[mut, bor]: pgpu::GpuRenderer,
     cfg: app::Config,
     screen[bor]: grid::Screen,
     focused: bol,
 ): non = {
-    var[mut] foc_i: i32 = 0;
+    var[mut] foc_i: int = 0;
     if (focused) { foc_i = 1; } else {};
-    var[mut] inv_i: i32 = 0;
+    var[mut] inv_i: int = 0;
     if (cfg.cursor_invert_fg_bg) { inv_i = 1; } else {};
     var[mut] ctext: int = cfg.cursor_text_rgb;
     if (screen.cursor_text_rgb >= 0) { ctext = screen.cursor_text_rgb; } else {};
-    plat::term_gpu_set_visual_opts(
+    pgpu::set_visual_opts(
         gpu,
-        to_i32(cfg.inactive_text_alpha),
+        cfg.inactive_text_alpha,
         foc_i,
-        to_i32(cfg.cursor_opacity),
+        cfg.cursor_opacity,
         inv_i,
-        to_i32(ctext),
+        ctext,
     );
-    plat::term_gpu_set_marker_colors(gpu, to_i32(cfg.mark1_bg), to_i32(cfg.mark2_bg), to_i32(cfg.mark3_bg));
+    pgpu::set_marker_colors(gpu, cfg.mark1_bg, cfg.mark2_bg, cfg.mark3_bg);
 
     var ctb: vec[int] = cfg.trans_bg_colors;
     var stb: vec[int] = screen.trans_bg_colors;
@@ -56,10 +56,10 @@ pro[exp] sync_gpu_visuals(
         };
         ti = ti + 1;
     };
-    plat::term_gpu_set_trans_bg(
+    pgpu::set_trans_bg(
         gpu,
-        to_i32(t[0]), to_i32(t[1]), to_i32(t[2]), to_i32(t[3]),
-        to_i32(t[4]), to_i32(t[5]), to_i32(t[6]),
+        t[0], t[1], t[2], t[3],
+        t[4], t[5], t[6],
     );
 
     var rpal: vec[int] = screen.resolved_palette;
@@ -69,26 +69,58 @@ pro[exp] sync_gpu_visuals(
         if (pi < .len(rpal)) { pal16.push(rpal[pi]); } else { pal16.push(grid::ansi_color(pi)); };
         pi = pi + 1;
     };
-    plat::term_gpu_set_palette16(gpu, [bor]pal16);
+    pgpu::set_palette16(gpu, pal16);
 
-    plat::term_gpu_set_cursor_trail(
+    pgpu::set_cursor_trail(
         gpu,
-        to_i32(cfg.cursor_trail),
-        to_i32(cfg.cursor_trail_decay_fast),
-        to_i32(cfg.cursor_trail_decay_slow),
-        to_i32(cfg.cursor_trail_start_threshold),
+        cfg.cursor_trail,
+        cfg.cursor_trail_decay_fast,
+        cfg.cursor_trail_decay_slow,
+        cfg.cursor_trail_start_threshold,
     );
 
     var shader_spec: str = join_nl_paths([bor]cfg.custom_shaders);
-    var sh_cnt: i32 = plat::term_gpu_set_shaders(gpu, [bor]shader_spec, to_i32(cfg.custom_shader_animation));
+    var sh_cnt: int = pgpu::set_shaders(gpu, shader_spec, cfg.custom_shader_animation);
     var bg_img: str = cfg.background_image;
-    var bg_rc: i32 = plat::term_gpu_set_bg_image(
+    var empty_rgba: vec[u8] = {};
+    var bg_rc: int = pgpu::set_bg_image(
         gpu,
-        [bor]bg_img,
-        to_i32(cfg.background_image_layout),
-        to_i32(cfg.background_image_opacity),
-        to_i32(cfg.background_tint),
+        bg_img,
+        empty_rgba,
+        0,
+        0,
+        cfg.background_image_layout,
+        cfg.background_image_opacity,
+        cfg.background_tint,
     );
+    if (bg_rc == 2) {
+        var dec: media::DecodedImage = decode_image_file(bg_img);
+        if (dec.ok and dec.width > 0 and dec.height > 0 and .len(dec.rgba) >= dec.width * dec.height * 4) {
+            var rgba: vec[u8] = dec.rgba;
+            var bg_rc2: int = pgpu::set_bg_image(
+                gpu,
+                bg_img,
+                rgba,
+                dec.width,
+                dec.height,
+                cfg.background_image_layout,
+                cfg.background_image_opacity,
+                cfg.background_tint,
+            );
+        } else {
+            var empty_rgba2: vec[u8] = {};
+            var bg_rc2: int = pgpu::set_bg_image(
+                gpu,
+                bg_img,
+                empty_rgba2,
+                0 - 1,
+                0 - 1,
+                cfg.background_image_layout,
+                cfg.background_image_opacity,
+                cfg.background_tint,
+            );
+        };
+    } else {};
     return;
 };
 
@@ -108,11 +140,12 @@ fun hint_cell_overlay(hints[bor]: grid::HintsState, row: int, col: int): vec[int
         var m: grid::HintMatch = ms[i];
         if (m.row == row and col >= m.col0 and col <= m.col1) {
             if (tlen == 0 or std::strn::starts_with(m.label, typed)) {
-                var lbytes: vec[int] = .str_bytes(m.label);
+                var lbytes: vec[u8] = .str_bytes(m.label);
                 var llen: int = .len(lbytes);
                 var off: int = col - m.col0;
                 if (off < llen) {
-                    var ucp: int = upper_ascii_byte(lbytes[off]);
+                    var lb: int = .widen(lbytes[off]);
+                    var ucp: int = upper_ascii_byte(lb);
                     if (off < tlen) { return { 1, ucp }; } else {};
                     return { 2, ucp };
                 } else {};
@@ -124,7 +157,7 @@ fun hint_cell_overlay(hints[bor]: grid::HintsState, row: int, col: int): vec[int
     return { 0, 0 };
 };
 
-fun build_search_bar_bytes(screen[bor]: grid::Screen): vec[int] = {
+fun build_search_bar_bytes(screen[bor]: grid::Screen): vec[u8] = {
     var mcount: int = .len(screen.search_matches) / 3;
     var[mut] counter: str = "0/0";
     if (screen.search_error) {
@@ -139,7 +172,7 @@ fun build_search_bar_bytes(screen[bor]: grid::Screen): vec[int] = {
     return .str_bytes(" Search" + tag + ": " + screen.search_query + "  [" + counter + "]  (Enter/Shift+Enter, Ctrl+R regex, Esc)");
 };
 
-fun build_hints_bar_bytes(hints[bor]: grid::HintsState): vec[int] = {
+fun build_hints_bar_bytes(hints[bor]: grid::HintsState): vec[u8] = {
     var ms: vec[grid::HintMatch] = hints.matches;
     var typed: str = hints.typed;
     var tlen: int = .len(typed);

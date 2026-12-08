@@ -22,8 +22,8 @@ pro (WaylandCtx[mut, bor])sync_screen_config(cfg: app::Config): non = {
     return;
 };
 
-pro (WaylandCtx[mut, bor])sync_initial_dbus_theme_cfg(dbus[bor]: plat::DbusClient, cfg: app::Config): app::Config = {
-    var scheme: int = .widen(plat::term_dbus_color_scheme(dbus));
+pro (WaylandCtx[mut, bor])sync_initial_dbus_theme_cfg(db[bor]: dbus::DbusClient, cfg: app::Config): app::Config = {
+    var scheme: int = db.color_scheme_val();
     var[mut] next: app::Config = cfg;
     if (scheme == 1 or scheme == 2) {
         self.screen.set_portal_color_scheme(scheme);
@@ -80,23 +80,18 @@ pro resolve_xfer_base_dir(cfg: app::Config): str = {
     return "/tmp";
 };
 
-pro inflate_xfer_zlib(media[bor]: plat::MediaStore, raw[bor]: vec[int]): vec[int] = {
-    var total: int = .widen(plat::term_media_zlib_begin(media, raw));
-    if (total < 0) { return {}; } else {};
-    var[mut] out: vec[int] = {};
-    var[mut] off: int = 0;
-    loop (off < total) {
-        var chunk_len: int = .min(65536, total - off);
-        var[mut] buf: vec[int] = {};
-        var[mut] bi: int = 0;
-        loop (bi < chunk_len) { buf.push(0); bi = bi + 1; };
-        var got: int = .widen(plat::term_media_zlib_read(media, to_i32_w(off), [mut, bor]buf));
-        if (got <= 0) { break; } else {};
-        var[mut] gi: int = 0;
-        loop (gi < got) { out.push(buf[gi]); gi = gi + 1; };
-        off = off + got;
+pro inflate_xfer_zlib(raw[bor]: vec[int]): vec[int] = {
+    var n: int = .len(raw);
+    if (n == 0) { return {}; } else {};
+    var[mut] src: vec[u8] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var b: u8 = .narrow(.bit_and(raw[i], 255)) || 0;
+        src.push(b);
+        i = i + 1;
     };
-    return out;
+    var out_u8: vec[u8] = render::inflate_zlib_bytes([bor]src, 0, 33554432);
+    return wl_u8_to_ints([bor]out_u8);
 };
 
 pro ensure_dir_p(dir: str): int = {
@@ -110,13 +105,20 @@ pro ensure_dir_p(dir: str): int = {
 pro write_file_bytes(path: str, data: vec[int]): int = {
     var fh: int = std::fs::open_write(path);
     if (fh < 0) { return 0 - 1; } else {};
-    var wn: int = std::fs::write_chunk(fh, data);
+    var[mut] out: vec[u8] = {};
+    var n: int = .len(data);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        out.push(.narrow(.bit_and(data[i], 255)) || 0);
+        i = i + 1;
+    };
+    var wn: int = std::fs::write_chunk(fh, out);
     var cl: int = std::fs::close(fh);
     if (wn < 0 or cl < 0) { return 0 - 1; } else {};
     return wn;
 };
 
-pro (WaylandCtx[mut, bor])sync_osc5522_and_5113(media[bor]: plat::MediaStore, cfg: app::Config): non = {
+pro (WaylandCtx[mut, bor])sync_osc5522_and_5113(cfg: app::Config): non = {
     if (self.screen.has_clip5522_write()) {
         var loc: int = self.screen.take_clip5522_write_loc();
         var mimes: vec[str] = self.screen.take_clip5522_write_mimes();
@@ -173,7 +175,7 @@ pro (WaylandCtx[mut, bor])sync_osc5522_and_5113(media[bor]: plat::MediaStore, cf
                     var[mut] payload: vec[int] = op.bytes;
                     var[mut] ok_inf: bol = true;
                     if (op.compressed) {
-                        var inflated: vec[int] = inflate_xfer_zlib(media, [bor]op.bytes);
+                        var inflated: vec[int] = inflate_xfer_zlib([bor]op.bytes);
                         if (.len(inflated) == 0 and .len(op.bytes) > 0) { ok_inf = false; } else { payload = inflated; };
                     } else {};
                     if (not ok_inf) {
@@ -199,10 +201,11 @@ pro (WaylandCtx[mut, bor])sync_osc5522_and_5113(media[bor]: plat::MediaStore, cf
                             if (not .file_exists(full)) {
                                 self.screen.reply_file_xfer_status(op.id, op.fid, "ENOENT", op.use_bel);
                             } else {
-                                var fbytes: vec[int] = .read_bytes(full);
-                                if (.len(fbytes) > osc::XFER_MAX_FILE_BYTES) {
+                                var fbytes_u8: vec[u8] = .read_bytes(full);
+                                if (.len(fbytes_u8) > osc::XFER_MAX_FILE_BYTES) {
                                     self.screen.reply_file_xfer_status(op.id, op.fid, "ENOMEM", op.use_bel);
                                 } else {
+                                    var fbytes: vec[int] = wl_u8_to_ints([bor]fbytes_u8);
                                     self.screen.reply_file_xfer_upload(op.id, op.fid, op.rel_path, [bor]fbytes, op.use_bel);
                                 };
                             };
@@ -220,7 +223,7 @@ pro (WaylandCtx[mut, bor])sync_osc5522_and_5113(media[bor]: plat::MediaStore, cf
     return;
 };
 
-pro (WaylandCtx[mut, bor])sync_desktop_io(dbus[bor]: plat::DbusClient, media[bor]: plat::MediaStore, master: int, cfg: app::Config): non = {
+pro (WaylandCtx[mut, bor])sync_desktop_io(db[mut, bor]: dbus::DbusClient, master: int, cfg: app::Config): non = {
     if (.len(self.client.dnd_drop_out) > 0) {
         var dropped: str = self.client.take_dnd_drop();
         if (.len(dropped) > 0) {
@@ -269,7 +272,7 @@ pro (WaylandCtx[mut, bor])sync_desktop_io(dbus[bor]: plat::DbusClient, media[bor
         var ev: osc::NotifyEvent = notifs[ni];
         if (ev.kind == osc::NOTIFY_CLOSE) {
             var nid: str = ev.id;
-            var rc: i32 = plat::term_dbus_close_notify(dbus, [bor]nid);
+            var rc: int = db.close_notify(nid);
         } else {
             var skip: bol = (ev.occasion == osc::NOTIFY_OCC_UNFOCUSED or ev.occasion == osc::NOTIFY_OCC_INVISIBLE) and self.client.focused;
             if (not skip) {
@@ -277,25 +280,22 @@ pro (WaylandCtx[mut, bor])sync_desktop_io(dbus[bor]: plat::DbusClient, media[bor
                 var ntitle: str = ev.title;
                 var nbody: str = ev.body;
                 var nicon: str = ev.icon_name;
-                var rc: i32 = plat::term_dbus_notify(
-                    dbus, [bor]nid, [bor]ntitle, [bor]nbody,
-                    to_i32_w(ev.urgency), [bor]nicon, to_i32_w(ev.timeout_ms),
-                );
+                var rc: int = db.notify(nid, ntitle, nbody, ev.urgency, nicon, ev.timeout_ms);
             } else {};
         };
         ni = ni + 1;
     };
 
-    self.sync_osc5522_and_5113(media, cfg);
+    self.sync_osc5522_and_5113(cfg);
     self.sync_pointer_shape(cfg);
     return;
 };
 
-pro (WaylandCtx[mut, bor])handle_dbus_poll_cfg(dbus[bor]: plat::DbusClient, master: int, cfg: app::Config): app::Config = {
+pro (WaylandCtx[mut, bor])handle_dbus_poll_cfg(db[mut, bor]: dbus::DbusClient, master: int, cfg: app::Config): app::Config = {
     var[mut] out_cfg: app::Config = cfg;
-    var mask: int = .widen(plat::term_dbus_poll(dbus));
-    if (.bit_and(mask, 1) != 0) {
-        var scheme: int = .widen(plat::term_dbus_color_scheme(dbus));
+    var mask: int = db.poll_events();
+    if (.bit_and(mask, dbus::DBUS_EV_COLOR_SCHEME) != 0) {
+        var scheme: int = db.color_scheme_val();
         self.screen.set_portal_color_scheme(scheme);
         if ((scheme == 1 or scheme == 2) and .len(cfg.theme_dark) > 0 and .len(cfg.theme_light) > 0) {
             out_cfg = config::apply_theme_for_scheme(cfg, scheme);
@@ -304,11 +304,12 @@ pro (WaylandCtx[mut, bor])handle_dbus_poll_cfg(dbus[bor]: plat::DbusClient, mast
             self.client.mark_dirty();
         } else {};
         if (self.screen.color_scheme_notify and (scheme == 1 or scheme == 2)) {
-            var seq: vec[int] = .str_bytes(.byte_to_str(27) + "[?997;" + std::fmt::int_to_str(scheme) + "n");
+            var seq_u8: vec[u8] = .str_bytes(.byte_to_str(27) + "[?997;" + std::fmt::int_to_str(scheme) + "n");
+            var seq: vec[int] = wl_u8_to_ints([bor]seq_u8);
             write_all_pty(master, [bor]seq);
         } else {};
     } else {};
-    if (.bit_and(mask, 2) != 0) {
+    if (.bit_and(mask, dbus::DBUS_EV_ACTIVATED) != 0) {
         self.client.request_activation();
     } else {};
     return out_cfg;

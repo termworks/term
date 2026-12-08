@@ -5,7 +5,7 @@
     nixpkgs.url = "github:NixOS/nixpkgs?rev=4c1018dae018162ec878d42fec712642d214fdfa";
     flake-utils.url = "github:numtide/flake-utils";
     nixgl.url = "github:nix-community/nixGL";
-    fol.url = "github:fol-lang/fol?rev=dedf7060e0a15f8361d6340e349211843fa829df";
+    fol.url = "github:fol-lang/fol?rev=630164d3a0e53ac4ead8d66e116025ed94de1789";
   };
 
   outputs =
@@ -62,7 +62,6 @@
         guiLibs = with pkgs; [
           alsa-lib
           udev
-          systemdLibs
           vulkan-loader
           libxkbcommon
           wayland
@@ -72,11 +71,9 @@
           fontconfig
           harfbuzz
           zlib
-          libpng
           libjpeg_turbo
           libdrm
           seatd
-          linux-pam
           libx11
           libxcursor
           libxi

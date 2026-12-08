@@ -1,0 +1,278 @@
+// DRM/KMS device open, connector/CRTC probing, dumb buffers, modesetting, and page flips.
+
+con DRM_MODE_TYPE_PREFERRED: int = 8;
+con DRM_MODE_PAGE_FLIP_EVENT: u32 = 1;
+con DRM_EVENT_FLIP_COMPLETE: int = 2;
+
+fun drm_le_u32(buf[bor]: vec[u8], off: int): int = {
+    var b0: int = .widen(buf[off]);
+    var b1: int = .widen(buf[off + 1]);
+    var b2: int = .widen(buf[off + 2]);
+    var b3: int = .widen(buf[off + 3]);
+    return b0 + .shl(b1, 8) + .shl(b2, 16) + .shl(b3, 24);
+};
+
+pro drm_open_card(k[mut, bor]: KmsSession): bol = {
+    var cards: vec[str] = { "/dev/dri/card0", "/dev/dri/card1", "/dev/dri/card2" };
+    var[mut] i: int = 0;
+    loop (i < .len(cards) and k.drm_raw_fd < 0) {
+        var card_path: str = cards[i];
+        var[mut] used_seat: bol = false;
+        if (k.seat_active != 0) {
+            when (k.seat_handle) {
+                on (sh) {
+                    used_seat = true;
+                    var neg1: i32 = kms_to_i32(0 - 1);
+                    var[mut] out_fd: vec[i32] = { neg1 };
+                    var dev_id: int = .widen(seat::libseat_open_device([bor]sh, [bor]card_path, [mut, bor]out_fd));
+                    var rfd: int = .widen(out_fd[0]);
+                    if (dev_id >= 0 and rfd >= 0) {
+                        k.drm_raw_fd = rfd;
+                        k.drm_handle = rawfd::adopt_fd(rfd);
+                        k.drm_dev_id = dev_id;
+                    } else {};
+                }
+                * {}
+            };
+        } else {};
+        if (not used_seat) {
+            var h: int = std::fs::open_update(card_path);
+            if (h >= 0) {
+                k.drm_handle = h;
+                k.drm_raw_fd = rawfd::raw_fd(h);
+            } else {};
+        } else {};
+        i = i + 1;
+    };
+    return k.drm_raw_fd >= 0;
+};
+
+pro drm_pick_preferred_mode(conn[bor]: drm::DrmConnector, count_modes: int): drm::drmModeModeInfo = {
+    var[mut] chosen: drm::drmModeModeInfo = drm::DrmConnector_modes_at(conn, 0);
+    var[mut] i: int = 0;
+    loop (i < count_modes) {
+        var cand: drm::drmModeModeInfo = drm::DrmConnector_modes_at(conn, i);
+        if (.bit_and(.widen(cand.type), DRM_MODE_TYPE_PREFERRED) != 0) {
+            return cand;
+        } else {};
+        i = i + 1;
+    };
+    return chosen;
+};
+
+pro drm_probe_display(k[mut, bor]: KmsSession): bol = {
+    var fd32: i32 = kms_to_i32(k.drm_raw_fd);
+    var res_opt: opt[drm::DrmRes] = drm::drmModeGetResources(fd32);
+    var[mut] found: bol = false;
+    when (res_opt) {
+        on (res) {
+            var n_conn: int = .widen(drm::DrmRes_count_connectors([bor]res));
+            var n_crtcs: int = .widen(drm::DrmRes_count_crtcs([bor]res));
+            var[mut] i: int = 0;
+            loop (i < n_conn and not found) {
+                var cid: u32 = drm::DrmRes_connectors_at([bor]res, i);
+                var conn_opt: opt[drm::DrmConnector] = drm::drmModeGetConnector(fd32, cid);
+                when (conn_opt) {
+                    on (conn) {
+                        var status: u32 = drm::DrmConnector_connection([bor]conn);
+                        var n_modes: int = .widen(drm::DrmConnector_count_modes([bor]conn));
+                        if (status == drm::DRM_MODE_CONNECTED and n_modes > 0) {
+                            var mode: drm::drmModeModeInfo = drm_pick_preferred_mode([bor]conn, n_modes);
+                            k.conn_id = .widen(drm::DrmConnector_connector_id([bor]conn));
+                            k.width = .widen(mode.hdisplay);
+                            k.height = .widen(mode.vdisplay);
+                            k.mode = mode;
+                            var mm_w: int = .widen(drm::DrmConnector_mmWidth([bor]conn));
+                            if (mm_w > 0) {
+                                var calc_dpi: int = (k.width * 254) / (mm_w * 10);
+                                if (calc_dpi >= 72 and calc_dpi <= 400) { k.dpi = calc_dpi; } else {};
+                            } else {};
+                            var enc_id: u32 = drm::DrmConnector_encoder_id([bor]conn);
+                            if (enc_id != 0) {
+                                var enc_opt: opt[drm::DrmEncoder] = drm::drmModeGetEncoder(fd32, enc_id);
+                                when (enc_opt) {
+                                    on (enc) {
+                                        k.crtc_id = .widen(drm::DrmEncoder_crtc_id([bor]enc));
+                                        drm::drmModeFreeEncoder([bor]enc);
+                                    }
+                                    * {}
+                                };
+                            } else {};
+                            if (k.crtc_id == 0 and n_crtcs > 0) {
+                                k.crtc_id = .widen(drm::DrmRes_crtcs_at([bor]res, 0));
+                            } else {};
+                            found = true;
+                        } else {};
+                        drm::drmModeFreeConnector([bor]conn);
+                    }
+                    * {}
+                };
+                i = i + 1;
+            };
+            drm::drmModeFreeResources([bor]res);
+        }
+        * {}
+    };
+    if (not found or k.crtc_id == 0) { return false; } else {};
+    k.saved_crtc = drm::drmModeGetCrtc(fd32, kms_to_u32(k.crtc_id));
+    return true;
+};
+
+// Dumb buffer allocation and teardown.
+
+pro drm_alloc_fb(k[bor]: KmsSession): KmsFb = {
+    var fd32: i32 = kms_to_i32(k.drm_raw_fd);
+    var w32: u32 = kms_to_u32(k.width);
+    var h32: u32 = kms_to_u32(k.height);
+    var[mut] out_handle: vec[u32] = { 0 };
+    var[mut] out_pitch: vec[u32] = { 0 };
+    var[mut] out_size: vec[u64] = { 0 };
+    if (drm::drmModeCreateDumbBuffer(fd32, w32, h32, 32, 0, [mut, bor]out_handle, [mut, bor]out_pitch, [mut, bor]out_size) != 0) {
+        return empty_fb();
+    } else {};
+    var hnd: u32 = out_handle[0];
+    var pitch: u32 = out_pitch[0];
+    var size_i: int = kms_u64_to_int(out_size[0]);
+
+    var[mut] out_fb: vec[u32] = { 0 };
+    if (drm::drmModeAddFB(fd32, w32, h32, 24, 32, pitch, hnd, [mut, bor]out_fb) != 0) {
+        var d0: i32 = drm::drmModeDestroyDumbBuffer(fd32, hnd);
+        return empty_fb();
+    } else {};
+    var fb_id: u32 = out_fb[0];
+
+    var[mut] out_off: vec[u64] = { 0 };
+    if (drm::drmModeMapDumbBuffer(fd32, hnd, [mut, bor]out_off) != 0) {
+        var r0: i32 = drm::drmModeRmFB(fd32, fb_id);
+        var d1: i32 = drm::drmModeDestroyDumbBuffer(fd32, hnd);
+        return empty_fb();
+    } else {};
+    var off_i: int = kms_u64_to_int(out_off[0]);
+    var prot: int = std::unix::PROT_READ + std::unix::PROT_WRITE;
+    var map: int = std::unix::mmap_open(k.drm_handle, off_i, size_i, prot, true);
+    if (map <= 0) {
+        var r1: i32 = drm::drmModeRmFB(fd32, fb_id);
+        var d2: i32 = drm::drmModeDestroyDumbBuffer(fd32, hnd);
+        return empty_fb();
+    } else {};
+    return {
+        fb_id = .widen(fb_id),
+        handle = .widen(hnd),
+        pitch = .widen(pitch),
+        size = size_i,
+        map = map,
+    };
+};
+
+pro drm_free_fb(k[bor]: KmsSession, fb[mut, bor]: KmsFb): non = {
+    if (fb.map > 0) {
+        var mc: int = std::unix::mmap_close(fb.map);
+        fb.map = 0;
+    } else {};
+    if (fb.fb_id != 0 and k.drm_raw_fd >= 0) {
+        var rm: i32 = drm::drmModeRmFB(kms_to_i32(k.drm_raw_fd), kms_to_u32(fb.fb_id));
+        fb.fb_id = 0;
+    } else {};
+    if (fb.handle != 0 and k.drm_raw_fd >= 0) {
+        var ds: i32 = drm::drmModeDestroyDumbBuffer(kms_to_i32(k.drm_raw_fd), kms_to_u32(fb.handle));
+        fb.handle = 0;
+    } else {};
+    return;
+};
+
+// Modesetting, CRTC restoration, hotplug re-probe, and vsync page flip.
+
+pro drm_set_crtc_fb(k[bor]: KmsSession, crtc_id: int, fb_id: int, x: int, y: int): int = {
+    if (k.drm_raw_fd < 0 or crtc_id == 0) { return 0 - 1; } else {};
+    when (k.mode) {
+        on (m) {
+            var[mut] conns: vec[u32] = { kms_to_u32(k.conn_id) };
+            var[mut] modes: vec[drm::drmModeModeInfo] = { m };
+            var rc: i32 = drm::drmModeSetCrtc(
+                kms_to_i32(k.drm_raw_fd), kms_to_u32(crtc_id), kms_to_u32(fb_id),
+                kms_to_u32(x), kms_to_u32(y), [mut, bor]conns, 1, [mut, bor]modes,
+            );
+            return .widen(rc);
+        }
+        * {}
+    };
+    return 0 - 1;
+};
+
+pro drm_restore_saved_crtc(k[mut, bor]: KmsSession): non = {
+    when (k.saved_crtc) {
+        on (sc) {
+            if (k.drm_raw_fd >= 0) {
+                var cid: int = .widen(drm::DrmCrtc_crtc_id([bor]sc));
+                var bid: int = .widen(drm::DrmCrtc_buffer_id([bor]sc));
+                var cx: int = .widen(drm::DrmCrtc_x([bor]sc));
+                var cy: int = .widen(drm::DrmCrtc_y([bor]sc));
+                var rc: int = drm_set_crtc_fb(k, cid, bid, cx, cy);
+            } else {};
+            drm::drmModeFreeCrtc([bor]sc);
+        }
+        * {}
+    };
+    k.saved_crtc = nil;
+    return;
+};
+
+pro drm_handle_change(k[mut, bor]: KmsSession): non = {
+    if (k.drm_raw_fd < 0 or k.conn_id == 0) { return; } else {};
+    var conn_opt: opt[drm::DrmConnector] = drm::drmModeGetConnector(kms_to_i32(k.drm_raw_fd), kms_to_u32(k.conn_id));
+    when (conn_opt) {
+        on (conn) {
+            var status: u32 = drm::DrmConnector_connection([bor]conn);
+            var n_modes: int = .widen(drm::DrmConnector_count_modes([bor]conn));
+            if (status == drm::DRM_MODE_CONNECTED and n_modes > 0) {
+                var next: drm::drmModeModeInfo = drm_pick_preferred_mode([bor]conn, n_modes);
+                var nw: int = .widen(next.hdisplay);
+                var nh: int = .widen(next.vdisplay);
+                if (nw != k.width or nh != k.height) {
+                    k.mode = next;
+                    k.width = nw;
+                    k.height = nh;
+                    kms_push_ev(k, KMS_EV_RESIZED, nw, nh);
+                } else {};
+            } else {};
+            drm::drmModeFreeConnector([bor]conn);
+        }
+        * {}
+    };
+    return;
+};
+
+pro drm_flip_fb_impl(k[mut, bor]: KmsSession, fb_id: int): int = {
+    if (k.seat_active == 0 or k.drm_raw_fd < 0 or fb_id == 0) { return 0; } else {};
+    var rc: i32 = drm::drmModePageFlip(
+        kms_to_i32(k.drm_raw_fd), kms_to_u32(k.crtc_id), kms_to_u32(fb_id), DRM_MODE_PAGE_FLIP_EVENT,
+    );
+    if (rc == 0) {
+        var[mut] done: bol = false;
+        var[mut] tries: int = 0;
+        loop (not done and tries < 4) {
+            var ready: vec[int] = std::unix::poll({ k.drm_handle }, { std::unix::POLL_IN }, 50);
+            if (.len(ready) >= 2 and .bit_and(ready[1], std::unix::POLL_IN) != 0) {
+                var buf: vec[u8] = std::unix::read(k.drm_handle, 1024);
+                var n: int = .len(buf);
+                if (n < 8) {
+                    done = true;
+                } else {
+                    var[mut] off: int = 0;
+                    loop (off + 8 <= n) {
+                        var ev_type: int = drm_le_u32([bor]buf, off);
+                        var ev_len: int = drm_le_u32([bor]buf, off + 4);
+                        if (ev_type == DRM_EVENT_FLIP_COMPLETE) { done = true; } else {};
+                        if (ev_len < 8) { off = n; } else { off = off + ev_len; };
+                    };
+                };
+            } else {
+                done = true;
+            };
+            tries = tries + 1;
+        };
+        return 0;
+    } else {};
+    var cid: int = k.crtc_id;
+    return drm_set_crtc_fb(k, cid, fb_id, 0, 0);
+};

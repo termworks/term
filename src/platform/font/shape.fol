@@ -1,0 +1,258 @@
+// HarfBuzz file-blob font cache, OpenType feature/variation parsing, and text shaping.
+
+fun hb_tag4(a: int, b: int, c: int, d: int): u32 = {
+    var v: int = .bit_or(
+        .bit_or(.shl(a, 24), .shl(b, 16)),
+        .bit_or(.shl(c, 8), d),
+    );
+    return f_to_u32(v);
+};
+
+fun zero_hb_feature(): hb::hb_feature_t = {
+    return { tag = 0, value = 0, start = 0, end = 0 };
+};
+
+fun zero_hb_variation(): hb::hb_variation_t = {
+    return { tag = 0, value = 0.0 };
+};
+
+// Create a HarfBuzz font directly from the font file blob and set 26.6 pixel scale.
+pro create_hb_font(px_size: int, path: str, face_idx: int): opt[hb::HbFont] = {
+    if (not hb::available() or .len(path) == 0) { return nil; } else {};
+    var blob_opt: opt[hb::HbBlob] = hb::hb_blob_create_from_file_or_fail([bor]path);
+    var[mut] out: opt[hb::HbFont] = nil;
+    when (blob_opt) {
+        on (blob) {
+            var[mut] idx: int = face_idx;
+            if (idx < 0) { idx = 0; } else {};
+            var hface_opt: opt[hb::HbFace] = hb::hb_face_create([bor]blob, f_to_u32(idx));
+            hb::hb_blob_destroy([bor]blob);
+            when (hface_opt) {
+                on (hface) {
+                    var hfont_opt: opt[hb::HbFont] = hb::hb_font_create([bor]hface);
+                    hb::hb_face_destroy([bor]hface);
+                    when (hfont_opt) {
+                        on (hf) {
+                            var sc: i32 = f_to_i32(px_size * 64);
+                            hb::hb_font_set_scale([bor]hf, sc, sc);
+                            out = [mov]hf;
+                        }
+                        * {}
+                    };
+                }
+                * {}
+            };
+        }
+        * {}
+    };
+    return [mov]out;
+};
+
+pro sync_hb_font_handle(hf[bor]: hb::HbFont, px_size: int): non = {
+    if (not hb::available()) { return; } else {};
+    var sc: i32 = f_to_i32(px_size * 64);
+    hb::hb_font_set_scale(hf, sc, sc);
+    return;
+};
+
+pro apply_hb_vars_one(hf[bor]: hb::HbFont, vars[bor]: vec[hb::hb_variation_t]): non = {
+    var nv: int = .len(vars);
+    if (nv > 0) {
+        hb::hb_font_set_variations(hf, vars, f_to_u32(nv));
+    } else {
+        var dummy: vec[hb::hb_variation_t] = { zero_hb_variation() };
+        hb::hb_font_set_variations(hf, [bor]dummy, 0);
+    };
+    return;
+};
+
+pro apply_hb_variations_all(f[bor]: FontFace): non = {
+    if (not hb::available()) { return; } else {};
+    var vars: vec[hb::hb_variation_t] = parse_variations(f.variations_spec);
+    when (f.hb0) { on (hf) { apply_hb_vars_one([bor]hf, [bor]vars); } * {} };
+    when (f.hb1) { on (hf) { apply_hb_vars_one([bor]hf, [bor]vars); } * {} };
+    when (f.hb2) { on (hf) { apply_hb_vars_one([bor]hf, [bor]vars); } * {} };
+    when (f.hb3) { on (hf) { apply_hb_vars_one([bor]hf, [bor]vars); } * {} };
+    return;
+};
+
+fun is_hb_sep(b: int): bol = {
+    return b == 32 or b == 9 or b == 44 or b == 59 or b == 10 or b == 13;
+};
+
+// Parse comma/whitespace-separated OpenType feature specs via HarfBuzz.
+pro parse_features(features: str): vec[hb::hb_feature_t] = {
+    var[mut] out: vec[hb::hb_feature_t] = {};
+    if (not hb::available() or .len(features) == 0) { return out; } else {};
+    var raw: vec[u8] = .str_bytes(features);
+    var n: int = .len(raw);
+    var[mut] p: int = 0;
+    loop (p < n and .len(out) < MAX_FEATURES) {
+        loop (p < n and is_hb_sep(f_u8_i(raw[p]))) { p = p + 1; };
+        var start: int = p;
+        loop (p < n and not is_hb_sep(f_u8_i(raw[p]))) { p = p + 1; };
+        if (p > start) {
+            var tok: str = bytes_slice_str([bor]raw, start, p);
+            var tlen: i32 = f_to_i32(.len(tok));
+            var[mut] fbuf: vec[hb::hb_feature_t] = { zero_hb_feature() };
+            if (hb::hb_feature_from_string([bor]tok, tlen, [mut, bor]fbuf) != 0) {
+                out.push(fbuf[0]);
+            } else {};
+        } else {};
+    };
+    return out;
+};
+
+// Parse comma/whitespace-separated OpenType variation axis specs via HarfBuzz.
+pro parse_variations(variations: str): vec[hb::hb_variation_t] = {
+    var[mut] out: vec[hb::hb_variation_t] = {};
+    if (not hb::available() or .len(variations) == 0) { return out; } else {};
+    var raw: vec[u8] = .str_bytes(variations);
+    var n: int = .len(raw);
+    var[mut] p: int = 0;
+    loop (p < n and .len(out) < MAX_VARIATIONS) {
+        loop (p < n and is_hb_sep(f_u8_i(raw[p]))) { p = p + 1; };
+        var start: int = p;
+        loop (p < n and not is_hb_sep(f_u8_i(raw[p]))) { p = p + 1; };
+        if (p > start) {
+            var tok: str = bytes_slice_str([bor]raw, start, p);
+            var tlen: i32 = f_to_i32(.len(tok));
+            var[mut] vbuf: vec[hb::hb_variation_t] = { zero_hb_variation() };
+            if (hb::hb_variation_from_string([bor]tok, tlen, [mut, bor]vbuf) != 0) {
+                out.push(vbuf[0]);
+            } else {};
+        } else {};
+    };
+    return out;
+};
+
+// Shape a UTF-32 codepoint slice using a specific HarfBuzz buffer and font.
+pro hb_shape_with_font(
+    buf[bor]: hb::HbBuffer,
+    hbf[bor]: hb::HbFont,
+    cps[bor]: vec[int],
+    feats[bor]: vec[hb::hb_feature_t],
+    num_feats: int,
+): vec[ShapedGlyph] = {
+    var n: int = .len(cps);
+    if (n <= 0) { return {}; } else {};
+    var[mut] u32_cps: vec[u32] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        u32_cps.push(f_to_u32(cps[i]));
+        i = i + 1;
+    };
+    var n32: i32 = f_to_i32(n);
+    hb::hb_buffer_clear_contents(buf);
+    hb::hb_buffer_set_direction(buf, HB_DIRECTION_LTR);
+    hb::hb_buffer_set_cluster_level(buf, HB_CLUSTER_MONOTONE_CHARS);
+    hb::hb_buffer_add_utf32(buf, [bor]u32_cps, n32, 0, n32);
+    hb::hb_buffer_guess_segment_properties(buf);
+    hb::hb_shape(hbf, buf, feats, f_to_u32(num_feats));
+
+    var infos: vec[hb::hb_glyph_info_t] = hb::hb_buffer_get_glyph_infos(buf);
+    var pos: vec[hb::hb_glyph_position_t] = hb::hb_buffer_get_glyph_positions(buf);
+    var ng: int = .min(.len(infos), .len(pos));
+    var[mut] out: vec[ShapedGlyph] = {};
+    var[mut] gi: int = 0;
+    loop (gi < ng) {
+        var inf: hb::hb_glyph_info_t = infos[gi];
+        var gp: hb::hb_glyph_position_t = pos[gi];
+        var gid: int = .widen(inf.codepoint);
+        var cl: int = .widen(inf.cluster);
+        var xa: int = .widen(gp.x_advance);
+        var ya: int = .widen(gp.y_advance);
+        var xo: int = .widen(gp.x_offset);
+        var yo: int = .widen(gp.y_offset);
+        out.push({
+            glyph_id = gid,
+            cluster = cl,
+            x_advance = xa,
+            y_advance = ya,
+            x_offset = xo,
+            y_offset = yo,
+        });
+        gi = gi + 1;
+    };
+    return out;
+};
+
+fun has_primary_hb(f[bor]: FontFace, slot: int): bol = {
+    if (slot == 0) { when (f.hb0) { on (x) { return true; } * {} }; return false; } else {};
+    if (slot == 1) { when (f.hb1) { on (x) { return true; } * {} }; return false; } else {};
+    if (slot == 2) { when (f.hb2) { on (x) { return true; } * {} }; return false; } else {};
+    if (slot == 3) { when (f.hb3) { on (x) { return true; } * {} }; return false; } else {};
+    return false;
+};
+
+pro shape_with_sel_hb(
+    f[bor]: FontFace,
+    is_fb: bol,
+    slot: int,
+    fb_idx: int,
+    cps[bor]: vec[int],
+    feats[bor]: vec[hb::hb_feature_t],
+    num_feats: int,
+): vec[ShapedGlyph] = {
+    when (f.hb_buf) {
+        on (buf) {
+            if (is_fb) {
+                if (fb_idx == 0) { when (f.fb_hb0) { on (hf) { return hb_shape_with_font([bor]buf, [bor]hf, cps, feats, num_feats); } * {} }; } else {};
+                if (fb_idx == 1) { when (f.fb_hb1) { on (hf) { return hb_shape_with_font([bor]buf, [bor]hf, cps, feats, num_feats); } * {} }; } else {};
+                if (fb_idx == 2) { when (f.fb_hb2) { on (hf) { return hb_shape_with_font([bor]buf, [bor]hf, cps, feats, num_feats); } * {} }; } else {};
+                if (fb_idx == 3) { when (f.fb_hb3) { on (hf) { return hb_shape_with_font([bor]buf, [bor]hf, cps, feats, num_feats); } * {} }; } else {};
+                if (fb_idx == 4) { when (f.fb_hb4) { on (hf) { return hb_shape_with_font([bor]buf, [bor]hf, cps, feats, num_feats); } * {} }; } else {};
+                if (fb_idx == 5) { when (f.fb_hb5) { on (hf) { return hb_shape_with_font([bor]buf, [bor]hf, cps, feats, num_feats); } * {} }; } else {};
+                if (fb_idx == 6) { when (f.fb_hb6) { on (hf) { return hb_shape_with_font([bor]buf, [bor]hf, cps, feats, num_feats); } * {} }; } else {};
+                if (fb_idx == 7) { when (f.fb_hb7) { on (hf) { return hb_shape_with_font([bor]buf, [bor]hf, cps, feats, num_feats); } * {} }; } else {};
+                if (fb_idx == 8) { when (f.fb_hb8) { on (hf) { return hb_shape_with_font([bor]buf, [bor]hf, cps, feats, num_feats); } * {} }; } else {};
+                if (fb_idx == 9) { when (f.fb_hb9) { on (hf) { return hb_shape_with_font([bor]buf, [bor]hf, cps, feats, num_feats); } * {} }; } else {};
+                if (fb_idx == 10) { when (f.fb_hb10) { on (hf) { return hb_shape_with_font([bor]buf, [bor]hf, cps, feats, num_feats); } * {} }; } else {};
+                if (fb_idx == 11) { when (f.fb_hb11) { on (hf) { return hb_shape_with_font([bor]buf, [bor]hf, cps, feats, num_feats); } * {} }; } else {};
+                if (fb_idx == 12) { when (f.fb_hb12) { on (hf) { return hb_shape_with_font([bor]buf, [bor]hf, cps, feats, num_feats); } * {} }; } else {};
+                if (fb_idx == 13) { when (f.fb_hb13) { on (hf) { return hb_shape_with_font([bor]buf, [bor]hf, cps, feats, num_feats); } * {} }; } else {};
+                if (fb_idx == 14) { when (f.fb_hb14) { on (hf) { return hb_shape_with_font([bor]buf, [bor]hf, cps, feats, num_feats); } * {} }; } else {};
+                if (fb_idx == 15) { when (f.fb_hb15) { on (hf) { return hb_shape_with_font([bor]buf, [bor]hf, cps, feats, num_feats); } * {} }; } else {};
+                return {};
+            } else {};
+            if (slot == 0) { when (f.hb0) { on (hf) { return hb_shape_with_font([bor]buf, [bor]hf, cps, feats, num_feats); } * {} }; } else {};
+            if (slot == 1) { when (f.hb1) { on (hf) { return hb_shape_with_font([bor]buf, [bor]hf, cps, feats, num_feats); } * {} }; } else {};
+            if (slot == 2) { when (f.hb2) { on (hf) { return hb_shape_with_font([bor]buf, [bor]hf, cps, feats, num_feats); } * {} }; } else {};
+            if (slot == 3) { when (f.hb3) { on (hf) { return hb_shape_with_font([bor]buf, [bor]hf, cps, feats, num_feats); } * {} }; } else {};
+        }
+        * {}
+    };
+    return {};
+};
+
+// Shape a codepoint run on the primary face for `style` with optional ligatures.
+pro[exp] shape_run(
+    f[mut, bor]: FontFace,
+    style: int,
+    cps: vec[int],
+    allow_ligatures: bol,
+): vec[ShapedGlyph] = {
+    if (not f.ok or not f.hb_ok or .len(cps) == 0) { return {}; } else {};
+    var prim: SelectedFace = select_primary_face(f, style);
+    var[mut] slot: int = prim.slot;
+    if (not has_primary_hb(f, slot)) { slot = 0; } else {};
+
+    var[mut] feats: vec[hb::hb_feature_t] = {};
+    var base_nf: int = .min(.len(f.features), MAX_FEATURES);
+    var[mut] i: int = 0;
+    loop (i < base_nf) {
+        feats.push(f.features[i]);
+        i = i + 1;
+    };
+    if (not allow_ligatures) {
+        var end_all: u32 = f_to_u32(4294967295);
+        feats.push({ tag = hb_tag4(108, 105, 103, 97), value = 0, start = 0, end = end_all });
+        feats.push({ tag = hb_tag4(99, 97, 108, 116), value = 0, start = 0, end = end_all });
+        feats.push({ tag = hb_tag4(99, 108, 105, 103), value = 0, start = 0, end = end_all });
+        feats.push({ tag = hb_tag4(100, 108, 105, 103), value = 0, start = 0, end = end_all });
+    } else {};
+
+    var num_feats: int = .len(feats);
+    if (num_feats == 0) { feats.push(zero_hb_feature()); } else {};
+    return shape_with_sel_hb(f, false, slot, 0 - 1, [bor]cps, [bor]feats, num_feats);
+};

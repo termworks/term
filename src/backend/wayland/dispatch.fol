@@ -81,26 +81,24 @@ fun fold_timeout_ms(base_ms: int, extra_ms: int): int = {
 };
 
 pro encode_xkb_key(
-    xkb[bor]: plat::XkbMap,
+    xkb[mut, bor]: xkb_mod::XkbMap,
     screen[bor]: grid::Screen,
     evdev: int,
     mods: int,
     ev_type: int,
 ): vec[int] = {
-    var a32: i32 = .narrow(evdev) || 0;
-    var b32: i32 = .narrow(mods) || 0;
     var[mut] cp: int = 0;
     if (ev_type == input::KEY_EV_PRESS) {
-        cp = .widen(plat::term_xkb_key_feed(xkb, a32, b32));
+        cp = xkb.key_feed(evdev, mods);
         if (cp < 0) { return {}; } else {};
     } else {
-        cp = .widen(plat::term_xkb_key_utf32(xkb, a32, b32));
+        cp = xkb.key_utf32(evdev, mods);
     };
-    var unsh: int = .widen(plat::term_xkb_key_level(xkb, a32, 0));
-    var shft: int = .widen(plat::term_xkb_key_level(xkb, a32, 1));
-    var[mut] base: int = .widen(plat::term_xkb_key_level(xkb, a32, 2));
+    var unsh: int = xkb.key_level(evdev, 0);
+    var shft: int = xkb.key_level(evdev, 1);
+    var[mut] base: int = xkb.key_level(evdev, 2);
     if (base <= 0 or base > 127) { base = input::evdev_to_ascii(evdev, false); } else {};
-    var ksym: int = .widen(plat::term_xkb_key_sym(xkb, a32, b32));
+    var ksym: int = xkb.key_sym(evdev, mods);
     return input::encode_key_full(
         evdev, cp, unsh, shft, base, ksym, mods, ev_type,
         screen.app_cursor_keys, screen.app_keypad, screen.kitty_kbd_flags,
@@ -178,7 +176,8 @@ pro (WaylandCtx[mut, bor])reload_input_tables(cfg: app::Config): non = {
 pro (WaylandCtx[mut, bor])sync_ime(master: int, cfg: app::Config): non = {
     if (.len(self.client.ime_commit_out) > 0) {
         var commit: str = self.client.take_ime_commit();
-        var bytes: vec[int] = .str_bytes(commit);
+        var bytes_u8: vec[u8] = .str_bytes(commit);
+        var bytes: vec[int] = wl_u8_to_ints([bor]bytes_u8);
         if (cfg.selection_clear_on_typing and self.screen.sel_active) { self.screen.clear_selection(); } else {};
         write_all_pty(master, [bor]bytes);
         self.client.mark_dirty();
@@ -205,7 +204,7 @@ pro (WaylandCtx[mut, bor])sync_ime(master: int, cfg: app::Config): non = {
 };
 
 pro (WaylandCtx[mut, bor])dispatch_events(
-    xkb[bor]: plat::XkbMap,
+    xkb[mut, bor]: xkb_mod::XkbMap,
     master: int,
     cfg: app::Config,
     base_font_size: int,
@@ -217,8 +216,7 @@ pro (WaylandCtx[mut, bor])dispatch_events(
     if (self.client.mods_group != self.st.prev_group) {
         var g: int = self.client.mods_group;
         self.st.set_group(g);
-        var g32: i32 = .narrow(g) || 0;
-        plat::term_xkb_set_group(xkb, g32);
+        xkb.set_group(g);
     } else {};
 
     var evs: vec[int] = self.client.take_events();
@@ -232,33 +230,31 @@ pro (WaylandCtx[mut, bor])dispatch_events(
         var b: int = evs[ei + 2];
 
         if (kind == wayland::EV_KEY_PRESS) {
-            var a32: i32 = .narrow(a) || 0;
-            var b32: i32 = .narrow(b) || 0;
             if (self.screen.banner_kind != app::BANNER_NONE) {
-                var bu32: int = .widen(plat::term_xkb_key_utf32(xkb, a32, b32));
+                var bu32: int = xkb.key_utf32(a, b);
                 self.handle_banner_key(master, cfg, a, b, bu32);
             } else {
                 if (self.screen.palette.active) {
-                    var pu32: int = .widen(plat::term_xkb_key_utf32(xkb, a32, b32));
+                    var pu32: int = xkb.key_utf32(a, b);
                     self.handle_palette_key(master, cfg, base_font_size, base_opacity, allow_zoom_search, a, b, pu32);
                 } else {
                     var[mut] insp_used: bol = false;
                     if (self.screen.inspector.active) {
-                        var iu32: int = .widen(plat::term_xkb_key_utf32(xkb, a32, b32));
+                        var iu32: int = xkb.key_utf32(a, b);
                         insp_used = self.handle_inspector_key(a, b, iu32);
                     } else {};
                     if (not insp_used) {
                         if (self.screen.hints.active) {
-                            var hu32: int = .widen(plat::term_xkb_key_utf32(xkb, a32, b32));
+                            var hu32: int = xkb.key_utf32(a, b);
                             self.handle_hints_key(master, cfg, a, hu32);
                         } else {
                             if (allow_zoom_search and self.screen.search_active) {
-                                var su32: int = .widen(plat::term_xkb_key_utf32(xkb, a32, b32));
+                                var su32: int = xkb.key_utf32(a, b);
                                 self.screen.search_handle_key(a, b, su32);
                                 self.st.set_full_upload(true);
                                 self.client.mark_dirty();
                             } else {
-                                var unsh: int = .widen(plat::term_xkb_key_level(xkb, a32, 0));
+                                var unsh: int = xkb.key_level(a, 0);
                                 var now_ms: int = std::time::now_ms();
                                 var kbm: input::KeybindMatch = self.st.kb_state.match_key(
                                     [bor]self.kb_table, a, unsh, b, now_ms, cfg.chord_timeout_ms,
@@ -356,7 +352,7 @@ pro (WaylandCtx[mut, bor])dispatch_events(
     return;
 };
 
-pro (WaylandCtx[bor])handle_repeat_tick(xkb[bor]: plat::XkbMap, master: int): non = {
+pro (WaylandCtx[bor])handle_repeat_tick(xkb[mut, bor]: xkb_mod::XkbMap, master: int): non = {
     if (self.st.repeat_key <= 0 or self.screen.search_active or self.screen.hints.active or self.screen.palette.active or self.screen.banner_kind != app::BANNER_NONE) { return; } else {};
     var rk: int = self.st.repeat_key;
     var rm: int = self.st.repeat_mods;

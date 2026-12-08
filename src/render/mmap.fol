@@ -1,5 +1,17 @@
 // Wayland wl_shm mmap framebuffer rendering.
 
+fun ints_to_u8(src[bor]: vec[int]): vec[u8] = {
+    var n: int = .len(src);
+    var[mut] out: vec[u8] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var b: u8 = .narrow(.bit_and(src[i], 255)) || 0;
+        out.push(b);
+        i = i + 1;
+    };
+    return out;
+};
+
 pro stroke_rect_mmap(map: int, stride: int, x: int, y: int, w: int, h: int, xrgb: int): non = {
     var t: int = std::unix::mmap_fill_rect_u32(map, stride, x, y, w, 1, xrgb);
     var b: int = std::unix::mmap_fill_rect_u32(map, stride, x, y + h - 1, w, 1, xrgb);
@@ -61,7 +73,7 @@ pro draw_preedit_mmap_ft(
     screen[bor]: grid::Screen,
     reg[bor]: vec[vec[int]],
     bld[bor]: vec[vec[int]],
-    face[bor]: plat::FontFace,
+    face[mut, bor]: pfont::FontFace,
 ): non = {
     if (.len(screen.ime_preedit) == 0 or screen.view_offset > 0) { return; } else {};
     var pre: PreeditRow = build_preedit_row(screen.ime_preedit, screen.ime_cursor_begin, screen.ime_cursor_end, screen.cur_col, screen.cols);
@@ -78,7 +90,7 @@ pro draw_preedit_mmap_ft(
         var cp: int = pre.cps[i];
         if (cp > 32 and .bit_and(fl, grid::FLAG_WIDE_TAIL) == 0) {
             var alpha: vec[int] = lookup_glyph_ft_vecs(reg, bld, face, cw, ch, cp, false);
-            var b: int = std::unix::mmap_blit_alpha(map, stride, px, py, cw, ch, alpha, fg, bg);
+            var b: int = std::unix::mmap_blit_alpha(map, stride, px, py, cw, ch, ints_to_u8([bor]alpha), fg, bg);
         } else {};
         draw_underline_mmap(map, stride, px, py, cw, ch, grid::FLAG_UNDERLINE, app::rgb_to_xrgb(0x7aa2f7));
         i = i + 1;
@@ -114,7 +126,7 @@ pro draw_preedit_mmap(
         var cp: int = pre.cps[i];
         if (cp > 32 and .bit_and(fl, grid::FLAG_WIDE_TAIL) == 0) {
             var alpha: vec[int] = lookup_glyph_vecs(reg, bld, bm, cw, ch, cp, false);
-            var b: int = std::unix::mmap_blit_alpha(map, stride, px, py, cw, ch, alpha, fg, bg);
+            var b: int = std::unix::mmap_blit_alpha(map, stride, px, py, cw, ch, ints_to_u8([bor]alpha), fg, bg);
         } else {};
         draw_underline_mmap(map, stride, px, py, cw, ch, grid::FLAG_UNDERLINE, app::rgb_to_xrgb(0x7aa2f7));
         i = i + 1;
@@ -130,7 +142,7 @@ pro[exp] draw_screen_mmap_ft(
     cfg: app::Config,
     screen[bor]: grid::Screen,
     atlas[bor]: FontAtlas,
-    face[bor]: plat::FontFace,
+    face[mut, bor]: pfont::FontFace,
     focused: bol,
     blink_on: bol,
 ): non = {
@@ -198,9 +210,14 @@ pro[exp] draw_screen_mmap_ft(
                 var conceal: bol = .bit_and(cell.flags, grid::FLAG_CONCEAL) != 0;
                 var hide_blink: bol = .bit_and(cell.flags, grid::FLAG_BLINK) != 0 and not blink_on;
                 if (not conceal and not hide_blink and cell.cp != 32 and cell.cp != 0 and cell.cp != kitty::KITTY_PLACEHOLDER_CP and .bit_and(cell.flags, grid::FLAG_WIDE_TAIL) == 0) {
-                    var bold: bol = .bit_and(cell.flags, grid::FLAG_BOLD) != 0;
-                    var alpha: vec[int] = lookup_glyph_ft_vecs([bor]reg, [bor]bld, face, cw, ch, cell.cp, bold);
-                    var blitted: int = std::unix::mmap_blit_alpha(map, stride, px, py, cw, ch, alpha, fg, bg);
+                    if (sprites::sprite_has(cell.cp)) {
+                        var sp: vec[u8] = sprites::sprite_rasterize_u8(cell.cp, cw, ch);
+                        var blitted: int = std::unix::mmap_blit_alpha(map, stride, px, py, cw, ch, sp, fg, bg);
+                    } else {
+                        var bold: bol = .bit_and(cell.flags, grid::FLAG_BOLD) != 0;
+                        var alpha: vec[int] = lookup_glyph_ft_vecs([bor]reg, [bor]bld, face, cw, ch, cell.cp, bold);
+                        var blitted: int = std::unix::mmap_blit_alpha(map, stride, px, py, cw, ch, ints_to_u8([bor]alpha), fg, bg);
+                    };
                 } else {};
                 if (not conceal and .bit_and(cell.flags, grid::FLAG_UNDERLINE) != 0) {
                     var[mut] ul_rgb: int = fg;
@@ -243,9 +260,9 @@ pro draw_banner_mmap_ft(
     screen[bor]: grid::Screen,
     reg[bor]: vec[vec[int]],
     bld[bor]: vec[vec[int]],
-    face[bor]: plat::FontFace,
+    face[mut, bor]: pfont::FontFace,
 ): non = {
-    var[mut] bytes: vec[int] = {};
+    var[mut] bytes: vec[u8] = {};
     var[mut] bg: int = 0xe5c07b;
     if (screen.banner_kind != app::BANNER_NONE) {
         bytes = .str_bytes(screen.banner_text);
@@ -270,9 +287,12 @@ pro draw_banner_mmap_ft(
     loop (c < screen.cols) {
         var px: int = app::cell_x(c, pr.left, cw);
         var f: int = std::unix::mmap_fill_rect_u32(map, stride, px, py, cw, ch, app::rgb_to_xrgb(bg));
-        if (c < blen and bytes[c] > 32) {
-            var alpha: vec[int] = lookup_glyph_ft_vecs(reg, bld, face, cw, ch, bytes[c], true);
-            var b: int = std::unix::mmap_blit_alpha(map, stride, px, py, cw, ch, alpha, 0x0e1015, bg);
+        if (c < blen) {
+            var bcp: int = .widen(bytes[c]);
+            if (bcp > 32) {
+                var alpha: vec[int] = lookup_glyph_ft_vecs(reg, bld, face, cw, ch, bcp, true);
+                var b: int = std::unix::mmap_blit_alpha(map, stride, px, py, cw, ch, ints_to_u8([bor]alpha), 0x0e1015, bg);
+            } else {};
         } else {};
         c = c + 1;
     };
@@ -354,9 +374,14 @@ pro[exp] draw_screen_mmap(
                 var conceal: bol = .bit_and(cell.flags, grid::FLAG_CONCEAL) != 0;
                 var hide_blink: bol = .bit_and(cell.flags, grid::FLAG_BLINK) != 0 and not blink_on;
                 if (not conceal and not hide_blink and cell.cp != 32 and cell.cp != 0 and cell.cp != kitty::KITTY_PLACEHOLDER_CP and .bit_and(cell.flags, grid::FLAG_WIDE_TAIL) == 0) {
-                    var bold: bol = .bit_and(cell.flags, grid::FLAG_BOLD) != 0;
-                    var alpha: vec[int] = lookup_glyph_vecs([bor]reg, [bor]bld, [bor]bm, cw, ch, cell.cp, bold);
-                    var blitted: int = std::unix::mmap_blit_alpha(map, stride, px, py, cw, ch, alpha, fg, bg);
+                    if (sprites::sprite_has(cell.cp)) {
+                        var sp: vec[u8] = sprites::sprite_rasterize_u8(cell.cp, cw, ch);
+                        var blitted: int = std::unix::mmap_blit_alpha(map, stride, px, py, cw, ch, sp, fg, bg);
+                    } else {
+                        var bold: bol = .bit_and(cell.flags, grid::FLAG_BOLD) != 0;
+                        var alpha: vec[int] = lookup_glyph_vecs([bor]reg, [bor]bld, [bor]bm, cw, ch, cell.cp, bold);
+                        var blitted: int = std::unix::mmap_blit_alpha(map, stride, px, py, cw, ch, ints_to_u8([bor]alpha), fg, bg);
+                    };
                 } else {};
                 if (not conceal and .bit_and(cell.flags, grid::FLAG_UNDERLINE) != 0) {
                     var[mut] ul_rgb: int = fg;

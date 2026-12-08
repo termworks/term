@@ -1,0 +1,474 @@
+// Grapheme cluster shaping/compositing and Kitty sized-text RGBA rasterization.
+
+pro overlay_mark_on_face(
+    mf[bor]: ft::FtFace,
+    baseline: int,
+    ms: SelectedFace,
+    out_mono[mut, bor]: vec[u8],
+    out_w: int,
+    out_h: int,
+): bol = {
+    var mflags: i32 = f_mono_load_flags(mf);
+    if (load_render_glyph(mf, ms.gidx, mflags)) {
+        var slot: ft::FtGlyphSlot = ft::FtFace_glyph(mf);
+        var bm: ft::FtBitmap = ft::FtGlyphSlot_bitmap([bor]slot);
+        var bw: int = .widen(ft::FtBitmap_width([bor]bm));
+        var bh: int = .widen(ft::FtBitmap_rows([bor]bm));
+        var mode: int = f_u8_i(ft::FtBitmap_pixel_mode([bor]bm));
+        if (mode != FT_PIXEL_MODE_BGRA and bw > 0 and bh > 0) {
+            var mx: int = (out_w - bw) / 2;
+            var btop: int = .widen(ft::FtGlyphSlot_bitmap_top([bor]slot));
+            var my: int = baseline - btop;
+            composite_mono_bitmap(baseline, [bor]bm, mx, my, ms.syn_bold, ms.syn_italic, out_mono, out_w, out_h);
+            return true;
+        } else {};
+    } else {};
+    return false;
+};
+
+pro overlay_mark_cp(
+    f[mut, bor]: FontFace,
+    cp: int,
+    style: int,
+    out_mono[mut, bor]: vec[u8],
+    out_w: int,
+    out_h: int,
+): bol = {
+    var ms: SelectedFace = select_glyph_face(f, cp, style);
+    if (not ms.found or ms.gidx == 0) { return false; } else {};
+    return face_overlay_mark(f, ms, out_mono, out_w, out_h);
+};
+
+pro cluster_color_on_face(
+    face[bor]: ft::FtFace,
+    shaped[bor]: vec[ShapedGlyph],
+    out_w: int,
+    out_h: int,
+): RasterResult = {
+    var empty: RasterResult = { kind = GLYPH_NONE, mono = {}, rgba = {} };
+    var cflags: i32 = f_to_i32(.bit_or(FT_LOAD_COLOR, FT_LOAD_DEFAULT));
+    var ng: int = .len(shaped);
+    var[mut] gi: int = 0;
+    loop (gi < ng) {
+        var g: ShapedGlyph = shaped[gi];
+        if (g.glyph_id != 0 and load_render_glyph(face, g.glyph_id, cflags)) {
+            var gs: ft::FtGlyphSlot = ft::FtFace_glyph(face);
+            var bm: ft::FtBitmap = ft::FtGlyphSlot_bitmap([bor]gs);
+            var bw: int = .widen(ft::FtBitmap_width([bor]bm));
+            var bh: int = .widen(ft::FtBitmap_rows([bor]bm));
+            if (f_u8_i(ft::FtBitmap_pixel_mode([bor]bm)) == FT_PIXEL_MODE_BGRA and bw > 0 and bh > 0) {
+                var[mut] rgba: vec[u8] = f_zero_u8(out_w * out_h * 4);
+                downscale_bgra_to_rgba([bor]bm, [mut, bor]rgba, true, out_w, out_h);
+                return { kind = GLYPH_COLOR, mono = {}, rgba = rgba };
+            } else {};
+        } else {};
+        gi = gi + 1;
+    };
+    return empty;
+};
+
+pro cluster_glyph_on_face(
+    face[bor]: ft::FtFace,
+    baseline: int,
+    sel: SelectedFace,
+    g: ShapedGlyph,
+    pen_x: int,
+    pen_y: int,
+    out_mono[mut, bor]: vec[u8],
+    out_w: int,
+    out_h: int,
+): bol = {
+    var mflags: i32 = f_mono_load_flags(face);
+    if (load_render_glyph(face, g.glyph_id, mflags)) {
+        var gs: ft::FtGlyphSlot = ft::FtFace_glyph(face);
+        var bm: ft::FtBitmap = ft::FtGlyphSlot_bitmap([bor]gs);
+        var bw: int = .widen(ft::FtBitmap_width([bor]bm));
+        var bh: int = .widen(ft::FtBitmap_rows([bor]bm));
+        if (f_u8_i(ft::FtBitmap_pixel_mode([bor]bm)) == FT_PIXEL_MODE_BGRA and bw > 0 and bh > 0) {
+            downscale_bgra_to_rgba([bor]bm, out_mono, false, out_w, out_h);
+            return true;
+        } else {};
+        if (bw > 0 and bh > 0) {
+            var bleft: int = .widen(ft::FtGlyphSlot_bitmap_left([bor]gs));
+            var btop: int = .widen(ft::FtGlyphSlot_bitmap_top([bor]gs));
+            var dx: int = f_fixed6_round(pen_x + g.x_offset) + bleft;
+            var dy: int = baseline - f_fixed6_round(pen_y + g.y_offset) - btop;
+            composite_mono_bitmap(baseline, [bor]bm, dx, dy, sel.syn_bold, sel.syn_italic, out_mono, out_w, out_h);
+            return true;
+        } else {};
+    } else {};
+    return false;
+};
+
+// Rasterize a multi-codepoint cluster via HarfBuzz shaping or combining-mark overlay fallback.
+pro[exp] rasterize_cluster(
+    f[mut, bor]: FontFace,
+    cps: vec[int],
+    style: int,
+    out_w: int,
+    out_h: int,
+    want_rgba: bol,
+): RasterResult = {
+    var empty: RasterResult = { kind = GLYPH_NONE, mono = {}, rgba = {} };
+    var count: int = .len(cps);
+    if (not f.ok or count <= 0 or out_w < 1 or out_h != f.cell_h) { return empty; } else {};
+    if (count == 1) { return rasterize_cell(f, cps[0], style, out_w, out_h, want_rgba, false); } else {};
+
+    var[mut] force_mono: bol = false;
+    var[mut] prefer_color: bol = false;
+    var[mut] ci: int = 0;
+    loop (ci < count) {
+        var c: int = cps[ci];
+        if (c == 0xFE0E) { force_mono = true; } else {};
+        if (c == 0xFE0F or c == 0x200D or (c >= 0x1F3FB and c <= 0x1F3FF) or (c >= 0x1F1E6 and c <= 0x1F1FF)) {
+            prefer_color = true;
+        } else {};
+        ci = ci + 1;
+    };
+
+    var[mut] sel: SelectedFace = select_glyph_face(f, cps[0], style);
+    var[mut] sel_color: bol = sel.found and face_has_color(f, sel.is_fallback, sel.slot, sel.fb_idx);
+    if (prefer_color and not force_mono and (not sel.found or not sel_color)) {
+        var esel: SelectedFace = load_fallback_face(f, "emoji", cps[0]);
+        if (esel.found and face_has_color(f, true, 0, esel.fb_idx)) {
+            sel = {
+                found = true, is_fallback = true, slot = 0, fb_idx = esel.fb_idx, gidx = esel.gidx,
+                syn_bold = false, syn_italic = false,
+            };
+            sel_color = true;
+        } else {};
+    } else {};
+    if (not sel.found) { return empty; } else {};
+
+    var[mut] shaped: vec[ShapedGlyph] = {};
+    if (f.hb_ok) {
+        var dummy_f: vec[hb::hb_feature_t] = { zero_hb_feature() };
+        shaped = shape_with_sel_hb(f, sel.is_fallback, sel.slot, sel.fb_idx, [bor]cps, [bor]dummy_f, 0);
+    } else {};
+
+    var ng: int = .len(shaped);
+    if (ng > 0) {
+        if (want_rgba and not force_mono and sel_color) {
+            var cres: RasterResult = face_cluster_color(f, sel, [bor]shaped, out_w, out_h);
+            if (cres.kind == GLYPH_COLOR) { return cres; } else {};
+        } else {};
+        var[mut] out_mono: vec[u8] = f_zero_u8(out_w * out_h);
+        var[mut] pen_x: int = 0;
+        var[mut] pen_y: int = 0;
+        var[mut] any: bol = false;
+        var[mut] gi: int = 0;
+        loop (gi < ng) {
+            var g: ShapedGlyph = shaped[gi];
+            if (g.glyph_id == 0) {
+                if (g.cluster >= 0 and g.cluster < count) {
+                    var mcp: int = cps[g.cluster];
+                    if (mcp >= 32 and mcp != 0xFE0E and mcp != 0xFE0F and mcp != 0x200D) {
+                        if (overlay_mark_cp(f, mcp, style, [mut, bor]out_mono, out_w, out_h)) { any = true; } else {};
+                    } else {};
+                } else {};
+            } else {
+                if (face_cluster_glyph(f, sel, g, pen_x, pen_y, [mut, bor]out_mono, out_w, out_h)) { any = true; } else {};
+            };
+            pen_x = pen_x + g.x_advance;
+            pen_y = pen_y + g.y_advance;
+            gi = gi + 1;
+        };
+        if (any) { return { kind = GLYPH_MONO, mono = out_mono, rgba = {} }; } else {};
+    } else {};
+
+    var[mut] res: RasterResult = rasterize_cell(f, cps[0], style, out_w, out_h, want_rgba and not force_mono, false);
+    if (res.kind == GLYPH_MONO) {
+        var[mut] m_buf: vec[u8] = res.mono;
+        var[mut] mi: int = 1;
+        loop (mi < count) {
+            var c: int = cps[mi];
+            if (c != 0xFE0E and c != 0xFE0F and c != 0x200D) {
+                var ok_m: bol = overlay_mark_cp(f, c, style, [mut, bor]m_buf, out_w, out_h);
+            } else {};
+            mi = mi + 1;
+        };
+        res.mono = m_buf;
+    } else {};
+    return res;
+};
+
+fun decode_utf8_cps(text: str, max_n: int): vec[int] = {
+    var raw: vec[u8] = .str_bytes(text);
+    var n: int = .len(raw);
+    var[mut] out: vec[int] = {};
+    var[mut] pos: int = 0;
+    loop (pos < n and .len(out) < max_n) {
+        var b0: int = f_u8_i(raw[pos]);
+        if (b0 < 128) {
+            out.push(b0);
+            pos = pos + 1;
+        } else {
+            if (.bit_and(b0, 224) == 192 and pos + 1 < n and .bit_and(f_u8_i(raw[pos + 1]), 192) == 128) {
+                out.push(.bit_or(.shl(.bit_and(b0, 31), 6), .bit_and(f_u8_i(raw[pos + 1]), 63)));
+                pos = pos + 2;
+            } else {
+                if (.bit_and(b0, 240) == 224 and pos + 2 < n
+                    and .bit_and(f_u8_i(raw[pos + 1]), 192) == 128 and .bit_and(f_u8_i(raw[pos + 2]), 192) == 128) {
+                    out.push(.bit_or(
+                            .bit_or(.shl(.bit_and(b0, 15), 12), .shl(.bit_and(f_u8_i(raw[pos + 1]), 63), 6)),
+                            .bit_and(f_u8_i(raw[pos + 2]), 63),
+                    ));
+                    pos = pos + 3;
+                } else {
+                    if (.bit_and(b0, 248) == 240 and pos + 3 < n
+                        and .bit_and(f_u8_i(raw[pos + 1]), 192) == 128
+                        and .bit_and(f_u8_i(raw[pos + 2]), 192) == 128
+                        and .bit_and(f_u8_i(raw[pos + 3]), 192) == 128) {
+                        out.push(.bit_or(
+                                .bit_or(.shl(.bit_and(b0, 7), 18), .shl(.bit_and(f_u8_i(raw[pos + 1]), 63), 12)),
+                                .bit_or(.shl(.bit_and(f_u8_i(raw[pos + 2]), 63), 6), .bit_and(f_u8_i(raw[pos + 3]), 63)),
+                        ));
+                        pos = pos + 4;
+                    } else {
+                        out.push(0xFFFD);
+                        pos = pos + 1;
+                    };
+                };
+            };
+        };
+    };
+    return out;
+};
+
+pro sized_blend_pixel(rgba[mut, bor]: vec[u8], off: int, r: u8, g: u8, b: u8, a: int): non = {
+    if (a <= 0 or off + 3 >= .len(rgba)) { return; } else {};
+    if (a >= f_u8_i(rgba[off + 3])) {
+        rgba[off] = r;
+        rgba[off + 1] = g;
+        rgba[off + 2] = b;
+        rgba[off + 3] = f_to_u8(a);
+    } else {};
+    return;
+};
+
+pro sized_fill_rect_rgba(
+    rgba[mut, bor]: vec[u8],
+    bw: int,
+    bh: int,
+    rx: int,
+    ry: int,
+    rw: int,
+    rh: int,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: int,
+): non = {
+    var x0: int = .max(0, rx);
+    var y0: int = .max(0, ry);
+    var x1: int = .min(bw, rx + rw);
+    var y1: int = .min(bh, ry + rh);
+    var[mut] row: int = y0;
+    loop (row < y1) {
+        var rbase: int = row * bw * 4;
+        var[mut] col: int = x0;
+        loop (col < x1) {
+            sized_blend_pixel(rgba, rbase + (col * 4), r, g, b, a);
+            col = col + 1;
+        };
+        row = row + 1;
+    };
+    return;
+};
+
+pro sized_glyph_on_face(
+    gf[bor]: ft::FtFace,
+    sel: SelectedFace,
+    is_prim: bol,
+    scaled_px: int,
+    base_px: int,
+    pen_x: int,
+    asc: int,
+    baseline: int,
+    box_w: int,
+    box_h: int,
+    fr: u8,
+    fg: u8,
+    fb: u8,
+    dim_pct: int,
+    out_rgba[mut, bor]: vec[u8],
+): non = {
+    if (not is_prim) { var ok_g: bol = apply_face_size(gf, scaled_px); } else {};
+    var[mut] lflags: i32 = f_mono_load_flags(gf);
+    if (f_ft_has_color(gf)) { lflags = f_to_i32(.bit_or(FT_LOAD_COLOR, FT_LOAD_DEFAULT)); } else {};
+    if (load_render_glyph(gf, sel.gidx, lflags)) {
+        var gs: ft::FtGlyphSlot = ft::FtFace_glyph(gf);
+        var bm: ft::FtBitmap = ft::FtGlyphSlot_bitmap([bor]gs);
+        var bw: int = .widen(ft::FtBitmap_width([bor]bm));
+        var bh: int = .widen(ft::FtBitmap_rows([bor]bm));
+        var mode: int = f_u8_i(ft::FtBitmap_pixel_mode([bor]bm));
+        if (mode == FT_PIXEL_MODE_BGRA and bw > 0 and bh > 0) {
+            var box_sz: int = .max(1, .min(box_h, scaled_px));
+            var[mut] tmp: vec[u8] = f_zero_u8(box_sz * box_sz * 4);
+            downscale_bgra_to_rgba([bor]bm, [mut, bor]tmp, true, box_sz, box_sz);
+            var cy0: int = baseline - asc;
+            var[mut] r: int = 0;
+            loop (r < box_sz) {
+                var dy: int = cy0 + r;
+                if (dy >= 0 and dy < box_h) {
+                    var[mut] c: int = 0;
+                    loop (c < box_sz) {
+                        var dx: int = pen_x + c;
+                        if (dx >= 0 and dx < box_w) {
+                            var sp: int = ((r * box_sz) + c) * 4;
+                            var sa: int = f_u8_i(tmp[sp + 3]);
+                            var a: int = (sa * dim_pct) / 100;
+                            if (a > 0 and sa > 0) {
+                                var ur: int = .min(255, ((f_u8_i(tmp[sp]) * 255) + (sa / 2)) / sa);
+                                var ug: int = .min(255, ((f_u8_i(tmp[sp + 1]) * 255) + (sa / 2)) / sa);
+                                var ub: int = .min(255, ((f_u8_i(tmp[sp + 2]) * 255) + (sa / 2)) / sa);
+                                sized_blend_pixel(out_rgba, ((dy * box_w) + dx) * 4, f_to_u8(ur), f_to_u8(ug), f_to_u8(ub), a);
+                            } else {};
+                        } else {};
+                        c = c + 1;
+                    };
+                } else {};
+                r = r + 1;
+            };
+        } else {
+            if (bw > 0 and bh > 0) {
+                var raw_pitch: int = .widen(ft::FtBitmap_pitch([bor]bm));
+                var[mut] pitch: int = raw_pitch;
+                if (pitch < 0) { pitch = 0 - pitch; } else {};
+                if (pitch > 0) {
+                    var buf: vec[u8] = ft::FtBitmap_buffer([bor]bm, bh * pitch);
+                    var bleft: int = .widen(ft::FtGlyphSlot_bitmap_left([bor]gs));
+                    var btop: int = .widen(ft::FtGlyphSlot_bitmap_top([bor]gs));
+                    var left: int = pen_x + bleft;
+                    var top: int = baseline - btop;
+                    var[mut] r: int = 0;
+                    loop (r < bh) {
+                        var dy: int = top + r;
+                        if (dy >= 0 and dy < box_h) {
+                            var[mut] shear: int = 0;
+                            if (sel.syn_italic) { shear = (baseline - dy) / 4; } else {};
+                            var[mut] srow: int = r;
+                            if (raw_pitch < 0) { srow = (bh - 1) - r; } else {};
+                            var roff: int = srow * pitch;
+                            var[mut] c: int = 0;
+                            loop (c < bw) {
+                                var dx: int = left + c + shear;
+                                if (dx >= 0 and dx < box_w) {
+                                    var v: int = f_bm_pixel_val([bor]buf, mode, roff, c);
+                                    var a: int = (v * dim_pct) / 100;
+                                    if (a > 0) {
+                                        var dp: int = ((dy * box_w) + dx) * 4;
+                                        sized_blend_pixel(out_rgba, dp, fr, fg, fb, a);
+                                        if (sel.syn_bold and dx + 1 < box_w) {
+                                            sized_blend_pixel(out_rgba, dp + 4, fr, fg, fb, (a * 3) / 4);
+                                        } else {};
+                                    } else {};
+                                } else {};
+                                c = c + 1;
+                            };
+                        } else {};
+                        r = r + 1;
+                    };
+                } else {};
+            } else {};
+        };
+    } else {};
+    if (not is_prim) { var ok_r: bol = apply_face_size(gf, base_px); } else {};
+    return;
+};
+
+// Render Kitty sized-text span into an RGBA8 canvas with alignment, color, and decorations.
+pro[exp] rasterize_sized_rgba(
+    f[mut, bor]: FontFace,
+    utf8_text: str,
+    style: int,
+    scale: int,
+    frac_n: int,
+    frac_d: int,
+    valign: int,
+    halign: int,
+    fg_rgb: int,
+    flags: int,
+    faint_pct: int,
+    box_w: int,
+    box_h: int,
+): vec[u8] = {
+    if (not f.ok or .len(utf8_text) == 0 or box_w < 1 or box_h < 1) { return {}; } else {};
+    var base_px: int = f.px_size;
+    var sc: int = .min(7, .max(1, scale));
+    var[mut] scaled_px: int = base_px * sc;
+    if (frac_n > 0 and frac_d > frac_n) {
+        scaled_px = ((base_px * sc * frac_n) + (frac_d / 2)) / frac_d;
+    } else {};
+    scaled_px = .min(512, .max(6, scaled_px));
+
+    var cps: vec[int] = decode_utf8_cps(utf8_text, 256);
+    var ncp: int = .len(cps);
+    if (ncp == 0) { return {}; } else {};
+    var[mut] out_rgba: vec[u8] = f_zero_u8(box_w * box_h * 4);
+
+    var prim: SelectedFace = select_primary_face(f, style);
+    if (not prim.found) { return {}; } else {};
+    var sm: SizedMetrics = face_primary_metrics_scaled(f, prim.slot, scaled_px);
+    if (not sm.ok) { return {}; } else {};
+
+    var[mut] advs: vec[int] = {};
+    var[mut] total_adv: int = 0;
+    var[mut] i: int = 0;
+    loop (i < ncp) {
+        var sel: SelectedFace = select_glyph_face(f, cps[i], style);
+        var[mut] adv: int = sm.default_adv;
+        if (sel.found and sel.gidx != 0) {
+            adv = face_measure_adv(f, sel, prim.slot, scaled_px, sm.default_adv);
+        } else {};
+        advs.push(adv);
+        total_adv = total_adv + adv;
+        i = i + 1;
+    };
+
+    var[mut] ox: int = 0;
+    if (halign == 1) { ox = box_w - total_adv; } else { if (halign == 2) { ox = (box_w - total_adv) / 2; } else {}; };
+    if (ox < 0) { ox = 0; } else {};
+    var[mut] top_y: int = 0;
+    if (valign == 1) { top_y = box_h - sm.line_h; } else { if (valign == 2) { top_y = (box_h - sm.line_h) / 2; } else {}; };
+    var baseline: int = top_y + sm.asc;
+
+    var fr: u8 = f_to_u8(.shr(fg_rgb, 16));
+    var fg: u8 = f_to_u8(.shr(fg_rgb, 8));
+    var fb: u8 = f_to_u8(fg_rgb);
+    var[mut] dim_pct: int = 100;
+    if (.bit_and(flags, 2) != 0) { dim_pct = .min(100, .max(0, faint_pct)); } else {};
+
+    var[mut] pen_x: int = ox;
+    i = 0;
+    loop (i < ncp) {
+        if (cps[i] > 32) {
+            var sel: SelectedFace = select_glyph_face(f, cps[i], style);
+            if (sel.found and sel.gidx != 0) {
+                face_sized_glyph(f, sel, prim.slot, scaled_px, pen_x, sm.asc, baseline, box_w, box_h, fr, fg, fb, dim_pct, [mut, bor]out_rgba);
+            } else {};
+        } else {};
+        pen_x = pen_x + advs[i];
+        i = i + 1;
+    };
+
+    var thick: int = .max(1, sc);
+    var da: int = (255 * dim_pct) / 100;
+    if (.bit_and(flags, 8) != 0) {
+        var[mut] ul_off: int = 1;
+        if (sm.desc > thick) { ul_off = thick; } else {};
+        var[mut] uly: int = baseline + ul_off;
+        if (uly + thick > box_h) { uly = box_h - thick; } else {};
+        sized_fill_rect_rgba([mut, bor]out_rgba, box_w, box_h, ox, uly, total_adv, thick, fr, fg, fb, da);
+    } else {};
+    if (.bit_and(flags, 32) != 0) {
+        sized_fill_rect_rgba([mut, bor]out_rgba, box_w, box_h, ox, baseline - (sm.asc / 2), total_adv, thick, fr, fg, fb, da);
+    } else {};
+    if (.bit_and(flags, 131072) != 0) {
+        sized_fill_rect_rgba([mut, bor]out_rgba, box_w, box_h, ox, .max(0, top_y), total_adv, thick, fr, fg, fb, da);
+    } else {};
+
+    var ok_p: bol = face_apply_size(f, false, prim.slot, 0 - 1, base_px);
+    face_sync_hb(f, false, prim.slot, 0 - 1, base_px);
+    return out_rgba;
+};

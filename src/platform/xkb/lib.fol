@@ -1,0 +1,318 @@
+// libxkbcommon keyboard layout and Compose state wrapper.
+
+use std: pkg = {"std"};
+use xkb: pkg = {"xkb"};
+
+con MOD_SHIFT: int = 1;
+con MOD_CTRL: int = 2;
+con MOD_ALT: int = 4;
+con MOD_SUPER: int = 8;
+con MOD_CAPS: int = 16;
+con MOD_NUM: int = 32;
+con MOD_HYPER: int = 64;
+con MOD_META: int = 128;
+
+con XKB_MOD_INVALID: int = 4294967295;
+con XKB_KEYMAP_FORMAT_TEXT_V1: u32 = 1;
+con XKB_COMPOSE_FEED_ACCEPTED: int = 1;
+con XKB_COMPOSE_COMPOSING: int = 1;
+con XKB_COMPOSE_COMPOSED: int = 2;
+con XKB_COMPOSE_CANCELLED: int = 3;
+
+typ[exp] XkbMap: rec = {
+    ok: bol,
+    ctx: opt[xkb::XkbCtx],
+    keymap: opt[xkb::XkbKeymap],
+    state: opt[xkb::XkbState],
+    compose_table: opt[xkb::XkbComposeTable],
+    compose_state: opt[xkb::XkbComposeState],
+    shift_bit: int,
+    ctrl_bit: int,
+    alt_bit: int,
+    super_bit: int,
+    caps_bit: int,
+    num_bit: int,
+    hyper_bit: int,
+    meta_bit: int,
+    active_group: int,
+};
+
+fun to_u32(v: int): u32 = {
+    if (v <= 0) { return 0; } else {};
+    var out: u32 = .narrow(v) || 0;
+    return out;
+};
+
+fun empty_xkb(): XkbMap = {
+    return {
+        ok = false, ctx = nil, keymap = nil, state = nil, compose_table = nil, compose_state = nil,
+        shift_bit = 1, ctrl_bit = 4, alt_bit = 8, super_bit = 64,
+        caps_bit = 2, num_bit = 16, hyper_bit = 32, meta_bit = 0, active_group = 0,
+    };
+};
+
+fun utf8_first_cp(buf[bor]: vec[i8], n: int): int = {
+    if (n <= 0 or .len(buf) <= 0) { return 0; } else {};
+    var b0: int = .bit_and(.widen(buf[0]), 255);
+    if (b0 < 128) { return b0; } else {};
+    if (.bit_and(b0, 224) == 192 and n >= 2 and .len(buf) >= 2) {
+        var b1: int = .bit_and(.widen(buf[1]), 255);
+        return .bit_or(.shl(.bit_and(b0, 31), 6), .bit_and(b1, 63));
+    } else {};
+    if (.bit_and(b0, 240) == 224 and n >= 3 and .len(buf) >= 3) {
+        var b1: int = .bit_and(.widen(buf[1]), 255);
+        var b2: int = .bit_and(.widen(buf[2]), 255);
+        return .bit_or(.bit_or(.shl(.bit_and(b0, 15), 12), .shl(.bit_and(b1, 63), 6)), .bit_and(b2, 63));
+    } else {};
+    if (.bit_and(b0, 248) == 240 and n >= 4 and .len(buf) >= 4) {
+        var b1: int = .bit_and(.widen(buf[1]), 255);
+        var b2: int = .bit_and(.widen(buf[2]), 255);
+        var b3: int = .bit_and(.widen(buf[3]), 255);
+        return .bit_or(
+            .bit_or(.shl(.bit_and(b0, 7), 18), .shl(.bit_and(b1, 63), 12)),
+            .bit_or(.shl(.bit_and(b2, 63), 6), .bit_and(b3, 63)),
+        );
+    } else {};
+    return 0;
+};
+
+pro mod_bit_for(km[bor]: xkb::XkbKeymap, name: str, fallback: int): int = {
+    var idx: int = .widen(xkb::xkb_keymap_mod_get_index(km, [bor]name));
+    if (idx != XKB_MOD_INVALID and idx >= 0 and idx < 32) { return .shl(1, idx); } else {};
+    return fallback;
+};
+
+pro (XkbMap[mut, bor])cache_mod_bits(): non = {
+    self.shift_bit = 1;
+    self.caps_bit = 2;
+    self.ctrl_bit = 4;
+    self.alt_bit = 8;
+    self.num_bit = 16;
+    self.hyper_bit = 32;
+    self.super_bit = 64;
+    self.meta_bit = 0;
+    when (self.keymap) {
+        on (km) {
+            self.shift_bit = mod_bit_for([bor]km, "Shift", 1);
+            self.caps_bit = mod_bit_for([bor]km, "Lock", 2);
+            self.ctrl_bit = mod_bit_for([bor]km, "Control", 4);
+            self.alt_bit = mod_bit_for([bor]km, "Mod1", 8);
+            self.num_bit = mod_bit_for([bor]km, "Mod2", 16);
+            var h_name: str = "Hyper";
+            var m3_name: str = "Mod3";
+            var[mut] h_idx: int = .widen(xkb::xkb_keymap_mod_get_index([bor]km, [bor]h_name));
+            if (h_idx == XKB_MOD_INVALID) { h_idx = .widen(xkb::xkb_keymap_mod_get_index([bor]km, [bor]m3_name)); } else {};
+            if (h_idx != XKB_MOD_INVALID and h_idx >= 0 and h_idx < 32) { self.hyper_bit = .shl(1, h_idx); } else {};
+            self.super_bit = mod_bit_for([bor]km, "Mod4", 64);
+            self.meta_bit = mod_bit_for([bor]km, "Meta", 0);
+        }
+        * {}
+    };
+    return;
+};
+
+pro try_compose_table(c[bor]: xkb::XkbCtx, loc: str): opt[xkb::XkbComposeTable] = {
+    return xkb::xkb_compose_table_new_from_locale(c, [bor]loc, 0);
+};
+
+pro (XkbMap[mut, bor])init_compose(): non = {
+    var[mut] loc: str = std::os::env("LC_ALL");
+    if (.len(loc) == 0) { loc = std::os::env("LC_CTYPE"); } else {};
+    if (.len(loc) == 0) { loc = std::os::env("LANG"); } else {};
+    if (.len(loc) == 0) { loc = "C.UTF-8"; } else {};
+    when (self.ctx) {
+        on (c) {
+            var[mut] have_tbl: bol = false;
+            when (try_compose_table([bor]c, loc)) {
+                on (t) { have_tbl = true; self.compose_table = [mov]t; }
+                * {}
+            };
+            if (not have_tbl) {
+                when (try_compose_table([bor]c, "en_US.UTF-8")) {
+                    on (t) { have_tbl = true; self.compose_table = [mov]t; }
+                    * {}
+                };
+            } else {};
+            if (not have_tbl) {
+                when (try_compose_table([bor]c, "C")) {
+                    on (t) { have_tbl = true; self.compose_table = [mov]t; }
+                    * {}
+                };
+            } else {};
+            when (self.compose_table) { on (t) { self.compose_state = xkb::xkb_compose_state_new([bor]t, 0); } * {} };
+        }
+        * {}
+    };
+    return;
+};
+
+pro[exp] xkb_open(): XkbMap = {
+    var[mut] m: XkbMap = empty_xkb();
+    if (not xkb::available()) { return [mov]m; } else {};
+    when (xkb::xkb_context_new(0)) {
+        on (c) {
+            m.ok = true;
+            m.ctx = [mov]c;
+        }
+        * {}
+    };
+    if (not m.ok) { return [mov]m; } else {};
+    when (m.ctx) { on (c) { m.keymap = xkb::xkb_keymap_new_from_names([bor]c, 0); } * {} };
+    when (m.keymap) { on (km) { m.state = xkb::xkb_state_new([bor]km); } * {} };
+    m.cache_mod_bits();
+    m.init_compose();
+    return [mov]m;
+};
+
+pro[exp] (XkbMap[mut, bor])close(): non = {
+    when (self.compose_state) { on (cs) { xkb::xkb_compose_state_unref([bor]cs); } * {} };
+    self.compose_state = nil;
+    when (self.compose_table) { on (ct) { xkb::xkb_compose_table_unref([bor]ct); } * {} };
+    self.compose_table = nil;
+    when (self.state) { on (st) { xkb::xkb_state_unref([bor]st); } * {} };
+    self.state = nil;
+    when (self.keymap) { on (km) { xkb::xkb_keymap_unref([bor]km); } * {} };
+    self.keymap = nil;
+    when (self.ctx) { on (c) { xkb::xkb_context_unref([bor]c); } * {} };
+    self.ctx = nil;
+    self.ok = false;
+    return;
+};
+
+pro[exp] (XkbMap[mut, bor])load_keymap(keymap_str: str): int = {
+    if (not self.ok or .len(keymap_str) == 0) { return 0 - 1; } else {};
+    var[mut] new_km: opt[xkb::XkbKeymap] = nil;
+    when (self.ctx) {
+        on (c) { new_km = xkb::xkb_keymap_new_from_string([bor]c, [bor]keymap_str, XKB_KEYMAP_FORMAT_TEXT_V1, 0); }
+        * {}
+    };
+    var[mut] ok_pair: bol = false;
+    var[mut] keep_km: opt[xkb::XkbKeymap] = nil;
+    var[mut] keep_st: opt[xkb::XkbState] = nil;
+    when (new_km) {
+        on (km) {
+            when (xkb::xkb_state_new([bor]km)) {
+                on (st) {
+                    ok_pair = true;
+                    keep_st = [mov]st;
+                    keep_km = [mov]km;
+                }
+                * {
+                    xkb::xkb_keymap_unref([bor]km);
+                }
+            };
+        }
+        * {}
+    };
+    if (not ok_pair) { return 0 - 1; } else {};
+    when (self.state) { on (old_st) { xkb::xkb_state_unref([bor]old_st); } * {} };
+    when (self.keymap) { on (old_km) { xkb::xkb_keymap_unref([bor]old_km); } * {} };
+    self.keymap = [mov]keep_km;
+    self.state = [mov]keep_st;
+    self.active_group = 0;
+    self.cache_mod_bits();
+    when (self.compose_state) { on (cs) { xkb::xkb_compose_state_reset([bor]cs); } * {} };
+    return 0;
+};
+
+pro[exp] (XkbMap[mut, bor])set_group(group: int): non = {
+    if (group >= 0) { self.active_group = group; } else { self.active_group = 0; };
+    return;
+};
+
+pro apply_text_mods(self[bor]: XkbMap, st[bor]: xkb::XkbState, mods_mask: int): non = {
+    var[mut] dep: int = 0;
+    var[mut] lck: int = 0;
+    if (.bit_and(mods_mask, MOD_SHIFT) != 0) { dep = .bit_or(dep, self.shift_bit); } else {};
+    if (.bit_and(mods_mask, MOD_CAPS) != 0) { lck = .bit_or(lck, self.caps_bit); } else {};
+    if (.bit_and(mods_mask, MOD_NUM) != 0) { lck = .bit_or(lck, self.num_bit); } else {};
+    var ign: u32 = xkb::xkb_state_update_mask(st, to_u32(dep), 0, to_u32(lck), 0, 0, to_u32(self.active_group));
+    return;
+};
+
+pro[exp] (XkbMap[bor])key_utf32(evdev_code: int, mods_mask: int): int = {
+    if (not self.ok or evdev_code < 0) { return 0; } else {};
+    when (self.state) {
+        on (st) {
+            apply_text_mods(self, [bor]st, mods_mask);
+            return .widen(xkb::xkb_state_key_get_utf32([bor]st, to_u32(evdev_code + 8)));
+        }
+        * {}
+    };
+    return 0;
+};
+
+pro[exp] (XkbMap[bor])key_feed(evdev_code: int, mods_mask: int): int = {
+    if (not self.ok or evdev_code < 0) { return 0; } else {};
+    when (self.state) {
+        on (st) {
+            apply_text_mods(self, [bor]st, mods_mask);
+            var kc: u32 = to_u32(evdev_code + 8);
+            var non_text: int = MOD_CTRL + MOD_ALT + MOD_SUPER + MOD_HYPER + MOD_META;
+            if (.bit_and(mods_mask, non_text) != 0) { return .widen(xkb::xkb_state_key_get_utf32([bor]st, kc)); } else {};
+            when (self.compose_state) {
+                on (cs) {
+                    var sym: u32 = xkb::xkb_state_key_get_one_sym([bor]st, kc);
+                    var sym_i: int = .widen(sym);
+                    if (sym_i != 0) {
+                        var res: int = .widen(xkb::xkb_compose_state_feed([bor]cs, sym));
+                        var cst: int = .widen(xkb::xkb_compose_state_get_status([bor]cs));
+                        if (res == XKB_COMPOSE_FEED_ACCEPTED and cst == XKB_COMPOSE_COMPOSING) { return 0 - 1; } else {};
+                        if (cst == XKB_COMPOSE_COMPOSED) {
+                            var[mut] cp: int = 0;
+                            var csym: u32 = xkb::xkb_compose_state_get_one_sym([bor]cs);
+                            var csym_i: int = .widen(csym);
+                            if (csym_i != 0) { cp = .widen(xkb::xkb_keysym_to_utf32(csym)); } else {};
+                            if (cp == 0) {
+                                var[mut] buf: vec[i8] = {};
+                                var[mut] bi: int = 0;
+                                loop (bi < 32) { buf.push(0); bi = bi + 1; };
+                                var n: int = .widen(xkb::xkb_compose_state_get_utf8([bor]cs, [mut, bor]buf));
+                                if (n > 0) { cp = utf8_first_cp([bor]buf, n); } else {};
+                            } else {};
+                            xkb::xkb_compose_state_reset([bor]cs);
+                            return cp;
+                        } else {};
+                        if (cst == XKB_COMPOSE_CANCELLED) {
+                            xkb::xkb_compose_state_reset([bor]cs);
+                            return 0 - 2;
+                        } else {};
+                    } else {};
+                }
+                * {}
+            };
+            return .widen(xkb::xkb_state_key_get_utf32([bor]st, kc));
+        }
+        * {}
+    };
+    return 0;
+};
+
+pro[exp] (XkbMap[bor])key_level(evdev_code: int, level: int): int = {
+    if (not self.ok or evdev_code < 0) { return 0; } else {};
+    when (self.state) {
+        on (st) {
+            var[mut] dep: int = 0;
+            if (level == 1) { dep = self.shift_bit; } else {};
+            var[mut] grp: int = self.active_group;
+            if (level == 2) { grp = 0; } else {};
+            var ign: u32 = xkb::xkb_state_update_mask([bor]st, to_u32(dep), 0, 0, 0, 0, to_u32(grp));
+            var sym: u32 = xkb::xkb_state_key_get_one_sym([bor]st, to_u32(evdev_code + 8));
+            return .widen(xkb::xkb_keysym_to_utf32(sym));
+        }
+        * {}
+    };
+    return 0;
+};
+
+pro[exp] (XkbMap[bor])key_sym(evdev_code: int, mods_mask: int): int = {
+    if (not self.ok or evdev_code < 0) { return 0; } else {};
+    when (self.state) {
+        on (st) {
+            apply_text_mods(self, [bor]st, mods_mask);
+            return .widen(xkb::xkb_state_key_get_one_sym([bor]st, to_u32(evdev_code + 8)));
+        }
+        * {}
+    };
+    return 0;
+};

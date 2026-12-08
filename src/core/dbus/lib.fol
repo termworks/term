@@ -1,0 +1,453 @@
+// Pure-FOL D-Bus 1.0 session bus client for portal appearance and desktop notifications.
+
+use std: pkg = {"std"};
+
+con[exp] DBUS_EV_COLOR_SCHEME: int = 1;
+con[exp] DBUS_EV_ACTIVATED: int = 2;
+
+con DBUS_NOTIFY_CAP: int = 64;
+
+typ[exp] NotifySlot: rec = {
+    id_str: str,
+    dbus_id: int,
+    used: bol,
+};
+
+typ[exp] DbusClient: rec = {
+    fd: int,
+    next_serial: int,
+    rx: vec[u8],
+    color_scheme: int,
+    color_scheme_changed: bol,
+    activated: bol,
+    slots: vec[NotifySlot],
+};
+
+pro dbus_self_uid(): int = {
+    if (.file_exists("/proc/self/status")) {
+        var lines: vec[str] = std::strn::lines(.read_file("/proc/self/status"));
+        var[mut] i: int = 0;
+        loop (i < .len(lines)) {
+            var line: str = lines[i];
+            if (std::strn::starts_with(line, "Uid:")) {
+                var rest: str = std::strn::trim(std::strn::sub(line, 4, .len(line) - 4));
+                var bs: vec[u8] = .str_bytes(rest);
+                var[mut] k: int = 0;
+                loop (k < .len(bs) and dbus_u8_i(bs[k]) >= 48 and dbus_u8_i(bs[k]) <= 57) { k = k + 1; };
+                if (k > 0) { return std::strn::to_int(std::strn::sub(rest, 0, k), 0); } else {};
+            } else {};
+            i = i + 1;
+        };
+    } else {};
+    return 0;
+};
+
+fun dbus_uid_hex(uid: int): str = {
+    var bs: vec[u8] = .str_bytes(std::fmt::int_to_str(uid));
+    var[mut] out: vec[u8] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(bs)) {
+        var b: int = dbus_u8_i(bs[i]);
+        out.push(dbus_i_u8(dbus_hex_char(.bit_and(.shr(b, 4), 15))));
+        out.push(dbus_i_u8(dbus_hex_char(.bit_and(b, 15))));
+        i = i + 1;
+    };
+    return .str_from_bytes(out);
+};
+
+pro dbus_write_all(fd: int, data[bor]: vec[u8], timeout_ms: int): bol = {
+    var total: int = .len(data);
+    if (total == 0) { return true; } else {};
+    var deadline: int = std::time::now_ms() + timeout_ms;
+    var[mut] off: int = 0;
+    loop (off < total) {
+        var end: int = .min(total, off + 8192);
+        var[mut] chunk: vec[u8] = {};
+        var[mut] i: int = off;
+        loop (i < end) { chunk.push(data[i]); i = i + 1; };
+        var w: int = std::unix::write(fd, chunk);
+        if (w > 0) {
+            off = off + w;
+        } else {
+            if (std::os::error_kind() != std::os::ERR_WOULD_BLOCK) { return false; } else {};
+            var rem: int = deadline - std::time::now_ms();
+            if (rem <= 0) { return false; } else {};
+            var ready: vec[int] = std::unix::poll({ fd }, { std::unix::POLL_OUT }, rem);
+            if (.len(ready) < 2) { return false; } else {};
+            var rev: int = ready[1];
+            if (.bit_and(rev, std::unix::POLL_ERR) != 0 or .bit_and(rev, std::unix::POLL_HUP) != 0) {
+                return false;
+            } else {};
+        };
+    };
+    return true;
+};
+
+fun inert_dbus_client(): DbusClient = {
+    return {
+        fd = 0 - 1, next_serial = 1, rx = {},
+        color_scheme = 0, color_scheme_changed = false, activated = false,
+        slots = {},
+    };
+};
+
+pro (DbusClient[mut, bor])compact_rx(consumed: int): non = {
+    if (consumed <= 0) { return; } else {};
+    var cur: vec[u8] = self.rx;
+    var[mut] rest: vec[u8] = {};
+    var[mut] i: int = consumed;
+    loop (i < .len(cur)) { rest.push(cur[i]); i = i + 1; };
+    self.rx = rest;
+    return;
+};
+
+pro (DbusClient[mut, bor])sasl_auth(): bol = {
+    var auth_line: vec[u8] = .str_bytes("AUTH EXTERNAL " + dbus_uid_hex(dbus_self_uid()) + "\r\n");
+    var[mut] init_bs: vec[u8] = { dbus_i_u8(0) };
+    var[mut] ai: int = 0;
+    loop (ai < .len(auth_line)) { init_bs.push(auth_line[ai]); ai = ai + 1; };
+    if (not dbus_write_all(self.fd, [bor]init_bs, 500)) { return false; } else {};
+
+    var deadline: int = std::time::now_ms() + 500;
+    var[mut] authed: bol = false;
+    loop (true) {
+        var rlen: int = .len(self.rx);
+        var[mut] crlf: int = 0 - 1;
+        var[mut] i: int = 0;
+        loop (i + 1 < rlen) {
+            if (dbus_u8_i(self.rx[i]) == 13 and dbus_u8_i(self.rx[i + 1]) == 10) { crlf = i; break; } else {};
+            i = i + 1;
+        };
+        if (crlf >= 0) {
+            var line: str = dbus_slice_str([bor]self.rx, 0, crlf);
+            self.compact_rx(crlf + 2);
+            authed = std::strn::starts_with(line, "OK ");
+            break;
+        } else {};
+        if (rlen > 4096) { return false; } else {};
+        var rem: int = deadline - std::time::now_ms();
+        if (rem <= 0) { return false; } else {};
+        var ready: vec[int] = std::unix::poll({ self.fd }, { std::unix::POLL_IN }, rem);
+        if (.len(ready) < 2) { return false; } else {};
+        var chunk: vec[u8] = std::unix::read(self.fd, 1024);
+        if (.len(chunk) == 0) {
+            if (std::os::error_kind() != std::os::ERR_WOULD_BLOCK) { return false; } else {};
+        } else {
+            var[mut] ci: int = 0;
+            loop (ci < .len(chunk)) { self.rx.push(chunk[ci]); ci = ci + 1; };
+        };
+    };
+    if (not authed) { return false; } else {};
+    var begin_bs: vec[u8] = .str_bytes("BEGIN\r\n");
+    return dbus_write_all(self.fd, [bor]begin_bs, 500);
+};
+
+pro (DbusClient[mut, bor])send_call(
+    dest: str, path: str, iface: str, member: str, sig: str, body[bor]: vec[u8],
+): int = {
+    if (self.fd < 0) { return 0; } else {};
+    var s: int = self.next_serial;
+    self.next_serial = s + 1;
+    var msg: vec[u8] = build_message(DBUS_MSG_METHOD_CALL, s, dest, path, iface, member, sig, body);
+    if (not dbus_write_all(self.fd, [bor]msg, 500)) { return 0; } else {};
+    return s;
+};
+
+pro (DbusClient[mut, bor])handle_signal(msg: DbusMsg): non = {
+    if (msg.msg_type != DBUS_MSG_SIGNAL) { return; } else {};
+    if (msg.iface == "org.freedesktop.portal.Settings" and msg.member == "SettingChanged") {
+        var[mut] r: DbusReader = dbus_reader(msg.body);
+        var ns: str = r.read_string();
+        var key: str = r.read_string();
+        if (ns == "org.freedesktop.appearance" and key == "color-scheme") {
+            var v: int = r.read_variant_u32();
+            if (v >= 0 and v <= 2 and v != self.color_scheme) {
+                self.color_scheme = v;
+                self.color_scheme_changed = true;
+            } else {};
+        } else {};
+        return;
+    } else {};
+    if (msg.iface == "org.freedesktop.Notifications" and msg.member == "ActionInvoked") {
+        var[mut] r: DbusReader = dbus_reader(msg.body);
+        var nid: int = r.read_u32();
+        var act: str = r.read_string();
+        if (nid > 0) {
+            var[mut] i: int = 0;
+            loop (i < .len(self.slots)) {
+                if (self.slots[i].used and self.slots[i].dbus_id == nid) { self.activated = true; break; } else {};
+                i = i + 1;
+            };
+        } else {};
+        return;
+    } else {};
+    if (msg.iface == "org.freedesktop.Notifications" and msg.member == "NotificationClosed") {
+        var[mut] r: DbusReader = dbus_reader(msg.body);
+        var nid: int = r.read_u32();
+        if (nid > 0) {
+            var[mut] ss: vec[NotifySlot] = self.slots;
+            var[mut] i: int = 0;
+            loop (i < .len(ss)) {
+                if (ss[i].used and ss[i].dbus_id == nid) {
+                    ss[i] = { id_str = "", dbus_id = 0, used = false };
+                    break;
+                } else {};
+                i = i + 1;
+            };
+            self.slots = ss;
+        } else {};
+        return;
+    } else {};
+    return;
+};
+
+pro (DbusClient[mut, bor])wait_reply(want_serial: int, timeout_ms: int): DbusMsg = {
+    if (self.fd < 0 or want_serial <= 0) { return empty_dbus_msg(0); } else {};
+    var deadline: int = std::time::now_ms() + timeout_ms;
+    loop (true) {
+        var[mut] off: int = 0;
+        var[mut] found: DbusMsg = empty_dbus_msg(0);
+        var[mut] bad: bol = false;
+        loop (true) {
+            var m: DbusMsg = parse_message([bor]self.rx, off);
+            if (not m.ok) {
+                if (m.consumed < 0) { bad = true; } else {};
+                break;
+            } else {};
+            off = off + m.consumed;
+            if ((m.msg_type == DBUS_MSG_METHOD_RETURN or m.msg_type == DBUS_MSG_ERROR) and m.reply_serial == want_serial) {
+                found = m;
+                break;
+            } else {
+                self.handle_signal(m);
+            };
+        };
+        if (off > 0) { self.compact_rx(off); } else {};
+        if (bad) { self.close(); return empty_dbus_msg(0); } else {};
+        if (found.ok) { return found; } else {};
+
+        var rem: int = deadline - std::time::now_ms();
+        if (rem <= 0) { return empty_dbus_msg(0); } else {};
+        var ready: vec[int] = std::unix::poll({ self.fd }, { std::unix::POLL_IN }, rem);
+        if (.len(ready) < 2) { return empty_dbus_msg(0); } else {};
+        var chunk: vec[u8] = std::unix::read(self.fd, 8192);
+        if (.len(chunk) == 0) {
+            if (std::os::error_kind() != std::os::ERR_WOULD_BLOCK) { self.close(); return empty_dbus_msg(0); } else {};
+        } else {
+            var[mut] ci: int = 0;
+            loop (ci < .len(chunk)) { self.rx.push(chunk[ci]); ci = ci + 1; };
+        };
+    };
+    return empty_dbus_msg(0);
+};
+
+pro (DbusClient[mut, bor])add_match(rule: str): non = {
+    var[mut] b: DbusBuf = dbus_buf();
+    b.string_val(rule);
+    var s: int = self.send_call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s", [bor]b.data);
+    return;
+};
+
+pro[exp] dbus_open(): DbusClient = {
+    var env_addr: str = std::os::env("DBUS_SESSION_BUS_ADDRESS");
+    var[mut] path: str = "";
+    if (.len(env_addr) > 0) { path = parse_bus_address(env_addr); } else {};
+    if (.len(path) == 0) {
+        var rdir: str = std::os::env("XDG_RUNTIME_DIR");
+        if (.len(rdir) > 0) { path = std::path::join(rdir, "bus"); } else {};
+    } else {};
+    if (.len(path) == 0) { return inert_dbus_client(); } else {};
+
+    var fd: int = std::unix::connect(path, std::unix::SOCK_STREAM);
+    if (fd < 0) { return inert_dbus_client(); } else {};
+    var nb: int = std::unix::set_nonblock(fd, true);
+
+    var[mut] c: DbusClient = inert_dbus_client();
+    c.fd = fd;
+    if (not c.sasl_auth()) { c.close(); return c; } else {};
+
+    var empty_body: vec[u8] = {};
+    var hello_s: int = c.send_call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", [bor]empty_body);
+    var hello_rep: DbusMsg = c.wait_reply(hello_s, 500);
+    if (not hello_rep.ok or hello_rep.msg_type != DBUS_MSG_METHOD_RETURN) { c.close(); return c; } else {};
+
+    var[mut] cs_body: DbusBuf = dbus_buf();
+    cs_body.string_val("org.freedesktop.appearance");
+    cs_body.string_val("color-scheme");
+    var cs_s: int = c.send_call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings", "Read", "ss", [bor]cs_body.data);
+    var cs_rep: DbusMsg = c.wait_reply(cs_s, 500);
+    if (cs_rep.ok and cs_rep.msg_type == DBUS_MSG_METHOD_RETURN) {
+        var[mut] r: DbusReader = dbus_reader(cs_rep.body);
+        var v: int = r.read_variant_u32();
+        if (v >= 0 and v <= 2) { c.color_scheme = v; } else {};
+    } else {};
+
+    c.add_match("type='signal',interface='org.freedesktop.portal.Settings',member='SettingChanged',path='/org/freedesktop/portal/desktop'");
+    c.add_match("type='signal',interface='org.freedesktop.Notifications',member='ActionInvoked',path='/org/freedesktop/Notifications'");
+    c.add_match("type='signal',interface='org.freedesktop.Notifications',member='NotificationClosed',path='/org/freedesktop/Notifications'");
+    return c;
+};
+
+fun[exp] (DbusClient[bor])fd_handle(): int = {
+    return self.fd;
+};
+
+fun[exp] (DbusClient[bor])color_scheme_val(): int = {
+    return self.color_scheme;
+};
+
+pro[exp] (DbusClient[mut, bor])poll_events(): int = {
+    if (self.fd >= 0) {
+        var[mut] reads: int = 0;
+        loop (reads < 16) {
+            var chunk: vec[u8] = std::unix::read(self.fd, 8192);
+            if (.len(chunk) == 0) {
+                if (std::os::error_kind() != std::os::ERR_WOULD_BLOCK) { self.close(); } else {};
+                break;
+            } else {
+                var[mut] ci: int = 0;
+                loop (ci < .len(chunk)) { self.rx.push(chunk[ci]); ci = ci + 1; };
+                reads = reads + 1;
+            };
+        };
+
+        var[mut] off: int = 0;
+        var[mut] msgs: int = 0;
+        var[mut] bad: bol = false;
+        loop (msgs < 64) {
+            var m: DbusMsg = parse_message([bor]self.rx, off);
+            if (not m.ok) {
+                if (m.consumed < 0) { bad = true; } else {};
+                break;
+            } else {};
+            off = off + m.consumed;
+            self.handle_signal(m);
+            msgs = msgs + 1;
+        };
+        if (off > 0) { self.compact_rx(off); } else {};
+        if (bad) { self.close(); } else {};
+    } else {};
+
+    var[mut] mask: int = 0;
+    if (self.color_scheme_changed) { self.color_scheme_changed = false; mask = .bit_or(mask, DBUS_EV_COLOR_SCHEME); } else {};
+    if (self.activated) { self.activated = false; mask = .bit_or(mask, DBUS_EV_ACTIVATED); } else {};
+    return mask;
+};
+
+fun (DbusClient[bor])find_notify_id(id_str: str): int = {
+    if (.len(id_str) == 0) { return 0; } else {};
+    var[mut] i: int = 0;
+    loop (i < .len(self.slots)) {
+        if (self.slots[i].used and self.slots[i].id_str == id_str) { return self.slots[i].dbus_id; } else {};
+        i = i + 1;
+    };
+    return 0;
+};
+
+pro (DbusClient[mut, bor])save_notify_slot(id_str: str, dbus_id: int): non = {
+    if (dbus_id <= 0) { return; } else {};
+    var[mut] ss: vec[NotifySlot] = self.slots;
+    var[mut] free_i: int = 0 - 1;
+    var[mut] i: int = 0;
+    loop (i < .len(ss)) {
+        if (ss[i].used and .len(id_str) > 0 and ss[i].id_str == id_str) {
+            ss[i] = { id_str = id_str, dbus_id = dbus_id, used = true };
+            self.slots = ss;
+            return;
+        } else {};
+        if (not ss[i].used and free_i < 0) { free_i = i; } else {};
+        i = i + 1;
+    };
+    var slot: NotifySlot = { id_str = id_str, dbus_id = dbus_id, used = true };
+    if (free_i >= 0) { ss[free_i] = slot; } else {
+        if (.len(ss) < DBUS_NOTIFY_CAP) { ss.push(slot); } else { ss[0] = slot; };
+    };
+    self.slots = ss;
+    return;
+};
+
+pro[exp] (DbusClient[mut, bor])notify(
+    id_str: str, title: str, body: str, urgency: int, icon_name: str, timeout_ms: int,
+): int = {
+    if (self.fd < 0) { return 0; } else {};
+    var replaces_id: int = self.find_notify_id(id_str);
+    var[mut] app_icon: str = icon_name;
+    if (.len(app_icon) == 0) { app_icon = "utilities-terminal"; } else {};
+    var[mut] summary: str = title;
+    if (.len(summary) == 0) { summary = "term"; } else {};
+    var[mut] urg: int = urgency;
+    if (urg < 0) { urg = 0; } else {};
+    if (urg > 2) { urg = 2; } else {};
+
+    var[mut] b: DbusBuf = dbus_buf();
+    b.string_val("term");
+    b.u32_le(replaces_id);
+    b.string_val(app_icon);
+    b.string_val(summary);
+    b.string_val(body);
+
+    b.align(4);
+    var act_len_pos: int = .len(b.data);
+    b.u32_le(0);
+    var act_start: int = .len(b.data);
+    b.string_val("default");
+    b.string_val("Focus");
+    b.patch_u32_le(act_len_pos, .len(b.data) - act_start);
+
+    b.align(4);
+    var hints_len_pos: int = .len(b.data);
+    b.u32_le(0);
+    b.align(8);
+    var hints_start: int = .len(b.data);
+
+    b.align(8);
+    b.string_val("urgency");
+    b.signature("y");
+    b.u8_val(urg);
+
+    b.align(8);
+    b.string_val("desktop-entry");
+    b.signature("s");
+    b.string_val("term");
+
+    b.patch_u32_le(hints_len_pos, .len(b.data) - hints_start);
+    b.i32_le(timeout_ms);
+
+    var s: int = self.send_call("org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "Notify", "susssasa{sv}i", [bor]b.data);
+    var rep: DbusMsg = self.wait_reply(s, 1500);
+    if (rep.ok and rep.msg_type == DBUS_MSG_METHOD_RETURN) {
+        var[mut] r: DbusReader = dbus_reader(rep.body);
+        var nid: int = r.read_u32();
+        if (nid > 0) { self.save_notify_slot(id_str, nid); return nid; } else {};
+    } else {};
+    return 0;
+};
+
+pro[exp] (DbusClient[mut, bor])close_notify(id_str: str): int = {
+    if (self.fd < 0 or .len(id_str) == 0) { return 0; } else {};
+    var[mut] nid: int = 0;
+    var[mut] ss: vec[NotifySlot] = self.slots;
+    var[mut] i: int = 0;
+    loop (i < .len(ss)) {
+        if (ss[i].used and ss[i].id_str == id_str) {
+            nid = ss[i].dbus_id;
+            ss[i] = { id_str = "", dbus_id = 0, used = false };
+            break;
+        } else {};
+        i = i + 1;
+    };
+    self.slots = ss;
+    if (nid <= 0) { return 0; } else {};
+
+    var[mut] b: DbusBuf = dbus_buf();
+    b.u32_le(nid);
+    var s: int = self.send_call("org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "CloseNotification", "u", [bor]b.data);
+    var rep: DbusMsg = self.wait_reply(s, 1000);
+    return 1;
+};
+
+pro[exp] (DbusClient[mut, bor])close(): non = {
+    if (self.fd >= 0) { var cl: int = std::unix::close(self.fd); self.fd = 0 - 1; } else {};
+    self.rx = {};
+    return;
+};

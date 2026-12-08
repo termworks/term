@@ -1,0 +1,412 @@
+// Pure-FOL Kitty MediaStore: RGBA8 frame storage, compositing, and conversion.
+use std: pkg = {"std"};
+
+con[exp] MEDIA_MAX_DIM: int = 16384;
+con[exp] MEDIA_MAX_BYTES: int = 134217728;
+con[exp] MEDIA_MAX_FRAMES: int = 4096;
+
+typ[exp] MediaFrame: rec = {
+    rgba: vec[u8],
+    generation: int,
+};
+
+typ[exp] MediaImage: rec = {
+    storage_id: int,
+    width: int,
+    height: int,
+    frames: vec[MediaFrame],
+};
+
+typ[exp] MediaStore: rec = {
+    gen_clock: int,
+    images: vec[MediaImage],
+};
+
+fun media_u8_i(b: u8): int = {
+    var v: int = .widen(b);
+    return v;
+};
+
+fun media_i_u8(v: int): u8 = {
+    var b: u8 = .narrow(.bit_and(v, 255)) || 0;
+    return b;
+};
+
+fun media_clamp_u8(v: int): u8 = {
+    if (v <= 0) { return media_i_u8(0); } else {};
+    if (v >= 255) { return media_i_u8(255); } else {};
+    return media_i_u8(v);
+};
+
+fun copy_u8_prefix(src[bor]: vec[u8], count: int): vec[u8] = {
+    var n: int = .min(count, .len(src));
+    var[mut] out: vec[u8] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        out.push(src[i]);
+        i = i + 1;
+    };
+    return out;
+};
+
+fun fill_canvas_rgba(w: int, h: int, bg_rgb: int, bg_alpha: int): vec[u8] = {
+    var r: u8 = media_i_u8(.bit_and(.shr(bg_rgb, 16), 255));
+    var g: u8 = media_i_u8(.bit_and(.shr(bg_rgb, 8), 255));
+    var b: u8 = media_i_u8(.bit_and(bg_rgb, 255));
+    var a: u8 = media_i_u8(.bit_and(bg_alpha, 255));
+    var count: int = w * h;
+    var[mut] out: vec[u8] = {};
+    var[mut] i: int = 0;
+    loop (i < count) {
+        out.push(r);
+        out.push(g);
+        out.push(b);
+        out.push(a);
+        i = i + 1;
+    };
+    return out;
+};
+
+fun[exp] new_media_store(): MediaStore = {
+    return { gen_clock = 0, images = {} };
+};
+
+fun[exp] (MediaStore[bor])find_image_idx(storage_id: int): int = {
+    if (storage_id <= 0) { return 0 - 1; } else {};
+    var imgs: vec[MediaImage] = self.images;
+    var n: int = .len(imgs);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (imgs[i].storage_id == storage_id) { return i; } else {};
+        i = i + 1;
+    };
+    return 0 - 1;
+};
+
+fun resolve_frame_slot(fc: int, frame_idx: int): int = {
+    var idx: int = frame_idx - 1;
+    if (idx < 0 or idx >= fc) { return 0; } else {};
+    return idx;
+};
+
+fun[exp] (MediaStore[bor])has_frame(storage_id: int, frame_idx: int): bol = {
+    var img_idx: int = self.find_image_idx(storage_id);
+    if (img_idx < 0) { return false; } else {};
+    var img: MediaImage = self.images[img_idx];
+    var fc: int = .len(img.frames);
+    if (fc < 1) { return false; } else {};
+    var slot: int = resolve_frame_slot(fc, frame_idx);
+    return .len(img.frames[slot].rgba) > 0;
+};
+
+fun[exp] (MediaStore[bor])frame_width(storage_id: int): int = {
+    var img_idx: int = self.find_image_idx(storage_id);
+    if (img_idx < 0) { return 0; } else {};
+    return self.images[img_idx].width;
+};
+
+fun[exp] (MediaStore[bor])frame_height(storage_id: int): int = {
+    var img_idx: int = self.find_image_idx(storage_id);
+    if (img_idx < 0) { return 0; } else {};
+    return self.images[img_idx].height;
+};
+
+fun[exp] (MediaStore[bor])frame_generation(storage_id: int, frame_idx: int): int = {
+    var img_idx: int = self.find_image_idx(storage_id);
+    if (img_idx < 0) { return 0; } else {};
+    var img: MediaImage = self.images[img_idx];
+    var fc: int = .len(img.frames);
+    if (fc < 1) { return 0; } else {};
+    var slot: int = resolve_frame_slot(fc, frame_idx);
+    if (.len(img.frames[slot].rgba) == 0) { return 0; } else {};
+    return img.frames[slot].generation;
+};
+
+fun[exp] (MediaStore[bor])frame_rgba(storage_id: int, frame_idx: int): vec[u8] = {
+    var img_idx: int = self.find_image_idx(storage_id);
+    if (img_idx < 0) { return {}; } else {};
+    var img: MediaImage = self.images[img_idx];
+    var fc: int = .len(img.frames);
+    if (fc < 1) { return {}; } else {};
+    var slot: int = resolve_frame_slot(fc, frame_idx);
+    return img.frames[slot].rgba;
+};
+
+fun[exp] rgb24_to_rgba32(src[bor]: vec[u8], w: int, h: int): vec[u8] = {
+    if (w < 1 or h < 1 or w > MEDIA_MAX_DIM or h > MEDIA_MAX_DIM) { return {}; } else {};
+    var px_n: int = w * h;
+    var need_in: int = px_n * 3;
+    var need_out: int = px_n * 4;
+    if (need_out > MEDIA_MAX_BYTES or .len(src) < need_in) { return {}; } else {};
+    var ff: u8 = media_i_u8(255);
+    var[mut] out: vec[u8] = {};
+    var[mut] i: int = 0;
+    loop (i < px_n) {
+        var off: int = i * 3;
+        out.push(src[off]);
+        out.push(src[off + 1]);
+        out.push(src[off + 2]);
+        out.push(ff);
+        i = i + 1;
+    };
+    return out;
+};
+
+// Blit an RGBA8 sub-rectangle with replace (comp_mode == 1) or Porter-Duff source-over.
+
+pro[exp] blit_rgba_rect(
+    dst[mut, bor]: vec[u8],
+    dst_w: int,
+    dst_h: int,
+    dst_x: int,
+    dst_y: int,
+    src[bor]: vec[u8],
+    src_stride_w: int,
+    src_x: int,
+    src_y: int,
+    w: int,
+    h: int,
+    comp_mode: int,
+): non = {
+    if (w <= 0 or h <= 0 or dst_w <= 0 or dst_h <= 0 or src_stride_w <= 0) { return; } else {};
+    var dst_len: int = .len(dst);
+    var src_len: int = .len(src);
+    var ry0: int = .max(0, .max(0 - dst_y, 0 - src_y));
+    var ry1: int = .min(h, dst_h - dst_y);
+    var rx0: int = .max(0, .max(0 - dst_x, 0 - src_x));
+    var rx1: int = .min(w, .min(dst_w - dst_x, src_stride_w - src_x));
+    var[mut] ry: int = ry0;
+    loop (ry < ry1) {
+        var ty: int = dst_y + ry;
+        var sy: int = src_y + ry;
+        var srow: int = ((sy * src_stride_w) + src_x) * 4;
+        var drow: int = (ty * dst_w) * 4;
+        var[mut] rx: int = rx0;
+        loop (rx < rx1) {
+            var tx: int = dst_x + rx;
+            var soff: int = srow + (rx * 4);
+            var doff: int = drow + (tx * 4);
+            if (soff + 3 < src_len and doff + 3 < dst_len) {
+                if (comp_mode == 1) {
+                    dst[doff] = src[soff];
+                    dst[doff + 1] = src[soff + 1];
+                    dst[doff + 2] = src[soff + 2];
+                    dst[doff + 3] = src[soff + 3];
+                } else {
+                    var sa: int = media_u8_i(src[soff + 3]);
+                    if (sa > 0) {
+                        var da: int = media_u8_i(dst[doff + 3]);
+                        if (sa == 255 or da == 0) {
+                            dst[doff] = src[soff];
+                            dst[doff + 1] = src[soff + 1];
+                            dst[doff + 2] = src[soff + 2];
+                            dst[doff + 3] = src[soff + 3];
+                        } else {
+                            var inv: int = 255 - sa;
+                            var sa_w: int = sa * 255;
+                            var da_w: int = da * inv;
+                            var ao_num: int = sa_w + da_w;
+                            var half: int = ao_num / 2;
+                            var r0: int = ((media_u8_i(src[soff]) * sa_w) + (media_u8_i(dst[doff]) * da_w) + half) / ao_num;
+                            var g0: int = ((media_u8_i(src[soff + 1]) * sa_w) + (media_u8_i(dst[doff + 1]) * da_w) + half) / ao_num;
+                            var b0: int = ((media_u8_i(src[soff + 2]) * sa_w) + (media_u8_i(dst[doff + 2]) * da_w) + half) / ao_num;
+                            var a0: int = (ao_num + 127) / 255;
+                            dst[doff] = media_clamp_u8(r0);
+                            dst[doff + 1] = media_clamp_u8(g0);
+                            dst[doff + 2] = media_clamp_u8(b0);
+                            dst[doff + 3] = media_clamp_u8(a0);
+                        };
+                    } else {};
+                };
+            } else {};
+            rx = rx + 1;
+        };
+        ry = ry + 1;
+    };
+    return;
+};
+
+pro[exp] (MediaStore[mut, bor])upload_rgba(
+    storage_id: int,
+    frame_idx: int,
+    is_edit: bol,
+    dec_w: int,
+    dec_h: int,
+    dec_rgba[bor]: vec[u8],
+    dst_x: int,
+    dst_y: int,
+    base_frame: int,
+    comp_mode: int,
+    bg_rgb: int,
+    bg_alpha: int,
+): int = {
+    if (storage_id <= 0 or frame_idx < 1 or frame_idx > MEDIA_MAX_FRAMES) { return 0 - 1; } else {};
+
+    if (frame_idx == 1 and not is_edit) {
+        if (dec_w < 1 or dec_h < 1 or dec_w > MEDIA_MAX_DIM or dec_h > MEDIA_MAX_DIM) { return 0 - 1; } else {};
+        var need: int = dec_w * dec_h * 4;
+        if (need > MEDIA_MAX_BYTES or .len(dec_rgba) < need) { return 0 - 1; } else {};
+        var root_rgba: vec[u8] = copy_u8_prefix(dec_rgba, need);
+        self.gen_clock = self.gen_clock + 1;
+        var f0: MediaFrame = { rgba = root_rgba, generation = self.gen_clock };
+        var slot: MediaImage = { storage_id = storage_id, width = dec_w, height = dec_h, frames = { f0 } };
+        var existing: int = self.find_image_idx(storage_id);
+        if (existing >= 0) {
+            self.images[existing] = slot;
+        } else {
+            self.images.push(slot);
+        };
+        return 0;
+    } else {};
+
+    var idx: int = self.find_image_idx(storage_id);
+    if (idx < 0) { return 0 - 1; } else {};
+    if (.len(dec_rgba) > 0) {
+        if (dec_w < 1 or dec_h < 1 or dec_w > MEDIA_MAX_DIM or dec_h > MEDIA_MAX_DIM) { return 0 - 1; } else {};
+        var dneed: int = dec_w * dec_h * 4;
+        if (dneed > MEDIA_MAX_BYTES or .len(dec_rgba) < dneed) { return 0 - 1; } else {};
+    } else {};
+    var[mut] img: MediaImage = self.images[idx];
+    if (img.width < 1 or img.height < 1) { return 0 - 1; } else {};
+    var canvas_bytes: int = img.width * img.height * 4;
+    if (canvas_bytes > MEDIA_MAX_BYTES) { return 0 - 1; } else {};
+
+    if (not is_edit) {
+        loop (.len(img.frames) < frame_idx) {
+            var cur_fc: int = .len(img.frames);
+            var[mut] canvas: vec[u8] = {};
+            if (cur_fc == frame_idx - 1 and base_frame >= 1 and base_frame <= cur_fc and .len(img.frames[base_frame - 1].rgba) >= canvas_bytes) {
+                var base_buf: vec[u8] = img.frames[base_frame - 1].rgba;
+                canvas = copy_u8_prefix([bor]base_buf, canvas_bytes);
+            } else {
+                canvas = fill_canvas_rgba(img.width, img.height, bg_rgb, bg_alpha);
+            };
+            self.gen_clock = self.gen_clock + 1;
+            img.frames.push({ rgba = canvas, generation = self.gen_clock });
+        };
+    } else {
+        if (frame_idx > .len(img.frames) or .len(img.frames[frame_idx - 1].rgba) == 0) {
+            return 0 - 1;
+        } else {};
+    };
+
+    if (dec_w > 0 and dec_h > 0 and .len(dec_rgba) >= dec_w * dec_h * 4) {
+        var[mut] tf: MediaFrame = img.frames[frame_idx - 1];
+        var[mut] tbuf: vec[u8] = tf.rgba;
+        blit_rgba_rect([mut, bor]tbuf, img.width, img.height, dst_x, dst_y, dec_rgba, dec_w, 0, 0, dec_w, dec_h, comp_mode);
+        self.gen_clock = self.gen_clock + 1;
+        tf.rgba = tbuf;
+        tf.generation = self.gen_clock;
+        img.frames[frame_idx - 1] = tf;
+    } else {};
+
+    self.images[idx] = img;
+    return 0;
+};
+
+fun extract_rgba_subrect(src[bor]: vec[u8], stride_w: int, sx: int, sy: int, w: int, h: int): vec[u8] = {
+    var[mut] out: vec[u8] = {};
+    var[mut] ry: int = 0;
+    loop (ry < h) {
+        var row_off: int = (((sy + ry) * stride_w) + sx) * 4;
+        var row_bytes: int = w * 4;
+        var[mut] k: int = 0;
+        loop (k < row_bytes) {
+            out.push(src[row_off + k]);
+            k = k + 1;
+        };
+        ry = ry + 1;
+    };
+    return out;
+};
+
+pro[exp] (MediaStore[mut, bor])compose_frame(
+    storage_id: int,
+    src_frame: int,
+    dst_frame: int,
+    src_x: int,
+    src_y: int,
+    dst_x: int,
+    dst_y: int,
+    w: int,
+    h: int,
+    comp_mode: int,
+): int = {
+    var idx: int = self.find_image_idx(storage_id);
+    if (idx < 0) { return 0 - 1; } else {};
+    var[mut] img: MediaImage = self.images[idx];
+    var fc: int = .len(img.frames);
+    if (src_frame < 1 or src_frame > fc or dst_frame < 1 or dst_frame > fc) { return 0 - 1; } else {};
+    var sbuf: vec[u8] = img.frames[src_frame - 1].rgba;
+    var[mut] dbuf: vec[u8] = img.frames[dst_frame - 1].rgba;
+    if (.len(sbuf) == 0 or .len(dbuf) == 0) { return 0 - 1; } else {};
+
+    var[mut] cw: int = w;
+    var[mut] ch: int = h;
+    var[mut] sx: int = src_x;
+    var[mut] sy: int = src_y;
+    var[mut] dx: int = dst_x;
+    var[mut] dy: int = dst_y;
+    if (cw <= 0) { cw = img.width; } else {};
+    if (ch <= 0) { ch = img.height; } else {};
+    if (sx < 0 - img.width or sy < 0 - img.height) { return 0; } else {};
+    if (sx < 0) {
+        var nw: int = cw + sx;
+        var ndx: int = dx - sx;
+        if (nw <= 0 or ndx > 2147483647 or ndx < 0 - 2147483648) { return 0; } else {};
+        cw = nw;
+        dx = ndx;
+        sx = 0;
+    } else {};
+    if (sy < 0) {
+        var nh: int = ch + sy;
+        var ndy: int = dy - sy;
+        if (nh <= 0 or ndy > 2147483647 or ndy < 0 - 2147483648) { return 0; } else {};
+        ch = nh;
+        dy = ndy;
+        sy = 0;
+    } else {};
+    if (sx >= img.width or sy >= img.height) { return 0; } else {};
+    if (cw > img.width - sx) { cw = img.width - sx; } else {};
+    if (ch > img.height - sy) { ch = img.height - sy; } else {};
+    if (cw <= 0 or ch <= 0) { return 0; } else {};
+
+    if (src_frame == dst_frame) {
+        var tmp: vec[u8] = extract_rgba_subrect([bor]sbuf, img.width, sx, sy, cw, ch);
+        blit_rgba_rect([mut, bor]dbuf, img.width, img.height, dx, dy, [bor]tmp, cw, 0, 0, cw, ch, comp_mode);
+    } else {
+        blit_rgba_rect([mut, bor]dbuf, img.width, img.height, dx, dy, [bor]sbuf, img.width, sx, sy, cw, ch, comp_mode);
+    };
+    self.gen_clock = self.gen_clock + 1;
+    img.frames[dst_frame - 1] = { rgba = dbuf, generation = self.gen_clock };
+    self.images[idx] = img;
+    return 0;
+};
+
+pro[exp] (MediaStore[mut, bor])delete_image(storage_id: int): non = {
+    if (storage_id <= 0) { return; } else {};
+    var idx: int = self.find_image_idx(storage_id);
+    if (idx < 0) { return; } else {};
+    var last: int = .len(self.images) - 1;
+    if (idx < last) {
+        self.images[idx] = self.images[last];
+    } else {};
+    self.images.pop();
+    return;
+};
+
+pro[exp] (MediaStore[mut, bor])delete_frames(storage_id: int): non = {
+    var idx: int = self.find_image_idx(storage_id);
+    if (idx < 0) { return; } else {};
+    var[mut] img: MediaImage = self.images[idx];
+    if (.len(img.frames) <= 1) { return; } else {};
+    var f0: MediaFrame = img.frames[0];
+    img.frames = { f0 };
+    self.images[idx] = img;
+    return;
+};
+
+pro[exp] (MediaStore[mut, bor])clear(): non = {
+    self.images = {};
+    return;
+};

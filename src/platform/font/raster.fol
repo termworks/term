@@ -1,0 +1,444 @@
+// FreeType stem darkening, bitmap downscaling, compositing, and glyph rasterization.
+
+pro push_le32(out[mut, bor]: vec[u8], v: int): non = {
+    out.push(f_to_u8(v));
+    out.push(f_to_u8(.shr(v, 8)));
+    out.push(f_to_u8(.shr(v, 16)));
+    out.push(f_to_u8(.shr(v, 24)));
+    return;
+};
+
+// Enable FreeType stem darkening on CFF, Type1, T1CID, and autofitter modules.
+pro apply_ft_stem_darkening(lib[bor]: ft::FtLib): non = {
+    var no_dark: vec[u8] = { 0 };
+    var[mut] params: vec[u8] = {};
+    var vals: vec[int] = { 500, 350, 1000, 350, 1667, 250, 2333, 0 };
+    var[mut] i: int = 0;
+    loop (i < 8) {
+        push_le32([mut, bor]params, vals[i]);
+        i = i + 1;
+    };
+    var p_no: str = "no-stem-darkening";
+    var p_dp: str = "darkening-parameters";
+    var m_cff: str = "cff";
+    var m_t1: str = "type1";
+    var m_cid: str = "t1cid";
+    var m_af: str = "autofitter";
+    var r1: i32 = ft::FT_Property_Set(lib, [bor]m_cff, [bor]p_no, [bor]no_dark);
+    var r2: i32 = ft::FT_Property_Set(lib, [bor]m_t1, [bor]p_no, [bor]no_dark);
+    var r3: i32 = ft::FT_Property_Set(lib, [bor]m_cid, [bor]p_no, [bor]no_dark);
+    var r4: i32 = ft::FT_Property_Set(lib, [bor]m_af, [bor]p_no, [bor]no_dark);
+    var r5: i32 = ft::FT_Property_Set(lib, [bor]m_af, [bor]p_dp, [bor]params);
+    return;
+};
+
+fun f_fmin(a: flt, b: flt): flt = {
+    if (a < b) { return a; } else {};
+    return b;
+};
+
+fun f_fmax(a: flt, b: flt): flt = {
+    if (a > b) { return a; } else {};
+    return b;
+};
+
+fun f_ceil_pos(x: flt): int = {
+    var ci: int = .flt_to_int(x);
+    if (.int_to_flt(ci) < x) { return ci + 1; } else {};
+    return ci;
+};
+
+fun f_bm_pixel_val(buf[bor]: vec[u8], mode: int, row_off: int, col: int): int = {
+    if (mode == FT_PIXEL_MODE_MONO) {
+        var idx: int = row_off + .shr(col, 3);
+        if (idx < 0 or idx >= .len(buf)) { return 0; } else {};
+        var mask: int = .shr(128, .bit_and(col, 7));
+        if (.bit_and(f_u8_i(buf[idx]), mask) != 0) { return 255; } else {};
+        return 0;
+    } else {};
+    var idx: int = row_off + col;
+    if (idx < 0 or idx >= .len(buf)) { return 0; } else {};
+    return f_u8_i(buf[idx]);
+};
+
+// Box-filter a BGRA color bitmap into aspect-fitted RGBA or alpha-only output.
+pro downscale_bgra_to_rgba(
+    bm[bor]: ft::FtBitmap,
+    dst[mut, bor]: vec[u8],
+    is_rgba: bol,
+    out_w: int,
+    out_h: int,
+): non = {
+    var bw: int = .widen(ft::FtBitmap_width(bm));
+    var bh: int = .widen(ft::FtBitmap_rows(bm));
+    var raw_pitch: int = .widen(ft::FtBitmap_pitch(bm));
+    var[mut] pitch: int = raw_pitch;
+    if (pitch < 0) { pitch = 0 - pitch; } else {};
+    if (bw <= 0 or bh <= 0 or pitch <= 0) { return; } else {};
+    var buf: vec[u8] = ft::FtBitmap_buffer(bm, bh * pitch);
+    var blen: int = .len(buf);
+
+    var[mut] dw: int = out_w;
+    var[mut] dh: int = out_h;
+    var[mut] ox: int = 0;
+    var[mut] oy: int = 0;
+    if (bw * dh > bh * dw) {
+        dh = .max(1, (bh * dw) / bw);
+        oy = (out_h - dh) / 2;
+    } else {
+        dw = .max(1, (bw * dh) / bh);
+        ox = (out_w - dw) / 2;
+    };
+
+    var[mut] dy: int = 0;
+    loop (dy < dh) {
+        var sy0: int = (dy * bh) / dh;
+        var sy1: int = .min(bh, .max(sy0 + 1, (((dy + 1) * bh) + dh - 1) / dh));
+        var[mut] dx: int = 0;
+        loop (dx < dw) {
+            var sx0: int = (dx * bw) / dw;
+            var sx1: int = .min(bw, .max(sx0 + 1, (((dx + 1) * bw) + dw - 1) / dw));
+            var[mut] sr: int = 0;
+            var[mut] sg: int = 0;
+            var[mut] sb: int = 0;
+            var[mut] sa: int = 0;
+            var[mut] cnt: int = 0;
+            var[mut] sy: int = sy0;
+            loop (sy < sy1) {
+                var[mut] srow: int = sy;
+                if (raw_pitch < 0) { srow = (bh - 1) - sy; } else {};
+                var roff: int = srow * pitch;
+                var[mut] sx: int = sx0;
+                loop (sx < sx1) {
+                    var poff: int = roff + (sx * 4);
+                    if (poff + 3 < blen) {
+                        sb = sb + f_u8_i(buf[poff]);
+                        sg = sg + f_u8_i(buf[poff + 1]);
+                        sr = sr + f_u8_i(buf[poff + 2]);
+                        sa = sa + f_u8_i(buf[poff + 3]);
+                        cnt = cnt + 1;
+                    } else {};
+                    sx = sx + 1;
+                };
+                sy = sy + 1;
+            };
+            if (cnt > 0) {
+                var half: int = cnt / 2;
+                if (is_rgba) {
+                    var di: int = (((oy + dy) * out_w) + (ox + dx)) * 4;
+                    dst[di] = f_to_u8((sr + half) / cnt);
+                    dst[di + 1] = f_to_u8((sg + half) / cnt);
+                    dst[di + 2] = f_to_u8((sb + half) / cnt);
+                    dst[di + 3] = f_to_u8((sa + half) / cnt);
+                } else {
+                    var di: int = ((oy + dy) * out_w) + (ox + dx);
+                    dst[di] = f_to_u8((sa + half) / cnt);
+                };
+            } else {};
+            dx = dx + 1;
+        };
+        dy = dy + 1;
+    };
+    return;
+};
+
+// Area-weighted fractional downscale of an oversized mono bitmap centered in the cell.
+pro downscale_mono_centered(
+    bm[bor]: ft::FtBitmap,
+    out_mono[mut, bor]: vec[u8],
+    out_w: int,
+    out_h: int,
+): non = {
+    var bw: int = .widen(ft::FtBitmap_width(bm));
+    var bh: int = .widen(ft::FtBitmap_rows(bm));
+    var raw_pitch: int = .widen(ft::FtBitmap_pitch(bm));
+    var mode: int = f_u8_i(ft::FtBitmap_pixel_mode(bm));
+    var[mut] pitch: int = raw_pitch;
+    if (pitch < 0) { pitch = 0 - pitch; } else {};
+    if (bw <= 0 or bh <= 0 or pitch <= 0) { return; } else {};
+    var buf: vec[u8] = ft::FtBitmap_buffer(bm, bh * pitch);
+
+    var[mut] pad_x: int = 0;
+    var[mut] pad_y: int = 0;
+    if (out_w >= 10) { pad_x = 1; } else {};
+    if (out_h >= 12) { pad_y = 1; } else {};
+    var[mut] dw: int = out_w - (pad_x * 2);
+    var[mut] dh: int = out_h - (pad_y * 2);
+    if (bw * dh > bh * dw) {
+        dh = .max(1, (bh * dw) / bw);
+    } else {
+        dw = .max(1, (bw * dh) / bh);
+    };
+    var ox: int = (out_w - dw) / 2;
+    var oy: int = (out_h - dh) / 2;
+    var scale_x: flt = .int_to_flt(bw) / .int_to_flt(dw);
+    var scale_y: flt = .int_to_flt(bh) / .int_to_flt(dh);
+
+    var[mut] dy: int = 0;
+    loop (dy < dh) {
+        var fy0: flt = .int_to_flt(dy) * scale_y;
+        var fy1: flt = .int_to_flt(dy + 1) * scale_y;
+        var sy0: int = .max(0, .flt_to_int(fy0));
+        var sy1: int = .min(bh, f_ceil_pos(fy1));
+        var[mut] dx: int = 0;
+        loop (dx < dw) {
+            var fx0: flt = .int_to_flt(dx) * scale_x;
+            var fx1: flt = .int_to_flt(dx + 1) * scale_x;
+            var sx0: int = .max(0, .flt_to_int(fx0));
+            var sx1: int = .min(bw, f_ceil_pos(fx1));
+            var[mut] sum: flt = 0.0;
+            var[mut] wsum: flt = 0.0;
+            var[mut] sy: int = sy0;
+            loop (sy < sy1) {
+                var wy: flt = f_fmin(.int_to_flt(sy + 1), fy1) - f_fmax(.int_to_flt(sy), fy0);
+                if (wy > 0.0) {
+                    var[mut] srow: int = sy;
+                    if (raw_pitch < 0) { srow = (bh - 1) - sy; } else {};
+                    var roff: int = srow * pitch;
+                    var[mut] sx: int = sx0;
+                    loop (sx < sx1) {
+                        var wx: flt = f_fmin(.int_to_flt(sx + 1), fx1) - f_fmax(.int_to_flt(sx), fx0);
+                        if (wx > 0.0) {
+                            var w: flt = wx * wy;
+                            var v: int = f_bm_pixel_val([bor]buf, mode, roff, sx);
+                            sum = sum + (w * .int_to_flt(v));
+                            wsum = wsum + w;
+                        } else {};
+                        sx = sx + 1;
+                    };
+                } else {};
+                sy = sy + 1;
+            };
+            if (wsum > 0.0) {
+                var ai: int = .min(255, .max(0, .flt_to_int((sum / wsum) + 0.5)));
+                var di: int = ((oy + dy) * out_w) + (ox + dx);
+                if (ai > f_u8_i(out_mono[di])) { out_mono[di] = f_to_u8(ai); } else {};
+            } else {};
+            dx = dx + 1;
+        };
+        dy = dy + 1;
+    };
+    return;
+};
+
+// Composite a mono/gray bitmap onto out_mono with optional synthetic bold and italic shear.
+pro composite_mono_bitmap(
+    baseline: int,
+    bm[bor]: ft::FtBitmap,
+    left: int,
+    top: int,
+    syn_bold: bol,
+    syn_italic: bol,
+    out_mono[mut, bor]: vec[u8],
+    out_w: int,
+    out_h: int,
+): non = {
+    var bw: int = .widen(ft::FtBitmap_width(bm));
+    var bh: int = .widen(ft::FtBitmap_rows(bm));
+    var raw_pitch: int = .widen(ft::FtBitmap_pitch(bm));
+    var mode: int = f_u8_i(ft::FtBitmap_pixel_mode(bm));
+    var[mut] pitch: int = raw_pitch;
+    if (pitch < 0) { pitch = 0 - pitch; } else {};
+    if (bw <= 0 or bh <= 0 or pitch <= 0) { return; } else {};
+    var buf: vec[u8] = ft::FtBitmap_buffer(bm, bh * pitch);
+
+    var[mut] r: int = 0;
+    loop (r < bh) {
+        var dy: int = top + r;
+        if (dy >= 0 and dy < out_h) {
+            var[mut] shear: int = 0;
+            if (syn_italic) { shear = (baseline - dy) / 4; } else {};
+            var[mut] srow: int = r;
+            if (raw_pitch < 0) { srow = (bh - 1) - r; } else {};
+            var roff: int = srow * pitch;
+            var[mut] c: int = 0;
+            loop (c < bw) {
+                var dx: int = left + c + shear;
+                if (dx >= 0 and dx < out_w) {
+                    var v: int = f_bm_pixel_val([bor]buf, mode, roff, c);
+                    var idx: int = (dy * out_w) + dx;
+                    if (v > f_u8_i(out_mono[idx])) { out_mono[idx] = f_to_u8(v); } else {};
+                    if (syn_bold and dx + 1 < out_w) {
+                        var bv: int = (v * 3) / 4;
+                        if (bv > f_u8_i(out_mono[idx + 1])) { out_mono[idx + 1] = f_to_u8(bv); } else {};
+                    } else {};
+                } else {};
+                c = c + 1;
+            };
+        } else {};
+        r = r + 1;
+    };
+    return;
+};
+
+pro load_render_glyph(face[bor]: ft::FtFace, gidx: int, load_flags: i32): bol = {
+    if (gidx <= 0) { return false; } else {};
+    if (ft::FT_Load_Glyph(face, f_to_u32(gidx), load_flags) != 0) { return false; } else {};
+    var slot: ft::FtGlyphSlot = ft::FtFace_glyph(face);
+    return ft::FT_Render_Glyph([bor]slot, FT_RENDER_MODE_NORMAL) == 0;
+};
+
+pro rasterize_cell_on_face(
+    face[bor]: ft::FtFace,
+    baseline: int,
+    sel: SelectedFace,
+    out_w: int,
+    out_h: int,
+    want_rgba: bol,
+    pua_normalize: bol,
+): RasterResult = {
+    var empty: RasterResult = { kind = GLYPH_NONE, mono = {}, rgba = {} };
+    var has_col: bol = f_ft_has_color(face);
+    var use_color: bol = want_rgba and has_col;
+    var[mut] lflags: i32 = f_mono_load_flags(face);
+    if (use_color) { lflags = f_to_i32(.bit_or(FT_LOAD_COLOR, FT_LOAD_DEFAULT)); } else {};
+    var[mut] rendered: bol = load_render_glyph(face, sel.gidx, lflags);
+    if (rendered and not use_color and has_col) {
+        var gs0: ft::FtGlyphSlot = ft::FtFace_glyph(face);
+        var bm0: ft::FtBitmap = ft::FtGlyphSlot_bitmap([bor]gs0);
+        var bw0: int = .widen(ft::FtBitmap_width([bor]bm0));
+        var bh0: int = .widen(ft::FtBitmap_rows([bor]bm0));
+        if (bw0 == 0 or bh0 == 0) { rendered = false; } else {};
+    } else {};
+    if (not rendered) {
+        if (not use_color and has_col) {
+            rendered = load_render_glyph(face, sel.gidx, f_to_i32(.bit_or(FT_LOAD_COLOR, FT_LOAD_DEFAULT)));
+        } else {};
+        if (not rendered) { return empty; } else {};
+    } else {};
+
+    var slot: ft::FtGlyphSlot = ft::FtFace_glyph(face);
+    var bm: ft::FtBitmap = ft::FtGlyphSlot_bitmap([bor]slot);
+    var bw: int = .widen(ft::FtBitmap_width([bor]bm));
+    var bh: int = .widen(ft::FtBitmap_rows([bor]bm));
+    var mode: int = f_u8_i(ft::FtBitmap_pixel_mode([bor]bm));
+
+    if (mode == FT_PIXEL_MODE_BGRA and bw > 0 and bh > 0) {
+        if (want_rgba) {
+            var[mut] rgba: vec[u8] = f_zero_u8(out_w * out_h * 4);
+            downscale_bgra_to_rgba([bor]bm, [mut, bor]rgba, true, out_w, out_h);
+            return { kind = GLYPH_COLOR, mono = {}, rgba = rgba };
+        } else {};
+        var[mut] mono: vec[u8] = f_zero_u8(out_w * out_h);
+        downscale_bgra_to_rgba([bor]bm, [mut, bor]mono, false, out_w, out_h);
+        return { kind = GLYPH_MONO, mono = mono, rgba = {} };
+    } else {};
+
+    var[mut] out_mono: vec[u8] = f_zero_u8(out_w * out_h);
+    if (bw <= 0 or bh <= 0) { return { kind = GLYPH_MONO, mono = out_mono, rgba = {} }; } else {};
+
+    var[mut] left: int = .widen(ft::FtGlyphSlot_bitmap_left([bor]slot));
+    var btop: int = .widen(ft::FtGlyphSlot_bitmap_top([bor]slot));
+    var[mut] top: int = baseline - btop;
+    if (pua_normalize) {
+        if (bw > out_w or bh > out_h) {
+            downscale_mono_centered([bor]bm, [mut, bor]out_mono, out_w, out_h);
+            return { kind = GLYPH_MONO, mono = out_mono, rgba = {} };
+        } else {};
+        if (left < 0 or left + bw > out_w or top < 0 or top + bh > out_h) {
+            left = (out_w - bw) / 2;
+            top = (out_h - bh) / 2;
+        } else {};
+    } else {
+        if (sel.is_fallback) {
+            if ((left < 0 or left + bw > out_w) and bw <= out_w) { left = (out_w - bw) / 2; } else {};
+            if ((top < 0 or top + bh > out_h) and bh <= out_h) { top = (out_h - bh) / 2; } else {};
+        } else {
+            if (left < 0 and left + bw <= out_w) { left = 0; } else {};
+        };
+    };
+    composite_mono_bitmap(baseline, [bor]bm, left, top, sel.syn_bold, sel.syn_italic, [mut, bor]out_mono, out_w, out_h);
+    return { kind = GLYPH_MONO, mono = out_mono, rgba = {} };
+};
+
+pro[exp] rasterize_cell(
+    f[mut, bor]: FontFace,
+    codepoint: int,
+    style: int,
+    out_w: int,
+    out_h: int,
+    want_rgba: bol,
+    pua_normalize: bol,
+): RasterResult = {
+    var empty: RasterResult = { kind = GLYPH_NONE, mono = {}, rgba = {} };
+    if (not f.ok or codepoint < 32 or out_w < 1 or out_h != f.cell_h) { return empty; } else {};
+    var sel: SelectedFace = select_glyph_face(f, codepoint, style);
+    if (not sel.found or sel.gidx == 0) { return empty; } else {};
+    return face_rasterize_cell(f, sel, out_w, out_h, want_rgba, pua_normalize);
+};
+
+pro[exp] rasterize_u8(f[mut, bor]: FontFace, codepoint: int, style: int, out_w: int, out_h: int): vec[u8] = {
+    var res: RasterResult = rasterize_cell(f, codepoint, style, out_w, out_h, false, false);
+    if (res.kind == GLYPH_NONE) { return {}; } else {};
+    return res.mono;
+};
+
+pro[exp] rasterize(f[mut, bor]: FontFace, codepoint: int, style: int): vec[int] = {
+    if (not f.ok or codepoint < 32) { return {}; } else {};
+    var cw: int = f.cell_w;
+    var ch: int = f.cell_h;
+    var[mut] out_w: int = cw;
+    if (.bit_and(style, 4) != 0) { out_w = cw * 2; } else {};
+    var u8buf: vec[u8] = rasterize_u8(f, codepoint, .bit_and(style, 3), out_w, ch);
+    var n: int = .len(u8buf);
+    if (n == 0) { return {}; } else {};
+    var[mut] out: vec[int] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        out.push(f_u8_i(u8buf[i]));
+        i = i + 1;
+    };
+    return out;
+};
+
+pro rasterize_shaped_on_face(
+    face[bor]: ft::FtFace,
+    baseline: int,
+    prim: SelectedFace,
+    glyphs[bor]: vec[ShapedGlyph],
+    out_w: int,
+    out_h: int,
+): vec[u8] = {
+    var ng: int = .len(glyphs);
+    var[mut] out_alpha: vec[u8] = f_zero_u8(out_w * out_h);
+    var[mut] pen_x: int = 0;
+    var[mut] pen_y: int = 0;
+    var[mut] any: bol = false;
+    var lflags: i32 = f_mono_load_flags(face);
+    var[mut] i: int = 0;
+    loop (i < ng) {
+        var g: ShapedGlyph = glyphs[i];
+        if (g.glyph_id != 0 and load_render_glyph(face, g.glyph_id, lflags)) {
+            var slot: ft::FtGlyphSlot = ft::FtFace_glyph(face);
+            var bm: ft::FtBitmap = ft::FtGlyphSlot_bitmap([bor]slot);
+            var bw: int = .widen(ft::FtBitmap_width([bor]bm));
+            var bh: int = .widen(ft::FtBitmap_rows([bor]bm));
+            if (bw > 0 and bh > 0) {
+                var bleft: int = .widen(ft::FtGlyphSlot_bitmap_left([bor]slot));
+                var btop: int = .widen(ft::FtGlyphSlot_bitmap_top([bor]slot));
+                var dx: int = f_fixed6_round(pen_x + g.x_offset) + bleft;
+                var dy: int = baseline - f_fixed6_round(pen_y + g.y_offset) - btop;
+                composite_mono_bitmap(baseline, [bor]bm, dx, dy, prim.syn_bold, prim.syn_italic, [mut, bor]out_alpha, out_w, out_h);
+                any = true;
+            } else {};
+        } else {};
+        pen_x = pen_x + g.x_advance;
+        pen_y = pen_y + g.y_advance;
+        i = i + 1;
+    };
+    if (any) { return out_alpha; } else {};
+    return {};
+};
+
+pro[exp] rasterize_shaped_u8(
+    f[mut, bor]: FontFace,
+    style: int,
+    glyphs: vec[ShapedGlyph],
+    out_w: int,
+    out_h: int,
+): vec[u8] = {
+    if (not f.ok or .len(glyphs) == 0 or out_w < 1 or out_h != f.cell_h) { return {}; } else {};
+    var prim: SelectedFace = select_primary_face(f, style);
+    if (not prim.found) { return {}; } else {};
+    return face_rasterize_shaped(f, prim, [bor]glyphs, out_w, out_h);
+};

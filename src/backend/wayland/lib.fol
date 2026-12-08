@@ -1,13 +1,17 @@
 use std: pkg = {"std"};
-use plat: pkg = {"plat"};
+use pfont: loc = {"../../platform/font"};
+use pgpu: loc = {"../../platform/gpu"};
 use app: loc = {"../../core/app"};
 use config: loc = {"../../core/config"};
 use grid: loc = {"../../core/screen"};
 use osc: loc = {"../../core/screen/osc"};
 use kitty: loc = {"../../core/screen/kitty"};
+use media: loc = {"../../core/media"};
 use input: loc = {"../../core/input"};
 use ipc: loc = {"../../core/ipc"};
+use dbus: loc = {"../../core/dbus"};
 use render: loc = {"../../render"};
+use xkb_mod: loc = {"../../platform/xkb"};
 use wayland: loc = {"protocol"};
 
 pro resolve_shell(cfg: app::Config): str = {
@@ -24,9 +28,13 @@ pro write_all_pty(master: int, data[bor]: vec[int]): non = {
     var[mut] sent: int = 0;
     var[mut] attempts: int = 0;
     loop (sent < total and attempts < 64) {
-        var[mut] slice: vec[int] = {};
+        var[mut] slice: vec[u8] = {};
         var[mut] i: int = sent;
-        loop (i < total) { slice.push(data[i]); i = i + 1; };
+        loop (i < total) {
+            var b: u8 = .narrow(.bit_and(data[i], 255)) || 0;
+            slice.push(b);
+            i = i + 1;
+        };
         var n: int = std::unix::write(master, slice);
         if (n > 0) {
             sent = sent + n;
@@ -57,14 +65,14 @@ pro open_config_watcher(cfg_path: str): int = {
     return ino;
 };
 
-pro load_wayland_keymap(xkb[bor]: plat::XkbMap, fd: int, size: int): non = {
+pro load_wayland_keymap(xkb[mut, bor]: xkb_mod::XkbMap, fd: int, size: int): non = {
     if (fd < 0 or size <= 1) { return; } else {};
     var map: int = std::unix::mmap_open(fd, 0, size, std::unix::PROT_READ, false);
     if (map > 0) {
-        var bytes: vec[int] = std::unix::mmap_read_bytes(map, 0, size - 1);
+        var bytes: vec[u8] = std::unix::mmap_read_bytes(map, 0, size - 1);
         var text: str = .str_from_bytes(bytes);
         if (.len(text) > 0) {
-            var loaded: i32 = plat::term_xkb_load_keymap(xkb, [bor]text);
+            var loaded: int = xkb.load_keymap(text);
         } else {};
         var mc: int = std::unix::mmap_close(map);
     } else {};
@@ -72,9 +80,8 @@ pro load_wayland_keymap(xkb[bor]: plat::XkbMap, fd: int, size: int): non = {
 };
 
 pro wayland_event_loop(
-    xkb[bor]: plat::XkbMap,
-    media[bor]: plat::MediaStore,
-    face[bor]: plat::FontFace,
+    xkb[mut, bor]: xkb_mod::XkbMap,
+    face[mut, bor]: pfont::FontFace,
     has_face: bol,
     initial_atlas: render::FontAtlas,
     initial_cfg: app::Config,
@@ -97,8 +104,8 @@ pro wayland_event_loop(
     } else {};
     var init_es: int = client.effective_scale_120();
     if (live_face and init_es > 120) {
-        var ipx: i32 = to_i32_w(scaled_font_px(cfg.font_size, init_es));
-        if (plat::term_font_set_size(face, ipx) == 0) {
+        var ipx: int = scaled_font_px(cfg.font_size, init_es);
+        if (pfont::set_size(face, ipx) == 0) {
             atlas = render::build_atlas_ft(face);
             cfg.cell_w = atlas.cell_w;
             cfg.cell_h = atlas.cell_h;
@@ -143,8 +150,8 @@ pro wayland_event_loop(
     var[mut] screen: grid::Screen = grid::new_screen(g.cols, g.rows, cfg.fg_rgb, cfg.bg_rgb);
     screen.set_pixel_size(g.cols * cfg.cell_w, g.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
     screen.set_term_name(sp.term_name);
-    var dbus: plat::DbusClient = plat::term_dbus_open() || return 1;
-    var dbus_fd: int = render::adopt_dbus_handle([bor]dbus);
+    var[mut] db: dbus::DbusClient = dbus::dbus_open();
+    var dbus_fd: int = db.fd_handle();
     var blink_fd: int = std::unix::timerfd_open(true);
     if (blink_fd >= 0) {
         var armed: int = std::unix::timerfd_arm(blink_fd, app::CURSOR_BLINK_MS, app::CURSOR_BLINK_MS);
@@ -171,7 +178,8 @@ pro wayland_event_loop(
         watchers = new_watcher_runner(ipc::self_pid(), ipc_srv.listen_addr),
     };
     ctx.sync_screen_config(cfg);
-    cfg = ctx.sync_initial_dbus_theme_cfg([bor]dbus, cfg);
+    cfg = ctx.sync_initial_dbus_theme_cfg([bor]db, cfg);
+    var[mut] store: media::MediaStore = media::new_media_store();
     var[mut] sync_w: SyncWatch = { start_ms = 0, last_seq = 0 };
     var[mut] code: int = 0;
 
@@ -186,8 +194,8 @@ pro wayland_event_loop(
             ctx.client.clear_scale_changed();
             var es: int = ctx.client.effective_scale_120();
             if (live_face) {
-                var spx32: i32 = to_i32_w(scaled_font_px(cfg.font_size, es));
-                if (plat::term_font_set_size(face, spx32) == 0) {
+                var spx: int = scaled_font_px(cfg.font_size, es);
+                if (pfont::set_size(face, spx) == 0) {
                     atlas = render::build_atlas_ft(face);
                     cfg.cell_w = atlas.cell_w;
                     cfg.cell_h = atlas.cell_h;
@@ -217,7 +225,7 @@ pro wayland_event_loop(
         ctx.tick_ux_timers(cfg);
 
         var pcfg: app::Config = cfg_for_phys(cfg, ctx.client.effective_scale_120());
-        ctx.sync_desktop_io([bor]dbus, media, master, pcfg);
+        ctx.sync_desktop_io([mut, bor]db, master, pcfg);
         ctx.ipc_srv.reap_idle();
         ctx.drain_dcs_ipc_cmds(master, child, cfg, pcfg, cfg.font_size, base_opacity);
 
@@ -278,7 +286,7 @@ pro wayland_event_loop(
         var anim_ticked: bol = ctx.screen.tick_kitty_animations(std::time::now_ms());
         if (anim_ticked) { ctx.client.mark_dirty(); } else {};
         var gops: vec[kitty::KittyGfxOp] = ctx.screen.take_gfx_ops();
-        if (.len(gops) > 0) { render::sync_kitty_media_cpu(media, [bor]gops); } else {};
+        if (.len(gops) > 0) { render::sync_kitty_media_cpu([mut, bor]store, [bor]gops); } else {};
 
         var should_draw: bol = (ctx.client.dirty or ctx.screen.has_dirty()) and not ctx.screen.sync_output;
         if (not ctx.client.closed and should_draw and not ctx.client.frame_pending) {
@@ -340,12 +348,13 @@ pro wayland_event_loop(
                         if (.bit_and(rev, std::unix::POLL_IN) != 0) {
                             var[mut] reads: int = 0;
                             loop (reads < 16) {
-                                var data: vec[int] = std::unix::read(master, 8192);
+                                var data: vec[u8] = std::unix::read(master, 8192);
                                 if (.len(data) == 0) {
                                     if (std::os::error_kind() != std::os::ERR_WOULD_BLOCK) { ctx.client.mark_closed(); } else {};
                                     reads = 16;
                                 } else {
-                                    ctx.screen.feed([bor]data);
+                                    var feed_bs: vec[int] = wl_u8_to_ints([bor]data);
+                                    ctx.screen.feed([bor]feed_bs);
                                     reads = reads + 1;
                                 };
                             };
@@ -377,7 +386,7 @@ pro wayland_event_loop(
                                         if (.len(changed) > 0) { ctx.st.set_pending_reload(true); } else {};
                                     } else {
                                         if (fd == dbus_fd and dbus_fd >= 0) {
-                                            cfg = ctx.handle_dbus_poll_cfg([bor]dbus, master, cfg);
+                                            cfg = ctx.handle_dbus_poll_cfg([mut, bor]db, master, cfg);
                                         } else {
                                             var ih: bol = ctx.handle_ipc_fd(fd, master, child, cfg, pcfg, cfg.font_size, base_opacity);
                                         };
@@ -393,8 +402,7 @@ pro wayland_event_loop(
     };
 
     if (ino_fd >= 0) { var c1: int = std::unix::close(ino_fd); } else {};
-    if (dbus_fd >= 0) { var cd: int = std::unix::close(dbus_fd); } else {};
-    plat::term_dbus_close([mov]dbus);
+    db.close();
     if (sig_fd >= 0) { var c2: int = std::unix::close(sig_fd); } else {};
     if (repeat_fd >= 0) { var c3: int = std::unix::close(repeat_fd); } else {};
     if (blink_fd >= 0) { var c4: int = std::unix::close(blink_fd); } else {};
@@ -409,9 +417,8 @@ pro wayland_event_loop(
 };
 
 pro wayland_event_loop_client(
-    xkb[bor]: plat::XkbMap,
-    media[bor]: plat::MediaStore,
-    face[bor]: plat::FontFace,
+    xkb[mut, bor]: xkb_mod::XkbMap,
+    face[mut, bor]: pfont::FontFace,
     existing: wayland::Client,
     cfg: app::Config,
     cfg_path: str,
@@ -420,35 +427,24 @@ pro wayland_event_loop_client(
 ): int = {
     var[mut] c: wayland::Client = [mov]existing;
     c.close();
-    return wayland_event_loop(xkb, media, face, true, render::build_atlas_ft(face), cfg, cfg_path, cli_overrides, watched_dirs);
+    var atlas: render::FontAtlas = render::build_atlas_ft(face);
+    return wayland_event_loop(xkb, face, true, atlas, cfg, cfg_path, cli_overrides, watched_dirs);
 };
 
 pro run_wayland_with_font(
-    xkb[bor]: plat::XkbMap,
-    media[bor]: plat::MediaStore,
+    xkb[mut, bor]: xkb_mod::XkbMap,
     cfg: app::Config,
     cfg_path: str,
     cli_overrides[bor]: vec[str],
     watched_dirs[bor]: vec[str],
 ): int = {
-    var sz32: i32 = .narrow(cfg.font_size) || 15;
-    var face: plat::FontFace = plat::term_font_open([bor]cfg.font_family, sz32) || return wayland_loop_no_face(xkb, media, cfg, cfg_path);
-    render::apply_font_config([bor]face, cfg);
-    var rc: int = try_wayland_gpu(xkb, media, [bor]face, cfg, cfg_path, cli_overrides, watched_dirs);
-    plat::term_font_close([mov]face);
-    return rc;
-};
-
-pro run_wayland_with_media(
-    xkb[bor]: plat::XkbMap,
-    cfg: app::Config,
-    cfg_path: str,
-    cli_overrides[bor]: vec[str],
-    watched_dirs[bor]: vec[str],
-): int = {
-    var media: plat::MediaStore = plat::term_media_open() || return 3;
-    var rc: int = run_wayland_with_font(xkb, [bor]media, cfg, cfg_path, cli_overrides, watched_dirs);
-    plat::term_media_close([mov]media);
+    var[mut] face: pfont::FontFace = pfont::open(cfg.font_family, cfg.font_size);
+    if (not face.ok) {
+        return wayland_loop_no_face(xkb, cfg, cfg_path);
+    } else {};
+    render::apply_font_config([mut, bor]face, cfg);
+    var rc: int = try_wayland_gpu(xkb, [mut, bor]face, cfg, cfg_path, cli_overrides, watched_dirs);
+    pfont::close([mut, bor]face);
     return rc;
 };
 
@@ -458,9 +454,10 @@ pro[exp] run_wayland_ex(
     cli_overrides[bor]: vec[str],
     watched_dirs[bor]: vec[str],
 ): int = {
-    var xkb: plat::XkbMap = plat::term_xkb_open() || return 3;
-    var rc: int = run_wayland_with_media([bor]xkb, cfg, cfg_path, cli_overrides, watched_dirs);
-    plat::term_xkb_close([mov]xkb);
+    var[mut] xkb: xkb_mod::XkbMap = xkb_mod::xkb_open();
+    if (not xkb.ok) { return 3; } else {};
+    var rc: int = run_wayland_with_font([mut, bor]xkb, cfg, cfg_path, cli_overrides, watched_dirs);
+    xkb.close();
     return rc;
 };
 

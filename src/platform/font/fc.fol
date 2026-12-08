@@ -1,0 +1,429 @@
+// Fontconfig font resolution, family enumeration, and primary/fallback face selection.
+
+fun empty_fc_match(): FcMatchPath = {
+    return { ok = false, path = "", index = 0 };
+};
+
+fun empty_selected(): SelectedFace = {
+    return {
+        found = false,
+        is_fallback = false,
+        slot = 0,
+        fb_idx = 0 - 1,
+        gidx = 0,
+        syn_bold = false,
+        syn_italic = false,
+    };
+};
+
+pro try_fc_get_str(pat[bor]: fc::FcPattern, obj: str): str = {
+    var s: str = fc::FcPatternGetString(pat, [bor]obj, 0) || return "";
+    return s;
+};
+
+pro try_fc_get_charset(pat[bor]: fc::FcPattern, obj: str): opt[fc::FcCharSet] = {
+    var cs: fc::FcCharSet = fc::FcPatternGetCharSet(pat, [bor]obj, 0) || return nil;
+    return [mov]cs;
+};
+
+pro extract_fc_file(pat[bor]: fc::FcPattern, check_readable: bol): FcMatchPath = {
+    var file: str = try_fc_get_str(pat, "file");
+    if (.len(file) == 0) { return empty_fc_match(); } else {};
+    if (check_readable and not .file_exists(file)) { return empty_fc_match(); } else {};
+    var[mut] idx: int = 0;
+    var k_idx: str = "index";
+    var[mut] ibuf: vec[i32] = { 0 };
+    if (fc::FcPatternGetInteger(pat, [bor]k_idx, 0, [mut, bor]ibuf) == fc::FcResultMatch) {
+        var iv: int = .widen(ibuf[0]);
+        if (iv >= 0) { idx = iv; } else {};
+    } else {};
+    return { ok = true, path = file, index = idx };
+};
+
+pro fc_match_pattern(pat[bor]: fc::FcPattern, check_readable: bol, req_cp: int, require_cp: bol): FcMatchPath = {
+    var[mut] rbuf: vec[u32] = { fc::FcResultNoMatch };
+    var m_opt: opt[fc::FcPattern] = fc::FcFontMatch(pat, [mut, bor]rbuf);
+    var[mut] out: FcMatchPath = empty_fc_match();
+    when (m_opt) {
+        on (m) {
+            var[mut] allow: bol = true;
+            if (require_cp and req_cp != 0) {
+                allow = false;
+                var fcs_opt: opt[fc::FcCharSet] = try_fc_get_charset([bor]m, "charset");
+                when (fcs_opt) {
+                    on (fcs) {
+                        if (fc::FcCharSetHasChar([bor]fcs, f_to_u32(req_cp)) != 0) { allow = true; } else {};
+                    }
+                    * {}
+                };
+            } else {};
+            if (allow) { out = extract_fc_file([bor]m, check_readable); } else {};
+            fc::FcPatternDestroy([bor]m);
+        }
+        * {}
+    };
+    return out;
+};
+
+pro fc_sort_pattern(pat[bor]: fc::FcPattern, req_cp: int): FcMatchPath = {
+    var[mut] rbuf: vec[u32] = { fc::FcResultNoMatch };
+    var fs_opt: opt[fc::FcFontSet] = fc::FcFontSort(pat, 1, [mut, bor]rbuf);
+    var[mut] out: FcMatchPath = empty_fc_match();
+    when (fs_opt) {
+        on (fs) {
+            var nf: int = .widen(fc::FcFontSet_nfont([bor]fs));
+            var[mut] i: int = 0;
+            loop (i < nf and not out.ok) {
+                var p_opt: opt[fc::FcPattern] = fc::FcFontSet_fonts_at([bor]fs, i);
+                when (p_opt) {
+                    on (fp) {
+                        var fcs_opt: opt[fc::FcCharSet] = try_fc_get_charset([bor]fp, "charset");
+                        when (fcs_opt) {
+                            on (fcs) {
+                                if (fc::FcCharSetHasChar([bor]fcs, f_to_u32(req_cp)) != 0) {
+                                    out = extract_fc_file([bor]fp, true);
+                                } else {};
+                            }
+                            * {}
+                        };
+                    }
+                    * {}
+                };
+                i = i + 1;
+            };
+            fc::FcFontSetDestroy([bor]fs);
+        }
+        * {}
+    };
+    return out;
+};
+
+// Resolve font file path and face index via Fontconfig, with FcFontSort and family-less fallback.
+pro resolve_font_path(family: str, weight: int, slant: int, req_cp: int): FcMatchPath = {
+    var[mut] fam: str = family;
+    if (.len(fam) == 0) { fam = "monospace"; } else {};
+    var fam_bytes: vec[u8] = .str_bytes(fam);
+    var is_abs: bol = .len(fam_bytes) > 0 and f_u8_i(fam_bytes[0]) == 47;
+    if (req_cp == 0 and weight == FC_WEIGHT_REGULAR and slant == FC_SLANT_ROMAN and is_abs and .file_exists(fam)) {
+        return { ok = true, path = fam, index = 0 };
+    } else {};
+    if (not fc::available()) { return empty_fc_match(); } else {};
+
+    var init_ok: i32 = fc::FcInit();
+    var[mut] parse_name: str = fam;
+    if (is_abs) { parse_name = "monospace"; } else {};
+    var pat_opt: opt[fc::FcPattern] = fc::FcNameParse([bor]parse_name);
+    var[mut] out: FcMatchPath = empty_fc_match();
+    when (pat_opt) {
+        on (pat) {
+            var k_wt: str = "weight";
+            var k_sl: str = "slant";
+            var k_cs: str = "charset";
+            if (weight != FC_WEIGHT_REGULAR) { var r1: i32 = fc::FcPatternAddInteger([bor]pat, [bor]k_wt, f_to_i32(weight)); } else {};
+            if (slant != FC_SLANT_ROMAN) { var r2: i32 = fc::FcPatternAddInteger([bor]pat, [bor]k_sl, f_to_i32(slant)); } else {};
+
+            var[mut] cs_handled: bol = false;
+            if (req_cp != 0) {
+                when (fc::FcCharSetCreate()) {
+                    on (cs) {
+                        cs_handled = true;
+                        var r3: i32 = fc::FcCharSetAddChar([bor]cs, f_to_u32(req_cp));
+                        var r4: i32 = fc::FcPatternAddCharSet([bor]pat, [bor]k_cs, [bor]cs);
+                        var s1: i32 = fc::FcConfigSubstitute([bor]pat, fc::FcMatchPattern);
+                        fc::FcDefaultSubstitute([bor]pat);
+                        out = fc_sort_pattern([bor]pat, req_cp);
+                        if (not out.ok) { out = fc_match_pattern([bor]pat, true, req_cp, true); } else {};
+                        if (not out.ok) {
+                            when (fc::FcPatternCreate()) {
+                                on (pat2) {
+                                    var r5: i32 = fc::FcPatternAddCharSet([bor]pat2, [bor]k_cs, [bor]cs);
+                                    if (weight != FC_WEIGHT_REGULAR) { var r6: i32 = fc::FcPatternAddInteger([bor]pat2, [bor]k_wt, f_to_i32(weight)); } else {};
+                                    if (slant != FC_SLANT_ROMAN) { var r7: i32 = fc::FcPatternAddInteger([bor]pat2, [bor]k_sl, f_to_i32(slant)); } else {};
+                                    var s2: i32 = fc::FcConfigSubstitute([bor]pat2, fc::FcMatchPattern);
+                                    fc::FcDefaultSubstitute([bor]pat2);
+                                    out = fc_sort_pattern([bor]pat2, req_cp);
+                                    if (not out.ok) { out = fc_match_pattern([bor]pat2, true, req_cp, false); } else {};
+                                    fc::FcPatternDestroy([bor]pat2);
+                                }
+                                * {}
+                            };
+                        } else {};
+                        fc::FcCharSetDestroy([bor]cs);
+                    }
+                    * {}
+                };
+            } else {};
+
+            if (not cs_handled) {
+                var s1: i32 = fc::FcConfigSubstitute([bor]pat, fc::FcMatchPattern);
+                fc::FcDefaultSubstitute([bor]pat);
+            } else {};
+
+            if (not out.ok) {
+                out = fc_match_pattern([bor]pat, false, 0, false);
+            } else {};
+
+            fc::FcPatternDestroy([bor]pat);
+        }
+        * {}
+    };
+    return out;
+};
+
+fun str_lt(a: str, b: str): bol = {
+    var ab: vec[u8] = .str_bytes(a);
+    var bb: vec[u8] = .str_bytes(b);
+    var na: int = .len(ab);
+    var nb: int = .len(bb);
+    var n: int = .min(na, nb);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var ca: int = f_u8_i(ab[i]);
+        var cb: int = f_u8_i(bb[i]);
+        if (ca != cb) { return ca < cb; } else {};
+        i = i + 1;
+    };
+    return na < nb;
+};
+
+pro sort_str_vec(arr[mut, bor]: vec[str]): non = {
+    var n: int = .len(arr);
+    var[mut] gap: int = n / 2;
+    loop (gap > 0) {
+        var[mut] i: int = gap;
+        loop (i < n) {
+            var tmp: str = arr[i];
+            var[mut] j: int = i;
+            var[mut] moving: bol = true;
+            loop (j >= gap and moving) {
+                if (str_lt(tmp, arr[j - gap])) {
+                    arr[j] = arr[j - gap];
+                    j = j - gap;
+                } else {
+                    moving = false;
+                };
+            };
+            arr[j] = tmp;
+            i = i + 1;
+        };
+        gap = gap / 2;
+    };
+    return;
+};
+
+// Enumerate sorted unique monospace font family names separated by newlines.
+pro list_families_impl(): str = {
+    if (not fc::available()) { return ""; } else {};
+    var init_ok: i32 = fc::FcInit();
+    var pat_opt: opt[fc::FcPattern] = fc::FcPatternCreate();
+    var os_opt: opt[fc::FcObjectSet] = fc::FcObjectSetCreate();
+    var[mut] names: vec[str] = {};
+
+    when (pat_opt) {
+        on (pat) {
+            when (os_opt) {
+                on (os) {
+                    var k_sp: str = "spacing";
+                    var k_fam: str = "family";
+                    var r1: i32 = fc::FcPatternAddInteger([bor]pat, [bor]k_sp, f_to_i32(FC_MONO));
+                    var r2: i32 = fc::FcObjectSetAdd([bor]os, [bor]k_fam);
+                    var fs_opt: opt[fc::FcFontSet] = fc::FcFontList([bor]pat, [bor]os);
+                    when (fs_opt) {
+                        on (fs) {
+                            var nf: int = .widen(fc::FcFontSet_nfont([bor]fs));
+                            var[mut] i: int = 0;
+                            loop (i < nf) {
+                                var fp_opt: opt[fc::FcPattern] = fc::FcFontSet_fonts_at([bor]fs, i);
+                                when (fp_opt) {
+                                    on (fp) {
+                                        var fam: str = try_fc_get_str([bor]fp, "family");
+                                        if (.len(fam) > 0) { names.push(fam); } else {};
+                                    }
+                                    * {}
+                                };
+                                i = i + 1;
+                            };
+                            fc::FcFontSetDestroy([bor]fs);
+                        }
+                        * {}
+                    };
+                    fc::FcObjectSetDestroy([bor]os);
+                }
+                * {}
+            };
+            fc::FcPatternDestroy([bor]pat);
+        }
+        * {
+            when (os_opt) { on (os) { fc::FcObjectSetDestroy([bor]os); } * {} };
+        }
+    };
+
+    sort_str_vec([mut, bor]names);
+    var[mut] out: str = "";
+    var cnt: int = .len(names);
+    var[mut] i: int = 0;
+    loop (i < cnt) {
+        if (i == 0 or names[i - 1] != names[i]) {
+            out = out + names[i] + "\n";
+        } else {};
+        i = i + 1;
+    };
+    return out;
+};
+
+fun has_primary_face(f[bor]: FontFace, slot: int): bol = {
+    if (slot == 0) { when (f.face0) { on (x) { return true; } * {} }; return false; } else {};
+    if (slot == 1) { when (f.face1) { on (x) { return true; } * {} }; return false; } else {};
+    if (slot == 2) { when (f.face2) { on (x) { return true; } * {} }; return false; } else {};
+    if (slot == 3) { when (f.face3) { on (x) { return true; } * {} }; return false; } else {};
+    return false;
+};
+
+pro select_primary_face(f[bor]: FontFace, style: int): SelectedFace = {
+    var want_bold: bol = .bit_and(style, 1) != 0;
+    var want_italic: bol = .bit_and(style, 2) != 0;
+    var[mut] slot: int = 0;
+    if (want_bold) { slot = .bit_or(slot, 1); } else {};
+    if (want_italic) { slot = .bit_or(slot, 2); } else {};
+    var[mut] sb: bol = false;
+    var[mut] si: bol = false;
+
+    if (not has_primary_face(f, slot)) {
+        if (want_bold and want_italic and has_primary_face(f, 1)) {
+            slot = 1;
+            si = true;
+        } else {
+            if (want_bold and want_italic and has_primary_face(f, 2)) {
+                slot = 2;
+                sb = true;
+            } else {
+                slot = 0;
+                sb = want_bold;
+                si = want_italic;
+            };
+        };
+    } else {};
+    return {
+        found = has_primary_face(f, slot),
+        is_fallback = false,
+        slot = slot,
+        fb_idx = 0 - 1,
+        gidx = 0,
+        syn_bold = sb,
+        syn_italic = si,
+    };
+};
+
+// Load and cache a fallback face matching `family` for codepoint `cp`.
+pro load_fallback_face(f[mut, bor]: FontFace, family: str, cp: int): SelectedFace = {
+    var m: FcMatchPath = resolve_font_path(family, FC_WEIGHT_REGULAR, FC_SLANT_ROMAN, cp);
+    if (not m.ok) { return empty_selected(); } else {};
+    var nfb: int = f.fb_count;
+    var[mut] i: int = 0;
+    loop (i < nfb) {
+        if (f.fb_paths[i] == m.path and f.fb_indices[i] == m.index) {
+            var g: int = face_char_index(f, true, 0, i, cp);
+            if (g != 0) {
+                return {
+                    found = true, is_fallback = true, slot = 0, fb_idx = i, gidx = g,
+                    syn_bold = false, syn_italic = false,
+                };
+            } else {};
+            return empty_selected();
+        } else {};
+        i = i + 1;
+    };
+    if (nfb >= MAX_FALLBACKS) { return empty_selected(); } else {};
+
+    var px: int = f.px_size;
+    var[mut] nf_opt: opt[ft::FtFace] = nil;
+    when (f.lib) { on (lib) { nf_opt = try_ft_new_face([bor]lib, m.path, m.index); } * {} };
+    var[mut] g: int = 0;
+    var[mut] kept_nf: opt[ft::FtFace] = nil;
+    when (nf_opt) {
+        on (nf) {
+            if (apply_face_size([bor]nf, px)) {
+                g = .widen(ft::FT_Get_Char_Index([bor]nf, f_to_u64(cp)));
+            } else {};
+            if (g != 0) {
+                kept_nf = [mov]nf;
+            } else {
+                var d: i32 = ft::FT_Done_Face([bor]nf);
+            };
+        }
+        * {}
+    };
+    if (g != 0) {
+        var hbf: opt[hb::HbFont] = create_hb_font(px, m.path, m.index);
+        set_fb_slot(f, nfb, [mov]kept_nf, [mov]hbf);
+        f.fb_paths.push(m.path);
+        f.fb_indices.push(m.index);
+        f.fb_count = nfb + 1;
+        return {
+            found = true, is_fallback = true, slot = 0, fb_idx = nfb, gidx = g,
+            syn_bold = false, syn_italic = false,
+        };
+    } else {};
+    return empty_selected();
+};
+
+// Select the face containing `cp`: symbol_map -> primary -> base -> cached/new fallback.
+pro select_glyph_face(f[mut, bor]: FontFace, cp: int, style: int): SelectedFace = {
+    var want_bold: bol = .bit_and(style, 1) != 0;
+    var want_italic: bol = .bit_and(style, 2) != 0;
+
+    var mapped: str = lookup_symbol_map_family(f, cp);
+    if (.len(mapped) > 0) {
+        var ms: SelectedFace = load_fallback_face(f, mapped, cp);
+        if (ms.found and ms.gidx != 0) {
+            return {
+                found = true, is_fallback = true, slot = 0, fb_idx = ms.fb_idx, gidx = ms.gidx,
+                syn_bold = want_bold, syn_italic = want_italic,
+            };
+        } else {};
+    } else {};
+
+    var prim: SelectedFace = select_primary_face(f, style);
+    if (prim.found) {
+        var g: int = face_char_index(f, false, prim.slot, 0 - 1, cp);
+        if (g != 0) {
+            return {
+                found = true, is_fallback = false, slot = prim.slot, fb_idx = 0 - 1, gidx = g,
+                syn_bold = prim.syn_bold, syn_italic = prim.syn_italic,
+            };
+        } else {};
+    } else {};
+
+    if (prim.slot != 0) {
+        var g0: int = face_char_index(f, false, 0, 0 - 1, cp);
+        if (g0 != 0) {
+            return {
+                found = true, is_fallback = false, slot = 0, fb_idx = 0 - 1, gidx = g0,
+                syn_bold = want_bold, syn_italic = want_italic,
+            };
+        } else {};
+    } else {};
+
+    var nfb: int = f.fb_count;
+    var[mut] i: int = 0;
+    loop (i < nfb) {
+        var g: int = face_char_index(f, true, 0, i, cp);
+        if (g != 0) {
+            return {
+                found = true, is_fallback = true, slot = 0, fb_idx = i, gidx = g,
+                syn_bold = want_bold, syn_italic = want_italic,
+            };
+        } else {};
+        i = i + 1;
+    };
+
+    var fam: str = f.family;
+    var ns: SelectedFace = load_fallback_face(f, fam, cp);
+    if (ns.found and ns.gidx != 0) {
+        return {
+            found = true, is_fallback = true, slot = 0, fb_idx = ns.fb_idx, gidx = ns.gidx,
+            syn_bold = want_bold, syn_italic = want_italic,
+        };
+    } else {};
+    return empty_selected();
+};

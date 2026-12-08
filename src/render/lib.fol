@@ -1,8 +1,14 @@
 use std: pkg = {"std"};
-use plat: pkg = {"plat"};
+use pfont: loc = {"../platform/font"};
+use pkms: loc = {"../platform/kms"};
+use pgpu: loc = {"../platform/gpu"};
+use zlib: pkg = {"zlib"};
+use tjpeg: pkg = {"tjpeg"};
 use app: loc = {"../core/app"};
 use grid: loc = {"../core/screen"};
 use kitty: loc = {"../core/screen/kitty"};
+use media: loc = {"../core/media"};
+use sprites: loc = {"../core/sprites"};
 use font: loc = {"../core/font"};
 
 typ[exp] FontAtlas: rec = {
@@ -44,22 +50,21 @@ pro[exp] build_atlas_fallback(): FontAtlas = {
     };
 };
 
-pro[exp] build_atlas_ft(face[bor]: plat::FontFace): FontAtlas = {
-    var cw: int = .widen(plat::term_font_cell_w(face));
-    var ch: int = .widen(plat::term_font_cell_h(face));
+pro[exp] build_atlas_ft(face[mut, bor]: pfont::FontFace): FontAtlas = {
+    var cw: int = pfont::cell_w(face);
+    var ch: int = pfont::cell_h(face);
     var bm: font::BitmapFont = font::new_bitmap_font();
     var pixels: int = cw * ch;
     var[mut] reg: vec[vec[int]] = {};
     var[mut] bld: vec[vec[int]] = {};
     var[mut] cp: int = 32;
     loop (cp <= 126) {
-        var cp32: i32 = .narrow(cp) || 32;
-        var[mut] a_reg: vec[int] = make_zero_alpha(pixels);
-        var ok_r: i32 = plat::term_font_rasterize(face, cp32, 0, [mut, bor]a_reg);
+        var[mut] a_reg: vec[int] = pfont::rasterize(face, cp, 0);
+        if (.len(a_reg) < pixels) { a_reg = make_zero_alpha(pixels); } else {};
         reg.push(a_reg);
 
-        var[mut] a_bld: vec[int] = make_zero_alpha(pixels);
-        var ok_b: i32 = plat::term_font_rasterize(face, cp32, 1, [mut, bor]a_bld);
+        var[mut] a_bld: vec[int] = pfont::rasterize(face, cp, 1);
+        if (.len(a_bld) < pixels) { a_bld = make_zero_alpha(pixels); } else {};
         bld.push(a_bld);
         cp = cp + 1;
     };
@@ -74,19 +79,19 @@ pro[exp] build_atlas_ft(face[bor]: plat::FontFace): FontAtlas = {
 };
 
 pro[exp] load_font_atlas_cfg(cfg: app::Config): FontAtlas = {
-    var sz32: i32 = .narrow(cfg.font_size) || 15;
-    var face: plat::FontFace = plat::term_font_open([bor]cfg.font_family, sz32) || return build_atlas_fallback();
-    apply_font_config([bor]face, cfg);
-    var atlas: FontAtlas = build_atlas_ft([bor]face);
-    plat::term_font_close([mov]face);
+    var[mut] face: pfont::FontFace = pfont::open(cfg.font_family, cfg.font_size);
+    if (not face.ok) { return build_atlas_fallback(); } else {};
+    apply_font_config([mut, bor]face, cfg);
+    var atlas: FontAtlas = build_atlas_ft([mut, bor]face);
+    pfont::close([mut, bor]face);
     return atlas;
 };
 
 pro[exp] load_font_atlas(family: str, px_size: int): FontAtlas = {
-    var sz32: i32 = .narrow(px_size) || 15;
-    var face: plat::FontFace = plat::term_font_open([bor]family, sz32) || return build_atlas_fallback();
-    var atlas: FontAtlas = build_atlas_ft([bor]face);
-    plat::term_font_close([mov]face);
+    var[mut] face: pfont::FontFace = pfont::open(family, px_size);
+    if (not face.ok) { return build_atlas_fallback(); } else {};
+    var atlas: FontAtlas = build_atlas_ft([mut, bor]face);
+    pfont::close([mut, bor]face);
     return atlas;
 };
 
@@ -116,7 +121,7 @@ pro lookup_glyph_vecs(
 pro lookup_glyph_ft_vecs(
     reg[bor]: vec[vec[int]],
     bld[bor]: vec[vec[int]],
-    face[bor]: plat::FontFace,
+    face[mut, bor]: pfont::FontFace,
     cw: int,
     ch: int,
     cp: int,
@@ -133,12 +138,10 @@ pro lookup_glyph_ft_vecs(
     if (cp >= 0x2500 and cp <= 0x259f) {
         return font::box_alpha_sized(cp, cw, ch);
     } else {};
-    var[mut] buf: vec[int] = make_zero_alpha(cw * ch);
-    var cp32: i32 = .narrow(cp) || 63;
-    var[mut] b32: i32 = 0;
-    if (bold) { b32 = 1; } else {};
-    var ok: i32 = plat::term_font_rasterize(face, cp32, b32, [mut, bor]buf);
-    if (ok != 0) {
+    var[mut] style: int = 0;
+    if (bold) { style = 1; } else {};
+    var buf: vec[int] = pfont::rasterize(face, cp, style);
+    if (.len(buf) >= cw * ch) {
         return buf;
     } else {};
     return make_zero_alpha(cw * ch);
@@ -198,27 +201,33 @@ typ PreeditRow: rec = {
 };
 
 fun build_preedit_row(text: str, c0: int, c1: int, start_col: int, cols: int): PreeditRow = {
-    var raw: vec[int] = .str_bytes(text);
+    var raw: vec[u8] = .str_bytes(text);
     var n: int = .len(raw);
     var[mut] cps: vec[int] = {};
     var[mut] flags: vec[int] = {};
     var[mut] i: int = 0;
     var[mut] col: int = start_col;
     loop (i < n and col < cols) {
-        var b0: int = raw[i];
+        var b0: int = .widen(raw[i]);
         var boff: int = i;
         var[mut] cp: int = b0;
         var[mut] step: int = 1;
         if (b0 >= 240 and i + 3 < n) {
-            cp = (.bit_and(b0, 7) * 262144) + (.bit_and(raw[i + 1], 63) * 4096) + (.bit_and(raw[i + 2], 63) * 64) + .bit_and(raw[i + 3], 63);
+            var b1: int = .widen(raw[i + 1]);
+            var b2: int = .widen(raw[i + 2]);
+            var b3: int = .widen(raw[i + 3]);
+            cp = (.bit_and(b0, 7) * 262144) + (.bit_and(b1, 63) * 4096) + (.bit_and(b2, 63) * 64) + .bit_and(b3, 63);
             step = 4;
         } else {
             if (b0 >= 224 and i + 2 < n) {
-                cp = (.bit_and(b0, 15) * 4096) + (.bit_and(raw[i + 1], 63) * 64) + .bit_and(raw[i + 2], 63);
+                var b1: int = .widen(raw[i + 1]);
+                var b2: int = .widen(raw[i + 2]);
+                cp = (.bit_and(b0, 15) * 4096) + (.bit_and(b1, 63) * 64) + .bit_and(b2, 63);
                 step = 3;
             } else {
                 if (b0 >= 192 and i + 1 < n) {
-                    cp = (.bit_and(b0, 31) * 64) + .bit_and(raw[i + 1], 63);
+                    var b1: int = .widen(raw[i + 1]);
+                    cp = (.bit_and(b0, 31) * 64) + .bit_and(b1, 63);
                     step = 2;
                 } else {};
             };
@@ -248,54 +257,18 @@ fun build_preedit_row(text: str, c0: int, c1: int, start_col: int, cols: int): P
     return { start_col = start_col, cps = cps, flags = flags };
 };
 
-pro sync_one_media_op(media[bor]: plat::MediaStore, op: kitty::KittyGfxOp): non = {
-    if (op.kind == kitty::GFX_OP_UPLOAD_FRAME) {
-        var payload: vec[int] = op.payload;
-        var rc: i32 = plat::term_media_upload_frame(
-            media,
-            to_i32(op.storage_id), to_i32(op.frame_idx), to_i32(op.is_edit),
-            to_i32(op.src_w), to_i32(op.src_h), to_i32(op.fmt), to_i32(op.compressed),
-            to_i32(op.dst_x), to_i32(op.dst_y), to_i32(op.base_frame), to_i32(op.comp_mode),
-            to_i32(op.bg_rgb), to_i32(op.bg_alpha), [bor]payload,
-        );
-        return;
-    } else {};
-    if (op.kind == kitty::GFX_OP_COMPOSE_FRAME) {
-        var rc: i32 = plat::term_media_compose_frame(
-            media,
-            to_i32(op.storage_id), to_i32(op.base_frame), to_i32(op.frame_idx),
-            to_i32(op.src_x), to_i32(op.src_y), to_i32(op.dst_x), to_i32(op.dst_y),
-            to_i32(op.src_w), to_i32(op.src_h), to_i32(op.comp_mode),
-        );
-        return;
-    } else {};
-    if (op.kind == kitty::GFX_OP_DELETE_IMAGE) {
-        plat::term_media_delete_image(media, to_i32(op.storage_id));
-        return;
-    } else {};
-    if (op.kind == kitty::GFX_OP_DELETE_FRAMES) {
-        plat::term_media_delete_frames(media, to_i32(op.storage_id));
-        return;
-    } else {};
-    if (op.kind == kitty::GFX_OP_UNLINK_TEMP) {
-        plat::term_media_unlink_temp([bor]op.path);
-        return;
-    } else {};
-    return;
-};
-
 pro[exp] sync_kitty_media(
-    media[bor]: plat::MediaStore,
-    gpu[bor]: plat::GpuRenderer,
+    store[mut, bor]: media::MediaStore,
+    gpu[mut, bor]: pgpu::GpuRenderer,
     ops[bor]: vec[kitty::KittyGfxOp],
 ): non = {
+    sync_media_ops_ex(store, ops);
     var n: int = .len(ops);
     var[mut] i: int = 0;
     loop (i < n) {
         var op: kitty::KittyGfxOp = ops[i];
-        sync_one_media_op(media, op);
         if (op.kind == kitty::GFX_OP_DELETE_IMAGE or op.kind == kitty::GFX_OP_DELETE_FRAMES) {
-            plat::term_gpu_kitty_evict(gpu, to_i32(op.storage_id));
+            pgpu::kitty_evict(gpu, op.storage_id);
         } else {};
         i = i + 1;
     };
@@ -303,14 +276,9 @@ pro[exp] sync_kitty_media(
 };
 
 pro[exp] sync_kitty_media_cpu(
-    media[bor]: plat::MediaStore,
+    store[mut, bor]: media::MediaStore,
     ops[bor]: vec[kitty::KittyGfxOp],
 ): non = {
-    var n: int = .len(ops);
-    var[mut] i: int = 0;
-    loop (i < n) {
-        sync_one_media_op(media, ops[i]);
-        i = i + 1;
-    };
+    sync_media_ops_ex(store, ops);
     return;
 };

@@ -1,11 +1,10 @@
 // DRM/KMS GPU-accelerated boot VT loop (EGL + GLES3 + GBM + hardware vsync + Slice 7 visuals/keybinds).
 
 pro kms_gpu_loop(
-    gpu[bor]: plat::GpuRenderer,
-    media[bor]: plat::MediaStore,
-    kms[bor]: plat::KmsSession,
-    xkb[bor]: plat::XkbMap,
-    face[bor]: plat::FontFace,
+    gpu[mut, bor]: pgpu::GpuRenderer,
+    kms[mut, bor]: pkms::KmsSession,
+    xkb[mut, bor]: xkb_mod::XkbMap,
+    face[mut, bor]: pfont::FontFace,
     initial_cfg: app::Config,
     cfg_path: str,
     cli_overrides[bor]: vec[str],
@@ -13,11 +12,11 @@ pro kms_gpu_loop(
 ): int = {
     var[mut] cfg: app::Config = initial_cfg;
     var base_font_size: int = cfg.font_size;
-    cfg.cell_w = .widen(plat::term_font_cell_w(face));
-    cfg.cell_h = .widen(plat::term_font_cell_h(face));
+    cfg.cell_w = pfont::cell_w(face);
+    cfg.cell_h = pfont::cell_h(face);
 
-    var[mut] fb_w: int = .widen(plat::term_kms_width(kms));
-    var[mut] fb_h: int = .widen(plat::term_kms_height(kms));
+    var[mut] fb_w: int = pkms::width(kms);
+    var[mut] fb_h: int = pkms::height(kms);
     var g: app::Grid = app::compute_grid_sized(fb_w, fb_h, cfg.padding, cfg.cell_w, cfg.cell_h);
 
     var pty_fds: vec[int] = std::term::pty_open(g.cols, g.rows, fb_w, fb_h);
@@ -52,7 +51,7 @@ pro kms_gpu_loop(
     render::apply_gpu_config(gpu, cfg);
     render::sync_gpu_visuals(gpu, cfg, [bor]ctx.screen, true);
 
-    var kms_fd: int = .widen(plat::term_kms_fd(kms));
+    var kms_fd: int = pkms::fd(kms);
     var blink_fd: int = std::unix::timerfd_open(true);
     if (blink_fd >= 0) {
         var armed: int = std::unix::timerfd_arm(blink_fd, app::CURSOR_BLINK_MS, app::CURSOR_BLINK_MS);
@@ -68,6 +67,7 @@ pro kms_gpu_loop(
     var[mut] want_reload: bol = false;
     var[mut] prev_cur_col: int = 0;
     var[mut] prev_cur_row: int = 0;
+    var[mut] store: media::MediaStore = media::new_media_store();
     var[mut] sync_w: KmsSyncWatch = { start_ms = 0, last_seq = 0 };
 
     loop (running) {
@@ -81,8 +81,8 @@ pro kms_gpu_loop(
             var spx: int = kms_scaled_px(kms, cfg.font_size);
             var fch: bol = render::reload_gpu_font_if_changed(gpu, face, prev_cfg, cfg, spx);
             render::apply_gpu_config(gpu, cfg);
-            cfg.cell_w = .widen(plat::term_font_cell_w(face));
-            cfg.cell_h = .widen(plat::term_font_cell_h(face));
+            cfg.cell_w = pfont::cell_w(face);
+            cfg.cell_h = pfont::cell_h(face);
             ctx.apply_screen_theme(cfg, true);
             ctx.reload_keybinds(cfg);
             render::sync_gpu_visuals(gpu, cfg, [bor]ctx.screen, true);
@@ -102,22 +102,22 @@ pro kms_gpu_loop(
         } else {};
         if (ctx.screen.tick_kitty_animations(std::time::now_ms())) { dirty = true; } else {};
         var gops: vec[kitty::KittyGfxOp] = ctx.screen.take_gfx_ops();
-        if (.len(gops) > 0) { render::sync_kitty_media(media, gpu, [bor]gops); } else {};
+        if (.len(gops) > 0) { render::sync_kitty_media([mut, bor]store, gpu, [bor]gops); } else {};
         if (ctx.screen.cur_col != prev_cur_col or ctx.screen.cur_row != prev_cur_row) {
             ctx.screen.mark_row(prev_cur_row);
             ctx.screen.mark_row(ctx.screen.cur_row);
             prev_cur_col = ctx.screen.cur_col;
             prev_cur_row = ctx.screen.cur_row;
         } else {};
-        var anim_active: bol = plat::term_gpu_needs_anim(gpu) != 0;
-        var active: bol = plat::term_kms_active(kms) != 0;
+        var anim_active: bol = pgpu::needs_anim(gpu) != 0;
+        var active: bol = pkms::active(kms) != 0;
         if (running and active and (dirty or ctx.screen.has_dirty() or anim_active) and not ctx.screen.sync_output) {
             render::draw_screen_gpu_ex(
-                gpu, media, face, 0, fb_w, fb_h, cfg, [bor]ctx.screen,
+                gpu, [bor]store, face, 0, fb_w, fb_h, cfg, [bor]ctx.screen,
                 true, blink_on, full_upload, 120, false, false, 0,
             );
             full_upload = false;
-            var fl: i32 = plat::term_gpu_present_kms(gpu, kms);
+            var fl: int = pgpu::present_kms(gpu, kms);
             ctx.screen.clear_dirty();
             dirty = false;
         } else {};
@@ -147,12 +147,13 @@ pro kms_gpu_loop(
                         if (.bit_and(rev, std::unix::POLL_IN) != 0) {
                             var[mut] reads: int = 0;
                             loop (reads < 16) {
-                                var data: vec[int] = std::unix::read(master, 8192);
+                                var data: vec[u8] = std::unix::read(master, 8192);
                                 if (.len(data) == 0) {
                                     if (std::os::error_kind() != std::os::ERR_WOULD_BLOCK) { running = false; } else {};
                                     reads = 16;
                                 } else {
-                                    ctx.screen.feed([bor]data);
+                                    var feed_bs: vec[int] = kms_u8_to_ints([bor]data);
+                                    ctx.screen.feed([bor]feed_bs);
                                     reads = reads + 1;
                                 };
                             };
@@ -189,12 +190,12 @@ pro kms_gpu_loop(
             if (check_kms and running) {
                 var[mut] drained_ev: int = 0;
                 loop (drained_ev < 64 and running) {
-                    var ev: i32 = plat::term_kms_poll_event(kms, 0);
+                    var ev: int = pkms::poll_event(kms, 0);
                     if (ev == KMS_EV_NONE) {
                         drained_ev = 64;
                     } else {
-                        var a: int = .widen(plat::term_kms_event_a(kms));
-                        var b: int = .widen(plat::term_kms_event_b(kms));
+                        var a: int = pkms::event_a(kms);
+                        var b: int = pkms::event_b(kms);
                         if (ev == KMS_EV_CLOSED) {
                             running = false;
                         } else {
@@ -217,13 +218,10 @@ pro kms_gpu_loop(
                                         if (ev == KMS_EV_KEY_REPEAT) { kev_t = input::KEY_EV_REPEAT; } else {};
                                         var target_vt: int = input::vt_switch_target(a, b);
                                         if (target_vt > 0 and ev == KMS_EV_KEY_PRESS) {
-                                            var vt32: i32 = .narrow(target_vt) || 1;
-                                            var sw: i32 = plat::term_kms_switch_vt(kms, vt32);
+                                            var sw: int = pkms::switch_vt(kms, target_vt);
                                         } else {
-                                            var a32: i32 = .narrow(a) || 0;
-                                            var b32: i32 = .narrow(b) || 0;
-                                            var cp_u: int = .widen(plat::term_xkb_key_utf32(xkb, a32, b32));
-                                            var unsh_u: int = .widen(plat::term_xkb_key_level(xkb, a32, 0));
+                                            var cp_u: int = xkb.key_utf32(a, b);
+                                            var unsh_u: int = xkb.key_level(a, 0);
                                             if (ctx.screen.search_active) {
                                                 ctx.screen.search_handle_key(a, b, cp_u);
                                                 full_upload = true;
@@ -239,12 +237,12 @@ pro kms_gpu_loop(
                                                     if (act.zoom_delta == 999) { zsize = base_font_size; } else {};
                                                     zsize = .max(8, .min(72, zsize));
                                                     if (zsize != cfg.font_size) {
-                                                        var zs32: i32 = .narrow(kms_scaled_px(kms, zsize)) || 15;
-                                                        if (plat::term_font_set_size(face, zs32) == 0) {
+                                                        var zpx: int = kms_scaled_px(kms, zsize);
+                                                        if (pfont::set_size(face, zpx) == 0) {
                                                             cfg.font_size = zsize;
-                                                            cfg.cell_w = .widen(plat::term_font_cell_w(face));
-                                                            cfg.cell_h = .widen(plat::term_font_cell_h(face));
-                                                            plat::term_gpu_clear_atlas(gpu);
+                                                            cfg.cell_w = pfont::cell_w(face);
+                                                            cfg.cell_h = pfont::cell_h(face);
+                                                            pgpu::clear_atlas(gpu);
                                                             var zg: app::Grid = app::compute_grid_sized(fb_w, fb_h, cfg.padding, cfg.cell_w, cfg.cell_h);
                                                             ctx.screen.resize(zg.cols, zg.rows);
                                                             ctx.screen.set_pixel_size(zg.cols * cfg.cell_w, zg.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);

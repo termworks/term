@@ -1,9 +1,8 @@
 // DRM/KMS bitmap fallback loop used when FreeType cannot load a font.
 
 pro kms_loop_no_face(
-    kms[bor]: plat::KmsSession,
-    media[bor]: plat::MediaStore,
-    xkb[bor]: plat::XkbMap,
+    kms[mut, bor]: pkms::KmsSession,
+    xkb[mut, bor]: xkb_mod::XkbMap,
     initial_cfg: app::Config,
     cfg_path: str,
 ): int = {
@@ -11,8 +10,8 @@ pro kms_loop_no_face(
     var[mut] atlas: render::FontAtlas = render::build_atlas_fallback();
     cfg.cell_w = atlas.cell_w;
     cfg.cell_h = atlas.cell_h;
-    var fb_w: int = .widen(plat::term_kms_width(kms));
-    var fb_h: int = .widen(plat::term_kms_height(kms));
+    var fb_w: int = pkms::width(kms);
+    var fb_h: int = pkms::height(kms);
     var g: app::Grid = app::compute_grid_sized(fb_w, fb_h, cfg.padding, cfg.cell_w, cfg.cell_h);
     var pty_fds: vec[int] = std::term::pty_open(g.cols, g.rows, fb_w, fb_h);
     if (.len(pty_fds) < 2 or pty_fds[0] < 0 or pty_fds[1] < 0) {
@@ -36,10 +35,11 @@ pro kms_loop_no_face(
         cfg.fg_rgb, cfg.bg_rgb, cfg.cursor_shape, [bor]pal,
         cfg.cursor_rgb, cfg.cursor_text_rgb, cfg.sel_bg_rgb, cfg.sel_fg_rgb, false,
     );
-    var kms_fd: int = .widen(plat::term_kms_fd(kms));
+    var kms_fd: int = pkms::fd(kms);
     var sig_fd: int = std::unix::signalfd_open({ std::os::SIGINT, std::os::SIGTERM });
     var[mut] running: bol = true;
     var[mut] dirty: bol = true;
+    var[mut] store: media::MediaStore = media::new_media_store();
     var[mut] sync_w: KmsSyncWatch = { start_ms = 0, last_seq = 0 };
 
     loop (running) {
@@ -53,10 +53,10 @@ pro kms_loop_no_face(
             screen.mark_all_dirty();
         } else {};
         var gops: vec[kitty::KittyGfxOp] = screen.take_gfx_ops();
-        if (.len(gops) > 0) { render::sync_kitty_media_cpu(media, [bor]gops); } else {};
-        if (running and plat::term_kms_active(kms) != 0 and (dirty or screen.has_dirty()) and not screen.sync_output) {
-            render::draw_screen_kms(kms, media, cfg, [bor]screen, [bor]atlas, true);
-            var fl: i32 = plat::term_kms_present(kms);
+        if (.len(gops) > 0) { render::sync_kitty_media_cpu([mut, bor]store, [bor]gops); } else {};
+        if (running and pkms::active(kms) != 0 and (dirty or screen.has_dirty()) and not screen.sync_output) {
+            render::draw_screen_kms(kms, [bor]store, cfg, [bor]screen, [bor]atlas, true);
+            var fl: int = pkms::present(kms);
             screen.clear_dirty();
             dirty = false;
         } else {};
@@ -82,11 +82,14 @@ pro kms_loop_no_face(
                 var rev: int = ready[ri + 1];
                 if (fd == master) {
                     if (.bit_and(rev, std::unix::POLL_IN) != 0) {
-                        var data: vec[int] = std::unix::read(master, 8192);
+                        var data: vec[u8] = std::unix::read(master, 8192);
                         if (.len(data) == 0 and std::os::error_kind() != std::os::ERR_WOULD_BLOCK) {
                             running = false;
                         } else {
-                            if (.len(data) > 0) { screen.feed([bor]data); } else {};
+                            if (.len(data) > 0) {
+                                var feed_bs: vec[int] = kms_u8_to_ints([bor]data);
+                                screen.feed([bor]feed_bs);
+                            } else {};
                         };
                     } else {
                         if (.bit_and(rev, std::unix::POLL_HUP) != 0) { running = false; } else {};
@@ -99,23 +102,22 @@ pro kms_loop_no_face(
                 };
                 ri = ri + 2;
             };
-            var[mut] ev: i32 = plat::term_kms_poll_event(kms, 0);
+            var[mut] ev: int = pkms::poll_event(kms, 0);
             loop (ev != KMS_EV_NONE and running) {
-                var a: int = .widen(plat::term_kms_event_a(kms));
-                var b: int = .widen(plat::term_kms_event_b(kms));
+                var a: int = pkms::event_a(kms);
+                var b: int = pkms::event_b(kms);
                 if (ev == KMS_EV_CLOSED) { running = false; } else {};
                 if (ev == KMS_EV_SEAT_ENABLED) { screen.mark_all_dirty(); dirty = true; } else {};
                 if (ev == KMS_EV_KEY_PRESS) {
                     var tv: int = input::vt_switch_target(a, b);
                     if (tv > 0) {
-                        var tv32: i32 = .narrow(tv) || 1;
-                        var sw: i32 = plat::term_kms_switch_vt(kms, tv32);
+                        var sw: int = pkms::switch_vt(kms, tv);
                     } else {
                         var enc: vec[int] = kms_encode_xkb_key(xkb, [bor]screen, a, b, input::KEY_EV_PRESS);
                         if (.len(enc) > 0) { write_all_pty(master, [bor]enc); dirty = true; } else {};
                     };
                 } else {};
-                ev = plat::term_kms_poll_event(kms, 0);
+                ev = pkms::poll_event(kms, 0);
             };
         } else {};
     };

@@ -1,0 +1,457 @@
+// Custom Shadertoy/Ghostty post-processing pipeline, wallpaper pass, and cursor trail.
+
+con MAX_SHADER_FILE_BYTES: int = 1048576;
+
+fun effective_flip_y(g[bor]: GpuRenderer): f32 = {
+    if (.len(g.shaders) > 0 and g.fbo_scene != 0) { return to_f32(0.0 - 1.0); } else {};
+    return to_f32(1.0);
+};
+
+fun slot_fbo(g[bor]: GpuRenderer, slot: int): u32 = {
+    if (slot == 0) { return g.slot0.fbo; } else {};
+    if (slot == 1) { return g.slot1.fbo; } else {};
+    return 0;
+};
+
+fun exp_neg(u: flt): flt = {
+    if (u <= 0.0) { return 1.0; } else {};
+    if (u >= 20.0) { return 0.0; } else {};
+    var t: flt = u / 16.0;
+    var t2: flt = t * t;
+    var t3: flt = t2 * t;
+    var t4: flt = t2 * t2;
+    var t5: flt = t4 * t;
+    var[mut] e: flt = 1.0 - t + (t2 * 0.5) - (t3 / 6.0) + (t4 / 24.0) - (t5 / 120.0);
+    e = e * e;
+    e = e * e;
+    e = e * e;
+    e = e * e;
+    return e;
+};
+
+pro free_scene_fbos(g[mut, bor]: GpuRenderer): non = {
+    del_one_fbo(g.fbo_scene);
+    del_one_tex(g.tex_scene);
+    del_one_fbo(g.fbo_post0);
+    del_one_tex(g.tex_post0);
+    del_one_fbo(g.fbo_post1);
+    del_one_tex(g.tex_post1);
+    g.fbo_scene = 0;
+    g.tex_scene = 0;
+    g.fbo_post0 = 0;
+    g.tex_post0 = 0;
+    g.fbo_post1 = 0;
+    g.tex_post1 = 0;
+    g.fbo_w = 0;
+    g.fbo_h = 0;
+    return;
+};
+
+pro free_custom_shaders(g[mut, bor]: GpuRenderer): non = {
+    var n: int = .len(g.shaders);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (g.shaders[i].prog != 0) { gl::glDeleteProgram(g.shaders[i].prog); } else {};
+        i = i + 1;
+    };
+    g.shaders = {};
+    return;
+};
+
+pro shaders_free(g[mut, bor]: GpuRenderer): non = {
+    free_scene_fbos(g);
+    free_custom_shaders(g);
+    del_one_tex(g.bg_tex);
+    g.bg_tex = 0;
+    if (g.trail_prog != 0) { gl::glDeleteProgram(g.trail_prog); g.trail_prog = 0; } else {};
+    if (g.bg_prog != 0) { gl::glDeleteProgram(g.bg_prog); g.bg_prog = 0; } else {};
+    if (g.blend_rect_prog != 0) { gl::glDeleteProgram(g.blend_rect_prog); g.blend_rect_prog = 0; } else {};
+    g.shader_paths_cache = "";
+    g.bg_img_path = "";
+    return;
+};
+
+pro shaders_on_resize(g[mut, bor]: GpuRenderer): non = {
+    free_scene_fbos(g);
+    return;
+};
+
+pro alloc_rgba_fbo(w: int, h: int): vec[u32] = {
+    var tex: u32 = gen_one_tex();
+    set_tex_clamp(tex, GL_LINEAR);
+    var init_px: vec[u8] = zero_bytes(w * h * 4);
+    gl::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, to_i32(w), to_i32(h), 0, GL_RGBA, GL_UNSIGNED_BYTE, [bor]init_px);
+    var fbo: u32 = gen_one_fbo();
+    gl::glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    gl::glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    var st: u32 = gl::glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (st != GL_FRAMEBUFFER_COMPLETE) {
+        del_one_fbo(fbo);
+        del_one_tex(tex);
+        return { 0, 0 };
+    } else {};
+    return { fbo, tex };
+};
+
+pro ensure_post_fbos(g[mut, bor]: GpuRenderer): bol = {
+    if (.len(g.shaders) <= 0) { return false; } else {};
+    if (g.fbo_scene != 0 and g.fbo_w == g.width and g.fbo_h == g.height) { return true; } else {};
+    free_scene_fbos(g);
+    if (g.width < 1 or g.height < 1) { return false; } else {};
+    var sc: vec[u32] = alloc_rgba_fbo(g.width, g.height);
+    var p0: vec[u32] = alloc_rgba_fbo(g.width, g.height);
+    var p1: vec[u32] = alloc_rgba_fbo(g.width, g.height);
+    g.fbo_scene = sc[0];
+    g.tex_scene = sc[1];
+    g.fbo_post0 = p0[0];
+    g.tex_post0 = p0[1];
+    g.fbo_post1 = p1[0];
+    g.tex_post1 = p1[1];
+    if (g.fbo_scene == 0 or g.fbo_post0 == 0 or g.fbo_post1 == 0) {
+        free_scene_fbos(g);
+        return false;
+    } else {};
+    g.fbo_w = g.width;
+    g.fbo_h = g.height;
+    return true;
+};
+
+pro[exp] set_shaders(g[mut, bor]: GpuRenderer, paths_nl: str, anim_mode: int): int = {
+    g.shader_anim_mode = clamp_i(anim_mode, 0, 2);
+    if (paths_nl == g.shader_paths_cache) { return .len(g.shaders); } else {};
+    g.shader_paths_cache = paths_nl;
+    free_custom_shaders(g);
+    if (.len(paths_nl) == 0) {
+        free_scene_fbos(g);
+        return 0;
+    } else {};
+    var lines: vec[str] = std::strn::lines(paths_nl);
+    var n: int = .len(lines);
+    var[mut] i: int = 0;
+    loop (i < n and .len(g.shaders) < GPU_MAX_CUSTOM_SHADERS) {
+        var path: str = std::strn::trim(lines[i]);
+        if (.len(path) > 0) {
+            var cs: CustomShader = compile_shadertoy_file(path);
+            if (cs.prog != 0) { g.shaders.push(cs); } else {};
+        } else {};
+        i = i + 1;
+    };
+    var now_ms: int = std::time::now_ms();
+    g.shader_start_ms = now_ms;
+    g.shader_last_ms = now_ms;
+    g.shader_frame = 0;
+    if (.len(g.shaders) == 0) { free_scene_fbos(g); } else {};
+    return .len(g.shaders);
+};
+
+pro[exp] set_bg_image(
+    g[mut, bor]: GpuRenderer,
+    path: str,
+    rgba: vec[u8],
+    img_w: int,
+    img_h: int,
+    layout: int,
+    opacity_pct: int,
+    tint_pct: int,
+): int = {
+    g.bg_layout = clamp_i(layout, 0, 3);
+    g.bg_opacity_pct = clamp_i(opacity_pct, 0, 100);
+    g.bg_tint_pct = clamp_i(tint_pct, 0, 100);
+    if (.len(path) == 0) {
+        del_one_tex(g.bg_tex);
+        g.bg_tex = 0;
+        g.bg_img_w = 0;
+        g.bg_img_h = 0;
+        g.bg_img_path = "";
+        return 0;
+    } else {};
+    var[mut] wrap: i32 = GL_CLAMP_TO_EDGE;
+    if (g.bg_layout == 3) { wrap = GL_REPEAT; } else {};
+    if (path == g.bg_img_path) {
+        if (g.bg_tex == 0) { return 0 - 1; } else {};
+        gl::glBindTexture(GL_TEXTURE_2D, g.bg_tex);
+        gl::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap);
+        gl::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap);
+        return 1;
+    } else {};
+    if (img_w == 0 and img_h == 0) { return 2; } else {};
+    if (img_w < 1 or img_h < 1 or .len(rgba) < img_w * img_h * 4) {
+        del_one_tex(g.bg_tex);
+        g.bg_tex = 0;
+        g.bg_img_w = 0;
+        g.bg_img_h = 0;
+        g.bg_img_path = path;
+        return 0 - 1;
+    } else {};
+    if (g.bg_tex == 0) { g.bg_tex = gen_one_tex(); } else {};
+    gl::glActiveTexture(GL_TEXTURE0);
+    gl::glBindTexture(GL_TEXTURE_2D, g.bg_tex);
+    gl::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    gl::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    gl::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap);
+    gl::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap);
+    gl::glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    gl::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, to_i32(img_w), to_i32(img_h), 0, GL_RGBA, GL_UNSIGNED_BYTE, [bor]rgba);
+    g.bg_img_w = img_w;
+    g.bg_img_h = img_h;
+    g.bg_img_path = path;
+    return 1;
+};
+
+pro[exp] set_cursor_trail(g[mut, bor]: GpuRenderer, trail_ms: int, decay_fast_ms: int, decay_slow_ms: int, start_threshold: int): non = {
+    g.trail_ms = .max(0, trail_ms);
+    g.trail_decay_fast_ms = .max(10, decay_fast_ms);
+    g.trail_decay_slow_ms = .max(g.trail_decay_fast_ms, decay_slow_ms);
+    g.trail_start_threshold = .max(0, start_threshold);
+    if (g.trail_ms == 0) { g.trail_active = false; } else {};
+    return;
+};
+
+pro begin_scene_target(g[mut, bor]: GpuRenderer, slot: int): int = {
+    g.active_slot = slot;
+    if (.len(g.shaders) > 0 and ensure_post_fbos(g)) {
+        gl::glBindFramebuffer(GL_FRAMEBUFFER, g.fbo_scene);
+        return 1;
+    } else {};
+    gl::glBindFramebuffer(GL_FRAMEBUFFER, slot_fbo(g, slot));
+    return 0;
+};
+
+pro draw_bg_image(g[mut, bor]: GpuRenderer): non = {
+    if (g.bg_tex == 0 or g.bg_prog == 0 or g.bg_img_w < 1 or g.bg_img_h < 1) { return; } else {};
+    gl::glEnable(GL_BLEND);
+    gl::glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    gl::glUseProgram(g.bg_prog);
+    gl::glUniform2f(g.u_bg_fb, i_to_f32(g.width), i_to_f32(g.height));
+    gl::glUniform2f(g.u_bg_img_size, i_to_f32(g.bg_img_w), i_to_f32(g.bg_img_h));
+    gl::glUniform1i(g.u_bg_layout, to_i32(g.bg_layout));
+    gl::glUniform1f(g.u_bg_flip, effective_flip_y(g));
+    gl::glUniform1i(g.u_bg_tex, 0);
+    gl::glUniform4f(g.u_bg_def_bg, rgb_ch_f32(g.def_bg_rgb, 16), rgb_ch_f32(g.def_bg_rgb, 8), rgb_ch_f32(g.def_bg_rgb, 0), to_f32(g.bg_alpha));
+    gl::glUniform2f(g.u_bg_opts, to_f32(.int_to_flt(g.bg_opacity_pct) / 100.0), to_f32(.int_to_flt(g.bg_tint_pct) / 100.0));
+    gl::glActiveTexture(GL_TEXTURE0);
+    gl::glBindTexture(GL_TEXTURE_2D, g.bg_tex);
+    gl::glBindVertexArray(g.img_vao);
+    gl::glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    gl::glDisable(GL_BLEND);
+    return;
+};
+
+pro update_cursor_and_trail(
+    g[mut, bor]: GpuRenderer,
+    cur_col: int,
+    cur_row: int,
+    cur_rgb: int,
+    cur_mode: int,
+    pad_x: int,
+    pad_y: int,
+    draw_trail: bol,
+): non = {
+    var cm: int = .bit_and(cur_mode, 15);
+    var cx: flt = .int_to_flt(pad_x + (cur_col * g.cell_w));
+    var cy: flt = .int_to_flt(pad_y + (cur_row * g.cell_h));
+    var cw: flt = .int_to_flt(g.cell_w);
+    var ch: flt = .int_to_flt(g.cell_h);
+    var tx0: flt = cx;
+    var[mut] ty0: flt = cy;
+    var[mut] tx1: flt = cx + cw;
+    var ty1: flt = cy + ch;
+    if (cm == 3) { ty0 = (cy + ch) - 2.0; } else {};
+    if (cm == 4) { tx1 = cx + 2.0; } else {};
+
+    var now_ms: int = std::time::now_ms();
+    var[mut] cur_t: flt = 0.0;
+    if (g.shader_start_ms > 0) { cur_t = .int_to_flt(now_ms - g.shader_start_ms) / 1000.0; } else {};
+    var cur_rect: vec[flt] = { tx0, .int_to_flt(g.height) - ty0, tx1 - tx0, ty1 - ty0 };
+    var cur_col_v: vec[flt] = {
+        .int_to_flt(.bit_and(.shr(cur_rgb, 16), 255)) / 255.0,
+        .int_to_flt(.bit_and(.shr(cur_rgb, 8), 255)) / 255.0,
+        .int_to_flt(.bit_and(cur_rgb, 255)) / 255.0,
+        .int_to_flt(g.cursor_opacity_pct) / 100.0,
+    };
+
+    if (not g.shader_cursor_inited) {
+        g.shader_cur_cursor = cur_rect;
+        g.shader_prev_cursor = cur_rect;
+        g.shader_cur_color = cur_col_v;
+        g.shader_prev_color = cur_col_v;
+        g.shader_time_cursor_change = cur_t;
+        g.shader_cursor_inited = true;
+    } else {
+        var moved: bol = (.flt_abs(cur_rect[0] - g.shader_cur_cursor[0]) > 0.5)
+        or (.flt_abs(cur_rect[1] - g.shader_cur_cursor[1]) > 0.5)
+        or (.flt_abs(cur_rect[2] - g.shader_cur_cursor[2]) > 0.5)
+        or (.flt_abs(cur_rect[3] - g.shader_cur_cursor[3]) > 0.5);
+        if (moved) {
+            g.shader_prev_cursor = g.shader_cur_cursor;
+            g.shader_prev_color = g.shader_cur_color;
+            g.shader_cur_cursor = cur_rect;
+            g.shader_cur_color = cur_col_v;
+            g.shader_time_cursor_change = cur_t;
+        } else {};
+    };
+
+    if (g.trail_ms <= 0 or cm == 0) { g.trail_active = false; return; } else {};
+    var target_x: vec[flt] = { tx0, tx1, tx0, tx1 };
+    var target_y: vec[flt] = { ty0, ty0, ty1, ty1 };
+    if (not g.trail_inited) {
+        g.trail_x = target_x;
+        g.trail_y = target_y;
+        g.trail_prev_col = cur_col;
+        g.trail_prev_row = cur_row;
+        g.trail_last_move_ms = now_ms;
+        g.trail_last_step_ms = now_ms;
+        g.trail_inited = true;
+        return;
+    } else {};
+
+    var[mut] dc: int = cur_col - g.trail_prev_col;
+    var[mut] dr: int = cur_row - g.trail_prev_row;
+    if (dc < 0) { dc = 0 - dc; } else {};
+    if (dr < 0) { dr = 0 - dr; } else {};
+    if (dc + dr > 0) {
+        var dwell_ms: int = now_ms - g.trail_last_move_ms;
+        if ((dc + dr) >= g.trail_start_threshold and (g.trail_active or g.trail_ms <= 1 or dwell_ms >= g.trail_ms)) {
+            g.trail_active = true;
+        } else {
+            if (not g.trail_active) { g.trail_x = target_x; g.trail_y = target_y; } else {};
+        };
+        g.trail_prev_col = cur_col;
+        g.trail_prev_row = cur_row;
+        g.trail_last_move_ms = now_ms;
+    } else {};
+    if (not g.trail_active) { return; } else {};
+
+    var[mut] dt: flt = .int_to_flt(now_ms - g.trail_last_step_ms) / 1000.0;
+    if (dt < 0.001) { dt = 0.016; } else {};
+    if (dt > 0.1) { dt = 0.1; } else {};
+    g.trail_last_step_ms = now_ms;
+
+    var[mut] dists: vec[flt] = { 0.0, 0.0, 0.0, 0.0 };
+    var[mut] min_d: flt = 1000000000.0;
+    var[mut] max_d: flt = 0.0;
+    var[mut] i: int = 0;
+    loop (i < 4) {
+        var d: flt = .hypot(target_x[i] - g.trail_x[i], target_y[i] - g.trail_y[i]);
+        dists[i] = d;
+        if (d < min_d) { min_d = d; } else {};
+        if (d > max_d) { max_d = d; } else {};
+        i = i + 1;
+    };
+    var fast_s: flt = .int_to_flt(g.trail_decay_fast_ms) / 1000.0;
+    var slow_s: flt = .int_to_flt(g.trail_decay_slow_ms) / 1000.0;
+    var[mut] max_rem: flt = 0.0;
+    i = 0;
+    loop (i < 4) {
+        var[mut] t: flt = 0.0;
+        if (max_d > min_d + 0.01) { t = (dists[i] - min_d) / (max_d - min_d); } else {};
+        var decay: flt = fast_s + ((slow_s - fast_s) * t);
+        var k: flt = 1.0 - exp_neg((dt * 6.0) / decay);
+        g.trail_x[i] = g.trail_x[i] + ((target_x[i] - g.trail_x[i]) * k);
+        g.trail_y[i] = g.trail_y[i] + ((target_y[i] - g.trail_y[i]) * k);
+        var rx: flt = .flt_abs(target_x[i] - g.trail_x[i]);
+        var ry: flt = .flt_abs(target_y[i] - g.trail_y[i]);
+        if (rx > max_rem) { max_rem = rx; } else {};
+        if (ry > max_rem) { max_rem = ry; } else {};
+        i = i + 1;
+    };
+
+    if (draw_trail and g.trail_prog != 0) {
+        var pts: vec[f32] = {
+            to_f32(g.trail_x[0]), to_f32(g.trail_y[0]), to_f32(g.trail_x[1]), to_f32(g.trail_y[1]),
+            to_f32(g.trail_x[2]), to_f32(g.trail_y[2]), to_f32(g.trail_x[3]), to_f32(g.trail_y[3]),
+        };
+        var alpha: f32 = to_f32((.int_to_flt(g.cursor_opacity_pct) / 100.0) * 0.85);
+        gl::glEnable(GL_BLEND);
+        gl::glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        gl::glUseProgram(g.trail_prog);
+        gl::glUniform2fv(g.u_trail_pts, 4, [bor]pts);
+        gl::glUniform2f(g.u_trail_fb, i_to_f32(g.width), i_to_f32(g.height));
+        gl::glUniform1f(g.u_trail_flip, effective_flip_y(g));
+        gl::glUniform4f(g.u_trail_color, to_f32(cur_col_v[0]), to_f32(cur_col_v[1]), to_f32(cur_col_v[2]), alpha);
+        gl::glBindVertexArray(g.img_vao);
+        gl::glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        gl::glDisable(GL_BLEND);
+    } else {};
+    if (max_rem < 0.5) { g.trail_x = target_x; g.trail_y = target_y; g.trail_active = false; } else {};
+    return;
+};
+
+pro finish_post_shaders(g[mut, bor]: GpuRenderer, slot: int): non = {
+    var scnt: int = .len(g.shaders);
+    if (scnt <= 0 or g.fbo_scene == 0) { return; } else {};
+    var now_ms: int = std::time::now_ms();
+    if (g.shader_start_ms == 0) { g.shader_start_ms = now_ms; } else {};
+    if (g.shader_last_ms == 0) { g.shader_last_ms = now_ms; } else {};
+    var itime: f32 = to_f32(.int_to_flt(now_ms - g.shader_start_ms) / 1000.0);
+    var[mut] idelta_f: flt = .int_to_flt(now_ms - g.shader_last_ms) / 1000.0;
+    if (idelta_f < 0.0001) { idelta_f = 0.0001; } else {};
+    if (idelta_f > 0.25) { idelta_f = 0.25; } else {};
+    var idelta: f32 = to_f32(idelta_f);
+    g.shader_last_ms = now_ms;
+    g.shader_frame = g.shader_frame + 1;
+
+    var bg_r: f32 = rgb_ch_f32(g.def_bg_rgb, 16);
+    var bg_g: f32 = rgb_ch_f32(g.def_bg_rgb, 8);
+    var bg_b: f32 = rgb_ch_f32(g.def_bg_rgb, 0);
+    var bg_a: f32 = to_f32(g.bg_alpha);
+    var pal: vec[f32] = g.palette16;
+
+    gl::glDisable(GL_BLEND);
+    var[mut] src_tex: u32 = g.tex_scene;
+    var[mut] final_fbo: u32 = 0;
+    var[mut] s: int = 0;
+    loop (s < scnt) {
+        var[mut] dst_fbo: u32 = g.fbo_post0;
+        var[mut] next_tex: u32 = g.tex_post0;
+        if (.bit_and(s, 1) != 0) { dst_fbo = g.fbo_post1; next_tex = g.tex_post1; } else {};
+        gl::glBindFramebuffer(GL_FRAMEBUFFER, dst_fbo);
+        gl::glViewport(0, 0, to_i32(g.width), to_i32(g.height));
+
+        var cs: CustomShader = g.shaders[s];
+        gl::glUseProgram(cs.prog);
+        if (cs.u_res >= 0) { gl::glUniform3f(cs.u_res, i_to_f32(g.width), i_to_f32(g.height), to_f32(1.0)); } else {};
+        if (cs.u_time >= 0) { gl::glUniform1f(cs.u_time, itime); } else {};
+        if (cs.u_time_delta >= 0) { gl::glUniform1f(cs.u_time_delta, idelta); } else {};
+        if (cs.u_frame >= 0) { gl::glUniform1i(cs.u_frame, to_i32(g.shader_frame)); } else {};
+        if (cs.u_channel0 >= 0) { gl::glUniform1i(cs.u_channel0, 0); } else {};
+        if (cs.u_cur_cursor >= 0) {
+            gl::glUniform4f(cs.u_cur_cursor, to_f32(g.shader_cur_cursor[0]), to_f32(g.shader_cur_cursor[1]), to_f32(g.shader_cur_cursor[2]), to_f32(g.shader_cur_cursor[3]));
+        } else {};
+        if (cs.u_prev_cursor >= 0) {
+            gl::glUniform4f(cs.u_prev_cursor, to_f32(g.shader_prev_cursor[0]), to_f32(g.shader_prev_cursor[1]), to_f32(g.shader_prev_cursor[2]), to_f32(g.shader_prev_cursor[3]));
+        } else {};
+        if (cs.u_cur_cursor_color >= 0) {
+            gl::glUniform4f(cs.u_cur_cursor_color, to_f32(g.shader_cur_color[0]), to_f32(g.shader_cur_color[1]), to_f32(g.shader_cur_color[2]), to_f32(g.shader_cur_color[3]));
+        } else {};
+        if (cs.u_prev_cursor_color >= 0) {
+            gl::glUniform4f(cs.u_prev_cursor_color, to_f32(g.shader_prev_color[0]), to_f32(g.shader_prev_color[1]), to_f32(g.shader_prev_color[2]), to_f32(g.shader_prev_color[3]));
+        } else {};
+        if (cs.u_time_cursor_change >= 0) { gl::glUniform1f(cs.u_time_cursor_change, to_f32(g.shader_time_cursor_change)); } else {};
+        if (cs.u_focus >= 0) { gl::glUniform1i(cs.u_focus, to_i32(g.focused)); } else {};
+        if (cs.u_palette >= 0) { gl::glUniform3fv(cs.u_palette, 16, [bor]pal); } else {};
+        if (cs.u_bg_color >= 0) { gl::glUniform4f(cs.u_bg_color, bg_r, bg_g, bg_b, bg_a); } else {};
+
+        gl::glActiveTexture(GL_TEXTURE0);
+        gl::glBindTexture(GL_TEXTURE_2D, src_tex);
+        gl::glBindVertexArray(g.img_vao);
+        gl::glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        src_tex = next_tex;
+        final_fbo = dst_fbo;
+        s = s + 1;
+    };
+
+    var out_fbo: u32 = slot_fbo(g, slot);
+    if (out_fbo != 0) {
+        gl::glBindFramebuffer(GL_READ_FRAMEBUFFER, final_fbo);
+        gl::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, out_fbo);
+        gl::glBlitFramebuffer(
+            0, 0, to_i32(g.width), to_i32(g.height),
+            0, to_i32(g.height), to_i32(g.width), 0,
+            GL_COLOR_BUFFER_BIT, to_u32(.widen(GL_NEAREST)),
+        );
+        gl::glBindFramebuffer(GL_FRAMEBUFFER, out_fbo);
+    } else {};
+    return;
+};
