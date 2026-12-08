@@ -7,16 +7,14 @@ A minimal, low-level terminal emulator written in **FOL 0.3.5** that runs as a s
 
 ## Features
 
-- Vendor-agnostic GPU renderer (**EGL + OpenGL ES 3.0 + GBM** via `libglvnd` / `libgbm`) with instanced cell drawing, dynamic `R8` FreeType glyph atlas, dirty-row uploads, zero-copy `zwp_linux_dmabuf_v1` presentation on Wayland, `gbm_surface` + hardware vsync `drmModePageFlip` on KMS, and automatic CPU fallback (`wl_shm` / DRM dumb buffers).
-- Hardware frame pacing (`wl_surface.frame` / DRM vblank), HiDPI scaling (`wl_output.scale` + `wp_fractional_scale_v1` + DRM EDID DPI), and native Wayland clipboard (`wl_data_device` / `wl_data_source`).
-- Full VT500 + streaming UTF-8 parser (`CSI`, 16/256/truecolor `SGR`, curly/colored underlines, `DECSET/DECRST`, `DEC 1049` alt screen, `DEC 2026` sync output, `DSR 6n`).
-- FreeType + Fontconfig antialiased TTF/OTF glyph rasterization with procedural box-drawing and built-in 8×16 bitmap fallback.
-- `libxkbcommon` keyboard layouts (Wayland compositor keymap fd + KMS rules) with Kitty keyboard protocol (`CSI u` stack) and legacy xterm encoding.
-- Kitty graphics protocol (`APC G` direct/SHM/file/chunked RGB & RGBA image placements) rendered on GPU or CPU across both Wayland and KMS.
-- Hierarchical OSC module (`src/core/screen/osc/lib.fol`: `OSC 0/2` title, `OSC 7` cwd, `OSC 8` hyperlinks, `OSC 10/11` fg/bg, `OSC 52` clipboard, `OSC 133` prompt markers, and custom OSCs).
-- 1,000-row scrollback (`Shift+PgUp/PgDn` and mouse wheel), mouse selection + `Ctrl+Shift+C/V` + SGR 1006 mouse reporting.
-- Live config hot-reload via `inotify` (`$XDG_CONFIG_HOME/term/config`).
-- `libseat` VT switching (`Ctrl+Alt+F1..F12`) + `libudev`/`evdev` input with live keyboard & monitor hotplug + optional PAM auth helper.
+- **Vendor-agnostic GPU renderer** (**EGL + OpenGL ES 3.0 + GBM** via `libglvnd` / `libgbm`) with instanced cell drawing, dual `GL_R8` + `GL_RGBA8` color-emoji glyph atlases, multi-pass z-interleaved rendering, Shadertoy-compatible custom GLSL post-processing shaders, GPU cursor trail shader, PNG/JPEG background images, zero-copy `zwp_linux_dmabuf_v1` presentation on Wayland, `gbm_surface` + hardware vsync `drmModePageFlip` on KMS, and automatic CPU fallback (`wl_shm` / DRM dumb buffers).
+- **Typography & Shaping**: FreeType + Fontconfig (`.ttc` `FC_INDEX`, 4 styles + synthetic bold/italic, 32-face dynamic fallback), HarfBuzz shaping & programming ligatures (`disable_ligatures=cursor`), OpenType features & variable font axes, UAX #29 grapheme clusters (`Mode ?2027`), full-color emoji, WCAG minimum contrast, `adjust-*` metrics, and complete procedural sprites (box drawing, rounded corners, sextants, octants, Braille, Powerline Extra, Nerd Font normalization).
+- **Complete VT500 / VT420 & Modern Protocols**: Fast-path ASCII ground scan, streaming UTF-8 + `U+FFFD`, DEC Special Graphics, `DECOM`, `DECSLRM`, `DECSTR`, `XTGETTCAP`, `DECRQSS`, `XTWINOPS`, VT420 rectangular area & selective erase ops (`DECSCA`/`DECCRA`/`DECFRA`/`DECERA`/`DECSERA`/`DECCARA`/`DECRARA`/`DECRQCRA`), bidirectional soft-wrap line reflow + paged scrollback, Kitty Multiple Cursors (`CSI > ... SP q`), and full Kitty Graphics Protocol (`f=100` PNG, `o=z` zlib, IDs/placements, z-layers, crop/scale, all 11 `a=d` selectors, `U=1` `U+10EEEE` virtual Unicode placeholders, animations `a=f/a/c`).
+- **Keyboard, IME & Mouse**: `libxkbcommon` with dead keys & Compose sequences, full Kitty Keyboard Protocol flags `1..31` + per-screen stacks + `modifyOtherKeys`, Wayland `zwp_text_input_v3` IME with inline preedit, and complete mouse reporting (`?9`/`?1000`/`?1002`/`?1003`/`?1005`/`?1006`/`?1015`/`?1016` SGR-pixels + `Shift` bypass).
+- **Pure-FOL Wayland & D-Bus Integration**: True fractional HiDPI (`wp_fractional_scale_v1` + `wp_viewport`), server-side cursor shapes (`wp_cursor_shape_v1` + `OSC 22`), primary selection (`zwp_primary_selection_v1`), Drag-and-Drop (`wl_data_device`), `xdg_activation_v1`, `xdg_system_bell_v1`, `org_kde_kwin_blur_manager`, `zwlr_layer_shell_v1` quick-terminal/panel (`--quick-terminal`), and zero-header `dlopen` `sd-bus` for `org.freedesktop.Notifications` + `org.freedesktop.appearance.color-scheme` (`Mode ?2031`).
+- **Complete OSC Ecosystem**: `OSC 0/2` title, `OSC 4/104/10-19/21/110-119/30001/30101` dynamic palette & color stack, `OSC 7` cwd, `OSC 8` interned hyperlinks + URL preview toast, `OSC 9;4` GPU progress bar, `OSC 9`/`777`/`99` desktop notifications, `OSC 22` pointer shapes, `OSC 52` & `OSC 5522` rich multi-MIME clipboard, `OSC 66` text sizing, `OSC 133`/`1337`/`7501` shell integration, and `OSC 5113` TTY file transfer.
+- **Daily-Driver UX, Themes, Keybinds & IPC**: 15 built-in dark/light themes + external theme files + automatic OS dark/light theme sync, recursive config `include`/`?include`/`globinclude`/`envinclude` + `inotify`/`SIGUSR1` hot-reload, configurable keybind & modal key-table engine, rectangular selection, Thompson NFA regex search & markers, keyboard hints (`Ctrl+Shift+O`), paste safety & safe-close overlays, live 4-tab VT Inspector (`Ctrl+Shift+I`), fuzzy Command Palette (`Ctrl+Shift+P`), lightweight native tabs (`Ctrl+Shift+T`), Unix socket & `DCS @term-cmd` Remote Control (`term @ ...`), `--single-instance`, event watchers, `xterm-term` terminfo, and zero-config `bash`/`zsh`/`fish`/`oslo` shell integration.
+- **Bare-Metal Linux Boot VT (`--kms --login --vt N`)**: `libseat` VT switching (`Ctrl+Alt+F1..F12`), `libudev`/`evdev` live hotplug, EDID physical DPI, and PAM auth (`nix/term-vt.nix`).
 
 ## Build & Run
 
@@ -26,11 +24,20 @@ oslo make build             # release binary -> .fol/install/bin/term
 oslo make install           # install to ~/.local/bin/term
 ```
 
-Desktop Wayland mode:
+Desktop, Quick-Terminal, IPC & CLI Utilities:
 
 ```sh
-.fol/install/bin/term
-.fol/install/bin/term --font "IosevkaTerm Nerd Font Mono" --font-size 16
+.fol/install/bin/term --theme tokyonight --font "IosevkaTerm Nerd Font Mono" --font-size 16
+.fol/install/bin/term --quick-terminal --edge top
+.fol/install/bin/term @ ls                          # remote control IPC
+.fol/install/bin/term +show-config                  # resolved active config
+.fol/install/bin/term +validate-config              # validate config & includes
+.fol/install/bin/term +list-themes                  # list themes with color swatches
+.fol/install/bin/term +list-fonts                   # list monospace font families
+.fol/install/bin/term +icat image.png               # render image via Kitty graphics
+.fol/install/bin/term +unicode-input arrow          # Unicode & emoji picker
+.fol/install/bin/term +show-face "Hi🚀"             # font fallback inspector
+.fol/install/bin/term +show-key                     # live key sequence debugger
 ```
 
 Config file (`~/.config/term/config`, hot-reloaded on save):
