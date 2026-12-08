@@ -1,0 +1,255 @@
+// Theme specification parsing, external theme files, and dark/light theme resolution.
+
+typ[exp] ThemeDef: rec = {
+    found: bol,
+    name: str,
+    is_light: bol,
+    bg_rgb: int,
+    fg_rgb: int,
+    cursor_rgb: int,
+    cursor_text_rgb: int,
+    sel_bg_rgb: int,
+    sel_fg_rgb: int,
+    palette: vec[int],
+};
+
+typ[exp] ThemeSpec: rec = {
+    dark: str,
+    light: str,
+};
+
+fun hex_digit_lo(n: int): str = {
+    if (n < 10) { return std::strn::from_byte(48 + n); } else {};
+    return std::strn::from_byte(87 + n);
+};
+
+fun[exp] format_hex_rgb(rgb: int): str = {
+    var r: int = .bit_and(.shr(rgb, 16), 255);
+    var g: int = .bit_and(.shr(rgb, 8), 255);
+    var b: int = .bit_and(rgb, 255);
+    return "#"
+    + hex_digit_lo(.shr(r, 4)) + hex_digit_lo(.bit_and(r, 15))
+    + hex_digit_lo(.shr(g, 4)) + hex_digit_lo(.bit_and(g, 15))
+    + hex_digit_lo(.shr(b, 4)) + hex_digit_lo(.bit_and(b, 15));
+};
+
+fun[exp] parse_theme_spec(raw: str): ThemeSpec = {
+    var s: str = std::strn::trim(raw);
+    if (.len(s) == 0 or s == "none") {
+        return { dark = "", light = "" };
+    } else {};
+    var[mut] dark: str = "";
+    var[mut] light: str = "";
+    var comma: int = std::strn::find(s, ",");
+    var colon: int = std::strn::find(s, ":");
+    if (comma >= 0 or colon >= 0) {
+        var[mut] rest: str = s;
+        var[mut] more: bol = true;
+        loop (more) {
+            var sep: int = std::strn::find(rest, ",");
+            var[mut] part: str = rest;
+            if (sep >= 0) {
+                part = std::strn::sub(rest, 0, sep);
+                rest = std::strn::sub(rest, sep + 1, .len(rest) - sep - 1);
+            } else {
+                more = false;
+            };
+            var p: str = std::strn::trim(part);
+            var c: int = std::strn::find(p, ":");
+            if (c > 0) {
+                var side: str = normalize_key(std::strn::trim(std::strn::sub(p, 0, c)));
+                var tname: str = std::strn::trim(std::strn::sub(p, c + 1, .len(p) - c - 1));
+                if (side == "dark") { dark = tname; } else {};
+                if (side == "light") { light = tname; } else {};
+            } else {
+                if (.len(p) > 0 and .len(dark) == 0) { dark = p; } else {};
+            };
+        };
+        return { dark = dark, light = light };
+    } else {};
+    return { dark = s, light = "" };
+};
+
+fun[exp] parse_theme_text(name: str, text: str): ThemeDef = {
+    var[mut] bg: int = app::DEFAULT_BG_RGB;
+    var[mut] fg: int = app::DEFAULT_FG_RGB;
+    var[mut] cur: int = app::DEFAULT_CURSOR_RGB;
+    var[mut] cur_txt: int = 0 - 1;
+    var[mut] sel_bg: int = 0 - 1;
+    var[mut] sel_fg: int = 0 - 1;
+    var[mut] pal: vec[int] = app::make_unset_palette();
+    var lines: vec[str] = std::strn::lines(text);
+    var n: int = .len(lines);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var kv: ParsedKv = parse_kv_line(lines[i]);
+        if (kv.valid) {
+            var k: str = kv.key;
+            var v: str = kv.val;
+            if (k == "background" or k == "bg") { bg = parse_hex_rgb(v, bg); } else {};
+            if (k == "foreground" or k == "fg") { fg = parse_hex_rgb(v, fg); } else {};
+            if (k == "cursor" or k == "cursor_color") { cur = parse_hex_rgb(v, cur); } else {};
+            if (k == "cursor_text" or k == "cursor_text_color") { cur_txt = parse_hex_rgb(v, cur_txt); } else {};
+            if (k == "selection_background") { sel_bg = parse_hex_rgb(v, sel_bg); } else {};
+            if (k == "selection_foreground") { sel_fg = parse_hex_rgb(v, sel_fg); } else {};
+            if (k == "palette") {
+                var eq: int = std::strn::find(v, "=");
+                if (eq > 0) {
+                    var idx: int = std::strn::to_int(std::strn::trim(std::strn::sub(v, 0, eq)), 0 - 1);
+                    var col: int = parse_hex_rgb(std::strn::sub(v, eq + 1, .len(v) - eq - 1), 0 - 1);
+                    if (idx >= 0 and idx < 256 and col >= 0) { pal[idx] = col; } else {};
+                } else {};
+            } else {};
+            if (std::strn::starts_with(k, "color") and .len(k) > 5) {
+                var idx: int = std::strn::to_int(std::strn::sub(k, 5, .len(k) - 5), 0 - 1);
+                var col: int = parse_hex_rgb(v, 0 - 1);
+                if (idx >= 0 and idx < 256 and col >= 0) { pal[idx] = col; } else {};
+            } else {};
+        } else {};
+        i = i + 1;
+    };
+    return {
+        found = true,
+        name = name,
+        is_light = not app::is_dark_rgb(bg),
+        bg_rgb = bg,
+        fg_rgb = fg,
+        cursor_rgb = cur,
+        cursor_text_rgb = cur_txt,
+        sel_bg_rgb = sel_bg,
+        sel_fg_rgb = sel_fg,
+        palette = pal,
+    };
+};
+
+pro[exp] user_themes_dir(): str = {
+    var xdg: str = std::os::env("XDG_CONFIG_HOME");
+    if (.len(xdg) > 0) {
+        return std::path::join(std::path::join(xdg, "term"), "themes");
+    } else {};
+    var home: str = std::os::env("HOME");
+    if (.len(home) > 0) {
+        return std::path::join(std::path::join(std::path::join(home, ".config"), "term"), "themes");
+    } else {};
+    return "";
+};
+
+pro[exp] resolve_theme_in_dirs(name: str, dirs[bor]: vec[str]): ThemeDef = {
+    var trimmed: str = std::strn::trim(name);
+    if (.len(trimmed) == 0 or trimmed == "none") {
+        return lookup_builtin_theme("");
+    } else {};
+    var dn: int = .len(dirs);
+    var[mut] i: int = 0;
+    loop (i < dn) {
+        var d: str = dirs[i];
+        if (.len(d) > 0) {
+            var p1: str = std::path::join(d, trimmed);
+            if (.file_exists(p1)) {
+                return parse_theme_text(trimmed, std::fs::read_file(p1));
+            } else {};
+            var p2: str = std::path::join(d, trimmed + ".conf");
+            if (.file_exists(p2)) {
+                return parse_theme_text(trimmed, std::fs::read_file(p2));
+            } else {};
+        } else {};
+        i = i + 1;
+    };
+    return lookup_builtin_theme(trimmed);
+};
+
+pro[exp] resolve_theme(name: str): ThemeDef = {
+    var dirs: vec[str] = { user_themes_dir(), "/etc/term/themes" };
+    return resolve_theme_in_dirs(name, [bor]dirs);
+};
+
+fun[exp] apply_theme_def(base: app::Config, th: ThemeDef): app::Config = {
+    var[mut] cfg: app::Config = base;
+    var upal: vec[int] = cfg.user_palette;
+    var tpal: vec[int] = th.palette;
+    var[mut] pal: vec[int] = app::make_unset_palette();
+    var[mut] i: int = 0;
+    loop (i < 256) {
+        var[mut] c: int = 0 - 1;
+        if (th.found and i < .len(tpal) and tpal[i] >= 0) { c = tpal[i]; } else {};
+        if (i < .len(upal) and upal[i] >= 0) { c = upal[i]; } else {};
+        pal[i] = c;
+        i = i + 1;
+    };
+    cfg.palette = pal;
+
+    if (th.found) {
+        cfg.active_theme = th.name;
+        cfg.bg_rgb = th.bg_rgb;
+        cfg.fg_rgb = th.fg_rgb;
+        cfg.cursor_rgb = th.cursor_rgb;
+        cfg.cursor_text_rgb = th.cursor_text_rgb;
+        cfg.sel_bg_rgb = th.sel_bg_rgb;
+        cfg.sel_fg_rgb = th.sel_fg_rgb;
+    } else {
+        cfg.active_theme = "";
+        cfg.bg_rgb = app::DEFAULT_BG_RGB;
+        cfg.fg_rgb = app::DEFAULT_FG_RGB;
+        cfg.cursor_rgb = app::DEFAULT_CURSOR_RGB;
+        cfg.cursor_text_rgb = 0 - 1;
+        cfg.sel_bg_rgb = 0 - 1;
+        cfg.sel_fg_rgb = 0 - 1;
+    };
+
+    if (cfg.user_bg_set) { cfg.bg_rgb = cfg.user_bg_rgb; } else {};
+    if (cfg.user_fg_set) { cfg.fg_rgb = cfg.user_fg_rgb; } else {};
+    if (cfg.user_cursor_set) { cfg.cursor_rgb = cfg.user_cursor_rgb; } else {};
+    if (cfg.user_cursor_text_set) { cfg.cursor_text_rgb = cfg.user_cursor_text_rgb; } else {};
+    if (cfg.user_sel_bg_set) { cfg.sel_bg_rgb = cfg.user_sel_bg_rgb; } else {};
+    if (cfg.user_sel_fg_set) { cfg.sel_fg_rgb = cfg.user_sel_fg_rgb; } else {};
+    return cfg;
+};
+
+pro[exp] apply_theme_for_scheme_in_dirs(base: app::Config, scheme: int, dirs[bor]: vec[str]): app::Config = {
+    var[mut] chosen: str = base.theme_dark;
+    if (scheme == 2 and .len(base.theme_light) > 0) {
+        chosen = base.theme_light;
+    } else {
+        if (.len(chosen) == 0 and .len(base.theme_light) > 0) {
+            chosen = base.theme_light;
+        } else {};
+    };
+    if (.len(chosen) == 0) {
+        var empty_th: ThemeDef = lookup_builtin_theme("");
+        return apply_theme_def(base, empty_th);
+    } else {};
+    var th: ThemeDef = resolve_theme_in_dirs(chosen, dirs);
+    return apply_theme_def(base, th);
+};
+
+pro[exp] apply_theme_for_scheme(base: app::Config, scheme: int): app::Config = {
+    var dirs: vec[str] = { user_themes_dir(), "/etc/term/themes" };
+    return apply_theme_for_scheme_in_dirs(base, scheme, [bor]dirs);
+};
+
+pro[exp] list_all_theme_names(): vec[str] = {
+    var[mut] out: vec[str] = builtin_theme_names();
+    var dirs: vec[str] = { user_themes_dir(), "/etc/term/themes" };
+    var[mut] di: int = 0;
+    loop (di < .len(dirs)) {
+        var d: str = dirs[di];
+        if (.len(d) > 0 and .is_dir(d)) {
+            var listing: str = std::fs::dir_list(d);
+            var entries: vec[str] = std::strn::lines(listing);
+            var[mut] ei: int = 0;
+            loop (ei < .len(entries)) {
+                var e: str = std::strn::trim(entries[ei]);
+                if (.len(e) > 0 and not std::strn::ends_with(e, "/")) {
+                    var[mut] nm: str = e;
+                    if (std::strn::ends_with(nm, ".conf") and .len(nm) > 5) {
+                        nm = std::strn::sub(nm, 0, .len(nm) - 5);
+                    } else {};
+                    if (not str_in_vec([bor]out, nm)) { out.push(nm); } else {};
+                } else {};
+                ei = ei + 1;
+            };
+        } else {};
+        di = di + 1;
+    };
+    return sort_strs(out);
+};

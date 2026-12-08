@@ -1,0 +1,138 @@
+// Paste safety analyzer, trailing whitespace trimmer, and prompt URL shell-quoter.
+
+typ[exp] PasteCheck: rec = {
+    needs_confirm: bol,
+    reason: str,
+    line_count: int,
+    byte_len: int,
+};
+
+fun[exp] classify_paste(
+    text: str,
+    bracketed: bol,
+    protect: bol,
+    confirm_large: bol,
+): PasteCheck = {
+    var bs: vec[int] = .str_bytes(text);
+    var n: int = .len(bs);
+    var[mut] lines: int = 1;
+    var[mut] has_nl: bol = false;
+    var[mut] has_esc: bol = false;
+    var[mut] has_ctrl: bol = false;
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var b: int = bs[i];
+        if (b == 10 or b == 13) {
+            has_nl = true;
+            if (b == 10 or (i + 1 >= n or bs[i + 1] != 10)) {
+                lines = lines + 1;
+            } else {};
+        } else {
+            if (b == 27) {
+                has_esc = true;
+                has_ctrl = true;
+            } else {
+                if ((b < 32 and b != 9) or b == 127) {
+                    has_ctrl = true;
+                } else {};
+            };
+        };
+        i = i + 1;
+    };
+    if (confirm_large and (n > 16384 or lines > 100)) {
+        return { needs_confirm = true, reason = "large paste", line_count = lines, byte_len = n };
+    } else {};
+    if (protect and bracketed and has_esc and std::strn::contains(text, .byte_to_str(27) + "[201~")) {
+        return { needs_confirm = true, reason = "bracketed paste breakout", line_count = lines, byte_len = n };
+    } else {};
+    if (protect and not bracketed) {
+        if (has_esc) {
+            return { needs_confirm = true, reason = "escape/control chars", line_count = lines, byte_len = n };
+        } else {};
+        if (has_ctrl) {
+            return { needs_confirm = true, reason = "control chars", line_count = lines, byte_len = n };
+        } else {};
+        if (has_nl) {
+            return { needs_confirm = true, reason = "multi-line", line_count = lines, byte_len = n };
+        } else {};
+        if (n > 4096) {
+            return { needs_confirm = true, reason = "large >4KB", line_count = lines, byte_len = n };
+        } else {};
+    } else {};
+    return { needs_confirm = false, reason = "", line_count = lines, byte_len = n };
+};
+
+fun[exp] trim_trailing_spaces_text(text: str): str = {
+    var bs: vec[int] = .str_bytes(text);
+    var n: int = .len(bs);
+    var[mut] out: vec[int] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var b: int = bs[i];
+        if (b == 10 or b == 13) {
+            loop (.len(out) > 0 and (out[.len(out) - 1] == 32 or out[.len(out) - 1] == 9)) {
+                out.pop();
+            };
+            out.push(b);
+        } else {
+            out.push(b);
+        };
+        i = i + 1;
+    };
+    loop (.len(out) > 0 and (out[.len(out) - 1] == 32 or out[.len(out) - 1] == 9)) {
+        out.pop();
+    };
+    return .str_from_bytes(out);
+};
+
+fun is_shell_url_meta(b: int): bol = {
+    return b == 63 or b == 38 or b == 59 or b == 40 or b == 41 or b == 42 or b == 36
+    or b == 35 or b == 33 or b == 126 or b == 91 or b == 93;
+};
+
+fun[exp] quote_url_for_shell(text: str): str = {
+    var trimmed: str = std::strn::trim(text);
+    var is_url: bol = std::strn::starts_with(trimmed, "http://")
+    or std::strn::starts_with(trimmed, "https://")
+    or std::strn::starts_with(trimmed, "ftp://")
+    or std::strn::starts_with(trimmed, "ssh://");
+    if (not is_url) { return text; } else {};
+    var bs: vec[int] = .str_bytes(trimmed);
+    var n: int = .len(bs);
+    var[mut] has_meta: bol = false;
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var b: int = bs[i];
+        if (b <= 32 or b == 127) { return text; } else {};
+        if (is_shell_url_meta(b)) { has_meta = true; } else {};
+        i = i + 1;
+    };
+    if (not has_meta) { return text; } else {};
+    var[mut] out: vec[int] = { 39 };
+    var[mut] k: int = 0;
+    loop (k < n) {
+        if (bs[k] == 39) {
+            out.push(39);
+            out.push(92);
+            out.push(39);
+            out.push(39);
+        } else {
+            out.push(bs[k]);
+        };
+        k = k + 1;
+    };
+    out.push(39);
+    return .str_from_bytes(out);
+};
+
+fun[exp] prepare_paste_text(
+    raw: str,
+    trim_trailing: bol,
+    quote_urls: bol,
+    at_shell_prompt: bol,
+): str = {
+    var[mut] out: str = raw;
+    if (trim_trailing) { out = trim_trailing_spaces_text(out); } else {};
+    if (quote_urls and at_shell_prompt) { out = quote_url_for_shell(out); } else {};
+    return out;
+};

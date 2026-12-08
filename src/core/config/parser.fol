@@ -1,0 +1,442 @@
+// Value parsers, Kitty/Ghostty key-value splitter, and single-key config applier.
+
+typ[exp] ParsedKv: rec = {
+    valid: bol,
+    key: str,
+    val: str,
+};
+
+typ UxKvResult: rec = {
+    matched: bol,
+    ok: bol,
+    cfg: app::Config,
+    err: str,
+};
+
+fun hex_val(b: int): int = {
+    if (b >= 48 and b <= 57) { return b - 48; } else {};
+    if (b >= 97 and b <= 102) { return b - 87; } else {};
+    if (b >= 65 and b <= 70) { return b - 55; } else {};
+    return 0 - 1;
+};
+
+fun[exp] parse_hex_rgb(text: str, fallback: int): int = {
+    var trimmed: str = std::strn::trim(text);
+    if (std::strn::starts_with(trimmed, "#") and .len(trimmed) == 7) {
+        var bytes: vec[int] = .str_bytes(trimmed);
+        var r0: int = hex_val(bytes[1]);
+        var r1: int = hex_val(bytes[2]);
+        var g0: int = hex_val(bytes[3]);
+        var g1: int = hex_val(bytes[4]);
+        var b0: int = hex_val(bytes[5]);
+        var b1: int = hex_val(bytes[6]);
+        if (r0 >= 0 and r1 >= 0 and g0 >= 0 and g1 >= 0 and b0 >= 0 and b1 >= 0) {
+            var r: int = (r0 * 16) + r1;
+            var g: int = (g0 * 16) + g1;
+            var b: int = (b0 * 16) + b1;
+            return (r * 65536) + (g * 256) + b;
+        } else {};
+    } else {};
+    return fallback;
+};
+
+fun[exp] normalize_key(raw: str): str = {
+    var bytes: vec[int] = .str_bytes(raw);
+    var n: int = .len(bytes);
+    var[mut] out: vec[int] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var b: int = bytes[i];
+        if (b == 45) {
+            out.push(95);
+        } else {
+            if (b >= 65 and b <= 90) {
+                out.push(b + 32);
+            } else {
+                out.push(b);
+            };
+        };
+        i = i + 1;
+    };
+    return .str_from_bytes(out);
+};
+
+fun parse_bool(text: str, fallback: bol): bol = {
+    var t: str = normalize_key(std::strn::trim(text));
+    if (t == "true" or t == "1" or t == "yes" or t == "on" or t == "allow") { return true; } else {};
+    if (t == "false" or t == "0" or t == "no" or t == "off" or t == "deny") { return false; } else {};
+    return fallback;
+};
+
+fun parse_duration_ms(text: str, fallback: int): int = {
+    var s: str = std::strn::trim(text);
+    if (.len(s) == 0) { return fallback; } else {};
+    if (s == "0" or s == "never" or s == "false" or s == "off") { return 0; } else {};
+    if (std::strn::ends_with(s, "ms") and .len(s) > 2) {
+        var ms: int = std::strn::to_int(std::strn::sub(s, 0, .len(s) - 2), 0 - 1);
+        if (ms >= 0) { return ms; } else {};
+        return fallback;
+    } else {};
+    if (std::strn::ends_with(s, "s") and .len(s) > 1) {
+        var sec: int = std::strn::to_int(std::strn::sub(s, 0, .len(s) - 1), 0 - 1);
+        if (sec >= 0) { return sec * 1000; } else {};
+        return fallback;
+    } else {};
+    var sec_plain: int = std::strn::to_int(s, 0 - 1);
+    if (sec_plain >= 0) { return sec_plain * 1000; } else {};
+    return fallback;
+};
+
+fun parse_signed_int(text: str, fallback: int): int = {
+    var s: str = std::strn::trim(text);
+    if (.len(s) == 0) { return fallback; } else {};
+    if (std::strn::starts_with(s, "-")) {
+        var rest: str = std::strn::sub(s, 1, .len(s) - 1);
+        var mag: int = std::strn::to_int(rest, 0 - 1);
+        if (mag < 0) { return fallback; } else {};
+        return 0 - mag;
+    } else {};
+    if (std::strn::starts_with(s, "+")) {
+        var rest: str = std::strn::sub(s, 1, .len(s) - 1);
+        return std::strn::to_int(rest, fallback);
+    } else {};
+    return std::strn::to_int(s, fallback);
+};
+
+fun parse_scaled(text: str, scale: int, lo: int, hi: int, fallback: int): int = {
+    var s: str = std::strn::trim(text);
+    if (.len(s) == 0) { return fallback; } else {};
+    var dot: int = std::strn::find(s, ".");
+    var[mut] v: int = 0 - 1;
+    if (dot >= 0) {
+        var ipart: str = std::strn::sub(s, 0, dot);
+        var fpart: str = std::strn::sub(s, dot + 1, .len(s) - dot - 1);
+        var[mut] whole: int = 0;
+        if (.len(ipart) > 0) {
+            whole = std::strn::to_int(ipart, 0 - 1);
+            if (whole < 0) { return fallback; } else {};
+        } else {};
+        var fbytes: vec[int] = .str_bytes(fpart);
+        var flen: int = .len(fbytes);
+        var[mut] frac: int = 0;
+        var[mut] mult: int = scale / 10;
+        var[mut] fi: int = 0;
+        loop (fi < flen) {
+            var fb: int = fbytes[fi];
+            if (fb < 48 or fb > 57) { return fallback; } else {};
+            if (mult > 0) {
+                frac = frac + ((fb - 48) * mult);
+                mult = mult / 10;
+            } else {};
+            fi = fi + 1;
+        };
+        v = (whole * scale) + frac;
+    } else {
+        v = std::strn::to_int(s, 0 - 1);
+        if (v >= 0 and v < lo and (v * scale) >= lo and (v * scale) <= hi) {
+            v = v * scale;
+        } else {};
+    };
+    if (v >= lo and v <= hi) { return v; } else {};
+    return fallback;
+};
+
+fun[exp] parse_kv_line(raw_line: str): ParsedKv = {
+    var line: str = std::strn::trim(raw_line);
+    if (.len(line) == 0 or std::strn::starts_with(line, "#")) {
+        return { valid = false, key = "", val = "" };
+    } else {};
+    var bs: vec[int] = .str_bytes(line);
+    var n: int = .len(bs);
+    var[mut] first_ws: int = 0 - 1;
+    var[mut] first_eq: int = 0 - 1;
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var b: int = bs[i];
+        if ((b == 32 or b == 9) and first_ws < 0) { first_ws = i; } else {};
+        if (b == 61 and first_eq < 0) { first_eq = i; } else {};
+        i = i + 1;
+    };
+    if (first_eq > 0) {
+        var lhs: str = std::strn::trim(std::strn::sub(line, 0, first_eq));
+        var has_space_in_lhs: bol = (std::strn::find(lhs, " ") >= 0) or (std::strn::find(lhs, "\t") >= 0);
+        if (not has_space_in_lhs and .len(lhs) > 0) {
+            var rhs: str = std::strn::trim(std::strn::sub(line, first_eq + 1, n - first_eq - 1));
+            return { valid = true, key = normalize_key(lhs), val = rhs };
+        } else {};
+    } else {};
+    if (first_ws > 0) {
+        var k: str = std::strn::sub(line, 0, first_ws);
+        var v: str = std::strn::trim(std::strn::sub(line, first_ws + 1, n - first_ws - 1));
+        return { valid = true, key = normalize_key(k), val = v };
+    } else {};
+    return { valid = false, key = "", val = "" };
+};
+
+fun apply_kv_core(
+    base: app::Config,
+    key: str,
+    val: str,
+    home_dir: str,
+    validate: bol,
+): UxKvResult = {
+    var[mut] cfg: app::Config = base;
+    if (key == "title") { if (.len(val) > 0) { cfg.title = val; } else {}; return { matched = true, ok = true, cfg = cfg, err = "" }; } else {};
+    if (key == "class" or key == "app_class" or key == "app_id") { if (.len(val) > 0) { cfg.app_class = val; } else {}; return { matched = true, ok = true, cfg = cfg, err = "" }; } else {};
+    if (key == "working_directory" or key == "cwd") { cfg.working_directory = expand_tilde(val, home_dir); return { matched = true, ok = true, cfg = cfg, err = "" }; } else {};
+    if (key == "font" or key == "font_family") { if (.len(val) > 0) { cfg.font_family = val; } else {}; return { matched = true, ok = true, cfg = cfg, err = "" }; } else {};
+    if (key == "shell") { if (.len(val) > 0) { cfg.shell = val; } else {}; return { matched = true, ok = true, cfg = cfg, err = "" }; } else {};
+    if (key == "shell_integration") { cfg.shell_integration = normalize_key(val); return { matched = true, ok = true, cfg = cfg, err = "" }; } else {};
+    if (key == "term") { if (.len(val) > 0) { cfg.term_name = val; } else {}; return { matched = true, ok = true, cfg = cfg, err = "" }; } else {};
+    if (key == "chord_timeout_ms") {
+        var ct: int = std::strn::to_int(val, 0 - 1);
+        if (ct < 100 or ct > 10000) { return { matched = true, ok = false, cfg = cfg, err = "chord_timeout_ms must be 100..10000" }; } else {};
+        cfg.chord_timeout_ms = ct;
+        return { matched = true, ok = true, cfg = cfg, err = "" };
+    } else {};
+    if (key == "width") {
+        var w: int = std::strn::to_int(val, 0 - 1);
+        if (w < app::MIN_DIM or w > app::MAX_DIM) { return { matched = true, ok = false, cfg = cfg, err = "invalid width: " + val }; } else {};
+        cfg.width = w;
+        return { matched = true, ok = true, cfg = cfg, err = "" };
+    } else {};
+    if (key == "height") {
+        var h: int = std::strn::to_int(val, 0 - 1);
+        if (h < app::MIN_DIM or h > app::MAX_DIM) { return { matched = true, ok = false, cfg = cfg, err = "invalid height: " + val }; } else {};
+        cfg.height = h;
+        return { matched = true, ok = true, cfg = cfg, err = "" };
+    } else {};
+    if (key == "padding") {
+        var p: int = std::strn::to_int(val, 0 - 1);
+        if (p < 0 or p > 128) { return { matched = true, ok = false, cfg = cfg, err = "padding must be 0..128" }; } else {};
+        cfg.padding = p;
+        return { matched = true, ok = true, cfg = cfg, err = "" };
+    } else {};
+    if (key == "font_size") {
+        var fs: int = std::strn::to_int(val, 0 - 1);
+        if (fs < 8 or fs > 72) { return { matched = true, ok = false, cfg = cfg, err = "font_size must be 8..72" }; } else {};
+        cfg.font_size = fs;
+        return { matched = true, ok = true, cfg = cfg, err = "" };
+    } else {};
+    if (key == "font_features" or key == "font_feature") {
+        if (val == "none" or .len(val) == 0) { cfg.font_features = ""; } else { cfg.font_features = val; };
+        return { matched = true, ok = true, cfg = cfg, err = "" };
+    } else {};
+    if (key == "font_variation" or key == "font_variations") {
+        if (val == "none" or .len(val) == 0) { cfg.font_variation = ""; } else { cfg.font_variation = val; };
+        return { matched = true, ok = true, cfg = cfg, err = "" };
+    } else {};
+    if (key == "disable_ligatures") {
+        var dl: int = app::parse_disable_ligatures(normalize_key(val), 0 - 1);
+        if (dl < 0) { return { matched = true, ok = false, cfg = cfg, err = "invalid disable_ligatures: " + val }; } else {};
+        cfg.disable_ligatures = dl;
+        return { matched = true, ok = true, cfg = cfg, err = "" };
+    } else {};
+    if (key == "symbol_map") {
+        if (val == "none" or .len(val) == 0) { cfg.symbol_map = ""; } else {
+            if (.len(cfg.symbol_map) > 0) { cfg.symbol_map = cfg.symbol_map + "\n" + val; } else { cfg.symbol_map = val; };
+        };
+        return { matched = true, ok = true, cfg = cfg, err = "" };
+    } else {};
+    if (key == "narrow_symbols") {
+        if (val == "none" or .len(val) == 0) { cfg.narrow_symbols = ""; } else {
+            if (.len(cfg.narrow_symbols) > 0) { cfg.narrow_symbols = cfg.narrow_symbols + "\n" + val; } else { cfg.narrow_symbols = val; };
+        };
+        return { matched = true, ok = true, cfg = cfg, err = "" };
+    } else {};
+    if (key == "adjust_cell_w") {
+        var aw: int = parse_signed_int(val, 999);
+        if (aw < (0 - 16) or aw > 32) { return { matched = true, ok = false, cfg = cfg, err = "adjust_cell_w out of range" }; } else {};
+        cfg.adjust_cell_w = aw;
+        return { matched = true, ok = true, cfg = cfg, err = "" };
+    } else {};
+    if (key == "adjust_cell_h") {
+        var ah: int = parse_signed_int(val, 999);
+        if (ah < (0 - 16) or ah > 32) { return { matched = true, ok = false, cfg = cfg, err = "adjust_cell_h out of range" }; } else {};
+        cfg.adjust_cell_h = ah;
+        return { matched = true, ok = true, cfg = cfg, err = "" };
+    } else {};
+    if (key == "adjust_baseline") {
+        var ab: int = parse_signed_int(val, 999);
+        if (ab < (0 - 16) or ab > 16) { return { matched = true, ok = false, cfg = cfg, err = "adjust_baseline out of range" }; } else {};
+        cfg.adjust_baseline = ab;
+        return { matched = true, ok = true, cfg = cfg, err = "" };
+    } else {};
+    if (key == "minimum_contrast") { cfg.minimum_contrast = parse_scaled(val, 10, 10, 210, cfg.minimum_contrast); return { matched = true, ok = true, cfg = cfg, err = "" }; } else {};
+    if (key == "bold_is_bright") { cfg.bold_is_bright = parse_bool(val, cfg.bold_is_bright); return { matched = true, ok = true, cfg = cfg, err = "" }; } else {};
+    if (key == "bold_color") {
+        if (val == "none" or .len(val) == 0) { cfg.bold_color = 0 - 1; } else {
+            var bc: int = parse_hex_rgb(val, 0 - 1);
+            if (bc < 0) { return { matched = true, ok = false, cfg = cfg, err = "invalid bold_color: " + val }; } else {};
+            cfg.bold_color = bc;
+        };
+        return { matched = true, ok = true, cfg = cfg, err = "" };
+    } else {};
+    if (key == "faint_opacity") { cfg.faint_opacity = parse_scaled(val, 100, 0, 100, cfg.faint_opacity); return { matched = true, ok = true, cfg = cfg, err = "" }; } else {};
+    if (key == "text_gamma") { cfg.text_gamma = parse_scaled(val, 100, 30, 250, cfg.text_gamma); return { matched = true, ok = true, cfg = cfg, err = "" }; } else {};
+    if (key == "text_composition_strategy") {
+        if (val == "legacy" or val == "platform") { cfg.text_gamma = 140; } else {};
+        if (val == "linear") { cfg.text_gamma = 100; } else {};
+        if (val == "crisp") { cfg.text_gamma = 172; } else {};
+        return { matched = true, ok = true, cfg = cfg, err = "" };
+    } else {};
+    if (key == "window_padding_balance") { cfg.window_padding_balance = parse_bool(val, cfg.window_padding_balance); return { matched = true, ok = true, cfg = cfg, err = "" }; } else {};
+    if (key == "window_padding_extend") { cfg.window_padding_extend = parse_bool(val, cfg.window_padding_extend); return { matched = true, ok = true, cfg = cfg, err = "" }; } else {};
+    if (key == "window_padding_color") {
+        if (val == "extend") { cfg.window_padding_extend = true; } else {};
+        if (val == "background") { cfg.window_padding_extend = false; } else {};
+        return { matched = true, ok = true, cfg = cfg, err = "" };
+    } else {};
+    if (key == "mouse_shift_capture") {
+        if (val == "always") { cfg.mouse_shift_capture = true; } else {
+            if (val == "never") { cfg.mouse_shift_capture = false; } else { cfg.mouse_shift_capture = parse_bool(val, cfg.mouse_shift_capture); };
+        };
+        return { matched = true, ok = true, cfg = cfg, err = "" };
+    } else {};
+    if (key == "progress_bar") {
+        var pb: int = app::parse_progress_bar(normalize_key(val), 0 - 1);
+        if (pb < 0) { return { matched = true, ok = false, cfg = cfg, err = "invalid progress_bar: " + val }; } else {};
+        cfg.progress_bar = pb;
+        return { matched = true, ok = true, cfg = cfg, err = "" };
+    } else {};
+    if (key == "link_previews") { cfg.link_previews = parse_bool(val, cfg.link_previews); return { matched = true, ok = true, cfg = cfg, err = "" }; } else {};
+    if (key == "clipboard_read") { cfg.clipboard_read = parse_bool(val, cfg.clipboard_read); return { matched = true, ok = true, cfg = cfg, err = "" }; } else {};
+    if (key == "clipboard_write") { cfg.clipboard_write = parse_bool(val, cfg.clipboard_write); return { matched = true, ok = true, cfg = cfg, err = "" }; } else {};
+    if (key == "cursor_click_to_move") { cfg.cursor_click_to_move = parse_bool(val, cfg.cursor_click_to_move); return { matched = true, ok = true, cfg = cfg, err = "" }; } else {};
+    if (key == "notify_on_command_finish") { cfg.notify_on_command_finish = parse_duration_ms(val, cfg.notify_on_command_finish); return { matched = true, ok = true, cfg = cfg, err = "" }; } else {};
+    if (key == "background_blur") { cfg.background_blur = parse_bool(val, cfg.background_blur); return { matched = true, ok = true, cfg = cfg, err = "" }; } else {};
+    if (key == "opacity" or key == "background_opacity") {
+        var op: int = parse_pct(val, 0, 100, 0 - 1);
+        if (op < 0) { return { matched = true, ok = false, cfg = cfg, err = "opacity must be 0..100" }; } else {};
+        cfg.opacity = op;
+        return { matched = true, ok = true, cfg = cfg, err = "" };
+    } else {};
+    if (key == "cursor_shape" or key == "cursor_style") {
+        var cs: int = app::parse_cursor_shape(normalize_key(val), 0 - 1);
+        if (cs < 0) { return { matched = true, ok = false, cfg = cfg, err = "invalid cursor_shape: " + val }; } else {};
+        cfg.cursor_shape = cs;
+        return { matched = true, ok = true, cfg = cfg, err = "" };
+    } else {};
+    return apply_kv_theme_and_binds(cfg, key, val, home_dir, validate);
+};
+
+fun apply_kv_theme_and_binds(
+    base: app::Config,
+    key: str,
+    val: str,
+    home_dir: str,
+    validate: bol,
+): UxKvResult = {
+    var[mut] cfg: app::Config = base;
+    if (key == "theme") {
+        cfg.theme = val;
+        var sp: ThemeSpec = parse_theme_spec(val);
+        cfg.theme_dark = sp.dark;
+        cfg.theme_light = sp.light;
+        return { matched = true, ok = true, cfg = cfg, err = "" };
+    } else {};
+    if (key == "bg" or key == "background") {
+        var c: int = parse_hex_rgb(val, 0 - 1);
+        if (c < 0) { return { matched = true, ok = false, cfg = cfg, err = "invalid background color: " + val }; } else {};
+        cfg.bg_rgb = c;
+        cfg.user_bg_set = true;
+        cfg.user_bg_rgb = c;
+        return { matched = true, ok = true, cfg = cfg, err = "" };
+    } else {};
+    if (key == "fg" or key == "foreground") {
+        var c: int = parse_hex_rgb(val, 0 - 1);
+        if (c < 0) { return { matched = true, ok = false, cfg = cfg, err = "invalid foreground color: " + val }; } else {};
+        cfg.fg_rgb = c;
+        cfg.user_fg_set = true;
+        cfg.user_fg_rgb = c;
+        return { matched = true, ok = true, cfg = cfg, err = "" };
+    } else {};
+    if (key == "cursor" or key == "cursor_color") {
+        var c: int = parse_hex_rgb(val, 0 - 1);
+        if (c < 0) { return { matched = true, ok = false, cfg = cfg, err = "invalid cursor color: " + val }; } else {};
+        cfg.cursor_rgb = c;
+        cfg.user_cursor_set = true;
+        cfg.user_cursor_rgb = c;
+        return { matched = true, ok = true, cfg = cfg, err = "" };
+    } else {};
+    if (key == "cursor_text" or key == "cursor_text_color") {
+        if (val == "none" or .len(val) == 0) {
+            cfg.cursor_text_rgb = 0 - 1;
+            cfg.user_cursor_text_set = false;
+            return { matched = true, ok = true, cfg = cfg, err = "" };
+        } else {};
+        var c: int = parse_hex_rgb(val, 0 - 1);
+        if (c < 0) { return { matched = true, ok = false, cfg = cfg, err = "invalid cursor_text color: " + val }; } else {};
+        cfg.cursor_text_rgb = c;
+        cfg.user_cursor_text_set = true;
+        cfg.user_cursor_text_rgb = c;
+        return { matched = true, ok = true, cfg = cfg, err = "" };
+    } else {};
+    if (key == "selection_background") {
+        var c: int = parse_hex_rgb(val, 0 - 1);
+        if (c < 0) { return { matched = true, ok = false, cfg = cfg, err = "invalid selection_background: " + val }; } else {};
+        cfg.sel_bg_rgb = c;
+        cfg.user_sel_bg_set = true;
+        cfg.user_sel_bg_rgb = c;
+        return { matched = true, ok = true, cfg = cfg, err = "" };
+    } else {};
+    if (key == "selection_foreground") {
+        var c: int = parse_hex_rgb(val, 0 - 1);
+        if (c < 0) { return { matched = true, ok = false, cfg = cfg, err = "invalid selection_foreground: " + val }; } else {};
+        cfg.sel_fg_rgb = c;
+        cfg.user_sel_fg_set = true;
+        cfg.user_sel_fg_rgb = c;
+        return { matched = true, ok = true, cfg = cfg, err = "" };
+    } else {};
+    if (key == "palette") {
+        var eq: int = std::strn::find(val, "=");
+        if (eq <= 0) { return { matched = true, ok = false, cfg = cfg, err = "palette expects N=#RRGGBB: " + val }; } else {};
+        var idx: int = std::strn::to_int(std::strn::trim(std::strn::sub(val, 0, eq)), 0 - 1);
+        var col: int = parse_hex_rgb(std::strn::sub(val, eq + 1, .len(val) - eq - 1), 0 - 1);
+        if (idx < 0 or idx > 255 or col < 0) {
+            return { matched = true, ok = false, cfg = cfg, err = "invalid palette entry: " + val };
+        } else {};
+        var[mut] p: vec[int] = cfg.palette;
+        var[mut] up: vec[int] = cfg.user_palette;
+        p[idx] = col;
+        up[idx] = col;
+        cfg.palette = p;
+        cfg.user_palette = up;
+        return { matched = true, ok = true, cfg = cfg, err = "" };
+    } else {};
+    if (std::strn::starts_with(key, "color") and .len(key) > 5) {
+        var idx: int = std::strn::to_int(std::strn::sub(key, 5, .len(key) - 5), 0 - 1);
+        if (idx >= 0 and idx <= 255) {
+            var col: int = parse_hex_rgb(val, 0 - 1);
+            if (col < 0) { return { matched = true, ok = false, cfg = cfg, err = "invalid color" + std::fmt::int_to_str(idx) + ": " + val }; } else {};
+            var[mut] p: vec[int] = cfg.palette;
+            var[mut] up: vec[int] = cfg.user_palette;
+            p[idx] = col;
+            up[idx] = col;
+            cfg.palette = p;
+            cfg.user_palette = up;
+            return { matched = true, ok = true, cfg = cfg, err = "" };
+        } else {};
+    } else {};
+    if (key == "keybind" or key == "map") {
+        if (validate) {
+            var pr: input::KeybindParseResult = input::parse_keybind_line(val);
+            if (not pr.ok) { return { matched = true, ok = false, cfg = cfg, err = pr.err }; } else {};
+        } else {};
+        var[mut] ks: vec[str] = cfg.keybind_specs;
+        ks.push(val);
+        cfg.keybind_specs = ks;
+        return { matched = true, ok = true, cfg = cfg, err = "" };
+    } else {};
+    if (key == "mouse_map") {
+        if (validate) {
+            var mr: input::MouseMapParseResult = input::parse_mouse_map_line(val);
+            if (not mr.ok) { return { matched = true, ok = false, cfg = cfg, err = mr.err }; } else {};
+        } else {};
+        var[mut] ms: vec[str] = cfg.mouse_map_specs;
+        ms.push(val);
+        cfg.mouse_map_specs = ms;
+        return { matched = true, ok = true, cfg = cfg, err = "" };
+    } else {};
+    return apply_ux_visual_kv(cfg, key, val, home_dir);
+};

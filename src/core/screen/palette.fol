@@ -10,6 +10,16 @@ fun make_palette_overrides(): vec[int] = {
     return out;
 };
 
+fun make_resolved_palette(): vec[int] = {
+    var[mut] out: vec[int] = {};
+    var[mut] i: int = 0;
+    loop (i < 256) {
+        out.push(ansi_color(i));
+        i = i + 1;
+    };
+    return out;
+};
+
 fun make_trans_bg(): vec[int] = {
     return { 0 - 1, 0 - 1, 0 - 1, 0 - 1, 0 - 1, 0 - 1, 0 - 1 };
 };
@@ -111,18 +121,84 @@ fun[exp] resolve_cell_bg_raw(pal[bor]: vec[int], def_bg: int, cell_bg: int, cell
     return cell_bg;
 };
 
+pro (Screen[mut, bor])rebuild_resolved_palette(): non = {
+    var ov: vec[int] = self.palette_overrides;
+    var th: vec[int] = self.theme_palette;
+    var[mut] out: vec[int] = {};
+    var[mut] i: int = 0;
+    loop (i < 256) {
+        var[mut] c: int = 0 - 1;
+        if (i < .len(ov) and ov[i] >= 0) {
+            c = ov[i];
+        } else {
+            if (i < .len(th) and th[i] >= 0) {
+                c = th[i];
+            } else {
+                c = ansi_color(i);
+            };
+        };
+        out.push(c);
+        i = i + 1;
+    };
+    self.resolved_palette = out;
+    return;
+};
+
+pro[exp] (Screen[mut, bor])apply_full_theme(
+    fg: int,
+    bg: int,
+    shape: int,
+    palette[bor]: vec[int],
+    cursor_rgb: int,
+    cursor_text_rgb: int,
+    sel_bg: int,
+    sel_fg: int,
+    emit_scheme_notify: bol,
+): non = {
+    var was_dark: bol = self.is_dark_theme();
+    self.theme_fg = fg;
+    self.theme_bg = bg;
+    self.default_fg = fg;
+    self.default_bg = bg;
+    self.cursor_shape = shape;
+    var[mut] tp: vec[int] = {};
+    var pn: int = .len(palette);
+    var[mut] i: int = 0;
+    loop (i < 256) {
+        if (i < pn) { tp.push(palette[i]); } else { tp.push(0 - 1); };
+        i = i + 1;
+    };
+    self.theme_palette = tp;
+    self.theme_cursor_rgb = cursor_rgb;
+    self.theme_cursor_text_rgb = cursor_text_rgb;
+    self.theme_sel_bg = sel_bg;
+    self.theme_sel_fg = sel_fg;
+    self.palette_overrides = make_palette_overrides();
+    self.cursor_rgb_override = cursor_rgb;
+    self.cursor_text_rgb = cursor_text_rgb;
+    self.sel_bg_override = sel_bg;
+    self.sel_fg_override = sel_fg;
+    self.rebuild_resolved_palette();
+    self.sync_cur_colors();
+    self.mark_all_dirty();
+    if (emit_scheme_notify) {
+        self.maybe_notify_dark_flip(was_dark);
+    } else {};
+    return;
+};
+
 fun[exp] (Screen[bor])resolve_palette(idx: int): int = {
-    return resolve_palette_in([bor]self.palette_overrides, idx);
+    return resolve_palette_in([bor]self.resolved_palette, idx);
 };
 
 fun[exp] (Screen[bor])resolve_cell_fg(cell: Cell, bold_is_bright: bol, bold_color: int): int = {
     var def_fg: int = self.default_fg;
-    return resolve_cell_fg_raw([bor]self.palette_overrides, def_fg, cell.fg, cell.flags, cell.color_meta, bold_is_bright, bold_color);
+    return resolve_cell_fg_raw([bor]self.resolved_palette, def_fg, cell.fg, cell.flags, cell.color_meta, bold_is_bright, bold_color);
 };
 
 fun[exp] (Screen[bor])resolve_cell_bg(cell: Cell): int = {
     var def_bg: int = self.default_bg;
-    return resolve_cell_bg_raw([bor]self.palette_overrides, def_bg, cell.bg, cell.color_meta);
+    return resolve_cell_bg_raw([bor]self.resolved_palette, def_bg, cell.bg, cell.color_meta);
 };
 
 pro (Screen[mut, bor])sync_cur_colors(): non = {
@@ -166,7 +242,9 @@ pro (Screen[mut, bor])apply_osc4(body: str): non = {
         var spec: str = std::strn::trim(parts[i + 1]);
         if (idx >= 0 and idx < 256) {
             if (spec == "?") {
-                self.push_reply(osc::format_osc4_reply(idx, resolve_palette_in([bor]pal, idx), self.osc_term_bel));
+                var cur_c: int = resolve_palette_in([bor]pal, idx);
+                if (pal[idx] < 0) { cur_c = self.resolve_palette(idx); } else {};
+                self.push_reply(osc::format_osc4_reply(idx, cur_c, self.osc_term_bel));
             } else {
                 var rgb: int = osc::parse_hex_color(spec);
                 if (rgb >= 0) {
@@ -179,6 +257,7 @@ pro (Screen[mut, bor])apply_osc4(body: str): non = {
     };
     if (changed) {
         self.palette_overrides = pal;
+        self.rebuild_resolved_palette();
         self.sync_cur_colors();
         self.mark_all_dirty();
     } else {};
@@ -189,6 +268,7 @@ pro (Screen[mut, bor])apply_osc104(body: str): non = {
     var trimmed: str = std::strn::trim(body);
     if (.len(trimmed) == 0) {
         self.palette_overrides = make_palette_overrides();
+        self.rebuild_resolved_palette();
         self.sync_cur_colors();
         self.mark_all_dirty();
         return;
@@ -206,6 +286,7 @@ pro (Screen[mut, bor])apply_osc104(body: str): non = {
         i = i + 1;
     };
     self.palette_overrides = pal;
+    self.rebuild_resolved_palette();
     self.sync_cur_colors();
     self.mark_all_dirty();
     return;
@@ -301,17 +382,17 @@ pro (Screen[mut, bor])apply_osc_dyn_reset(code: int): non = {
         return;
     } else {};
     if (code == 112) {
-        self.cursor_rgb_override = 0 - 1;
+        self.cursor_rgb_override = self.theme_cursor_rgb;
         self.mark_row(self.cur_row);
         return;
     } else {};
     if (code == 117) {
-        self.sel_bg_override = 0 - 1;
+        self.sel_bg_override = self.theme_sel_bg;
         self.mark_all_dirty();
         return;
     } else {};
     if (code == 119) {
-        self.sel_fg_override = 0 - 1;
+        self.sel_fg_override = self.theme_sel_fg;
         self.mark_all_dirty();
         return;
     } else {};

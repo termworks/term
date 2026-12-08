@@ -1,0 +1,246 @@
+// Slice 7 UX & visual unit tests: selection, paste safety, Thompson NFA regex, markers, scrollbar, export, hints, open_actions, banners.
+
+pro[] run_slice7_tests(): int = {
+    var[mut] bad: int = 0;
+    var esc: str = .byte_to_str(27);
+    var st: str = esc + "\\";
+
+    // 1. Rectangular selection + trailing space trim.
+    var[mut] rs: grid::Screen = grid::new_screen(12, 4, 0xd8dee9, 0x0e1015);
+    var rdata: vec[int] = .str_bytes("123456\r\nabcdef\r\nABCDEF");
+    rs.feed([bor]rdata);
+    rs.start_selection(1, 0, 1, true);
+    rs.extend_selection(3, 2);
+    var rect_txt: str = rs.selected_text_ext(true);
+    var rect_in: bol = rs.is_selected(2, 1) and not rs.is_selected(0, 1) and not rs.is_selected(4, 1);
+    bad = bad + expect_true(
+        "rectangular selection extracts column block accurately",
+        rs.sel_rect and rect_in and rect_txt == "234\nbcd\nBCD"
+    );
+
+    // 2. Multi-page drag selection + scrollback anchor shift.
+    var[mut] ms: grid::Screen = grid::new_screen(10, 3, 0xd8dee9, 0x0e1015);
+    var mdata: vec[int] = .str_bytes("L0\r\nL1\r\nL2\r\nL3\r\nL4\r\nL5");
+    ms.feed([bor]mdata);
+    ms.start_selection(1, 2, 1, false);
+    ms.autoscroll_drag(0 - 1, 0, 2);
+    var multi_txt: str = ms.selected_text_ext(true);
+    bad = bad + expect_true(
+        "multi-page drag selection shifts anchor across scrollback",
+        ms.view_offset == 2 and multi_txt == "L1\nL2\nL3\nL4\nL5"
+    );
+
+    // 3. Semantic word selection with configurable selection_word_chars + extend_selection.
+    var[mut] ws: grid::Screen = grid::new_screen(24, 2, 0xd8dee9, 0x0e1015);
+    var wdata: vec[int] = .str_bytes("foo-bar@baz qux");
+    ws.feed([bor]wdata);
+    ws.set_selection_word_chars("-@");
+    ws.start_selection(5, 0, 2, false);
+    var w_custom: str = ws.selected_text();
+    ws.extend_selection(14, 0);
+    var w_ext: str = ws.selected_text();
+    bad = bad + expect_true(
+        "custom selection_word_chars and extend_selection work",
+        w_custom == "foo-bar@baz" and w_ext == "foo-bar@baz qux"
+    );
+
+    // 4. Paste safety classifier + trailing trim + prompt URL quoting.
+    var pc_safe: grid::PasteCheck = grid::classify_paste("hello world", false, true, true);
+    var pc_nl: grid::PasteCheck = grid::classify_paste("rm -rf /\n", false, true, true);
+    var pc_esc: grid::PasteCheck = grid::classify_paste("hi" + esc + "[201~evil", true, true, true);
+    var pc_brk: grid::PasteCheck = grid::classify_paste("line1\nline2", true, true, true);
+    var[mut] big_s: str = "";
+    var[mut] bi_p: int = 0;
+    loop (bi_p < 110) { big_s = big_s + "a\n"; bi_p = bi_p + 1; };
+    var pc_big: grid::PasteCheck = grid::classify_paste(big_s, true, true, true);
+    var trimmed: str = grid::trim_trailing_spaces_text("abc   \ndef\t \n");
+    var quoted: str = grid::prepare_paste_text("https://a.example/x?a=1&b=2", true, true, true);
+    var unquoted: str = grid::prepare_paste_text("https://a.example/x?a=1&b=2", true, true, false);
+    bad = bad + expect_true(
+        "paste safety classifier, trailing space trim, and prompt URL quoting work",
+        (not pc_safe.needs_confirm) and pc_nl.needs_confirm and pc_esc.needs_confirm and (not pc_brk.needs_confirm) and pc_big.needs_confirm and trimmed == "abc\ndef\n" and quoted == "'https://a.example/x?a=1&b=2'" and unquoted == "https://a.example/x?a=1&b=2"
+    );
+
+    // 5. Thompson NFA regex engine (including pathological (a+)+b).
+    var rx1: grid::RegexProg = grid::regex_compile("err(or|no)?\\s+[0-9]+", true);
+    var s1: vec[int] = .str_bytes("warn ERROR   404 ok");
+    var h1: vec[int] = grid::regex_find_all([bor]rx1, [bor]s1, 8);
+    var rx2: grid::RegexProg = grid::regex_compile("^foo|bar$", false);
+    var s2: vec[int] = .str_bytes("xxbar");
+    var h2: vec[int] = grid::regex_find_at([bor]rx2, [bor]s2, 0);
+    var rx_bad: grid::RegexProg = grid::regex_compile("[unterminated", false);
+    var rx_evil: grid::RegexProg = grid::regex_compile("(a+)+b", false);
+    var s_evil: vec[int] = .str_bytes("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    var h_evil: vec[int] = grid::regex_find_at([bor]rx_evil, [bor]s_evil, 0);
+    bad = bad + expect_true(
+        "Thompson NFA regex matches groups/classes/anchors and handles (a+)+b linearly",
+        rx1.valid and .len(h1) == 2 and h1[0] == 5 and h1[1] == 11 and .len(h2) == 2 and h2[0] == 2 and h2[1] == 3 and (not rx_bad.valid) and rx_evil.valid and .len(h_evil) == 0
+    );
+
+    // 6. Regex search + live persistent markers + scroll_to_mark.
+    var[mut] mks: grid::Screen = grid::new_screen(30, 3, 0xd8dee9, 0x0e1015);
+    var mkdata: vec[int] = .str_bytes("WARN disk 90\r\ninfo ok\r\nERR fail 42\r\nok1\r\nok2\r\nERR timeout 99");
+    mks.feed([bor]mkdata);
+    mks.open_search();
+    mks.set_search_regex(true);
+    mks.search_query = "ERR [a-z]+ [0-9]+";
+    mks.run_search();
+    var rx_mcount: int = .len(mks.search_matches) / 3;
+    var mk_on: bol = mks.toggle_marker(1, "WARN|ERR", false);
+    var flags_bot: vec[int] = mks.row_marker_flags(2);
+    var jumped: bol = mks.scroll_to_mark(0 - 1);
+    mks.clear_markers(0);
+    bad = bad + expect_true(
+        "regex scrollback search and live persistent markers highlight and jump",
+        rx_mcount == 2 and mk_on and .len(flags_bot) == 30 and .bit_and(flags_bot[0], grid::FLAG_MARK1) != 0 and jumped and not mks.has_active_markers()
+    );
+
+    // 7. Draggable scrollbar geometry math.
+    var sb_hid: app::ScrollbarGeom = app::compute_scrollbar(800, 600, 100, 24, 0, 120, app::SCROLLBAR_NEVER, false, false);
+    var sb_norm: app::ScrollbarGeom = app::compute_scrollbar(800, 600, 100, 24, 0, 120, app::SCROLLBAR_ALWAYS, false, false);
+    var sb_hov: app::ScrollbarGeom = app::compute_scrollbar(800, 600, 100, 24, 50, 120, app::SCROLLBAR_ALWAYS, true, false);
+    var off_top: int = app::scrollbar_y_to_offset(4, 0, 4, sb_norm.track_h, 100);
+    var off_bot: int = app::scrollbar_y_to_offset(596, 0, 4, sb_norm.track_h, 100);
+    bad = bad + expect_true(
+        "scrollbar geometry respects modes, hover expansion, and drag offset mapping",
+        (not sb_hid.visible) and sb_norm.visible and sb_hov.thumb_w > sb_norm.thumb_w and off_top == 100 and off_bot == 0
+    );
+
+    // 8. Differential ANSI & plain scrollback export (+ last_cmd_only).
+    var[mut] exs: grid::Screen = grid::new_screen(24, 4, 0xd8dee9, 0x0e1015);
+    var exdata: vec[int] = .str_bytes(
+        "old\r\n" +
+        esc + "]133;A" + st + "$ " + esc + "]133;B" + st + "echo hi\r\n" +
+        esc + "]133;C" + st + esc + "[38;2;255;0;0;1mRED" + esc + "[0m\r\n" +
+        esc + "]133;D;0" + st
+    );
+    exs.feed([bor]exdata);
+    var dump_ansi: str = exs.dump_scrollback_ansi(true, false);
+    var dump_plain: str = exs.dump_scrollback_ansi(false, false);
+    var dump_cmd: str = exs.dump_scrollback_ansi(false, true);
+    bad = bad + expect_true(
+        "scrollback exporter serializes differential SGR, plain text, and last command output",
+        std::strn::contains(dump_ansi, "1;38;2;255;0;0mRED") and std::strn::contains(dump_plain, "RED") and (not std::strn::contains(dump_plain, esc)) and std::strn::contains(dump_cmd, "RED") and (not std::strn::contains(dump_cmd, "old"))
+    );
+
+    // 9. Keyboard hints scanner + prefix-free Vimium label assigner + key filter.
+    var lbl5: vec[str] = grid::assign_hint_labels(5, "asdfghjkl");
+    var lbl40: vec[str] = grid::assign_hint_labels(40, "asdfghjkl");
+    var[mut] prefix_ok: bol = .len(lbl5) == 5 and .len(lbl40) == 40;
+    var[mut] li: int = 0;
+    loop (li < .len(lbl40)) {
+        var[mut] lj: int = 0;
+        loop (lj < .len(lbl40)) {
+            if (li != lj and std::strn::starts_with(lbl40[lj], lbl40[li])) {
+                prefix_ok = false;
+            } else {};
+            lj = lj + 1;
+        };
+        li = li + 1;
+    };
+    var[mut] hs: grid::Screen = grid::new_screen(50, 4, 0xd8dee9, 0x0e1015);
+    var hdata: vec[int] = .str_bytes("go https://example.com/a and /etc/hosts\r\ncommit deadbeef12 at 10.0.0.1");
+    hs.feed([bor]hdata);
+    var empty_lp: vec[str] = {};
+    var h_url_ok: bol = hs.open_hints(grid::HINT_URL, grid::HINT_ACT_COPY, "", "asdf", [bor]empty_lp);
+    var url_n: int = .len(hs.hints.matches);
+    var hk: grid::HintKeyOutcome = hs.hints_handle_key(30, 97);
+    var h_hash_ok: bol = hs.open_hints(grid::HINT_HASH, grid::HINT_ACT_COPY, "", "asdf", [bor]empty_lp);
+    var hash_n: int = .len(hs.hints.matches);
+    var h_ip_ok: bol = hs.open_hints(grid::HINT_IP, grid::HINT_ACT_COPY, "", "asdf", [bor]empty_lp);
+    var ip_n: int = .len(hs.hints.matches);
+    hs.close_hints();
+    bad = bad + expect_true(
+        "hints overlay assigns prefix-free labels and scans URLs, hashes, and IPs",
+        prefix_ok and url_n == 1 and hk.done and hk.matched and hk.text == "https://example.com/a" and hash_n >= 1 and ip_n == 1 and not hs.hints.active
+    );
+
+    // 10. Custom link_patterns and open_actions dispatch + safety gate.
+    var rules: vec[str] = { "protocol:file ext:rs => nvim {path}", "protocol:https url:github.com => firefox {url}" };
+    var cmd_gh: osc::OpenCmd = osc::resolve_open_command("https://github.com/org/repo", [bor]rules, "vim");
+    var cmd_rs: osc::OpenCmd = osc::resolve_open_command("file:///tmp/main.rs", [bor]rules, "vim");
+    var cmd_bad: osc::OpenCmd = osc::resolve_open_command("javascript:alert(1)", [bor]rules, "vim");
+    bad = bad + expect_true(
+        "open_actions routes matched URLs/files shell-free and rejects unsafe schemes",
+        cmd_gh.valid and cmd_gh.prog == "firefox" and cmd_rs.valid and cmd_rs.prog == "nvim" and (not cmd_bad.valid)
+    );
+
+    // 11. Slice 7 UX & visual config parsing.
+    var vcfg_txt: str =
+    "custom_shader = /tmp/crt.glsl\n" +
+    "custom_shader_animation = always\n" +
+    "cursor_trail = 150\n" +
+    "cursor_trail_decay = 0.1 0.4\n" +
+    "background_image = /tmp/bg.png\n" +
+    "background_image_layout = cover\n" +
+    "background_image_opacity = 65\n" +
+    "inactive_text_alpha = 70\n" +
+    "transparent_background_colors = #1a1b26 #24283b\n" +
+    "visual_bell_duration = 120ms\n" +
+    "copy_on_select = clipboard\n" +
+    "scrollbar = always\n" +
+    "mouse_hide_while_typing = true\n" +
+    "cursor_stop_blinking_after = 15\n" +
+    "confirm_os_window_close = false\n";
+    var vcfg: app::Config = config::apply_text(app::default_config(), vcfg_txt);
+    bad = bad + expect_true(
+        "Slice 7 UX and visual config keys parse cleanly",
+        .len(vcfg.custom_shaders) == 1 and vcfg.custom_shader_animation == app::SHADER_ANIM_ALWAYS and vcfg.cursor_trail == 150 and vcfg.cursor_trail_decay_fast == 100 and vcfg.cursor_trail_decay_slow == 400 and vcfg.background_image == "/tmp/bg.png" and vcfg.background_image_layout == app::BG_LAYOUT_COVER and vcfg.background_image_opacity == 65 and vcfg.inactive_text_alpha == 70 and vcfg.trans_bg_colors[0] == 0x1a1b26 and vcfg.trans_bg_colors[1] == 0x24283b and vcfg.visual_bell_duration == 120 and vcfg.copy_on_select == app::COPY_ON_SELECT_CLIPBOARD and vcfg.scrollbar_mode == app::SCROLLBAR_ALWAYS and vcfg.mouse_hide_while_typing and vcfg.cursor_stop_blinking_after == 15 and not vcfg.confirm_os_window_close
+    );
+
+    // 12. Modal confirmation banner state machine (paste + close).
+    var[mut] bs: grid::Screen = grid::new_screen(30, 4, 0xd8dee9, 0x0e1015);
+    bs.open_paste_banner("a\nb", "multiline", 2, 3);
+    var b1_ok: bol = bs.banner_kind == app::BANNER_PASTE and bs.pending_paste == "a\nb";
+    bs.clear_banner();
+    bs.open_close_banner("Running job active");
+    var b2_ok: bol = bs.banner_kind == app::BANNER_CLOSE;
+    bs.clear_banner();
+    bad = bad + expect_true(
+        "paste and close modal banners transition cleanly",
+        b1_ok and b2_ok and bs.banner_kind == app::BANNER_NONE
+    );
+
+    // 13. Regression: nullable regexes, [\w-]/[a-] classes, 3-char prefix-free hints, path comma separation, open_actions file:// safety.
+    var rx_null1: grid::RegexProg = grid::regex_compile("(a*)*", false);
+    var rx_null2: grid::RegexProg = grid::regex_compile("()*", false);
+    var rx_cls: grid::RegexProg = grid::regex_compile("[\\w-]+", false);
+    var rx_dash: grid::RegexProg = grid::regex_compile("[a-]+", false);
+    var s_null: vec[int] = .str_bytes("aaab");
+    var h_null1: vec[int] = grid::regex_find_all([bor]rx_null1, [bor]s_null, 4);
+    var h_null2: vec[int] = grid::regex_find_all([bor]rx_null2, [bor]s_null, 4);
+    var s_cls: vec[int] = .str_bytes("foo_bar-1!");
+    var h_cls: vec[int] = grid::regex_find_all([bor]rx_cls, [bor]s_cls, 4);
+    var s_dash: vec[int] = .str_bytes("a-a!");
+    var h_dash: vec[int] = grid::regex_find_all([bor]rx_dash, [bor]s_dash, 4);
+
+    var lbl30: vec[str] = grid::assign_hint_labels(30, "aassddff");
+    var[mut] pfx30_ok: bol = .len(lbl30) == 30;
+    var[mut] i30: int = 0;
+    loop (i30 < .len(lbl30)) {
+        var[mut] j30: int = 0;
+        loop (j30 < .len(lbl30)) {
+            if (i30 != j30 and std::strn::starts_with(lbl30[j30], lbl30[i30])) { pfx30_ok = false; } else {};
+            j30 = j30 + 1;
+        };
+        i30 = i30 + 1;
+    };
+
+    var[mut] ps: grid::Screen = grid::new_screen(40, 2, 0xd8dee9, 0x0e1015);
+    var pdata: vec[int] = .str_bytes("see /tmp/a.rs,/tmp/b.rs ok");
+    ps.feed([bor]pdata);
+    var h_path_ok: bol = ps.open_hints(grid::HINT_PATH, grid::HINT_ACT_COPY, "", "asdf", [bor]empty_lp);
+    var path_cnt: int = .len(ps.hints.matches);
+    var path0_ok: bol = path_cnt == 2 and ps.hints.matches[0].text == "/tmp/a.rs" and ps.hints.matches[1].text == "/tmp/b.rs";
+
+    var cmd_opt: osc::OpenCmd = osc::resolve_open_command("file://-rf", [bor]rules, "vim");
+    var cmd_lc: osc::OpenCmd = osc::resolve_open_command("/tmp/main.rs:42:10", [bor]rules, "vim");
+    var lc_ok: bol = cmd_lc.valid and cmd_lc.prog == "nvim" and .len(cmd_lc.args) == 1 and cmd_lc.args[0] == "/tmp/main.rs";
+
+    bad = bad + expect_true(
+        "regression: nullable regexes, [\\w-], 3-char prefix-free hints, path commas, and file:// safety",
+        rx_null1.valid and .len(h_null1) == 2 and h_null1[1] == 3 and rx_null2.valid and .len(h_null2) == 0 and rx_cls.valid and .len(h_cls) == 2 and h_cls[1] == 9 and rx_dash.valid and .len(h_dash) == 2 and h_dash[1] == 3 and pfx30_ok and h_path_ok and path0_ok and (not cmd_opt.valid) and lc_ok
+    );
+
+    return bad;
+};

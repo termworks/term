@@ -1,0 +1,310 @@
+// Pure-FOL Thompson NFA recursive-descent regex parser.
+
+con RX_LIT: int = 1;
+con RX_ANY: int = 2;
+con RX_BOL: int = 3;
+con RX_EOL: int = 4;
+con RX_CLASS: int = 5;
+con RX_NCLASS: int = 6;
+con RX_SHORTHAND: int = 7;
+con RX_SPLIT: int = 8;
+con RX_JMP: int = 9;
+con RX_MATCH: int = 10;
+
+con RX_MAX_OPS: int = 256;
+con RX_MAX_DEPTH: int = 16;
+
+typ RxParser: rec = {
+    pat: vec[int],
+    pos: int,
+    ops: vec[int],
+    classes: vec[int],
+    icase: bol,
+    ok: bol,
+    matched_atom: bol,
+};
+
+fun rx_low(b: int): int = {
+    if (b >= 65 and b <= 90) { return b + 32; } else {};
+    return b;
+};
+
+fun rx_emit(st: RxParser, op: int, a1: int, a2: int): RxParser = {
+    var[mut] p: RxParser = st;
+    var idx: int = .len(p.ops) / 3;
+    if (idx >= RX_MAX_OPS) {
+        p.ok = false;
+        return p;
+    } else {};
+    var[mut] o: vec[int] = p.ops;
+    o.push(op);
+    o.push(a1);
+    o.push(a2);
+    p.ops = o;
+    return p;
+};
+
+fun rx_patch(st: RxParser, idx: int, slot: int, target: int): RxParser = {
+    var[mut] p: RxParser = st;
+    var off: int = (idx * 3) + slot;
+    if (off >= 0 and off < .len(p.ops)) {
+        var[mut] o: vec[int] = p.ops;
+        o[off] = target;
+        p.ops = o;
+    } else {};
+    return p;
+};
+
+fun class_set_byte(bits: vec[int], b: int, icase: bol): vec[int] = {
+    var[mut] out: vec[int] = bits;
+    var[mut] c: int = b;
+    if (icase) { c = rx_low(c); } else {};
+    if (c >= 0 and c < 128) {
+        var w: int = c / 32;
+        var bit: int = .shl(1, c % 32);
+        out[w] = .bit_or(out[w], bit);
+    } else {
+        if (c >= 128) { out[4] = 1; } else {};
+    };
+    return out;
+};
+
+fun rx_parse_class(st: RxParser): RxParser = {
+    var[mut] p: RxParser = st;
+    var pat: vec[int] = p.pat;
+    var n: int = .len(pat);
+    p.pos = p.pos + 1;
+    var[mut] neg: bol = false;
+    if (p.pos < n and pat[p.pos] == 94) {
+        neg = true;
+        p.pos = p.pos + 1;
+    } else {};
+    var[mut] bits: vec[int] = { 0, 0, 0, 0, 0 };
+    var[mut] first: bol = true;
+    var[mut] closed: bol = false;
+    loop (p.pos < n) {
+        var b: int = pat[p.pos];
+        if (b == 93 and not first) {
+            p.pos = p.pos + 1;
+            closed = true;
+            break;
+        } else {};
+        first = false;
+        var[mut] ch: int = b;
+        p.pos = p.pos + 1;
+        if (b == 92 and p.pos < n) {
+            ch = pat[p.pos];
+            p.pos = p.pos + 1;
+            if (ch == 100) {
+                var[mut] d: int = 48;
+                loop (d <= 57) { bits = class_set_byte(bits, d, false); d = d + 1; };
+            } else {
+                if (ch == 119) {
+                    var[mut] d: int = 48;
+                    loop (d <= 57) { bits = class_set_byte(bits, d, false); d = d + 1; };
+                    var[mut] uc: int = 65;
+                    loop (uc <= 90) { bits = class_set_byte(bits, uc, p.icase); uc = uc + 1; };
+                    var[mut] lc: int = 97;
+                    loop (lc <= 122) { bits = class_set_byte(bits, lc, p.icase); lc = lc + 1; };
+                    bits = class_set_byte(bits, 95, false);
+                } else {
+                    if (ch == 115) {
+                        bits = class_set_byte(bits, 32, false);
+                        bits = class_set_byte(bits, 9, false);
+                        bits = class_set_byte(bits, 10, false);
+                        bits = class_set_byte(bits, 13, false);
+                    } else {
+                        if (ch == 116) { bits = class_set_byte(bits, 9, false); } else {
+                            if (ch == 110) { bits = class_set_byte(bits, 10, false); } else {
+                                if (ch == 114) { bits = class_set_byte(bits, 13, false); } else {
+                                    bits = class_set_byte(bits, ch, p.icase);
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        } else {
+            if (p.pos + 1 < n and pat[p.pos] == 45 and pat[p.pos + 1] != 93) {
+                p.pos = p.pos + 1;
+                var end_ch: int = pat[p.pos];
+                p.pos = p.pos + 1;
+                var[mut] r: int = ch;
+                loop (r <= end_ch and r < 128) {
+                    bits = class_set_byte(bits, r, p.icase);
+                    r = r + 1;
+                };
+            } else {
+                bits = class_set_byte(bits, ch, p.icase);
+            };
+        };
+    };
+    if (not closed) {
+        p.ok = false;
+        p.matched_atom = false;
+        return p;
+    } else {};
+    var cid: int = .len(p.classes) / 5;
+    var[mut] cls: vec[int] = p.classes;
+    var[mut] bi: int = 0;
+    loop (bi < 5) { cls.push(bits[bi]); bi = bi + 1; };
+    p.classes = cls;
+    if (neg) { p = rx_emit(p, RX_NCLASS, cid, 0); } else { p = rx_emit(p, RX_CLASS, cid, 0); };
+    p.matched_atom = p.ok;
+    return p;
+};
+
+fun rx_parse_atom(st: RxParser, depth: int): RxParser = {
+    var[mut] p: RxParser = st;
+    p.matched_atom = false;
+    if (not p.ok or depth > RX_MAX_DEPTH) { p.ok = false; return p; } else {};
+    var pat: vec[int] = p.pat;
+    var n: int = .len(pat);
+    if (p.pos >= n) { return p; } else {};
+    var b: int = pat[p.pos];
+    if (b == 124 or b == 41) { return p; } else {};
+    if (b == 42 or b == 43 or b == 63) { p.ok = false; return p; } else {};
+    if (b == 40) {
+        p.pos = p.pos + 1;
+        p = rx_parse_expr(p, depth + 1);
+        if (p.pos >= n or pat[p.pos] != 41) {
+            p.ok = false;
+            return p;
+        } else {};
+        p.pos = p.pos + 1;
+        p.matched_atom = p.ok;
+        return p;
+    } else {};
+    if (b == 91) { return rx_parse_class(p); } else {};
+    if (b == 46) { p.pos = p.pos + 1; p = rx_emit(p, RX_ANY, 0, 0); p.matched_atom = p.ok; return p; } else {};
+    if (b == 94) { p.pos = p.pos + 1; p = rx_emit(p, RX_BOL, 0, 0); p.matched_atom = p.ok; return p; } else {};
+    if (b == 36) { p.pos = p.pos + 1; p = rx_emit(p, RX_EOL, 0, 0); p.matched_atom = p.ok; return p; } else {};
+    if (b == 92) {
+        p.pos = p.pos + 1;
+        if (p.pos >= n) { p.ok = false; return p; } else {};
+        var e: int = pat[p.pos];
+        p.pos = p.pos + 1;
+        if (e == 100) { p = rx_emit(p, RX_SHORTHAND, 0, 0); p.matched_atom = p.ok; return p; } else {};
+        if (e == 68) { p = rx_emit(p, RX_SHORTHAND, 1, 0); p.matched_atom = p.ok; return p; } else {};
+        if (e == 119) { p = rx_emit(p, RX_SHORTHAND, 2, 0); p.matched_atom = p.ok; return p; } else {};
+        if (e == 87) { p = rx_emit(p, RX_SHORTHAND, 3, 0); p.matched_atom = p.ok; return p; } else {};
+        if (e == 115) { p = rx_emit(p, RX_SHORTHAND, 4, 0); p.matched_atom = p.ok; return p; } else {};
+        if (e == 83) { p = rx_emit(p, RX_SHORTHAND, 5, 0); p.matched_atom = p.ok; return p; } else {};
+        var[mut] lit: int = e;
+        if (p.icase) { lit = rx_low(lit); } else {};
+        p = rx_emit(p, RX_LIT, lit, 0);
+        p.matched_atom = p.ok;
+        return p;
+    } else {};
+    p.pos = p.pos + 1;
+    var[mut] lit: int = b;
+    if (p.icase) { lit = rx_low(lit); } else {};
+    p = rx_emit(p, RX_LIT, lit, 0);
+    p.matched_atom = p.ok;
+    return p;
+};
+
+fun rx_parse_factor(st: RxParser, depth: int): RxParser = {
+    var start_op: int = .len(st.ops) / 3;
+    var[mut] p: RxParser = rx_parse_atom(st, depth);
+    if (not p.matched_atom) { return p; } else {};
+    var pat: vec[int] = p.pat;
+    var n: int = .len(pat);
+    if (p.pos >= n) { return p; } else {};
+    var q: int = pat[p.pos];
+    if (q != 42 and q != 43 and q != 63) { return p; } else {};
+    p.pos = p.pos + 1;
+    var end_op: int = .len(p.ops) / 3;
+    if (q == 43) {
+        p = rx_emit(p, RX_SPLIT, start_op, end_op + 1);
+        p.matched_atom = p.ok;
+        return p;
+    } else {};
+    var old_ops: vec[int] = p.ops;
+    var[mut] next_ops: vec[int] = {};
+    var[mut] i: int = 0;
+    loop (i < start_op) {
+        next_ops.push(old_ops[i * 3]);
+        next_ops.push(old_ops[(i * 3) + 1]);
+        next_ops.push(old_ops[(i * 3) + 2]);
+        i = i + 1;
+    };
+    var body_len: int = end_op - start_op;
+    next_ops.push(RX_SPLIT);
+    next_ops.push(start_op + 1);
+    if (q == 63) { next_ops.push(start_op + 1 + body_len); } else { next_ops.push(start_op + 2 + body_len); };
+    var[mut] j: int = start_op;
+    loop (j < end_op) {
+        var op: int = old_ops[j * 3];
+        var[mut] a1: int = old_ops[(j * 3) + 1];
+        var[mut] a2: int = old_ops[(j * 3) + 2];
+        if (op == RX_SPLIT) { a1 = a1 + 1; a2 = a2 + 1; } else {};
+        if (op == RX_JMP) { a1 = a1 + 1; } else {};
+        next_ops.push(op);
+        next_ops.push(a1);
+        next_ops.push(a2);
+        j = j + 1;
+    };
+    if (q == 42) {
+        next_ops.push(RX_JMP);
+        next_ops.push(start_op);
+        next_ops.push(0);
+    } else {};
+    p.ops = next_ops;
+    if ((.len(p.ops) / 3) >= RX_MAX_OPS) { p.ok = false; } else {};
+    p.matched_atom = p.ok;
+    return p;
+};
+
+fun rx_parse_term(st: RxParser, depth: int): RxParser = {
+    var[mut] p: RxParser = st;
+    loop (p.ok) {
+        p = rx_parse_factor(p, depth);
+        if (not p.matched_atom) { break; } else {};
+    };
+    return p;
+};
+
+fun rx_parse_expr(st: RxParser, depth: int): RxParser = {
+    var start_op: int = .len(st.ops) / 3;
+    var[mut] p: RxParser = rx_parse_term(st, depth);
+    var pat: vec[int] = p.pat;
+    var n: int = .len(pat);
+    loop (p.ok and p.pos < n and pat[p.pos] == 124) {
+        p.pos = p.pos + 1;
+        var mid_op: int = .len(p.ops) / 3;
+        var old_ops: vec[int] = p.ops;
+        var[mut] shifted: vec[int] = {};
+        var[mut] i: int = 0;
+        loop (i < start_op) {
+            shifted.push(old_ops[i * 3]);
+            shifted.push(old_ops[(i * 3) + 1]);
+            shifted.push(old_ops[(i * 3) + 2]);
+            i = i + 1;
+        };
+        shifted.push(RX_SPLIT);
+        shifted.push(start_op + 1);
+        shifted.push(mid_op + 2);
+        var[mut] j: int = start_op;
+        loop (j < mid_op) {
+            var op: int = old_ops[j * 3];
+            var[mut] a1: int = old_ops[(j * 3) + 1];
+            var[mut] a2: int = old_ops[(j * 3) + 2];
+            if (op == RX_SPLIT) { a1 = a1 + 1; a2 = a2 + 1; } else {};
+            if (op == RX_JMP) { a1 = a1 + 1; } else {};
+            shifted.push(op);
+            shifted.push(a1);
+            shifted.push(a2);
+            j = j + 1;
+        };
+        var jmp_idx: int = .len(shifted) / 3;
+        shifted.push(RX_JMP);
+        shifted.push(0);
+        shifted.push(0);
+        p.ops = shifted;
+        p = rx_parse_term(p, depth);
+        var after_op: int = .len(p.ops) / 3;
+        p = rx_patch(p, jmp_idx, 1, after_op);
+    };
+    return p;
+};

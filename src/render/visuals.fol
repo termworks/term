@@ -1,0 +1,153 @@
+// Slice 7 GPU visuals sync, visual bell alpha curve, and hints/banner/search bar helpers.
+
+fun join_nl_paths(paths[bor]: vec[str]): str = {
+    var n: int = .len(paths);
+    if (n == 0) { return ""; } else {};
+    var[mut] out: str = "";
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (i > 0) { out = out + "\n"; } else {};
+        out = out + paths[i];
+        i = i + 1;
+    };
+    return out;
+};
+
+fun[exp] visual_bell_alpha_255(now_ms: int, start_ms: int, duration_ms: int): int = {
+    if (start_ms <= 0 or duration_ms <= 0) { return 0; } else {};
+    var elapsed: int = now_ms - start_ms;
+    if (elapsed < 0 or elapsed >= duration_ms) { return 0; } else {};
+    var t_milli: int = (elapsed * 1000) / duration_ms;
+    var rem: int = 1000 - t_milli;
+    return (rem * rem * 90) / 1000000;
+};
+
+pro[exp] sync_gpu_visuals(
+    gpu[bor]: plat::GpuRenderer,
+    cfg: app::Config,
+    screen[bor]: grid::Screen,
+    focused: bol,
+): non = {
+    var[mut] foc_i: i32 = 0;
+    if (focused) { foc_i = 1; } else {};
+    var[mut] inv_i: i32 = 0;
+    if (cfg.cursor_invert_fg_bg) { inv_i = 1; } else {};
+    var[mut] ctext: int = cfg.cursor_text_rgb;
+    if (screen.cursor_text_rgb >= 0) { ctext = screen.cursor_text_rgb; } else {};
+    plat::term_gpu_set_visual_opts(
+        gpu,
+        to_i32(cfg.inactive_text_alpha),
+        foc_i,
+        to_i32(cfg.cursor_opacity),
+        inv_i,
+        to_i32(ctext),
+    );
+    plat::term_gpu_set_marker_colors(gpu, to_i32(cfg.mark1_bg), to_i32(cfg.mark2_bg), to_i32(cfg.mark3_bg));
+
+    var ctb: vec[int] = cfg.trans_bg_colors;
+    var stb: vec[int] = screen.trans_bg_colors;
+    var[mut] t: vec[int] = app::make_unset_trans_bg();
+    var[mut] ti: int = 0;
+    loop (ti < 7) {
+        if (ti < .len(stb) and stb[ti] >= 0) {
+            t[ti] = stb[ti];
+        } else {
+            if (ti < .len(ctb) and ctb[ti] >= 0) { t[ti] = ctb[ti]; } else {};
+        };
+        ti = ti + 1;
+    };
+    plat::term_gpu_set_trans_bg(
+        gpu,
+        to_i32(t[0]), to_i32(t[1]), to_i32(t[2]), to_i32(t[3]),
+        to_i32(t[4]), to_i32(t[5]), to_i32(t[6]),
+    );
+
+    var rpal: vec[int] = screen.resolved_palette;
+    var[mut] pal16: vec[int] = {};
+    var[mut] pi: int = 0;
+    loop (pi < 16) {
+        if (pi < .len(rpal)) { pal16.push(rpal[pi]); } else { pal16.push(grid::ansi_color(pi)); };
+        pi = pi + 1;
+    };
+    plat::term_gpu_set_palette16(gpu, [bor]pal16);
+
+    plat::term_gpu_set_cursor_trail(
+        gpu,
+        to_i32(cfg.cursor_trail),
+        to_i32(cfg.cursor_trail_decay_fast),
+        to_i32(cfg.cursor_trail_decay_slow),
+        to_i32(cfg.cursor_trail_start_threshold),
+    );
+
+    var shader_spec: str = join_nl_paths([bor]cfg.custom_shaders);
+    var sh_cnt: i32 = plat::term_gpu_set_shaders(gpu, [bor]shader_spec, to_i32(cfg.custom_shader_animation));
+    var bg_img: str = cfg.background_image;
+    var bg_rc: i32 = plat::term_gpu_set_bg_image(
+        gpu,
+        [bor]bg_img,
+        to_i32(cfg.background_image_layout),
+        to_i32(cfg.background_image_opacity),
+        to_i32(cfg.background_tint),
+    );
+    return;
+};
+
+fun upper_ascii_byte(b: int): int = {
+    if (b >= 97 and b <= 122) { return b - 32; } else {};
+    return b;
+};
+
+fun hint_cell_overlay(hints[bor]: grid::HintsState, row: int, col: int): vec[int] = {
+    if (not hints.active) { return { 0, 0 }; } else {};
+    var ms: vec[grid::HintMatch] = hints.matches;
+    var typed: str = hints.typed;
+    var tlen: int = .len(typed);
+    var n: int = .len(ms);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var m: grid::HintMatch = ms[i];
+        if (m.row == row and col >= m.col0 and col <= m.col1) {
+            if (tlen == 0 or std::strn::starts_with(m.label, typed)) {
+                var lbytes: vec[int] = .str_bytes(m.label);
+                var llen: int = .len(lbytes);
+                var off: int = col - m.col0;
+                if (off < llen) {
+                    var ucp: int = upper_ascii_byte(lbytes[off]);
+                    if (off < tlen) { return { 1, ucp }; } else {};
+                    return { 2, ucp };
+                } else {};
+                return { 3, 0 };
+            } else {};
+        } else {};
+        i = i + 1;
+    };
+    return { 0, 0 };
+};
+
+fun build_search_bar_bytes(screen[bor]: grid::Screen): vec[int] = {
+    var mcount: int = .len(screen.search_matches) / 3;
+    var[mut] counter: str = "0/0";
+    if (screen.search_error) {
+        counter = "invalid regex";
+    } else {
+        if (mcount > 0) {
+            counter = std::fmt::int_to_str(screen.search_index + 1) + "/" + std::fmt::int_to_str(mcount);
+        } else {};
+    };
+    var[mut] tag: str = "";
+    if (screen.search_regex) { tag = " [Re]"; } else {};
+    return .str_bytes(" Search" + tag + ": " + screen.search_query + "  [" + counter + "]  (Enter/Shift+Enter, Ctrl+R regex, Esc)");
+};
+
+fun build_hints_bar_bytes(hints[bor]: grid::HintsState): vec[int] = {
+    var ms: vec[grid::HintMatch] = hints.matches;
+    var typed: str = hints.typed;
+    var tlen: int = .len(typed);
+    var[mut] rem: int = 0;
+    var[mut] i: int = 0;
+    loop (i < .len(ms)) {
+        if (tlen == 0 or std::strn::starts_with(ms[i].label, typed)) { rem = rem + 1; } else {};
+        i = i + 1;
+    };
+    return .str_bytes(" Hints: " + typed + "  [" + std::fmt::int_to_str(rem) + " matches]  (type label, Esc cancel)");
+};

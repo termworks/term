@@ -73,6 +73,7 @@
           harfbuzz
           zlib
           libpng
+          libjpeg_turbo
           libdrm
           seatd
           linux-pam

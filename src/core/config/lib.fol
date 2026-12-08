@@ -1,31 +1,23 @@
 use std: pkg = {"std"};
 use app: loc = {"../app"};
+use input: loc = {"../input"};
 
-fun hex_val(b: int): int = {
-    if (b >= 48 and b <= 57) { return b - 48; } else {};
-    if (b >= 97 and b <= 102) { return b - 87; } else {};
-    if (b >= 65 and b <= 70) { return b - 55; } else {};
-    return 0 - 1;
+con[exp] DIAG_WARN: int = 1;
+con[exp] DIAG_ERROR: int = 2;
+
+typ[exp] ConfigDiag: rec = {
+    level: int,
+    file: str,
+    line: int,
+    message: str,
 };
 
-fun parse_hex_rgb(text: str, fallback: int): int = {
-    var trimmed: str = std::strn::trim(text);
-    if (std::strn::starts_with(trimmed, "#") and .len(trimmed) == 7) {
-        var bytes: vec[int] = .str_bytes(trimmed);
-        var r0: int = hex_val(bytes[1]);
-        var r1: int = hex_val(bytes[2]);
-        var g0: int = hex_val(bytes[3]);
-        var g1: int = hex_val(bytes[4]);
-        var b0: int = hex_val(bytes[5]);
-        var b1: int = hex_val(bytes[6]);
-        if (r0 >= 0 and r1 >= 0 and g0 >= 0 and g1 >= 0 and b0 >= 0 and b1 >= 0) {
-            var r: int = (r0 * 16) + r1;
-            var g: int = (g0 * 16) + g1;
-            var b: int = (b0 * 16) + b1;
-            return (r * 65536) + (g * 256) + b;
-        } else {};
-    } else {};
-    return fallback;
+typ[exp] LoadResult: rec = {
+    cfg: app::Config,
+    loaded_files: vec[str],
+    watched_dirs: vec[str],
+    diags: vec[ConfigDiag],
+    had_errors: bol,
 };
 
 fun[exp] config_path_from(xdg_config: str, home: str): str = {
@@ -42,104 +34,10 @@ pro[exp] default_config_path(): str = {
     return config_path_from(std::os::env("XDG_CONFIG_HOME"), std::os::env("HOME"));
 };
 
-fun normalize_key(raw: str): str = {
-    var bytes: vec[int] = .str_bytes(raw);
-    var n: int = .len(bytes);
-    var[mut] out: vec[int] = {};
-    var[mut] i: int = 0;
-    loop (i < n) {
-        var b: int = bytes[i];
-        if (b == 45) {
-            out.push(95);
-        } else {
-            out.push(b);
-        };
-        i = i + 1;
-    };
-    return .str_from_bytes(out);
-};
-
-fun parse_bool(text: str, fallback: bol): bol = {
-    if (text == "true" or text == "1" or text == "yes" or text == "on" or text == "allow") { return true; } else {};
-    if (text == "false" or text == "0" or text == "no" or text == "off" or text == "deny") { return false; } else {};
-    return fallback;
-};
-
-fun parse_duration_ms(text: str, fallback: int): int = {
-    var s: str = std::strn::trim(text);
-    if (.len(s) == 0) { return fallback; } else {};
-    if (s == "0" or s == "never" or s == "false" or s == "off") { return 0; } else {};
-    if (std::strn::ends_with(s, "ms") and .len(s) > 2) {
-        var ms: int = std::strn::to_int(std::strn::sub(s, 0, .len(s) - 2), 0 - 1);
-        if (ms >= 0) { return ms; } else {};
-        return fallback;
-    } else {};
-    if (std::strn::ends_with(s, "s") and .len(s) > 1) {
-        var sec: int = std::strn::to_int(std::strn::sub(s, 0, .len(s) - 1), 0 - 1);
-        if (sec >= 0) { return sec * 1000; } else {};
-        return fallback;
-    } else {};
-    var sec_plain: int = std::strn::to_int(s, 0 - 1);
-    if (sec_plain >= 0) { return sec_plain * 1000; } else {};
-    return fallback;
-};
-
-fun parse_signed_int(text: str, fallback: int): int = {
-    var s: str = std::strn::trim(text);
-    if (.len(s) == 0) { return fallback; } else {};
-    if (std::strn::starts_with(s, "-")) {
-        var rest: str = std::strn::sub(s, 1, .len(s) - 1);
-        var mag: int = std::strn::to_int(rest, 0 - 1);
-        if (mag < 0) { return fallback; } else {};
-        return 0 - mag;
-    } else {};
-    if (std::strn::starts_with(s, "+")) {
-        var rest: str = std::strn::sub(s, 1, .len(s) - 1);
-        return std::strn::to_int(rest, fallback);
-    } else {};
-    return std::strn::to_int(s, fallback);
-};
-
-fun parse_scaled(text: str, scale: int, lo: int, hi: int, fallback: int): int = {
-    var s: str = std::strn::trim(text);
-    if (.len(s) == 0) { return fallback; } else {};
-    var dot: int = std::strn::find(s, ".");
-    var[mut] v: int = 0 - 1;
-    if (dot >= 0) {
-        var ipart: str = std::strn::sub(s, 0, dot);
-        var fpart: str = std::strn::sub(s, dot + 1, .len(s) - dot - 1);
-        var[mut] whole: int = 0;
-        if (.len(ipart) > 0) {
-            whole = std::strn::to_int(ipart, 0 - 1);
-            if (whole < 0) { return fallback; } else {};
-        } else {};
-        var fbytes: vec[int] = .str_bytes(fpart);
-        var flen: int = .len(fbytes);
-        var[mut] frac: int = 0;
-        var[mut] mult: int = scale / 10;
-        var[mut] fi: int = 0;
-        loop (fi < flen) {
-            var fb: int = fbytes[fi];
-            if (fb < 48 or fb > 57) { return fallback; } else {};
-            if (mult > 0) {
-                frac = frac + ((fb - 48) * mult);
-                mult = mult / 10;
-            } else {};
-            fi = fi + 1;
-        };
-        v = (whole * scale) + frac;
-    } else {
-        v = std::strn::to_int(s, 0 - 1);
-        if (v >= 0 and v < lo and (v * scale) >= lo and (v * scale) <= hi) {
-            v = v * scale;
-        } else {};
-    };
-    if (v >= lo and v <= hi) { return v; } else {};
-    return fallback;
-};
-
-fun[exp] apply_text(base: app::Config, contents: str): app::Config = {
+fun[exp] apply_text_validated(base: app::Config, contents: str, file_label: str, home_dir: str, validate: bol): LoadResult = {
     var[mut] cfg: app::Config = base;
+    var[mut] diags: vec[ConfigDiag] = {};
+    var[mut] had_err: bol = false;
     var lines: vec[str] = std::strn::lines(contents);
     var nlines: int = .len(lines);
     var[mut] sym_acc: str = "";
@@ -148,113 +46,154 @@ fun[exp] apply_text(base: app::Config, contents: str): app::Config = {
     var[mut] saw_nar: bol = false;
     var[mut] i: int = 0;
     loop (i < nlines) {
-        var line: str = std::strn::trim(lines[i]);
-        if (.len(line) > 0 and not std::strn::starts_with(line, "#")) {
-            var eq: int = std::strn::find(line, "=");
-            if (eq > 0) {
-                var key: str = normalize_key(std::strn::trim(std::strn::sub(line, 0, eq)));
-                var val: str = std::strn::trim(std::strn::sub(line, eq + 1, .len(line) - eq - 1));
-                if (key == "title" and .len(val) > 0) { cfg.title = val; } else {};
-                if (key == "font" and .len(val) > 0) { cfg.font_family = val; } else {};
-                if (key == "shell" and .len(val) > 0) { cfg.shell = val; } else {};
-                if (key == "width") { cfg.width = app::clamp_dim(std::strn::to_int(val, cfg.width), cfg.width); } else {};
-                if (key == "height") { cfg.height = app::clamp_dim(std::strn::to_int(val, cfg.height), cfg.height); } else {};
-                if (key == "padding") {
-                    var p: int = std::strn::to_int(val, cfg.padding);
-                    if (p >= 0 and p <= 128) { cfg.padding = p; } else {};
-                } else {};
-                if (key == "font_size") {
-                    var fs: int = std::strn::to_int(val, cfg.font_size);
-                    if (fs >= 8 and fs <= 72) { cfg.font_size = fs; } else {};
-                } else {};
-                if (key == "font_features" or key == "font_feature") {
-                    if (val == "none" or .len(val) == 0) { cfg.font_features = ""; } else { cfg.font_features = val; };
-                } else {};
-                if (key == "font_variation" or key == "font_variations") {
-                    if (val == "none" or .len(val) == 0) { cfg.font_variation = ""; } else { cfg.font_variation = val; };
-                } else {};
-                if (key == "disable_ligatures") { cfg.disable_ligatures = app::parse_disable_ligatures(val, cfg.disable_ligatures); } else {};
-                if (key == "symbol_map") {
-                    saw_sym = true;
-                    if (val == "none" or .len(val) == 0) {
-                        sym_acc = "";
-                    } else {
-                        if (.len(sym_acc) > 0) { sym_acc = sym_acc + "\n" + val; } else { sym_acc = val; };
-                    };
-                } else {};
-                if (key == "narrow_symbols") {
+        var kv: ParsedKv = parse_kv_line(lines[i]);
+        if (kv.valid) {
+            if (kv.key == "symbol_map") {
+                saw_sym = true;
+                if (kv.val == "none" or .len(kv.val) == 0) { sym_acc = ""; } else {
+                    if (.len(sym_acc) > 0) { sym_acc = sym_acc + "\n" + kv.val; } else { sym_acc = kv.val; };
+                };
+            } else {
+                if (kv.key == "narrow_symbols") {
                     saw_nar = true;
-                    if (val == "none" or .len(val) == 0) {
-                        nar_acc = "";
-                    } else {
-                        if (.len(nar_acc) > 0) { nar_acc = nar_acc + "\n" + val; } else { nar_acc = val; };
+                    if (kv.val == "none" or .len(kv.val) == 0) { nar_acc = ""; } else {
+                        if (.len(nar_acc) > 0) { nar_acc = nar_acc + "\n" + kv.val; } else { nar_acc = kv.val; };
                     };
-                } else {};
-                if (key == "adjust_cell_w") {
-                    var aw: int = parse_signed_int(val, cfg.adjust_cell_w);
-                    if (aw >= (0 - 16) and aw <= 32) { cfg.adjust_cell_w = aw; } else {};
-                } else {};
-                if (key == "adjust_cell_h") {
-                    var ah: int = parse_signed_int(val, cfg.adjust_cell_h);
-                    if (ah >= (0 - 16) and ah <= 32) { cfg.adjust_cell_h = ah; } else {};
-                } else {};
-                if (key == "adjust_baseline") {
-                    var ab: int = parse_signed_int(val, cfg.adjust_baseline);
-                    if (ab >= (0 - 16) and ab <= 16) { cfg.adjust_baseline = ab; } else {};
-                } else {};
-                if (key == "minimum_contrast") { cfg.minimum_contrast = parse_scaled(val, 10, 10, 210, cfg.minimum_contrast); } else {};
-                if (key == "bold_is_bright") { cfg.bold_is_bright = parse_bool(val, cfg.bold_is_bright); } else {};
-                if (key == "bold_color") {
-                    if (val == "none" or .len(val) == 0) { cfg.bold_color = 0 - 1; } else { cfg.bold_color = parse_hex_rgb(val, cfg.bold_color); };
-                } else {};
-                if (key == "faint_opacity") { cfg.faint_opacity = parse_scaled(val, 100, 0, 100, cfg.faint_opacity); } else {};
-                if (key == "text_gamma") { cfg.text_gamma = parse_scaled(val, 100, 30, 250, cfg.text_gamma); } else {};
-                if (key == "text_composition_strategy") {
-                    if (val == "legacy" or val == "platform") { cfg.text_gamma = 140; } else {};
-                    if (val == "linear") { cfg.text_gamma = 100; } else {};
-                    if (val == "crisp") { cfg.text_gamma = 172; } else {};
-                } else {};
-                if (key == "window_padding_balance") { cfg.window_padding_balance = parse_bool(val, cfg.window_padding_balance); } else {};
-                if (key == "window_padding_extend") { cfg.window_padding_extend = parse_bool(val, cfg.window_padding_extend); } else {};
-                if (key == "window_padding_color") {
-                    if (val == "extend") { cfg.window_padding_extend = true; } else {};
-                    if (val == "background") { cfg.window_padding_extend = false; } else {};
-                } else {};
-                if (key == "mouse_shift_capture") {
-                    if (val == "always") { cfg.mouse_shift_capture = true; } else {
-                        if (val == "never") { cfg.mouse_shift_capture = false; } else {
-                            cfg.mouse_shift_capture = parse_bool(val, cfg.mouse_shift_capture);
+                } else {
+                    var res: UxKvResult = apply_kv_core(cfg, kv.key, kv.val, home_dir, validate);
+                    cfg = res.cfg;
+                    if (validate) {
+                        if (not res.matched) {
+                            diags.push({ level = DIAG_ERROR, file = file_label, line = i + 1, message = "unknown config key: " + kv.key });
+                            had_err = true;
+                        } else {
+                            if (not res.ok) {
+                                diags.push({ level = DIAG_ERROR, file = file_label, line = i + 1, message = res.err });
+                                had_err = true;
+                            } else {};
                         };
-                    };
-                } else {};
-                if (key == "progress_bar") { cfg.progress_bar = app::parse_progress_bar(val, cfg.progress_bar); } else {};
-                if (key == "link_previews") { cfg.link_previews = parse_bool(val, cfg.link_previews); } else {};
-                if (key == "clipboard_read") { cfg.clipboard_read = parse_bool(val, cfg.clipboard_read); } else {};
-                if (key == "clipboard_write") { cfg.clipboard_write = parse_bool(val, cfg.clipboard_write); } else {};
-                if (key == "cursor_click_to_move") { cfg.cursor_click_to_move = parse_bool(val, cfg.cursor_click_to_move); } else {};
-                if (key == "notify_on_command_finish") { cfg.notify_on_command_finish = parse_duration_ms(val, cfg.notify_on_command_finish); } else {};
-                if (key == "background_blur") { cfg.background_blur = parse_bool(val, cfg.background_blur); } else {};
-                if (key == "bg") { cfg.bg_rgb = parse_hex_rgb(val, cfg.bg_rgb); } else {};
-                if (key == "fg") { cfg.fg_rgb = parse_hex_rgb(val, cfg.fg_rgb); } else {};
-                if (key == "cursor") { cfg.cursor_rgb = parse_hex_rgb(val, cfg.cursor_rgb); } else {};
-                if (key == "opacity") {
-                    var op: int = std::strn::to_int(val, cfg.opacity);
-                    if (op >= 0 and op <= 100) { cfg.opacity = op; } else {};
-                } else {};
-                if (key == "cursor_shape") { cfg.cursor_shape = app::parse_cursor_shape(val, cfg.cursor_shape); } else {};
-            } else {};
+                    } else {};
+                };
+            };
         } else {};
         i = i + 1;
     };
     if (saw_sym) { cfg.symbol_map = sym_acc; } else {};
     if (saw_nar) { cfg.narrow_symbols = nar_acc; } else {};
-    return cfg;
+    return { cfg = cfg, loaded_files = {}, watched_dirs = {}, diags = diags, had_errors = had_err };
+};
+
+fun[exp] apply_text(base: app::Config, contents: str): app::Config = {
+    var res: LoadResult = apply_text_validated(base, contents, "<memory>", "", false);
+    return res.cfg;
+};
+
+pro[exp] load_config_full(base: app::Config, path: str, validate: bol): LoadResult = {
+    var home: str = std::os::env("HOME");
+    var[mut] st: IncludeState = {
+        cfg = base,
+        loaded_files = {},
+        watched_dirs = {},
+        diags = {},
+        had_errors = false,
+        active_stack = {},
+        home_dir = home,
+        validate = validate,
+    };
+    if (.len(path) > 0) {
+        var exp_p: str = expand_tilde(path, home);
+        st.record_watch_dir(std::path::parent(exp_p));
+        if (.file_exists(exp_p)) {
+            st.load_file_depth(exp_p, 0, false, exp_p, 0);
+        } else {};
+    } else {};
+    st.record_watch_dir(user_themes_dir());
+    if (validate and .len(st.cfg.theme_dark) > 0) {
+        var td: ThemeDef = resolve_theme(st.cfg.theme_dark);
+        if (not td.found) {
+            st.push_diag(DIAG_ERROR, path, 0, "unknown theme: " + st.cfg.theme_dark);
+        } else {};
+    } else {};
+    if (validate and .len(st.cfg.theme_light) > 0) {
+        var tl: ThemeDef = resolve_theme(st.cfg.theme_light);
+        if (not tl.found) {
+            st.push_diag(DIAG_ERROR, path, 0, "unknown light theme: " + st.cfg.theme_light);
+        } else {};
+    } else {};
+    return {
+        cfg = st.cfg,
+        loaded_files = st.loaded_files,
+        watched_dirs = st.watched_dirs,
+        diags = st.diags,
+        had_errors = st.had_errors,
+    };
 };
 
 pro[exp] load_config(base: app::Config, path: str): app::Config = {
-    if (.len(path) == 0 or not .file_exists(path)) {
-        return base;
+    var res: LoadResult = load_config_full(base, path, false);
+    return apply_theme_for_scheme(res.cfg, 1);
+};
+
+fun bool_str(v: bol): str = {
+    if (v) { return "true"; } else {};
+    return "false";
+};
+
+fun[exp] format_active_config(cfg: app::Config): str = {
+    var[mut] out: str = "";
+    if (.len(cfg.active_theme) > 0) {
+        out = out + "# active theme: " + cfg.active_theme + "\n";
     } else {};
-    var text: str = std::fs::read_file(path);
-    return apply_text(base, text);
+    if (.len(cfg.theme) > 0) { out = out + "theme = " + cfg.theme + "\n"; } else {};
+    out = out + "title = " + cfg.title + "\n";
+    out = out + "class = " + cfg.app_class + "\n";
+    out = out + "width = " + std::fmt::int_to_str(cfg.width) + "\n";
+    out = out + "height = " + std::fmt::int_to_str(cfg.height) + "\n";
+    out = out + "padding = " + std::fmt::int_to_str(cfg.padding) + "\n";
+    out = out + "font = " + cfg.font_family + "\n";
+    out = out + "font_size = " + std::fmt::int_to_str(cfg.font_size) + "\n";
+    out = out + "opacity = " + std::fmt::int_to_str(cfg.opacity) + "\n";
+    out = out + "bg = " + format_hex_rgb(cfg.bg_rgb) + "\n";
+    out = out + "fg = " + format_hex_rgb(cfg.fg_rgb) + "\n";
+    out = out + "cursor = " + format_hex_rgb(cfg.cursor_rgb) + "\n";
+    if (cfg.cursor_text_rgb >= 0) { out = out + "cursor_text = " + format_hex_rgb(cfg.cursor_text_rgb) + "\n"; } else {};
+    if (cfg.sel_bg_rgb >= 0) { out = out + "selection_background = " + format_hex_rgb(cfg.sel_bg_rgb) + "\n"; } else {};
+    if (cfg.sel_fg_rgb >= 0) { out = out + "selection_foreground = " + format_hex_rgb(cfg.sel_fg_rgb) + "\n"; } else {};
+    out = out + "shell_integration = " + cfg.shell_integration + "\n";
+    out = out + "term = " + cfg.term_name + "\n";
+    out = out + "clipboard_paste_protection = " + bool_str(cfg.clipboard_paste_protection) + "\n";
+    out = out + "confirm_os_window_close = " + bool_str(cfg.confirm_os_window_close) + "\n";
+    out = out + "visual_bell_duration = " + std::fmt::int_to_str(cfg.visual_bell_duration) + "ms\n";
+    out = out + "cursor_trail = " + std::fmt::int_to_str(cfg.cursor_trail) + "\n";
+    out = out + "inactive_text_alpha = " + std::fmt::int_to_str(cfg.inactive_text_alpha) + "\n";
+    out = out + "cursor_opacity = " + std::fmt::int_to_str(cfg.cursor_opacity) + "\n";
+    out = out + "cursor_invert_fg_bg = " + bool_str(cfg.cursor_invert_fg_bg) + "\n";
+    if (.len(cfg.background_image) > 0) { out = out + "background_image = " + cfg.background_image + "\n"; } else {};
+    var pal: vec[int] = cfg.palette;
+    var[mut] pi: int = 0;
+    loop (pi < .len(pal) and pi < 256) {
+        if (pal[pi] >= 0) {
+            out = out + "palette = " + std::fmt::int_to_str(pi) + "=" + format_hex_rgb(pal[pi]) + "\n";
+        } else {};
+        pi = pi + 1;
+    };
+    var shaders: vec[str] = cfg.custom_shaders;
+    var[mut] si: int = 0;
+    loop (si < .len(shaders)) {
+        out = out + "custom_shader = " + shaders[si] + "\n";
+        si = si + 1;
+    };
+    var kbs: vec[str] = cfg.keybind_specs;
+    var[mut] ki: int = 0;
+    loop (ki < .len(kbs)) {
+        out = out + "keybind = " + kbs[ki] + "\n";
+        ki = ki + 1;
+    };
+    var mms: vec[str] = cfg.mouse_map_specs;
+    var[mut] mi: int = 0;
+    loop (mi < .len(mms)) {
+        out = out + "mouse_map = " + mms[mi] + "\n";
+        mi = mi + 1;
+    };
+    return out;
 };

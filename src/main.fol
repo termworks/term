@@ -3,94 +3,43 @@ use app: loc = {"core/app"};
 use config: loc = {"core/config"};
 use desktop: loc = {"backend/wayland"};
 use kms: loc = {"backend/kms"};
+use cli: loc = {"cli"};
 
 pro[] main(): int = {
-    var cfg_path: str = config::default_config_path();
-    var[mut] cfg: app::Config = config::load_config(app::default_config(), cfg_path);
-
     var count: int = std::os::arg_count();
+    var[mut] args: vec[str] = {};
     var[mut] i: int = 0;
     loop (i < count) {
-        var arg: str = std::os::arg(i);
-        if (arg == "--help" or arg == "-h") {
-            std::io::echo_str(app::help_text());
-            return 0;
-        } else {};
-        if (arg == "--version" or arg == "-V") {
-            std::io::echo_str(app::version_text());
-            return 0;
-        } else {};
-        if (arg == "--kms") {
-            cfg.kms_mode = true;
-            i = i + 1;
-        } else {
-            if (arg == "--login") {
-                cfg.login_mode = true;
-                i = i + 1;
-            } else {
-                if (arg == "--width" and (i + 1) < count) {
-                    var pw: int = std::strn::to_int(std::os::arg(i + 1), 0);
-                    cfg.width = app::clamp_dim(pw, app::DEFAULT_WIDTH);
-                    i = i + 2;
-                } else {
-                    if (arg == "--height" and (i + 1) < count) {
-                        var ph: int = std::strn::to_int(std::os::arg(i + 1), 0);
-                        cfg.height = app::clamp_dim(ph, app::DEFAULT_HEIGHT);
-                        i = i + 2;
-                    } else {
-                        if (arg == "--title" and (i + 1) < count) {
-                            cfg.title = std::os::arg(i + 1);
-                            i = i + 2;
-                        } else {
-                            if (arg == "--font" and (i + 1) < count) {
-                                cfg.font_family = std::os::arg(i + 1);
-                                i = i + 2;
-                            } else {
-                                if (arg == "--font-size" and (i + 1) < count) {
-                                    var fs: int = std::strn::to_int(std::os::arg(i + 1), cfg.font_size);
-                                    if (fs >= 8 and fs <= 72) { cfg.font_size = fs; } else {};
-                                    i = i + 2;
-                                } else {
-                                    if (arg == "--padding" and (i + 1) < count) {
-                                        var pd: int = std::strn::to_int(std::os::arg(i + 1), cfg.padding);
-                                        if (pd >= 0 and pd <= 128) { cfg.padding = pd; } else {};
-                                        i = i + 2;
-                                    } else {
-                                        if (arg == "--shell" and (i + 1) < count) {
-                                            cfg.shell = std::os::arg(i + 1);
-                                            i = i + 2;
-                                        } else {
-                                            if (arg == "--vt" and (i + 1) < count) {
-                                                cfg.vt_num = std::strn::to_int(std::os::arg(i + 1), 0);
-                                                i = i + 2;
-                                            } else {
-                                                if (arg == "--opacity" and (i + 1) < count) {
-                                                    var op: int = std::strn::to_int(std::os::arg(i + 1), cfg.opacity);
-                                                    if (op >= 0 and op <= 100) { cfg.opacity = op; } else {};
-                                                    i = i + 2;
-                                                } else {
-                                                    if (arg == "--cursor-shape" and (i + 1) < count) {
-                                                        cfg.cursor_shape = app::parse_cursor_shape(std::os::arg(i + 1), cfg.cursor_shape);
-                                                        i = i + 2;
-                                                    } else {
-                                                        std::io::write_err("unknown option: " + arg + "\n");
-                                                        return 2;
-                                                    };
-                                                };
-                                            };
-                                        };
-                                    };
-                                };
-                            };
-                        };
-                    };
-                };
-            };
-        };
+        args.push(std::os::arg(i));
+        i = i + 1;
     };
 
+    var pre: config::CliPreScan = config::prescan_cli_args([bor]args, config::default_config_path());
+    if (.len(pre.subcommand) > 0) {
+        var sub_name: str = pre.subcommand;
+        var sub_args: vec[str] = pre.sub_args;
+        return cli::run_subcommand(sub_name, [bor]sub_args);
+    } else {};
+    if (pre.want_help) {
+        std::io::echo_str(app::help_text());
+        return 0;
+    } else {};
+    if (pre.want_version) {
+        std::io::echo_str(app::version_text());
+        return 0;
+    } else {};
+
+    var load_res: config::LoadResult = config::load_config_full(app::default_config(), pre.cfg_path, false);
+    var home: str = std::os::env("HOME");
+    var cli_res: config::CliApplyResult = config::apply_cli_args(load_res.cfg, [bor]args, home);
+    if (not cli_res.ok) {
+        std::io::write_err(cli_res.err + "\n");
+        return 2;
+    } else {};
+    var cfg: app::Config = config::apply_theme_for_scheme(cli_res.cfg, 1);
+
     if (cfg.kms_mode) {
-        var kms_rc: int = kms::run_kms(cfg, cfg_path);
+        var kms_rc: int = kms::run_kms_ex(cfg, pre.cfg_path, [bor]cli_res.overrides, [bor]load_res.watched_dirs);
         if (kms_rc == 3) {
             std::io::write_err("term: unable to open DRM/KMS display (run on a Linux VT with logind/seatd)\n");
             return 1;
@@ -98,7 +47,7 @@ pro[] main(): int = {
         return kms_rc;
     } else {};
 
-    var wl_rc: int = desktop::run_wayland(cfg, cfg_path);
+    var wl_rc: int = desktop::run_wayland_ex(cfg, pre.cfg_path, [bor]cli_res.overrides, [bor]load_res.watched_dirs);
     if (wl_rc == 3) {
         std::io::write_err("term: libxkbcommon unavailable\n");
         return 1;

@@ -247,7 +247,50 @@ pro[exp] (Screen[mut, bor])take_clipboard(): str = {
 
 pro[exp] (Screen[mut, bor])clear_selection(): non = {
     self.sel_active = false;
+    self.sel_rect = false;
     self.mark_all_dirty();
+    return;
+};
+
+pro[exp] (Screen[mut, bor])open_paste_banner(pending: str, reason: str, lines: int, byte_len: int): non = {
+    self.banner_kind = app::BANNER_PASTE;
+    self.pending_paste = pending;
+    self.banner_text = " Paste (" + reason + ", " + std::fmt::int_to_str(lines) + "L/" + std::fmt::int_to_str(byte_len) + "B)? [Enter/Y] Paste  [Esc/N] Cancel";
+    self.mark_all_dirty();
+    return;
+};
+
+pro[exp] (Screen[mut, bor])open_close_banner(cmdline: str): non = {
+    self.banner_kind = app::BANNER_CLOSE;
+    self.pending_paste = "";
+    if (.len(cmdline) > 0) {
+        self.banner_text = " Running '" + cmdline + "' — Close window? [Enter/Y] Close  [Esc/N] Cancel";
+    } else {
+        self.banner_text = " Command running — Close window? [Enter/Y] Close  [Esc/N] Cancel";
+    };
+    self.mark_all_dirty();
+    return;
+};
+
+pro[exp] (Screen[mut, bor])clear_banner(): non = {
+    self.banner_kind = app::BANNER_NONE;
+    self.banner_text = "";
+    self.pending_paste = "";
+    self.mark_all_dirty();
+    return;
+};
+
+pro[exp] (Screen[mut, bor])set_link_patterns(pats[bor]: vec[str]): non = {
+    var[mut] out: vec[str] = {};
+    var n: int = .len(pats);
+    var[mut] i: int = 0;
+    loop (i < n) { out.push(pats[i]); i = i + 1; };
+    self.link_patterns = out;
+    return;
+};
+
+pro[exp] (Screen[mut, bor])set_term_name(name: str): non = {
+    if (.len(name) > 0) { self.term_name = name; } else {};
     return;
 };
 
@@ -288,26 +331,6 @@ pro[exp] (Screen[mut, bor])apply_theme(fg: int, bg: int, shape: int): non = {
     return;
 };
 
-fun[exp] (Screen[bor])is_selected(col: int, row: int): bol = {
-    if (not self.sel_active) { return false; } else {};
-    var[mut] r0: int = self.sel_start_row;
-    var[mut] c0: int = self.sel_start_col;
-    var[mut] r1: int = self.sel_end_row;
-    var[mut] c1: int = self.sel_end_col;
-    if (r0 > r1 or (r0 == r1 and c0 > c1)) {
-        var tr: int = r0;
-        var tc: int = c0;
-        r0 = r1;
-        c0 = c1;
-        r1 = tr;
-        c1 = tc;
-    } else {};
-    if (row < r0 or row > r1) { return false; } else {};
-    if (row == r0 and col < c0) { return false; } else {};
-    if (row == r1 and col > c1) { return false; } else {};
-    return true;
-};
-
 fun encode_utf8_cp(cp: int): vec[int] = {
     if (cp >= 32 and cp < 128) { return { cp }; } else {};
     if (cp >= 128 and cp < 2048) { return { 192 + .shr(cp, 6), 128 + .bit_and(cp, 63) }; } else {};
@@ -318,130 +341,4 @@ fun encode_utf8_cp(cp: int): vec[int] = {
         return { 240 + .shr(cp, 18), 128 + .bit_and(.shr(cp, 12), 63), 128 + .bit_and(.shr(cp, 6), 63), 128 + .bit_and(cp, 63) };
     } else {};
     return { 32 };
-};
-
-fun[exp] (Screen[bor])selected_text(): str = {
-    if (not self.sel_active) { return ""; } else {};
-    var[mut] r0: int = self.sel_start_row;
-    var[mut] c0: int = self.sel_start_col;
-    var[mut] r1: int = self.sel_end_row;
-    var[mut] c1: int = self.sel_end_col;
-    if (r0 > r1 or (r0 == r1 and c0 > c1)) {
-        var tr: int = r0;
-        var tc: int = c0;
-        r0 = r1;
-        c0 = c1;
-        r1 = tr;
-        c1 = tc;
-    } else {};
-    var live_cells: vec[Cell] = self.cells;
-    var live_wrap: vec[int] = self.wrapped;
-    var sb_cells: vec[Cell] = self.sb_cells;
-    var sb_wrap: vec[int] = self.sb_wrapped;
-    var cl_cps: vec[int] = self.cluster_cps;
-    var cl_off: vec[int] = self.cluster_off;
-    var cl_len: vec[int] = self.cluster_len;
-    var cl_off_n: int = .len(cl_off);
-    var cl_cps_n: int = .len(cl_cps);
-    var cols: int = self.cols;
-    var rows: int = self.rows;
-    var sb_cols: int = self.sb_cols;
-    var sb_rows: int = self.sb_rows;
-    var sb_head: int = self.sb_head;
-    var[mut] view_off: int = 0;
-    if (not self.in_alt) { view_off = self.view_offset; } else {};
-    var[mut] out: str = "";
-    var[mut] prev_wrapped: bol = false;
-    var[mut] r: int = r0;
-    loop (r <= r1) {
-        var[mut] cs: int = 0;
-        var[mut] ce: int = cols - 1;
-        if (r == r0) { cs = c0; } else {};
-        if (r == r1) { ce = c1; } else {};
-        var[mut] row_wrapped: bol = false;
-        if (view_off > 0) {
-            var hi_w: int = sb_rows - view_off + r;
-            if (hi_w >= 0 and hi_w < sb_rows) {
-                var pw: int = (sb_head + hi_w) % MAX_SCROLLBACK;
-                if (pw >= 0 and pw < .len(sb_wrap)) { row_wrapped = sb_wrap[pw] != 0; } else {};
-            } else {
-                var lrw: int = r - view_off;
-                if (lrw >= 0 and lrw < .len(live_wrap)) { row_wrapped = live_wrap[lrw] != 0; } else {};
-            };
-        } else {
-            if (r >= 0 and r < .len(live_wrap)) { row_wrapped = live_wrap[r] != 0; } else {};
-        };
-        var[mut] line_bytes: vec[int] = {};
-        var[mut] last_nonspace: int = 0 - 1;
-        var[mut] c: int = cs;
-        loop (c <= ce) {
-            var[mut] cp: int = 32;
-            var[mut] flags: int = 0;
-            var[mut] cid: int = 0;
-            if (view_off > 0) {
-                var hi: int = sb_rows - view_off + r;
-                if (hi >= 0 and hi < sb_rows) {
-                    if (c < sb_cols) {
-                        var phys: int = (sb_head + hi) % MAX_SCROLLBACK;
-                        var soff: int = (phys * sb_cols) + c;
-                        if (soff >= 0 and soff < .len(sb_cells)) {
-                            cp = sb_cells[soff].cp;
-                            flags = sb_cells[soff].flags;
-                            cid = sb_cells[soff].cluster_id;
-                        } else {};
-                    } else {};
-                } else {
-                    var lr: int = r - view_off;
-                    if (lr >= 0 and lr < rows) {
-                        var lc: Cell = live_cells[(lr * cols) + c];
-                        cp = lc.cp;
-                        flags = lc.flags;
-                        cid = lc.cluster_id;
-                    } else {};
-                };
-            } else {
-                var lc: Cell = live_cells[(r * cols) + c];
-                cp = lc.cp;
-                flags = lc.flags;
-                cid = lc.cluster_id;
-            };
-            if (.bit_and(flags, FLAG_WIDE_TAIL + FLAG_WIDE_SPACER) == 0) {
-                if (cid > 0 and cid <= cl_off_n) {
-                    var off: int = cl_off[cid - 1];
-                    var clen: int = cl_len[cid - 1];
-                    var[mut] k: int = 0;
-                    loop (k < clen and off + k < cl_cps_n) {
-                        var ubytes: vec[int] = encode_utf8_cp(cl_cps[off + k]);
-                        var[mut] ui: int = 0;
-                        loop (ui < .len(ubytes)) { line_bytes.push(ubytes[ui]); ui = ui + 1; };
-                        k = k + 1;
-                    };
-                    last_nonspace = .len(line_bytes) - 1;
-                } else {
-                    var ubytes: vec[int] = encode_utf8_cp(cp);
-                    var[mut] ui: int = 0;
-                    loop (ui < .len(ubytes)) { line_bytes.push(ubytes[ui]); ui = ui + 1; };
-                    if (cp != 32 and cp >= 32) { last_nonspace = .len(line_bytes) - 1; } else {};
-                };
-            } else {};
-            c = c + 1;
-        };
-        if (r > r0 and not prev_wrapped) {
-            out = out + "\n";
-        } else {};
-        if (row_wrapped and r < r1) {
-            if (.len(line_bytes) > 0) { out = out + .str_from_bytes(line_bytes); } else {};
-        } else {
-            var[mut] trimmed: vec[int] = {};
-            var[mut] i: int = 0;
-            loop (i <= last_nonspace) {
-                trimmed.push(line_bytes[i]);
-                i = i + 1;
-            };
-            if (.len(trimmed) > 0) { out = out + .str_from_bytes(trimmed); } else {};
-        };
-        prev_wrapped = row_wrapped;
-        r = r + 1;
-    };
-    return out;
 };

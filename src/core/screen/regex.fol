@@ -1,0 +1,190 @@
+// Pure-FOL Thompson NFA regex compiler entry and linear-time PikeVM matcher.
+
+typ[exp] RegexProg: rec = {
+    ops: vec[int],
+    classes: vec[int],
+    valid: bol,
+    icase: bol,
+};
+
+fun rx_is_digit(b: int): bol = { return b >= 48 and b <= 57; };
+fun rx_is_word(b: int): bol = {
+    return (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95;
+};
+fun rx_is_space(b: int): bol = { return b == 32 or b == 9 or b == 10 or b == 13; };
+
+fun class_has_byte(classes[bor]: vec[int], cid: int, b: int, icase: bol): bol = {
+    var base: int = cid * 5;
+    if (base + 4 >= .len(classes)) { return false; } else {};
+    var[mut] c: int = b;
+    if (icase) { c = rx_low(c); } else {};
+    if (c >= 0 and c < 128) {
+        var w: int = c / 32;
+        var bit: int = .shl(1, c % 32);
+        return .bit_and(classes[base + w], bit) != 0;
+    } else {};
+    return c >= 128 and classes[base + 4] != 0;
+};
+
+fun[exp] regex_compile(pattern: str, icase: bol): RegexProg = {
+    var pat: vec[int] = .str_bytes(pattern);
+    if (.len(pat) == 0) {
+        return { ops = {}, classes = {}, valid = false, icase = icase };
+    } else {};
+    var init: RxParser = { pat = pat, pos = 0, ops = {}, classes = {}, icase = icase, ok = true, matched_atom = false };
+    var[mut] p: RxParser = rx_parse_expr(init, 0);
+    if (not p.ok or p.pos != .len(pat)) {
+        return { ops = {}, classes = {}, valid = false, icase = icase };
+    } else {};
+    p = rx_emit(p, RX_MATCH, 0, 0);
+    if (not p.ok) {
+        return { ops = {}, classes = {}, valid = false, icase = icase };
+    } else {};
+    return { ops = p.ops, classes = p.classes, valid = true, icase = icase };
+};
+
+fun rx_add_thread(
+    ops[bor]: vec[int],
+    nops: int,
+    pc: int,
+    pos: int,
+    tlen: int,
+    gen: int,
+    seen: vec[int],
+    list: vec[int],
+): vec[int] = {
+    var[mut] stk: vec[int] = { pc };
+    var[mut] s: vec[int] = seen;
+    var[mut] out: vec[int] = list;
+    loop (.len(stk) > 0) {
+        var cur: int = stk[.len(stk) - 1];
+        stk.pop();
+        if (cur >= 0 and cur < nops and s[cur] != gen) {
+            s[cur] = gen;
+            var op: int = ops[cur * 3];
+            if (op == RX_JMP) {
+                stk.push(ops[(cur * 3) + 1]);
+            } else {
+                if (op == RX_SPLIT) {
+                    stk.push(ops[(cur * 3) + 2]);
+                    stk.push(ops[(cur * 3) + 1]);
+                } else {
+                    if (op == RX_BOL) {
+                        if (pos == 0) { stk.push(cur + 1); } else {};
+                    } else {
+                        if (op == RX_EOL) {
+                            if (pos == tlen) { stk.push(cur + 1); } else {};
+                        } else {
+                            out.push(cur);
+                        };
+                    };
+                };
+            };
+        } else {};
+    };
+    return out;
+};
+
+fun rx_step_match(prog[bor]: RegexProg, ops[bor]: vec[int], classes[bor]: vec[int], nops: int, text[bor]: vec[int], start: int): int = {
+    var tlen: int = .len(text);
+    var[mut] seen: vec[int] = {};
+    var[mut] si: int = 0;
+    loop (si < nops) { seen.push(0); si = si + 1; };
+    var[mut] gen: int = 1;
+    var[mut] cur: vec[int] = rx_add_thread(ops, nops, 0, start, tlen, gen, seen, {});
+    var[mut] best: int = 0 - 1;
+    var[mut] pos: int = start;
+    var[mut] steps: int = 0;
+    loop (.len(cur) > 0 and steps < 4096) {
+        steps = steps + 1;
+        var cn: int = .len(cur);
+        var[mut] ci: int = 0;
+        loop (ci < cn) {
+            if (ops[cur[ci] * 3] == RX_MATCH) { best = pos; } else {};
+            ci = ci + 1;
+        };
+        if (pos >= tlen) { break; } else {};
+        var ch: int = text[pos];
+        var[mut] lch: int = ch;
+        if (prog.icase) { lch = rx_low(lch); } else {};
+        gen = gen + 1;
+        var[mut] nxt: vec[int] = {};
+        var[mut] k: int = 0;
+        loop (k < cn) {
+            var pc: int = cur[k];
+            var op: int = ops[pc * 3];
+            var a1: int = ops[(pc * 3) + 1];
+            var[mut] ok: bol = false;
+            if (op == RX_LIT) { ok = lch == a1; } else {};
+            if (op == RX_ANY) { ok = ch != 10; } else {};
+            if (op == RX_CLASS) { ok = class_has_byte(classes, a1, ch, prog.icase); } else {};
+            if (op == RX_NCLASS) { ok = not class_has_byte(classes, a1, ch, prog.icase); } else {};
+            if (op == RX_SHORTHAND) {
+                if (a1 == 0) { ok = rx_is_digit(ch); } else {};
+                if (a1 == 1) { ok = not rx_is_digit(ch); } else {};
+                if (a1 == 2) { ok = rx_is_word(ch); } else {};
+                if (a1 == 3) { ok = not rx_is_word(ch); } else {};
+                if (a1 == 4) { ok = rx_is_space(ch); } else {};
+                if (a1 == 5) { ok = not rx_is_space(ch); } else {};
+            } else {};
+            if (ok) {
+                nxt = rx_add_thread(ops, nops, pc + 1, pos + 1, tlen, gen, seen, nxt);
+                var[mut] ni: int = 0;
+                loop (ni < .len(nxt)) {
+                    var npc: int = nxt[ni];
+                    if (npc >= 0 and npc < nops) { seen[npc] = gen; } else {};
+                    ni = ni + 1;
+                };
+            } else {};
+            k = k + 1;
+        };
+        cur = nxt;
+        pos = pos + 1;
+    };
+    return best;
+};
+
+fun[exp] regex_find_at(prog[bor]: RegexProg, text[bor]: vec[int], start: int): vec[int] = {
+    if (not prog.valid) { return {}; } else {};
+    var ops: vec[int] = prog.ops;
+    var classes: vec[int] = prog.classes;
+    var nops: int = .len(ops) / 3;
+    if (nops <= 0) { return {}; } else {};
+    var tlen: int = .len(text);
+    var[mut] p: int = .max(0, start);
+    loop (p <= tlen) {
+        var end: int = rx_step_match(prog, [bor]ops, [bor]classes, nops, text, p);
+        if (end >= p) { return { p, end - p }; } else {};
+        p = p + 1;
+    };
+    return {};
+};
+
+fun[exp] regex_find_all(prog[bor]: RegexProg, text[bor]: vec[int], max_hits: int): vec[int] = {
+    if (not prog.valid) { return {}; } else {};
+    var ops: vec[int] = prog.ops;
+    var classes: vec[int] = prog.classes;
+    var nops: int = .len(ops) / 3;
+    if (nops <= 0) { return {}; } else {};
+    var tlen: int = .len(text);
+    var[mut] out: vec[int] = {};
+    var[mut] hits: int = 0;
+    var[mut] p: int = 0;
+    loop (p <= tlen and hits < max_hits) {
+        var end: int = rx_step_match(prog, [bor]ops, [bor]classes, nops, text, p);
+        if (end >= p) {
+            var mlen: int = end - p;
+            if (mlen > 0) {
+                out.push(p);
+                out.push(mlen);
+                hits = hits + 1;
+                p = end;
+            } else {
+                p = p + 1;
+            };
+        } else {
+            p = p + 1;
+        };
+    };
+    return out;
+};

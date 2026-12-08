@@ -1,4 +1,4 @@
-// Shared Wayland input, XKB Compose, Kitty keyboard, mouse, and IME event dispatcher.
+// Shared Wayland input, XKB Compose, Kitty keyboard, keybind, and IME event dispatcher.
 
 typ InputState: rec = {
     blink_on: bol,
@@ -18,6 +18,19 @@ typ InputState: rec = {
     prev_cur_col: int,
     prev_cur_row: int,
     pending_zoom: int,
+    pending_reload: bol,
+    pending_opacity: int,
+    sb_hover: bol,
+    sb_dragging: bol,
+    sb_grab_y: int,
+    drag_autoscroll_dir: int,
+    drag_autoscroll_col: int,
+    drag_autoscroll_lines: int,
+    last_autoscroll_ms: int,
+    bell_flash_start_ms: int,
+    pointer_hidden_typing: bol,
+    last_typing_ms: int,
+    kb_state: input::KeybindState,
 };
 
 fun new_input_state(focused: bol): InputState = {
@@ -39,6 +52,19 @@ fun new_input_state(focused: bol): InputState = {
         prev_cur_col = 0,
         prev_cur_row = 0,
         pending_zoom = 0,
+        pending_reload = false,
+        pending_opacity = 0 - 1,
+        sb_hover = false,
+        sb_dragging = false,
+        sb_grab_y = 0,
+        drag_autoscroll_dir = 0,
+        drag_autoscroll_col = 0,
+        drag_autoscroll_lines = 1,
+        last_autoscroll_ms = 0,
+        bell_flash_start_ms = 0,
+        pointer_hidden_typing = false,
+        last_typing_ms = 0,
+        kb_state = input::new_keybind_state(),
     };
 };
 
@@ -87,8 +113,27 @@ pro (InputState[mut, bor])set_group(g: int): non = { self.prev_group = g; return
 pro (InputState[mut, bor])set_focused(f: bol): non = { self.prev_focused = f; return; };
 pro (InputState[mut, bor])set_cur(c: int, r: int): non = { self.prev_cur_col = c; self.prev_cur_row = r; return; };
 pro (InputState[mut, bor])set_zoom(z: int): non = { self.pending_zoom = z; return; };
-pro (InputState[mut, bor])record_click(now_ms: int, col: int, row: int): int = {
-    if (now_ms - self.last_click_ms <= 420 and col == self.last_click_col and row == self.last_click_row) {
+pro (InputState[mut, bor])set_pending_reload(v: bol): non = { self.pending_reload = v; return; };
+pro (InputState[mut, bor])set_pending_opacity(v: int): non = { self.pending_opacity = v; return; };
+pro (InputState[mut, bor])set_sb_hover(v: bol): non = { self.sb_hover = v; return; };
+pro (InputState[mut, bor])set_sb_drag(v: bol, gy: int): non = { self.sb_dragging = v; self.sb_grab_y = gy; return; };
+pro (InputState[mut, bor])set_drag_autoscroll(dir: int, col: int, lines: int): non = {
+    self.drag_autoscroll_dir = dir;
+    self.drag_autoscroll_col = col;
+    self.drag_autoscroll_lines = lines;
+    return;
+};
+pro (InputState[mut, bor])set_last_autoscroll_ms(ms: int): non = { self.last_autoscroll_ms = ms; return; };
+pro (InputState[mut, bor])set_bell_flash_start(ms: int): non = { self.bell_flash_start_ms = ms; return; };
+pro (InputState[mut, bor])set_pointer_hidden_typing(v: bol): non = { self.pointer_hidden_typing = v; return; };
+pro (InputState[mut, bor])set_last_typing_ms(ms: int): non = { self.last_typing_ms = ms; return; };
+pro (InputState[mut, bor])activate_kb_table(name: str, once: bol): non = { self.kb_state.activate_table(name, once); return; };
+pro (InputState[mut, bor])deactivate_kb_table(): non = { self.kb_state.deactivate_table(); return; };
+pro (InputState[mut, bor])deactivate_all_kb_tables(): non = { self.kb_state.deactivate_all_tables(); return; };
+pro (InputState[mut, bor])reset_kb_chords(): non = { self.kb_state.reset_chords(); return; };
+
+pro (InputState[mut, bor])record_click(now_ms: int, col: int, row: int, interval_ms: int): int = {
+    if (now_ms - self.last_click_ms <= interval_ms and col == self.last_click_col and row == self.last_click_row) {
         self.click_count = self.click_count + 1;
         if (self.click_count > 3) { self.click_count = 1; } else {};
     } else {
@@ -105,13 +150,24 @@ typ WaylandCtx: rec = {
     client: wayland::Client,
     screen: grid::Screen,
     st: InputState,
+    kb_table: input::KeybindTable,
+    mm_table: input::MouseMapTable,
+};
+
+pro (WaylandCtx[mut, bor])reload_input_tables(cfg: app::Config): non = {
+    var kbs: vec[str] = cfg.keybind_specs;
+    var mms: vec[str] = cfg.mouse_map_specs;
+    self.kb_table = input::compile_keybinds([bor]kbs);
+    self.mm_table = input::compile_mouse_maps([bor]mms);
+    self.st.reset_kb_chords();
+    return;
 };
 
 pro (WaylandCtx[mut, bor])sync_ime(master: int, cfg: app::Config): non = {
     if (.len(self.client.ime_commit_out) > 0) {
         var commit: str = self.client.take_ime_commit();
         var bytes: vec[int] = .str_bytes(commit);
-        if (self.screen.sel_active) { self.screen.clear_selection(); } else {};
+        if (cfg.selection_clear_on_typing and self.screen.sel_active) { self.screen.clear_selection(); } else {};
         write_all_pty(master, [bor]bytes);
         self.client.mark_dirty();
     } else {};
@@ -136,157 +192,12 @@ pro (WaylandCtx[mut, bor])sync_ime(master: int, cfg: app::Config): non = {
     return;
 };
 
-pro (WaylandCtx[mut, bor])handle_mouse_button(
-    master: int,
-    cfg: app::Config,
-    code: int,
-    pressed: bol,
-): non = {
-    var pr: app::PadRect = app::compute_padding(
-        self.client.width, self.client.height, cfg.padding, cfg.cell_w, cfg.cell_h,
-        self.screen.cols, self.screen.rows, cfg.window_padding_balance,
-    );
-    var px: int = self.client.pointer_x;
-    var py: int = self.client.pointer_y;
-    var mods: int = self.client.mods;
-    var col: int = app::clamp_cursor((px - pr.left) / cfg.cell_w, self.screen.cols);
-    var row: int = app::clamp_cursor((py - pr.top) / cfg.cell_h, self.screen.rows);
-    var shift_bypass: bol = cfg.mouse_shift_capture and input::has_shift(mods);
-    var use_tui: bol = self.screen.mouse_mode > 0 and not shift_bypass and (pressed or not self.st.local_sel_drag);
-
-    if (use_tui) {
-        var btn: int = input::evdev_mouse_button(code);
-        if (btn >= 0) {
-            if (pressed) {
-                self.st.set_mouse_held(btn);
-                self.st.set_last_mouse(col, row);
-            } else {
-                if (self.st.mouse_btn_held == btn) { self.st.set_mouse_held(0 - 1); } else {};
-            };
-            send_mouse_btn(master, [bor]self.screen, cfg, pr.left, pr.top, px, py, code, mods, pressed);
-        } else {};
-        return;
-    } else {};
-
-    if (code == 274 and pressed) {
-        var ptxt: str = self.client.read_primary();
-        if (.len(ptxt) > 0) {
-            var pasted: vec[int] = input::wrap_paste(ptxt, self.screen.bracketed_paste);
-            write_all_pty(master, [bor]pasted);
-            self.client.mark_dirty();
-        } else {};
-        return;
-    } else {};
-
-    if (code == 272) {
-        if (pressed) {
-            if (input::has_ctrl(mods)) {
-                var clicked_url: str = self.screen.url_at(col, row);
-                if (.len(clicked_url) > 0) {
-                    open_url_bg(clicked_url);
-                } else {
-                    if (input::has_shift(mods) and self.screen.select_output_at(row)) {
-                        var out_t: str = self.screen.selected_text();
-                        if (.len(out_t) > 0) {
-                            self.client.set_clipboard(out_t);
-                            self.client.set_primary(out_t);
-                        } else {};
-                        self.st.set_full_upload(true);
-                        self.client.mark_dirty();
-                    } else {};
-                };
-            } else {
-                var cc: int = self.st.record_click(std::time::now_ms(), col, row);
-                self.screen.handle_click(col, row, cc);
-                if (cc >= 2) {
-                    var sel_t: str = self.screen.selected_text();
-                    self.client.set_clipboard(sel_t);
-                    self.client.set_primary(sel_t);
-                } else {};
-                self.client.mark_dirty();
-            };
-        } else {
-            self.st.set_local_drag(false);
-            if (self.st.click_count == 1 and self.screen.sel_start_col == self.screen.sel_end_col and self.screen.sel_start_row == self.screen.sel_end_row) {
-                self.screen.clear_selection();
-                if (cfg.cursor_click_to_move) {
-                    var mseq: vec[int] = self.screen.prompt_click_move_seq(col, row);
-                    if (.len(mseq) > 0) { write_all_pty(master, [bor]mseq); } else {};
-                } else {};
-                self.client.mark_dirty();
-            } else {
-                if (self.screen.sel_active) {
-                    var sel_t: str = self.screen.selected_text();
-                    self.client.set_clipboard(sel_t);
-                    self.client.set_primary(sel_t);
-                } else {};
-            };
-        };
-    } else {};
-    return;
-};
-
-pro (WaylandCtx[mut, bor])handle_mouse_motion(
-    master: int,
-    cfg: app::Config,
-    px: int,
-    py: int,
-): non = {
-    var pr: app::PadRect = app::compute_padding(
-        self.client.width, self.client.height, cfg.padding, cfg.cell_w, cfg.cell_h,
-        self.screen.cols, self.screen.rows, cfg.window_padding_balance,
-    );
-    var mods: int = self.client.mods;
-    var col: int = app::clamp_cursor((px - pr.left) / cfg.cell_w, self.screen.cols);
-    var row: int = app::clamp_cursor((py - pr.top) / cfg.cell_h, self.screen.rows);
-    var shift_bypass: bol = cfg.mouse_shift_capture and input::has_shift(mods);
-
-    if (self.st.local_sel_drag) {
-        if (col != self.screen.sel_end_col or row != self.screen.sel_end_row) {
-            self.screen.update_sel_end(col, row);
-            self.client.mark_dirty();
-        } else {};
-        return;
-    } else {};
-
-    if (self.screen.mouse_mode > 0 and not shift_bypass) {
-        if (not self.screen.mouse_sgr_pixels and col == self.st.last_mouse_col and row == self.st.last_mouse_row) {
-            return;
-        } else {};
-        self.st.set_last_mouse(col, row);
-        var held: int = self.st.mouse_btn_held;
-        send_mouse_motion(master, [bor]self.screen, cfg, pr.left, pr.top, px, py, held, mods);
-    } else {
-        self.screen.set_hover_url(col, row, input::has_ctrl(mods));
-    };
-    return;
-};
-
-pro (WaylandCtx[mut, bor])handle_mouse_leave(master: int, cfg: app::Config): non = {
-    self.screen.set_hover_url(0 - 1, 0 - 1, false);
-    self.st.set_mouse_held(0 - 1);
-    self.st.set_last_mouse(0 - 1, 0 - 1);
-    if (self.screen.mouse_mode == 1003 and (self.screen.mouse_sgr or self.screen.mouse_sgr_pixels)) {
-        var pr: app::PadRect = app::compute_padding(
-            self.client.width, self.client.height, cfg.padding, cfg.cell_w, cfg.cell_h,
-            self.screen.cols, self.screen.rows, cfg.window_padding_balance,
-        );
-        var col: int = app::clamp_cursor((self.client.pointer_x - pr.left) / cfg.cell_w, self.screen.cols);
-        var row: int = app::clamp_cursor((self.client.pointer_y - pr.top) / cfg.cell_h, self.screen.rows);
-        var px_x: int = clamp_px(self.client.pointer_x, pr.left, self.screen.cols * cfg.cell_w);
-        var px_y: int = clamp_px(self.client.pointer_y, pr.top, self.screen.rows * cfg.cell_h);
-        var fmt: int = input::mouse_format_for(self.screen.mouse_sgr_pixels, self.screen.mouse_sgr, self.screen.mouse_urxvt, self.screen.mouse_utf8);
-        var seq: vec[int] = input::encode_mouse_event(1003, fmt, 35, self.client.mods, col, row, px_x, px_y, false);
-        write_all_pty(master, [bor]seq);
-    } else {};
-    return;
-};
-
 pro (WaylandCtx[mut, bor])dispatch_events(
     xkb[bor]: plat::XkbMap,
     master: int,
     cfg: app::Config,
     base_font_size: int,
+    base_opacity: int,
     blink_fd: int,
     repeat_fd: int,
     allow_zoom_search: bol,
@@ -309,90 +220,67 @@ pro (WaylandCtx[mut, bor])dispatch_events(
         var b: int = evs[ei + 2];
 
         if (kind == wayland::EV_KEY_PRESS) {
-            if (allow_zoom_search and self.screen.search_active) {
-                var a32: i32 = .narrow(a) || 0;
-                var b32: i32 = .narrow(b) || 0;
-                var su32: int = .widen(plat::term_xkb_key_utf32(xkb, a32, b32));
-                self.screen.search_handle_key(a, b, su32);
-                self.st.set_full_upload(true);
-                self.client.mark_dirty();
+            var a32: i32 = .narrow(a) || 0;
+            var b32: i32 = .narrow(b) || 0;
+            if (self.screen.banner_kind != app::BANNER_NONE) {
+                var bu32: int = .widen(plat::term_xkb_key_utf32(xkb, a32, b32));
+                self.handle_banner_key(master, cfg, a, b, bu32);
             } else {
-                var[mut] handled: bol = false;
-                if (allow_zoom_search) {
-                    var zsize: int = zoom_target_size(a, b, cfg.font_size, base_font_size);
-                    if (zsize > 0 and zsize != cfg.font_size) {
-                        self.st.set_zoom(zsize);
-                        handled = true;
-                    } else {};
-                    if (not handled and input::has_ctrl(b) and input::has_shift(b) and a == input::KEY_F) {
-                        self.screen.open_search();
+                if (self.screen.hints.active) {
+                    var hu32: int = .widen(plat::term_xkb_key_utf32(xkb, a32, b32));
+                    self.handle_hints_key(master, cfg, a, hu32);
+                } else {
+                    if (allow_zoom_search and self.screen.search_active) {
+                        var su32: int = .widen(plat::term_xkb_key_utf32(xkb, a32, b32));
+                        self.screen.search_handle_key(a, b, su32);
                         self.st.set_full_upload(true);
                         self.client.mark_dirty();
-                        handled = true;
-                    } else {};
-                    if (not handled and input::has_ctrl(b) and input::has_shift(b) and (a == input::KEY_UP or a == input::KEY_DOWN)) {
-                        var[mut] pdir: int = 1;
-                        if (a == input::KEY_UP) { pdir = 0 - 1; } else {};
-                        self.screen.jump_prompt(pdir);
-                        self.st.set_full_upload(true);
-                        self.client.mark_dirty();
-                        handled = true;
-                    } else {};
-                    if (not handled and input::has_ctrl(b) and input::has_shift(b) and a == 34) {
-                        if (self.screen.select_output_at(self.screen.cur_row)) {
-                            var out_t: str = self.screen.selected_text();
-                            if (.len(out_t) > 0) {
-                                self.client.set_clipboard(out_t);
-                                self.client.set_primary(out_t);
+                    } else {
+                        var unsh: int = .widen(plat::term_xkb_key_level(xkb, a32, 0));
+                        var now_ms: int = std::time::now_ms();
+                        var kbm: input::KeybindMatch = self.st.kb_state.match_key(
+                            [bor]self.kb_table, a, unsh, b, now_ms, cfg.chord_timeout_ms,
+                        );
+                        var[mut] consumed: bol = false;
+                        if (kbm.kind == input::KB_MATCH_PENDING) {
+                            consumed = true;
+                        } else {
+                            if (kbm.kind == input::KB_MATCH_ACTION) {
+                                var performed: bol = self.execute_action(
+                                    kbm, master, cfg, base_font_size, base_opacity, allow_zoom_search,
+                                );
+                                var uncons: bol = .bit_and(kbm.flags, input::KB_FLAG_UNCONSUMED) != 0;
+                                var perf_only: bol = .bit_and(kbm.flags, input::KB_FLAG_PERFORMABLE) != 0;
+                                if (not uncons and (not perf_only or performed)) {
+                                    consumed = true;
+                                } else {};
                             } else {};
-                            self.st.set_full_upload(true);
-                            self.client.mark_dirty();
+                        };
+                        if (not consumed) {
+                            var encoded: vec[int] = encode_xkb_key(xkb, [bor]self.screen, a, b, input::KEY_EV_PRESS);
+                            if (.len(encoded) > 0) {
+                                if (cfg.selection_clear_on_typing and self.screen.sel_active) {
+                                    self.screen.clear_selection();
+                                } else {};
+                                if (cfg.mouse_hide_while_typing) {
+                                    self.st.set_pointer_hidden_typing(true);
+                                } else {};
+                                self.st.set_last_typing_ms(now_ms);
+                                write_all_pty(master, [bor]encoded);
+                                self.st.set_repeat(a, b);
+                                if (repeat_fd >= 0 and self.client.repeat_rate > 0) {
+                                    var interval: int = .max(1, 1000 / self.client.repeat_rate);
+                                    var arm_r: int = std::unix::timerfd_arm(repeat_fd, self.client.repeat_delay, interval);
+                                } else {};
+                                self.st.set_blink(true);
+                                if (blink_fd >= 0) {
+                                    var arm_b: int = std::unix::timerfd_arm(blink_fd, app::CURSOR_BLINK_MS, app::CURSOR_BLINK_MS);
+                                } else {};
+                                self.client.mark_dirty();
+                            } else {};
                         } else {};
-                        handled = true;
-                    } else {};
-                } else {};
-                if (not handled and input::has_ctrl(b) and input::has_shift(b) and a == input::KEY_C) {
-                    var sel: str = self.screen.selected_text();
-                    if (.len(sel) > 0) { self.client.set_clipboard(sel); } else {};
-                    handled = true;
-                } else {};
-                if (not handled and input::has_ctrl(b) and input::has_shift(b) and a == input::KEY_V) {
-                    var clip: str = self.client.read_clipboard();
-                    if (.len(clip) > 0) {
-                        var pasted: vec[int] = input::wrap_paste(clip, self.screen.bracketed_paste);
-                        write_all_pty(master, [bor]pasted);
-                    } else {};
-                    handled = true;
-                } else {};
-                if (not handled and input::has_shift(b) and a == input::KEY_PAGEUP) {
-                    self.screen.scroll_view(self.screen.rows / 2);
-                    self.st.set_full_upload(true);
-                    self.client.mark_dirty();
-                    handled = true;
-                } else {};
-                if (not handled and input::has_shift(b) and a == input::KEY_PAGEDOWN) {
-                    self.screen.scroll_view(0 - (self.screen.rows / 2));
-                    self.st.set_full_upload(true);
-                    self.client.mark_dirty();
-                    handled = true;
-                } else {};
-                if (not handled) {
-                    var encoded: vec[int] = encode_xkb_key(xkb, [bor]self.screen, a, b, input::KEY_EV_PRESS);
-                    if (.len(encoded) > 0) {
-                        if (self.screen.sel_active) { self.screen.clear_selection(); } else {};
-                        write_all_pty(master, [bor]encoded);
-                        self.st.set_repeat(a, b);
-                        if (repeat_fd >= 0 and self.client.repeat_rate > 0) {
-                            var interval: int = .max(1, 1000 / self.client.repeat_rate);
-                            var arm_r: int = std::unix::timerfd_arm(repeat_fd, self.client.repeat_delay, interval);
-                        } else {};
-                        self.st.set_blink(true);
-                        if (blink_fd >= 0) {
-                            var arm_b: int = std::unix::timerfd_arm(blink_fd, app::CURSOR_BLINK_MS, app::CURSOR_BLINK_MS);
-                        } else {};
-                        self.client.mark_dirty();
-                    } else {};
-                } else {};
+                    };
+                };
             };
         } else {
             if (kind == wayland::EV_KEY_RELEASE) {
@@ -400,7 +288,7 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                     self.st.set_repeat(0, 0);
                     if (repeat_fd >= 0) { var disarm: int = std::unix::timerfd_arm(repeat_fd, 0, 0); } else {};
                 } else {};
-                if (self.screen.kitty_kbd_flags > 0 and not self.screen.search_active) {
+                if (self.screen.kitty_kbd_flags > 0 and not self.screen.search_active and not self.screen.hints.active and self.screen.banner_kind == app::BANNER_NONE) {
                     var rel: vec[int] = encode_xkb_key(xkb, [bor]self.screen, a, b, input::KEY_EV_RELEASE);
                     if (.len(rel) > 0) { write_all_pty(master, [bor]rel); } else {};
                 } else {};
@@ -412,6 +300,7 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                         self.handle_mouse_motion(master, cfg, a, b);
                     } else {
                         if (kind == wayland::EV_MOUSE_WHEEL) {
+                            self.st.set_pointer_hidden_typing(false);
                             var pr: app::PadRect = app::compute_padding(
                                 self.client.width, self.client.height, cfg.padding, cfg.cell_w, cfg.cell_h,
                                 self.screen.cols, self.screen.rows, cfg.window_padding_balance,
@@ -440,7 +329,7 @@ pro (WaylandCtx[mut, bor])dispatch_events(
 };
 
 pro (WaylandCtx[bor])handle_repeat_tick(xkb[bor]: plat::XkbMap, master: int): non = {
-    if (self.st.repeat_key <= 0 or self.screen.search_active) { return; } else {};
+    if (self.st.repeat_key <= 0 or self.screen.search_active or self.screen.hints.active or self.screen.banner_kind != app::BANNER_NONE) { return; } else {};
     var rk: int = self.st.repeat_key;
     var rm: int = self.st.repeat_mods;
     var rep_bytes: vec[int] = encode_xkb_key(xkb, [bor]self.screen, rk, rm, input::KEY_EV_REPEAT);

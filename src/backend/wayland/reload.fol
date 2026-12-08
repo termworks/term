@@ -1,0 +1,200 @@
+// Multi-dir inotify config reload, resource/terminfo discovery, shell integration, and D-Bus theme sync.
+
+typ SpawnSpec: rec = {
+    prog: str,
+    args: vec[str],
+    cwd: str,
+    env: vec[str],
+    term_name: str,
+};
+
+typ ReloadBundle: rec = {
+    cfg: app::Config,
+    watched_dirs: vec[str],
+};
+
+pro discover_resources_dir(): str = {
+    var env_dir: str = std::os::env("TERM_RESOURCES_DIR");
+    if (.len(env_dir) > 0 and .is_dir(env_dir)) { return env_dir; } else {};
+    var pwd: str = std::os::env("PWD");
+    if (.len(pwd) > 0) {
+        var cwd_share: str = std::path::join(pwd, "share");
+        if (.is_dir(cwd_share)) { return cwd_share; } else {};
+    } else {};
+    if (.is_dir("share")) { return "share"; } else {};
+    var home: str = std::os::env("HOME");
+    if (.len(home) > 0) {
+        var loc_dir: str = std::path::join(std::path::join(std::path::join(home, ".local"), "share"), "term");
+        if (.is_dir(loc_dir)) { return loc_dir; } else {};
+    } else {};
+    if (.is_dir("/usr/local/share/term")) { return "/usr/local/share/term"; } else {};
+    if (.is_dir("/usr/share/term")) { return "/usr/share/term"; } else {};
+    return "";
+};
+
+pro discover_terminfo_dir(res_dir: str): str = {
+    if (.len(res_dir) > 0) {
+        var d1: str = std::path::join(res_dir, "terminfo");
+        if (.file_exists(std::path::join(std::path::join(d1, "x"), "xterm-term"))) { return d1; } else {};
+        var d2: str = std::path::join(std::path::parent(res_dir), "terminfo");
+        if (.file_exists(std::path::join(std::path::join(d2, "x"), "xterm-term"))) { return d2; } else {};
+    } else {};
+    var home: str = std::os::env("HOME");
+    if (.len(home) > 0) {
+        var d3: str = std::path::join(home, ".terminfo");
+        if (.file_exists(std::path::join(std::path::join(d3, "x"), "xterm-term"))) { return d3; } else {};
+    } else {};
+    return "";
+};
+
+fun shell_basename(prog: str): str = {
+    var bs: vec[int] = .str_bytes(prog);
+    var n: int = .len(bs);
+    var[mut] i: int = n - 1;
+    loop (i >= 0) {
+        if (bs[i] == 47) { return std::strn::sub(prog, i + 1, n - i - 1); } else {};
+        i = i - 1;
+    };
+    return prog;
+};
+
+pro build_spawn_spec(cfg: app::Config): SpawnSpec = {
+    var[mut] prog: str = resolve_shell(cfg);
+    var[mut] args: vec[str] = {};
+    var[mut] extra_env: vec[str] = {};
+    var res_dir: str = discover_resources_dir();
+    var ti_dir: str = discover_terminfo_dir(res_dir);
+    var has_ti: bol = .len(ti_dir) > 0;
+    var existing_ti: str = std::os::env("TERMINFO_DIRS");
+
+    var eargs: vec[str] = cfg.exec_args;
+    var en: int = .len(eargs);
+    if (en > 0) {
+        prog = eargs[0];
+        var[mut] i: int = 1;
+        loop (i < en) { args.push(eargs[i]); i = i + 1; };
+    } else {
+        if (cfg.login_mode) {
+            args.push("-p");
+        } else {
+            if (cfg.shell_integration != "disabled" and cfg.shell_integration != "off" and .len(res_dir) > 0) {
+                var sh_dir: str = std::path::join(res_dir, "shell-integration");
+                var base: str = shell_basename(prog);
+                if (base == "zsh") {
+                    var zdir: str = std::path::join(sh_dir, "zsh");
+                    if (.file_exists(std::path::join(zdir, ".zshenv"))) {
+                        var orig_z: str = std::os::env("ZDOTDIR");
+                        if (.len(orig_z) > 0) { extra_env.push("TERM_ZSH_ZDOTDIR=" + orig_z); } else {};
+                        extra_env.push("ZDOTDIR=" + zdir);
+                    } else {};
+                } else {
+                    if (base == "fish") {
+                        if (.is_dir(std::path::join(sh_dir, "fish"))) {
+                            var orig_xdg: str = std::os::env("XDG_DATA_DIRS");
+                            if (.len(orig_xdg) > 0) {
+                                extra_env.push("XDG_DATA_DIRS=" + sh_dir + ":" + orig_xdg);
+                            } else {
+                                extra_env.push("XDG_DATA_DIRS=" + sh_dir + ":/usr/local/share:/usr/share");
+                            };
+                        } else {};
+                    } else {
+                        if (base == "bash") {
+                            var brc: str = std::path::join(std::path::join(sh_dir, "bash"), "term-bashrc.bash");
+                            if (.file_exists(brc)) {
+                                args.push("--rcfile");
+                                args.push(brc);
+                            } else {};
+                        } else {
+                            if (base == "oslo") {
+                                var oscr: str = std::path::join(std::path::join(sh_dir, "oslo"), "term-integration.lua");
+                                if (.file_exists(oscr)) {
+                                    extra_env.push("TERM_SHELL_INTEGRATION_SCRIPT=" + oscr);
+                                } else {};
+                            } else {};
+                        };
+                    };
+                };
+            } else {};
+        };
+    };
+
+    var env: vec[str] = app::pty_env_overrides_for(
+        cfg.term_name, res_dir, ti_dir, existing_ti, has_ti, cfg.shell_integration, [bor]extra_env,
+    );
+    var[mut] tname: str = "xterm-256color";
+    if (.len(cfg.term_name) > 0 and cfg.term_name != "auto") {
+        tname = cfg.term_name;
+    } else {
+        if (has_ti) { tname = "xterm-term"; } else {};
+    };
+    return { prog = prog, args = args, cwd = cfg.working_directory, env = env, term_name = tname };
+};
+
+pro open_config_watcher_dirs(dirs[bor]: vec[str]): int = {
+    var n: int = .len(dirs);
+    if (n == 0) { return 0 - 1; } else {};
+    var ino: int = std::fs::inotify_open();
+    if (ino < 0) { return 0 - 1; } else {};
+    var mask: int = std::fs::IN_CLOSE_WRITE + std::fs::IN_MOVED_TO + std::fs::IN_CREATE;
+    var[mut] added: int = 0;
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var d: str = dirs[i];
+        if (.len(d) > 0 and .is_dir(d)) {
+            var wd: int = std::fs::inotify_watch(ino, d, mask);
+            if (wd >= 0) { added = added + 1; } else {};
+        } else {};
+        i = i + 1;
+    };
+    if (added == 0) {
+        var cl: int = std::unix::close(ino);
+        return 0 - 1;
+    } else {};
+    return ino;
+};
+
+fun same_dir_list(a[bor]: vec[str], b[bor]: vec[str]): bol = {
+    var na: int = .len(a);
+    if (na != .len(b)) { return false; } else {};
+    var[mut] i: int = 0;
+    loop (i < na) {
+        if (a[i] != b[i]) { return false; } else {};
+        i = i + 1;
+    };
+    return true;
+};
+
+pro reload_full_config(
+    prev_cfg: app::Config,
+    cfg_path: str,
+    cli_overrides[bor]: vec[str],
+    portal_scheme: int,
+): ReloadBundle = {
+    var[mut] fresh: app::Config = app::default_config();
+    fresh.kms_mode = prev_cfg.kms_mode;
+    fresh.login_mode = prev_cfg.login_mode;
+    fresh.vt_num = prev_cfg.vt_num;
+    fresh.exec_args = prev_cfg.exec_args;
+    var res: config::LoadResult = config::load_config_full(fresh, cfg_path, false);
+    var home: str = std::os::env("HOME");
+    var with_cli: app::Config = config::replay_cli_overrides(res.cfg, cli_overrides, home);
+    var[mut] scheme: int = portal_scheme;
+    if (scheme != 1 and scheme != 2) { scheme = 1; } else {};
+    var themed: app::Config = config::apply_theme_for_scheme(with_cli, scheme);
+    return { cfg = themed, watched_dirs = res.watched_dirs };
+};
+
+pro (WaylandCtx[mut, bor])apply_screen_cfg_theme(cfg: app::Config, emit_notify: bol): non = {
+    var pal: vec[int] = cfg.palette;
+    self.screen.apply_full_theme(
+        cfg.fg_rgb, cfg.bg_rgb, cfg.cursor_shape, [bor]pal,
+        cfg.cursor_rgb, cfg.cursor_text_rgb, cfg.sel_bg_rgb, cfg.sel_fg_rgb,
+        emit_notify,
+    );
+    self.screen.set_selection_word_chars(cfg.selection_word_chars);
+    var lps: vec[str] = cfg.link_patterns;
+    self.screen.set_link_patterns([bor]lps);
+    self.screen.set_clipboard_policy(cfg.clipboard_read, cfg.clipboard_write);
+    self.screen.set_notify_cmd_threshold(cfg.notify_on_command_finish);
+    return;
+};

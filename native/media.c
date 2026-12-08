@@ -2,6 +2,7 @@
 #include "internal.h"
 
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <setjmp.h>
@@ -18,6 +19,9 @@
 #endif
 #ifndef TERM_LIB_PNG
 #define TERM_LIB_PNG ""
+#endif
+#ifndef TERM_LIB_TURBOJPEG
+#define TERM_LIB_TURBOJPEG ""
 #endif
 
 #define MEDIA_MAX_DIM 16384
@@ -717,4 +721,134 @@ void term_media_blit_kms(
     struct term_media_frame_view view;
     if (!term_media_get_frame(media, storage_id, frame_idx, &view)) return;
     term_kms_blit_rgba(kms, view.rgba, view.width, view.height, src_x, src_y, src_w, src_h, dst_x, dst_y, dst_w, dst_h);
+}
+
+/* Standalone file decoder for PNG and JPEG background images. */
+
+struct tj_api {
+    void *lib;
+    int loaded;
+    void *(*init_decompress)(void);
+    int (*decompress_header3)(void *, const unsigned char *, unsigned long, int *, int *, int *, int *);
+    int (*decompress2)(void *, const unsigned char *, unsigned long, unsigned char *, int, int, int, int, int);
+    int (*destroy)(void *);
+};
+
+static struct tj_api g_tj = {0};
+static struct png_api g_file_png = {0};
+static int g_file_png_loaded = 0;
+
+static void ensure_file_png(void) {
+    if (g_file_png_loaded) return;
+    g_file_png_loaded = 1;
+    g_file_png.lib = term_dlopen_or("libpng16.so.16", TERM_LIB_PNG);
+    if (!g_file_png.lib) g_file_png.lib = dlopen("libpng.so", RTLD_NOW | RTLD_LOCAL);
+    if (!g_file_png.lib) return;
+    *(void **)&g_file_png.access_version_number = dlsym(g_file_png.lib, "png_access_version_number");
+    *(void **)&g_file_png.create_read_struct = dlsym(g_file_png.lib, "png_create_read_struct");
+    *(void **)&g_file_png.create_info_struct = dlsym(g_file_png.lib, "png_create_info_struct");
+    *(void **)&g_file_png.destroy_read_struct = dlsym(g_file_png.lib, "png_destroy_read_struct");
+    *(void **)&g_file_png.get_error_ptr = dlsym(g_file_png.lib, "png_get_error_ptr");
+    *(void **)&g_file_png.set_read_fn = dlsym(g_file_png.lib, "png_set_read_fn");
+    *(void **)&g_file_png.get_io_ptr = dlsym(g_file_png.lib, "png_get_io_ptr");
+    *(void **)&g_file_png.read_info = dlsym(g_file_png.lib, "png_read_info");
+    *(void **)&g_file_png.get_IHDR = dlsym(g_file_png.lib, "png_get_IHDR");
+    *(void **)&g_file_png.set_strip_16 = dlsym(g_file_png.lib, "png_set_strip_16");
+    *(void **)&g_file_png.set_palette_to_rgb = dlsym(g_file_png.lib, "png_set_palette_to_rgb");
+    *(void **)&g_file_png.set_expand_gray_1_2_4_to_8 = dlsym(g_file_png.lib, "png_set_expand_gray_1_2_4_to_8");
+    *(void **)&g_file_png.get_valid = dlsym(g_file_png.lib, "png_get_valid");
+    *(void **)&g_file_png.set_tRNS_to_alpha = dlsym(g_file_png.lib, "png_set_tRNS_to_alpha");
+    *(void **)&g_file_png.set_filler = dlsym(g_file_png.lib, "png_set_filler");
+    *(void **)&g_file_png.set_gray_to_rgb = dlsym(g_file_png.lib, "png_set_gray_to_rgb");
+    *(void **)&g_file_png.set_interlace_handling = dlsym(g_file_png.lib, "png_set_interlace_handling");
+    *(void **)&g_file_png.read_update_info = dlsym(g_file_png.lib, "png_read_update_info");
+    *(void **)&g_file_png.read_image = dlsym(g_file_png.lib, "png_read_image");
+    *(void **)&g_file_png.read_end = dlsym(g_file_png.lib, "png_read_end");
+}
+
+static void ensure_tj(void) {
+    if (g_tj.loaded) return;
+    g_tj.loaded = 1;
+    g_tj.lib = term_dlopen_or("libturbojpeg.so.0", TERM_LIB_TURBOJPEG);
+    if (!g_tj.lib) g_tj.lib = dlopen("libturbojpeg.so", RTLD_NOW | RTLD_LOCAL);
+    if (!g_tj.lib) return;
+    *(void **)&g_tj.init_decompress = dlsym(g_tj.lib, "tjInitDecompress");
+    *(void **)&g_tj.decompress_header3 = dlsym(g_tj.lib, "tjDecompressHeader3");
+    *(void **)&g_tj.decompress2 = dlsym(g_tj.lib, "tjDecompress2");
+    *(void **)&g_tj.destroy = dlsym(g_tj.lib, "tjDestroy");
+}
+
+static uint8_t *decode_jpeg_rgba(const uint8_t *src, size_t src_len, int *out_w, int *out_h) {
+    ensure_tj();
+    if (!g_tj.init_decompress || !g_tj.decompress_header3 || !g_tj.decompress2 || !g_tj.destroy) {
+        return NULL;
+    }
+    void *h = g_tj.init_decompress();
+    if (!h) return NULL;
+    int w = 0, ht = 0, subsamp = 0, cs = 0;
+    if (g_tj.decompress_header3(h, src, (unsigned long)src_len, &w, &ht, &subsamp, &cs) != 0 ||
+        w < 1 || w > MEDIA_MAX_DIM || ht < 1 || ht > MEDIA_MAX_DIM) {
+        g_tj.destroy(h);
+        return NULL;
+    }
+    uint64_t total = (uint64_t)w * (uint64_t)ht * 4u;
+    if (total > MEDIA_MAX_BYTES) {
+        g_tj.destroy(h);
+        return NULL;
+    }
+    uint8_t *rgba = (uint8_t *)malloc((size_t)total);
+    if (!rgba) {
+        g_tj.destroy(h);
+        return NULL;
+    }
+    /* TJPF_RGBA == 7 in TurboJPEG ABI. */
+    if (g_tj.decompress2(h, src, (unsigned long)src_len, rgba, w, 0, ht, 7, 0) != 0) {
+        free(rgba);
+        g_tj.destroy(h);
+        return NULL;
+    }
+    g_tj.destroy(h);
+    *out_w = w;
+    *out_h = ht;
+    return rgba;
+}
+
+uint8_t *term_media_decode_file_rgba(const char *path, int *out_w, int *out_h) {
+    if (!path || !path[0] || !out_w || !out_h) return NULL;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    struct stat st;
+    const size_t max_file = 32u * 1024u * 1024u;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 16 || (size_t)st.st_size > max_file) {
+        close(fd);
+        return NULL;
+    }
+    size_t len = (size_t)st.st_size;
+    uint8_t *buf = (uint8_t *)malloc(len);
+    if (!buf) {
+        close(fd);
+        return NULL;
+    }
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = read(fd, buf + got, len - got);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            free(buf);
+            close(fd);
+            return NULL;
+        }
+        got += (size_t)n;
+    }
+    close(fd);
+
+    uint8_t *rgba = NULL;
+    if (len >= 8 && buf[0] == 0x89 && buf[1] == 0x50 && buf[2] == 0x4E && buf[3] == 0x47) {
+        ensure_file_png();
+        rgba = decode_png_rgba(&g_file_png, buf, len, out_w, out_h);
+    } else if (len >= 3 && buf[0] == 0xFF && buf[1] == 0xD8 && buf[2] == 0xFF) {
+        rgba = decode_jpeg_rgba(buf, len, out_w, out_h);
+    }
+    free(buf);
+    return rgba;
 }

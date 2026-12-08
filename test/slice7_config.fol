@@ -1,0 +1,279 @@
+// Slice 7 config, themes, includes, CLI parity, keybinds, mouse_map, terminfo, and +icat tests.
+
+pro test_mkdir(dir: str): int = {
+    var p: int = std::os::spawn("mkdir", { "-p", dir });
+    if (p < 0) { return 1; } else {};
+    return std::os::await_child(p);
+};
+
+pro[] run_slice7_config_tests(): int = {
+    var[mut] bad: int = 0;
+    var esc: str = .byte_to_str(27);
+    var st: str = esc + "\\";
+
+    // 1. Key normalization & Kitty/Ghostty syntax.
+    var ktxt: str =
+    "font-size = 18\n" +
+    "foreground #aabbcc\n" +
+    "color1 #f7768e\n" +
+    "palette = 2=#9ece6a\n" +
+    "cursor-text = #112233\n" +
+    "selection-background = #223344\n" +
+    "selection-foreground = #eeeeee\n";
+    var kcfg: app::Config = config::apply_text(app::default_config(), ktxt);
+    bad = bad + expect_true(
+        "key normalization supports Kitty/Ghostty syntax and palette overrides",
+        kcfg.font_size == 18 and kcfg.fg_rgb == 0xaabbcc and kcfg.palette[1] == 0xf7768e and kcfg.palette[2] == 0x9ece6a and kcfg.cursor_text_rgb == 0x112233 and kcfg.sel_bg_rgb == 0x223344 and kcfg.sel_fg_rgb == 0xeeeeee
+    );
+
+    // 2. Diagnostic validation (+validate-config core).
+    var bad_txt: str = "unknown_opt = 1\nbg = #zzzzzz\nopacity = 200\npalette = 999=#ffffff\nkeybind = badspec\n";
+    var vbad: config::LoadResult = config::apply_text_validated(app::default_config(), bad_txt, "test.conf", "/home/u", true);
+    var vok: config::LoadResult = config::apply_text_validated(app::default_config(), "font_size = 16\nopacity = 90\n", "ok.conf", "/home/u", true);
+    bad = bad + expect_true(
+        "config validator reports file:line errors for invalid keys/values and passes valid configs",
+        vbad.had_errors and .len(vbad.diags) >= 5 and vbad.diags[0].line == 1 and vbad.diags[1].line == 2 and (not vok.had_errors)
+    );
+
+    // 3. Recursive include, ?include, globinclude, watched_dirs.
+    var tmp_dir: str = "/tmp/term-test-s7-inc";
+    var sub_dir: str = tmp_dir + "/conf.d";
+    var mk1: int = test_mkdir(sub_dir);
+    var w1: int = std::fs::write_file(sub_dir + "/01.conf", "font_size = 20\npadding = 12\n");
+    var w2: int = std::fs::write_file(sub_dir + "/02.conf", "font_size = 22\n");
+    var w3: int = std::fs::write_file(tmp_dir + "/extra.conf", "title = FromInclude\n");
+    var main_p: str = tmp_dir + "/config";
+    var w4: int = std::fs::write_file(
+        main_p,
+        "?include missing.conf\ninclude extra.conf\nglobinclude conf.d/*.conf\n"
+    );
+    var lres: config::LoadResult = config::load_config_full(app::default_config(), main_p, true);
+    var miss_p: str = tmp_dir + "/missing_req.conf";
+    var w5: int = std::fs::write_file(miss_p, "include does_not_exist.conf\n");
+    var lmiss: config::LoadResult = config::load_config_full(app::default_config(), miss_p, true);
+    bad = bad + expect_true(
+        "include, ?include, and sorted globinclude load recursively and track watched_dirs",
+        (not lres.had_errors) and lres.cfg.title == "FromInclude" and lres.cfg.padding == 12 and lres.cfg.font_size == 22 and .len(lres.watched_dirs) >= 2 and lmiss.had_errors
+    );
+
+    // 4. Include cycle detection & diamond include.
+    var cyc_dir: str = "/tmp/term-test-s7-cyc";
+    var mk2: int = test_mkdir(cyc_dir);
+    var cw1: int = std::fs::write_file(cyc_dir + "/a.conf", "include b.conf\n");
+    var cw2: int = std::fs::write_file(cyc_dir + "/b.conf", "include a.conf\n");
+    var cres: config::LoadResult = config::load_config_full(app::default_config(), cyc_dir + "/a.conf", true);
+    var dw1: int = std::fs::write_file(cyc_dir + "/leaf.conf", "padding = 14\n");
+    var dw2: int = std::fs::write_file(cyc_dir + "/left.conf", "include leaf.conf\n");
+    var dw3: int = std::fs::write_file(cyc_dir + "/right.conf", "include leaf.conf\n");
+    var dw4: int = std::fs::write_file(cyc_dir + "/root.conf", "include left.conf\ninclude right.conf\n");
+    var dres: config::LoadResult = config::load_config_full(app::default_config(), cyc_dir + "/root.conf", true);
+    bad = bad + expect_true(
+        "include cycle is rejected with error while sibling diamond include succeeds",
+        cres.had_errors and (not dres.had_errors) and dres.cfg.padding == 14
+    );
+
+    // 5. All 15 built-in themes + aliases.
+    var bnames: vec[str] = config::builtin_theme_names();
+    var[mut] all_found: bol = .len(bnames) == 15;
+    var[mut] bi: int = 0;
+    loop (bi < .len(bnames)) {
+        var td: config::ThemeDef = config::lookup_builtin_theme(bnames[bi]);
+        if (not td.found) { all_found = false; } else {};
+        bi = bi + 1;
+    };
+    var tn_alias: config::ThemeDef = config::lookup_builtin_theme("tokyo-night");
+    var day_th: config::ThemeDef = config::lookup_builtin_theme("tokyonight-day");
+    bad = bad + expect_true(
+        "all 15 built-in themes and aliases resolve with dark/light flags",
+        all_found and tn_alias.found and (not tn_alias.is_light) and day_th.found and day_th.is_light
+    );
+
+    // 6. External theme file + user override precedence.
+    var th_dir: str = "/tmp/term-test-s7-themes";
+    var mk3: int = test_mkdir(th_dir);
+    var tw1: int = std::fs::write_file(th_dir + "/mytheme", "bg = #101010\nfg = #f0f0f0\npalette = 1=#aa0000\npalette = 2=#00aa00\n");
+    var tdirs: vec[str] = { th_dir };
+    var ucfg0: app::Config = config::apply_text(app::default_config(), "theme = mytheme\nfg = #123456\npalette = 1=#ff0000\n");
+    var ucfg1: app::Config = config::apply_theme_for_scheme_in_dirs(ucfg0, 1, [bor]tdirs);
+    bad = bad + expect_true(
+        "external theme loads while explicit user fg and palette entries win",
+        ucfg1.bg_rgb == 0x101010 and ucfg1.fg_rgb == 0x123456 and ucfg1.palette[1] == 0xff0000 and ucfg1.palette[2] == 0x00aa00
+    );
+
+    // 7. Dark/Light auto-switch + Screen palette + OSC 104 reset to active theme + Mode ?2031.
+    var dl0: app::Config = config::apply_text(app::default_config(), "theme = dark:tokyonight,light:tokyonight-day\npalette = 1=#ff0000\n");
+    var dl_dark: app::Config = config::apply_theme_for_scheme(dl0, 1);
+    var dl_light: app::Config = config::apply_theme_for_scheme(dl0, 2);
+    var[mut] tscr: grid::Screen = grid::new_screen(20, 4, dl_dark.fg_rgb, dl_dark.bg_rgb);
+    var p2031: vec[int] = .str_bytes(esc + "[?2031h");
+    tscr.feed([bor]p2031);
+    var dpal: vec[int] = dl_dark.palette;
+    tscr.apply_full_theme(dl_dark.fg_rgb, dl_dark.bg_rgb, 0, [bor]dpal, dl_dark.cursor_rgb, dl_dark.cursor_text_rgb, dl_dark.sel_bg_rgb, dl_dark.sel_fg_rgb, false);
+    var lpal: vec[int] = dl_light.palette;
+    tscr.apply_full_theme(dl_light.fg_rgb, dl_light.bg_rgb, 0, [bor]lpal, dl_light.cursor_rgb, dl_light.cursor_text_rgb, dl_light.sel_bg_rgb, dl_light.sel_fg_rgb, true);
+    var sw_rep: str = .str_from_bytes(tscr.take_replies());
+    var osc_ov: vec[int] = .str_bytes(esc + "]4;2;#010203" + st + esc + "]104;2" + st);
+    tscr.feed([bor]osc_ov);
+    bad = bad + expect_true(
+        "dark/light theme swap updates Screen palette, emits ?997;2n, and OSC 104 resets to active theme",
+        dl_dark.active_theme == "tokyonight" and dl_light.active_theme == "tokyonight-day" and dl_light.palette[1] == 0xff0000 and std::strn::contains(sw_rep, "[?997;2n") and tscr.resolve_palette(2) == dl_light.palette[2]
+    );
+
+    // 8. CLI flag parity & reload override replay.
+    var cli_args: vec[str] = {
+        "--theme=nord", "--font-size", "19", "--class", "myterm",
+        "--working-directory", "/tmp", "--palette", "4=#112233", "--opacity=80",
+        "-e", "/bin/sh", "-c", "hi",
+    };
+    var cres_cli: config::CliApplyResult = config::apply_cli_args(app::default_config(), [bor]cli_args, "/home/u");
+    var replayed: app::Config = config::replay_cli_overrides(app::default_config(), [bor]cres_cli.overrides, "/home/u");
+    bad = bad + expect_true(
+        "CLI flags achieve config parity, parse -e args, and survive reload replay",
+        cres_cli.ok and cres_cli.cfg.theme == "nord" and cres_cli.cfg.font_size == 19 and cres_cli.cfg.app_class == "myterm" and cres_cli.cfg.working_directory == "/tmp" and cres_cli.cfg.palette[4] == 0x112233 and cres_cli.cfg.opacity == 80 and .len(cres_cli.cfg.exec_args) == 3 and cres_cli.cfg.exec_args[0] == "/bin/sh" and replayed.font_size == 19 and replayed.opacity == 80
+    );
+
+    // 9. Keybind defaults, user override, unbind, and clear.
+    var def_kbs: vec[str] = app::default_config().keybind_specs;
+    var kb_def: input::KeybindTable = input::compile_keybinds([bor]def_kbs);
+    var[mut] kst1: input::KeybindState = input::new_keybind_state();
+    var km_copy: input::KeybindMatch = kst1.match_key([bor]kb_def, 46, 99, input::MOD_CTRL + input::MOD_SHIFT, 100, 1000);
+    var specs_u: vec[str] = { "ctrl+shift+c=unbind" };
+    var kb_unb: input::KeybindTable = input::compile_keybinds([bor]specs_u);
+    var km_unb: input::KeybindMatch = kst1.match_key([bor]kb_unb, 46, 99, input::MOD_CTRL + input::MOD_SHIFT, 200, 1000);
+    var specs_clr: vec[str] = { "clear", "ctrl+x=reload_config" };
+    var kb_clr: input::KeybindTable = input::compile_keybinds([bor]specs_clr);
+    var km_clr1: input::KeybindMatch = kst1.match_key([bor]kb_clr, 46, 99, input::MOD_CTRL + input::MOD_SHIFT, 300, 1000);
+    var km_clr2: input::KeybindMatch = kst1.match_key([bor]kb_clr, 45, 120, input::MOD_CTRL, 310, 1000);
+    bad = bad + expect_true(
+        "keybind defaults, unbind, and clear work accurately",
+        km_copy.kind == input::KB_MATCH_ACTION and km_copy.action == input::ACT_COPY_TO_CLIPBOARD and km_unb.kind == input::KB_MATCH_NONE and km_clr1.kind == input::KB_MATCH_NONE and km_clr2.action == input::ACT_RELOAD_CONFIG
+    );
+
+    // 10. Prefixes (performable, unconsumed, physical) + text/csi/esc unescaping.
+    var pspecs: vec[str] = {
+        "physical:performable:unconsumed:ctrl+c=copy_to_clipboard",
+        "ctrl+t=text:hi\\r\\n",
+        "ctrl+u=csi:5~",
+        "ctrl+y=esc:b",
+    };
+    var kb_pref: input::KeybindTable = input::compile_keybinds([bor]pspecs);
+    var[mut] kst2: input::KeybindState = input::new_keybind_state();
+    var km_phys: input::KeybindMatch = kst2.match_key([bor]kb_pref, 46, 1055, input::MOD_CTRL, 100, 1000);
+    var km_txt: input::KeybindMatch = kst2.match_key([bor]kb_pref, 20, 116, input::MOD_CTRL, 200, 1000);
+    var km_csi: input::KeybindMatch = kst2.match_key([bor]kb_pref, 22, 117, input::MOD_CTRL, 210, 1000);
+    var km_esc: input::KeybindMatch = kst2.match_key([bor]kb_pref, 21, 121, input::MOD_CTRL, 220, 1000);
+    bad = bad + expect_true(
+        "physical/performable/unconsumed prefixes and text/csi/esc actions work",
+        km_phys.action == input::ACT_COPY_TO_CLIPBOARD and .bit_and(km_phys.flags, input::KB_FLAG_PHYSICAL) != 0 and .bit_and(km_phys.flags, input::KB_FLAG_PERFORMABLE) != 0 and .bit_and(km_phys.flags, input::KB_FLAG_UNCONSUMED) != 0 and km_txt.param == "hi\r\n" and km_csi.action == input::ACT_CSI and km_csi.param == "5~" and km_esc.action == input::ACT_ESC and km_esc.param == "b"
+    );
+
+    // 11. Multi-key chords + timeout + Esc cancel.
+    var cspecs: vec[str] = { "ctrl+a>n=text:ok" };
+    var kb_ch: input::KeybindTable = input::compile_keybinds([bor]cspecs);
+    var[mut] kst3: input::KeybindState = input::new_keybind_state();
+    var c1: input::KeybindMatch = kst3.match_key([bor]kb_ch, 30, 97, input::MOD_CTRL, 1000, 500);
+    var c2: input::KeybindMatch = kst3.match_key([bor]kb_ch, 49, 110, 0, 1200, 500);
+    var c3: input::KeybindMatch = kst3.match_key([bor]kb_ch, 30, 97, input::MOD_CTRL, 2000, 500);
+    var c_esc: input::KeybindMatch = kst3.match_key([bor]kb_ch, input::KEY_ESC, 0, 0, 2100, 500);
+    var c_after_esc: input::KeybindMatch = kst3.match_key([bor]kb_ch, 49, 110, 0, 2150, 500);
+    var c4: input::KeybindMatch = kst3.match_key([bor]kb_ch, 30, 97, input::MOD_CTRL, 3000, 500);
+    var c_exp: input::KeybindMatch = kst3.match_key([bor]kb_ch, 49, 110, 0, 4000, 500);
+    bad = bad + expect_true(
+        "multi-key chords match, cancel on Esc, and expire after timeout",
+        c1.kind == input::KB_MATCH_PENDING and c2.kind == input::KB_MATCH_ACTION and c2.param == "ok" and c3.kind == input::KB_MATCH_PENDING and c_esc.kind == input::KB_MATCH_PENDING and c_after_esc.kind == input::KB_MATCH_NONE and c4.kind == input::KB_MATCH_PENDING and c_exp.kind == input::KB_MATCH_NONE
+    );
+
+    // 12. Modal key tables (activate, _once, deactivate).
+    var mspecs: vec[str] = {
+        "ctrl+shift+x=activate_key_table:copy",
+        "copy/j=scroll_page_lines:-1",
+        "copy/escape=deactivate_key_table",
+        "ctrl+shift+z=activate_key_table_once:oneshot",
+        "oneshot/k=scroll_page_lines:1",
+    };
+    var kb_mod: input::KeybindTable = input::compile_keybinds([bor]mspecs);
+    var[mut] kst4: input::KeybindState = input::new_keybind_state();
+    var m_root_j: input::KeybindMatch = kst4.match_key([bor]kb_mod, 36, 106, 0, 100, 1000);
+    var m_enter: input::KeybindMatch = kst4.match_key([bor]kb_mod, 45, 120, input::MOD_CTRL + input::MOD_SHIFT, 110, 1000);
+    kst4.activate_table(m_enter.param, false);
+    var m_copy_j: input::KeybindMatch = kst4.match_key([bor]kb_mod, 36, 106, 0, 120, 1000);
+    var m_exit: input::KeybindMatch = kst4.match_key([bor]kb_mod, input::KEY_ESC, 0, 0, 130, 1000);
+    kst4.deactivate_table();
+    var m_once_enter: input::KeybindMatch = kst4.match_key([bor]kb_mod, 44, 122, input::MOD_CTRL + input::MOD_SHIFT, 140, 1000);
+    kst4.activate_table(m_once_enter.param, true);
+    var m_once_k: input::KeybindMatch = kst4.match_key([bor]kb_mod, 37, 107, 0, 150, 1000);
+    bad = bad + expect_true(
+        "modal key tables scope bindings, deactivate cleanly, and auto-exit on _once",
+        m_root_j.kind == input::KB_MATCH_NONE and m_enter.action == input::ACT_ACTIVATE_KEY_TABLE and m_copy_j.action == input::ACT_SCROLL_PAGE_LINES and m_copy_j.param_int == (0 - 1) and m_exit.action == input::ACT_DEACTIVATE_KEY_TABLE and m_once_k.action == input::ACT_SCROLL_PAGE_LINES and kst4.active_table == ""
+    );
+
+    // 13. mouse_map parsing & matching.
+    var mm_specs: vec[str] = {
+        "ctrl+left click open_url",
+        "middle press ungrabbed paste_from_selection",
+        "alt+left drag select_rect",
+        "shift+left click extend_selection",
+    };
+    var mm_tbl: input::MouseMapTable = input::compile_mouse_maps([bor]mm_specs);
+    var ma1: int = input::match_mouse_map([bor]mm_tbl, 272, input::MOUSE_EV_CLICK, input::MOD_CTRL, false);
+    var ma2: int = input::match_mouse_map([bor]mm_tbl, 274, input::MOUSE_EV_PRESS, 0, false);
+    var ma2g: int = input::match_mouse_map([bor]mm_tbl, 274, input::MOUSE_EV_PRESS, 0, true);
+    var ma3: int = input::match_mouse_map([bor]mm_tbl, 272, input::MOUSE_EV_DRAG, input::MOD_ALT, false);
+    var ma4: int = input::match_mouse_map([bor]mm_tbl, 272, input::MOUSE_EV_CLICK, input::MOD_SHIFT, false);
+    bad = bad + expect_true(
+        "mouse_map parses and matches buttons, modifiers, events, and grab modes",
+        ma1 == input::MACT_OPEN_URL and ma2 == input::MACT_PASTE_SELECTION and ma2g == input::MACT_NONE and ma3 == input::MACT_SELECT_RECT and ma4 == input::MACT_EXTEND_SELECTION
+    );
+
+    // 14. Terminfo pty_env_overrides_for & XTGETTCAP parity.
+    var empty_ex: vec[str] = {};
+    var env_ti: vec[str] = app::pty_env_overrides_for("auto", "/share/term", "/share/terminfo", "", true, "enabled", [bor]empty_ex);
+    var env_fb: vec[str] = app::pty_env_overrides_for("auto", "", "", "", false, "enabled", [bor]empty_ex);
+    var[mut] has_xterm_term: bol = false;
+    var[mut] has_ti_dirs: bol = false;
+    var[mut] has_strip_tmux: bol = false;
+    var[mut] ei: int = 0;
+    loop (ei < .len(env_ti)) {
+        if (env_ti[ei] == "TERM=xterm-term") { has_xterm_term = true; } else {};
+        if (std::strn::starts_with(env_ti[ei], "TERMINFO_DIRS=/share/terminfo")) { has_ti_dirs = true; } else {};
+        if (env_ti[ei] == "TMUX") { has_strip_tmux = true; } else {};
+        ei = ei + 1;
+    };
+    var[mut] has_fb_256: bol = false;
+    var[mut] fi: int = 0;
+    loop (fi < .len(env_fb)) {
+        if (env_fb[fi] == "TERM=xterm-256color") { has_fb_256 = true; } else {};
+        fi = fi + 1;
+    };
+    var[mut] dscr: grid::Screen = grid::new_screen(20, 4, 0xd8dee9, 0x0e1015);
+    dscr.set_term_name("xterm-term");
+    // Query TN (544E), Cs (4373), Cr (4372), E3 (4533), xm (786D), Smulx (536D756C78).
+    var xtq: vec[int] = .str_bytes(esc + "P+q544E;4373;4372;4533;786D;536D756C78" + st);
+    dscr.feed([bor]xtq);
+    var xtrep: str = .str_from_bytes(dscr.take_replies());
+    bad = bad + expect_true(
+        "terminfo env resolver and XTGETTCAP entries (TN, Cs, Cr, E3, xm, Smulx) work",
+        has_xterm_term and has_ti_dirs and has_strip_tmux and has_fb_256 and std::strn::contains(xtrep, "1+r544E=") and std::strn::contains(xtrep, "1+r4373=") and std::strn::contains(xtrep, "1+r4372=") and std::strn::contains(xtrep, "1+r4533=") and std::strn::contains(xtrep, "1+r786D=") and std::strn::contains(xtrep, "1+r536D756C78=")
+    );
+
+    // 15. format_active_config round-trip & +icat payload formatting.
+    var rt_in: app::Config = config::apply_theme_for_scheme(config::apply_text(app::default_config(), "theme = nord\nopacity = 85\nfont_size = 17\n"), 1);
+    var dump_cfg: str = config::format_active_config(rt_in);
+    var rt_out: app::Config = config::apply_text(app::default_config(), dump_cfg);
+    var icat_seq: str = osc::format_icat_payload("/tmp/demo.png", 40, 20);
+    bad = bad + expect_true(
+        "format_active_config round-trips cleanly and +icat formats valid Kitty APC G payload",
+        rt_out.opacity == 85 and rt_out.font_size == 17 and rt_out.bg_rgb == rt_in.bg_rgb and std::strn::starts_with(icat_seq, esc + "_Ga=T,f=100,t=f,c=40,r=20;") and std::strn::contains(icat_seq, osc::base64_encode("/tmp/demo.png"))
+    );
+
+    // 16. Regression: ctrl+/ keybind parsing and --theme before +show-config prescan.
+    var slash_kb: input::KeybindParseResult = input::parse_keybind_line("ctrl+/=start_search");
+    var pre_args: vec[str] = { "--theme", "tokyonight", "+show-config" };
+    var pre_res: config::CliPreScan = config::prescan_cli_args([bor]pre_args, "/etc/term/config");
+    bad = bad + expect_true(
+        "regression: ctrl+/ parses as slash key and +subcommand works after CLI flags",
+        slash_kb.ok and slash_kb.bind.table == "" and slash_kb.bind.action == input::ACT_START_SEARCH and pre_res.subcommand == "+show-config" and .len(pre_res.sub_args) == 2 and pre_res.sub_args[0] == "--theme"
+    );
+
+    return bad;
+};

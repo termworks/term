@@ -130,5 +130,6 @@ int term_media_get_frame(
     int frame_idx,
     struct term_media_frame_view *out_view
 );
+uint8_t *term_media_decode_file_rgba(const char *path, int *out_w, int *out_h);
 
 #endif

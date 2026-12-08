@@ -78,8 +78,11 @@ pro wayland_event_loop(
     initial_atlas: render::FontAtlas,
     initial_cfg: app::Config,
     cfg_path: str,
+    cli_overrides[bor]: vec[str],
+    initial_watch_dirs[bor]: vec[str],
 ): int = {
     var[mut] cfg: app::Config = initial_cfg;
+    var base_opacity: int = cfg.opacity;
     var[mut] atlas: render::FontAtlas = initial_atlas;
     var[mut] live_face: bol = has_face;
     cfg.cell_w = atlas.cell_w;
@@ -123,22 +126,20 @@ pro wayland_event_loop(
     var master: int = pty_fds[0];
     var slave: int = pty_fds[1];
 
-    var prog: str = resolve_shell(cfg);
-    var[mut] prog_args: vec[str] = {};
-    if (cfg.login_mode) { prog_args.push("-p"); } else {};
-    var child: int = std::term::pty_spawn(slave, prog, prog_args, "", app::pty_env_overrides());
+    var sp: SpawnSpec = build_spawn_spec(cfg);
+    var child: int = std::term::pty_spawn(slave, sp.prog, sp.args, sp.cwd, sp.env);
     var cl_slave: int = std::unix::close(slave);
     if (child < 0) {
         var cl_m: int = std::unix::close(master);
         client.close();
-        std::io::write_err("term: failed to spawn " + prog + "\n");
+        std::io::write_err("term: failed to spawn " + sp.prog + "\n");
         return 1;
     } else {};
     var nb_m: int = std::unix::set_nonblock(master, true);
 
     var[mut] screen: grid::Screen = grid::new_screen(g.cols, g.rows, cfg.fg_rgb, cfg.bg_rgb);
     screen.set_pixel_size(g.cols * cfg.cell_w, g.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
-    screen.cursor_shape = cfg.cursor_shape;
+    screen.set_term_name(sp.term_name);
     var dbus: plat::DbusClient = plat::term_dbus_open() || return 1;
     var dbus_fd: int = render::adopt_dbus_handle([bor]dbus);
     var blink_fd: int = std::unix::timerfd_open(true);
@@ -146,17 +147,24 @@ pro wayland_event_loop(
         var armed: int = std::unix::timerfd_arm(blink_fd, app::CURSOR_BLINK_MS, app::CURSOR_BLINK_MS);
     } else {};
     var repeat_fd: int = std::unix::timerfd_open(true);
-    var sig_fd: int = std::unix::signalfd_open({ std::os::SIGINT, std::os::SIGTERM });
-    var ino_fd: int = open_config_watcher(cfg_path);
+    var sig_fd: int = std::unix::signalfd_open({ std::os::SIGINT, std::os::SIGTERM, std::os::SIGUSR1, std::os::SIGUSR2 });
+    var[mut] watched_dirs: vec[str] = {};
+    var[mut] wdi: int = 0;
+    loop (wdi < .len(initial_watch_dirs)) { watched_dirs.push(initial_watch_dirs[wdi]); wdi = wdi + 1; };
+    var[mut] ino_fd: int = open_config_watcher_dirs([bor]watched_dirs);
 
     var init_focused: bol = client.focused;
+    var init_kbs: vec[str] = cfg.keybind_specs;
+    var init_mms: vec[str] = cfg.mouse_map_specs;
     var[mut] ctx: WaylandCtx = {
         client = [mov]client,
         screen = screen,
         st = new_input_state(init_focused),
+        kb_table = input::compile_keybinds([bor]init_kbs),
+        mm_table = input::compile_mouse_maps([bor]init_mms),
     };
     ctx.sync_screen_config(cfg);
-    ctx.sync_initial_dbus_theme([bor]dbus);
+    cfg = ctx.sync_initial_dbus_theme_cfg([bor]dbus, cfg);
     var[mut] sync_w: SyncWatch = { start_ms = 0, last_seq = 0 };
     var[mut] code: int = 0;
 
@@ -198,10 +206,50 @@ pro wayland_event_loop(
             ctx.client.mark_dirty();
         } else {};
 
+        ctx.handle_close_request(cfg);
+        ctx.tick_ux_timers(cfg);
+
         var pcfg: app::Config = cfg_for_phys(cfg, ctx.client.effective_scale_120());
         ctx.sync_desktop_io([bor]dbus, master, pcfg);
 
-        ctx.dispatch_events(xkb, master, pcfg, cfg.font_size, blink_fd, repeat_fd, false);
+        ctx.dispatch_events(xkb, master, pcfg, cfg.font_size, base_opacity, blink_fd, repeat_fd, false);
+        if (ctx.st.pending_opacity >= 0) {
+            cfg.opacity = ctx.st.pending_opacity;
+            ctx.st.set_pending_opacity(0 - 1);
+            ctx.client.set_blur(cfg.background_blur and cfg.opacity < 100);
+            pcfg = cfg_for_phys(cfg, ctx.client.effective_scale_120());
+            ctx.client.mark_dirty();
+        } else {};
+        if (ctx.st.pending_reload) {
+            ctx.st.set_pending_reload(false);
+            var prev_cfg: app::Config = cfg;
+            var rb: ReloadBundle = reload_full_config(cfg, cfg_path, cli_overrides, ctx.screen.portal_color_scheme);
+            cfg = rb.cfg;
+            if (not same_dir_list([bor]watched_dirs, [bor]rb.watched_dirs)) {
+                if (ino_fd >= 0) { var ci_old: int = std::unix::close(ino_fd); } else {};
+                watched_dirs = rb.watched_dirs;
+                ino_fd = open_config_watcher_dirs([bor]watched_dirs);
+            } else {};
+            var res: int = ctx.client.effective_scale_120();
+            if (cfg.font_family != prev_cfg.font_family or cfg.font_size != prev_cfg.font_size or cfg.font_variation != prev_cfg.font_variation or cfg.symbol_map != prev_cfg.symbol_map or cfg.adjust_cell_w != prev_cfg.adjust_cell_w or cfg.adjust_cell_h != prev_cfg.adjust_cell_h or cfg.adjust_baseline != prev_cfg.adjust_baseline) {
+                var[mut] fcfg: app::Config = cfg;
+                fcfg.font_size = scaled_font_px(cfg.font_size, res);
+                atlas = render::load_font_atlas_cfg(fcfg);
+                live_face = false;
+                cfg.cell_w = atlas.cell_w;
+                cfg.cell_h = atlas.cell_h;
+            } else {};
+            ctx.reload_input_tables(cfg);
+            ctx.apply_screen_cfg_theme(cfg, true);
+            ctx.client.set_blur(cfg.background_blur and cfg.opacity < 100);
+            pcfg = cfg_for_phys(cfg, res);
+            var rg: app::Grid = app::compute_grid_sized(ctx.client.width, ctx.client.height, pcfg.padding, cfg.cell_w, cfg.cell_h);
+            ctx.screen.resize(rg.cols, rg.rows);
+            ctx.screen.set_pixel_size(rg.cols * cfg.cell_w, rg.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
+            var rzp: int = std::term::pty_resize(master, rg.cols, rg.rows, ctx.client.width, ctx.client.height);
+            ctx.screen.mark_all_dirty();
+            ctx.client.mark_dirty();
+        } else {};
         ctx.sync_ime(master, pcfg);
 
         if (.len(ctx.screen.replies) > 0) {
@@ -303,37 +351,21 @@ pro wayland_event_loop(
                             } else {
                                 if (fd == sig_fd) {
                                     var info: vec[int] = std::unix::signalfd_read(sig_fd);
-                                    if (.len(info) > 0) { ctx.client.mark_closed(); } else {};
+                                    if (.len(info) > 0) {
+                                        var signo: int = info[0];
+                                        if (signo == std::os::SIGUSR1 or signo == std::os::SIGUSR2) {
+                                            ctx.st.set_pending_reload(true);
+                                        } else {
+                                            ctx.client.mark_closed();
+                                        };
+                                    } else {};
                                 } else {
                                     if (fd == ino_fd) {
                                         var changed: vec[str] = std::fs::inotify_read(ino_fd);
-                                        if (.len(changed) > 0) {
-                                            var prev_cfg: app::Config = cfg;
-                                            cfg = config::load_config(cfg, cfg_path);
-                                            var res: int = ctx.client.effective_scale_120();
-                                            if (cfg.font_family != prev_cfg.font_family or cfg.font_size != prev_cfg.font_size or cfg.font_variation != prev_cfg.font_variation or cfg.symbol_map != prev_cfg.symbol_map or cfg.adjust_cell_w != prev_cfg.adjust_cell_w or cfg.adjust_cell_h != prev_cfg.adjust_cell_h or cfg.adjust_baseline != prev_cfg.adjust_baseline) {
-                                                var[mut] fcfg: app::Config = cfg;
-                                                fcfg.font_size = scaled_font_px(cfg.font_size, res);
-                                                atlas = render::load_font_atlas_cfg(fcfg);
-                                                live_face = false;
-                                                cfg.cell_w = atlas.cell_w;
-                                                cfg.cell_h = atlas.cell_h;
-                                            } else {};
-                                            ctx.screen.apply_theme(cfg.fg_rgb, cfg.bg_rgb, cfg.cursor_shape);
-                                            ctx.sync_screen_config(cfg);
-                                            ctx.client.set_blur(cfg.background_blur and cfg.opacity < 100);
-                                            notify_theme_if_flipped(master, [bor]ctx.screen, prev_cfg.bg_rgb, cfg.bg_rgb);
-                                            var rpcfg: app::Config = cfg_for_phys(cfg, res);
-                                            var rg: app::Grid = app::compute_grid_sized(ctx.client.width, ctx.client.height, rpcfg.padding, cfg.cell_w, cfg.cell_h);
-                                            ctx.screen.resize(rg.cols, rg.rows);
-                                            ctx.screen.set_pixel_size(rg.cols * cfg.cell_w, rg.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
-                                            var rzp: int = std::term::pty_resize(master, rg.cols, rg.rows, ctx.client.width, ctx.client.height);
-                                            ctx.screen.mark_all_dirty();
-                                            ctx.client.mark_dirty();
-                                        } else {};
+                                        if (.len(changed) > 0) { ctx.st.set_pending_reload(true); } else {};
                                     } else {
                                         if (fd == dbus_fd and dbus_fd >= 0) {
-                                            ctx.handle_dbus_poll([bor]dbus, master);
+                                            cfg = ctx.handle_dbus_poll_cfg([bor]dbus, master, cfg);
                                         } else {};
                                     };
                                 };
@@ -366,10 +398,12 @@ pro wayland_event_loop_client(
     existing: wayland::Client,
     cfg: app::Config,
     cfg_path: str,
+    cli_overrides[bor]: vec[str],
+    watched_dirs[bor]: vec[str],
 ): int = {
     var[mut] c: wayland::Client = [mov]existing;
     c.close();
-    return wayland_event_loop(xkb, media, face, true, render::build_atlas_ft(face), cfg, cfg_path);
+    return wayland_event_loop(xkb, media, face, true, render::build_atlas_ft(face), cfg, cfg_path, cli_overrides, watched_dirs);
 };
 
 pro run_wayland_with_font(
@@ -377,25 +411,45 @@ pro run_wayland_with_font(
     media[bor]: plat::MediaStore,
     cfg: app::Config,
     cfg_path: str,
+    cli_overrides[bor]: vec[str],
+    watched_dirs[bor]: vec[str],
 ): int = {
     var sz32: i32 = .narrow(cfg.font_size) || 15;
     var face: plat::FontFace = plat::term_font_open([bor]cfg.font_family, sz32) || return wayland_loop_no_face(xkb, media, cfg, cfg_path);
     render::apply_font_config([bor]face, cfg);
-    var rc: int = try_wayland_gpu(xkb, media, [bor]face, cfg, cfg_path);
+    var rc: int = try_wayland_gpu(xkb, media, [bor]face, cfg, cfg_path, cli_overrides, watched_dirs);
     plat::term_font_close([mov]face);
     return rc;
 };
 
-pro run_wayland_with_media(xkb[bor]: plat::XkbMap, cfg: app::Config, cfg_path: str): int = {
+pro run_wayland_with_media(
+    xkb[bor]: plat::XkbMap,
+    cfg: app::Config,
+    cfg_path: str,
+    cli_overrides[bor]: vec[str],
+    watched_dirs[bor]: vec[str],
+): int = {
     var media: plat::MediaStore = plat::term_media_open() || return 3;
-    var rc: int = run_wayland_with_font(xkb, [bor]media, cfg, cfg_path);
+    var rc: int = run_wayland_with_font(xkb, [bor]media, cfg, cfg_path, cli_overrides, watched_dirs);
     plat::term_media_close([mov]media);
     return rc;
 };
 
-pro[exp] run_wayland(cfg: app::Config, cfg_path: str): int = {
+pro[exp] run_wayland_ex(
+    cfg: app::Config,
+    cfg_path: str,
+    cli_overrides[bor]: vec[str],
+    watched_dirs[bor]: vec[str],
+): int = {
     var xkb: plat::XkbMap = plat::term_xkb_open() || return 3;
-    var rc: int = run_wayland_with_media([bor]xkb, cfg, cfg_path);
+    var rc: int = run_wayland_with_media([bor]xkb, cfg, cfg_path, cli_overrides, watched_dirs);
     plat::term_xkb_close([mov]xkb);
     return rc;
+};
+
+pro[exp] run_wayland(cfg: app::Config, cfg_path: str): int = {
+    var empty: vec[str] = {};
+    var[mut] wdirs: vec[str] = {};
+    if (.len(cfg_path) > 0) { wdirs.push(std::path::parent(cfg_path)); } else {};
+    return run_wayland_ex(cfg, cfg_path, [bor]empty, [bor]wdirs);
 };

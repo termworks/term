@@ -1,0 +1,325 @@
+// Configurable keybind engine with chords, modal key tables, and prefixes.
+
+con[exp] KB_FLAG_PERFORMABLE: int = 1;
+con[exp] KB_FLAG_UNCONSUMED: int = 2;
+con[exp] KB_FLAG_PHYSICAL: int = 4;
+
+con[exp] KB_MATCH_NONE: int = 0;
+con[exp] KB_MATCH_PENDING: int = 1;
+con[exp] KB_MATCH_ACTION: int = 2;
+
+con[exp] KEY_MATCH_EVDEV: int = 1;
+con[exp] KEY_MATCH_CP: int = 2;
+
+con[exp] ACT_UNBIND: int = 1;
+con[exp] ACT_COPY_TO_CLIPBOARD: int = 2;
+con[exp] ACT_PASTE_FROM_CLIPBOARD: int = 3;
+con[exp] ACT_PASTE_FROM_SELECTION: int = 4;
+con[exp] ACT_INCREASE_FONT_SIZE: int = 5;
+con[exp] ACT_DECREASE_FONT_SIZE: int = 6;
+con[exp] ACT_RESET_FONT_SIZE: int = 7;
+con[exp] ACT_SCROLL_PAGE_UP: int = 8;
+con[exp] ACT_SCROLL_PAGE_DOWN: int = 9;
+con[exp] ACT_SCROLL_PAGE_LINES: int = 10;
+con[exp] ACT_SCROLL_TO_TOP: int = 11;
+con[exp] ACT_SCROLL_TO_BOTTOM: int = 12;
+con[exp] ACT_SCROLL_TO_PROMPT: int = 13;
+con[exp] ACT_START_SEARCH: int = 14;
+con[exp] ACT_SEARCH_NEXT: int = 15;
+con[exp] ACT_SEARCH_PREV: int = 16;
+con[exp] ACT_CLEAR_SCREEN: int = 17;
+con[exp] ACT_RESET: int = 18;
+con[exp] ACT_RELOAD_CONFIG: int = 19;
+con[exp] ACT_HINTS: int = 20;
+con[exp] ACT_WRITE_SCROLLBACK_FILE: int = 21;
+con[exp] ACT_OPEN_SCROLLBACK_PAGER: int = 22;
+con[exp] ACT_SHOW_LAST_CMD_OUTPUT: int = 23;
+con[exp] ACT_INCREASE_OPACITY: int = 24;
+con[exp] ACT_DECREASE_OPACITY: int = 25;
+con[exp] ACT_RESET_OPACITY: int = 26;
+con[exp] ACT_SET_BG_OPACITY: int = 27;
+con[exp] ACT_TOGGLE_MARKER: int = 28;
+con[exp] ACT_REMOVE_MARKER: int = 29;
+con[exp] ACT_SCROLL_TO_MARK: int = 30;
+con[exp] ACT_SELECT_LAST_OUTPUT: int = 31;
+con[exp] ACT_ACTIVATE_KEY_TABLE: int = 32;
+con[exp] ACT_ACTIVATE_KEY_TABLE_ONCE: int = 33;
+con[exp] ACT_DEACTIVATE_KEY_TABLE: int = 34;
+con[exp] ACT_DEACTIVATE_ALL_KEY_TABLES: int = 35;
+con[exp] ACT_TEXT: int = 36;
+con[exp] ACT_CSI: int = 37;
+con[exp] ACT_ESC: int = 38;
+
+con KB_MOD_MASK: int = 207;
+
+typ[exp] KeyStroke: rec = {
+    mods: int,
+    match_kind: int,
+    key_code: int,
+    evdev_fallback: int,
+};
+
+typ[exp] Keybind: rec = {
+    table: str,
+    flags: int,
+    steps: vec[KeyStroke],
+    action: int,
+    param: str,
+    param_int: int,
+};
+
+typ[exp] KeybindTable: rec = {
+    bindings: vec[Keybind],
+};
+
+typ[exp] KeybindState: rec = {
+    active_table: str,
+    table_stack: vec[str],
+    table_once: bol,
+    chord_steps: vec[KeyStroke],
+    chord_started_ms: int,
+};
+
+typ[exp] KeybindMatch: rec = {
+    kind: int,
+    action: int,
+    param: str,
+    param_int: int,
+    flags: int,
+};
+
+typ[exp] KeybindParseResult: rec = {
+    ok: bol,
+    is_clear: bol,
+    bind: Keybind,
+    err: str,
+};
+
+fun[exp] new_keybind_state(): KeybindState = {
+    return {
+        active_table = "",
+        table_stack = {},
+        table_once = false,
+        chord_steps = {},
+        chord_started_ms = 0,
+    };
+};
+
+fun empty_keybind_match(kind: int): KeybindMatch = {
+    return { kind = kind, action = 0, param = "", param_int = 0, flags = 0 };
+};
+
+fun[exp] default_keybind_specs(): vec[str] = {
+    return {
+        "ctrl+shift+c=copy_to_clipboard",
+        "ctrl+shift+v=paste_from_clipboard",
+        "shift+insert=paste_from_selection",
+        "ctrl+shift+f=start_search",
+        "ctrl+shift+up=scroll_to_prompt:-1",
+        "ctrl+shift+down=scroll_to_prompt:1",
+        "ctrl+shift+g=select_last_output",
+        "ctrl+shift+o=hints",
+        "ctrl+shift+h=write_scrollback_file:open",
+        "ctrl+shift+e=open_scrollback_pager",
+        "ctrl+shift+z=show_last_command_output",
+        "ctrl+shift+r=reload_config",
+        "ctrl+equal=increase_font_size",
+        "ctrl+shift+equal=increase_font_size",
+        "ctrl+minus=decrease_font_size",
+        "ctrl+0=reset_font_size",
+        "shift+page_up=scroll_page_up",
+        "shift+page_down=scroll_page_down",
+        "shift+home=scroll_to_top",
+        "shift+end=scroll_to_bottom",
+        "ctrl+shift+left_bracket=decrease_opacity:5",
+        "ctrl+shift+right_bracket=increase_opacity:5",
+        "ctrl+shift+backslash=reset_opacity",
+    };
+};
+
+fun[exp] compile_keybinds(specs[bor]: vec[str]): KeybindTable = {
+    var[mut] out: vec[Keybind] = {};
+    var defs: vec[str] = default_keybind_specs();
+    var dn: int = .len(defs);
+    var[mut] di: int = 0;
+    loop (di < dn) {
+        var r: KeybindParseResult = parse_keybind_line(defs[di]);
+        if (r.ok and not r.is_clear) { out.push(r.bind); } else {};
+        di = di + 1;
+    };
+    var sn: int = .len(specs);
+    var[mut] si: int = 0;
+    loop (si < sn) {
+        var r: KeybindParseResult = parse_keybind_line(specs[si]);
+        if (r.ok) {
+            if (r.is_clear) {
+                out = {};
+            } else {
+                out.push(r.bind);
+            };
+        } else {};
+        si = si + 1;
+    };
+    return { bindings = out };
+};
+
+fun lower_cp_kb(cp: int): int = {
+    if (cp >= 65 and cp <= 90) { return cp + 32; } else {};
+    return cp;
+};
+
+fun stroke_matches(pat: KeyStroke, evdev: int, unshifted_cp: int, mods: int, physical: bol): bol = {
+    var clean_mods: int = .bit_and(mods, KB_MOD_MASK);
+    if (pat.mods != clean_mods) { return false; } else {};
+    if (physical or pat.match_kind == KEY_MATCH_EVDEV) {
+        if (pat.match_kind == KEY_MATCH_EVDEV) { return evdev == pat.key_code; } else {};
+        if (pat.evdev_fallback > 0) { return evdev == pat.evdev_fallback; } else {};
+        return false;
+    } else {};
+    var low_in: int = lower_cp_kb(unshifted_cp);
+    if (low_in > 0) {
+        if (low_in == pat.key_code) { return true; } else {};
+        return false;
+    } else {};
+    if (pat.evdev_fallback > 0) { return evdev == pat.evdev_fallback; } else {};
+    return false;
+};
+
+fun stroke_eq(a: KeyStroke, b: KeyStroke, physical: bol): bol = {
+    return stroke_matches(a, b.evdev_fallback, b.key_code, b.mods, physical);
+};
+
+pro[exp] (KeybindState[mut, bor])activate_table(name: str, once: bol): non = {
+    if (.len(name) == 0) { return; } else {};
+    var[mut] stk: vec[str] = self.table_stack;
+    if (.len(stk) < 16) {
+        stk.push(self.active_table);
+        self.table_stack = stk;
+    } else {};
+    self.active_table = name;
+    self.table_once = once;
+    self.chord_steps = {};
+    return;
+};
+
+pro[exp] (KeybindState[mut, bor])deactivate_table(): non = {
+    var[mut] stk: vec[str] = self.table_stack;
+    var n: int = .len(stk);
+    if (n > 0) {
+        self.active_table = stk[n - 1];
+        stk.pop();
+        self.table_stack = stk;
+    } else {
+        self.active_table = "";
+    };
+    self.table_once = false;
+    self.chord_steps = {};
+    return;
+};
+
+pro[exp] (KeybindState[mut, bor])deactivate_all_tables(): non = {
+    self.active_table = "";
+    self.table_stack = {};
+    self.table_once = false;
+    self.chord_steps = {};
+    return;
+};
+
+pro[exp] (KeybindState[mut, bor])reset_chords(): non = {
+    self.chord_steps = {};
+    self.chord_started_ms = 0;
+    return;
+};
+
+pro[exp] (KeybindState[mut, bor])match_key(
+    tbl[bor]: KeybindTable,
+    evdev: int,
+    unshifted_cp: int,
+    mods: int,
+    now_ms: int,
+    chord_timeout_ms: int,
+): KeybindMatch = {
+    var clean_mods: int = .bit_and(mods, KB_MOD_MASK);
+    var cur_chord: vec[KeyStroke] = self.chord_steps;
+    var chord_n: int = .len(cur_chord);
+    if (chord_n > 0 and chord_timeout_ms > 0 and (now_ms - self.chord_started_ms) > chord_timeout_ms) {
+        self.chord_steps = {};
+        chord_n = 0;
+    } else {};
+    if (chord_n > 0 and evdev == KEY_ESC and clean_mods == 0) {
+        self.chord_steps = {};
+        return empty_keybind_match(KB_MATCH_PENDING);
+    } else {};
+
+    var[mut] seq: vec[KeyStroke] = {};
+    var[mut] ci: int = 0;
+    loop (ci < chord_n) {
+        seq.push(cur_chord[ci]);
+        ci = ci + 1;
+    };
+    var incoming: KeyStroke = {
+        mods = clean_mods,
+        match_kind = KEY_MATCH_CP,
+        key_code = lower_cp_kb(unshifted_cp),
+        evdev_fallback = evdev,
+    };
+    seq.push(incoming);
+    var slen: int = .len(seq);
+
+    var binds: vec[Keybind] = tbl.bindings;
+    var bn: int = .len(binds);
+    var active: str = self.active_table;
+    var[mut] saw_prefix: bol = false;
+    var[mut] bi: int = bn - 1;
+    loop (bi >= 0) {
+        var b: Keybind = binds[bi];
+        if (b.table == active) {
+            var bsteps: vec[KeyStroke] = b.steps;
+            var blen: int = .len(bsteps);
+            if (blen >= slen and blen > 0) {
+                var phys: bol = .bit_and(b.flags, KB_FLAG_PHYSICAL) != 0;
+                var[mut] ok: bol = true;
+                var[mut] k: int = 0;
+                loop (k < slen) {
+                    if (not stroke_eq(bsteps[k], seq[k], phys)) {
+                        ok = false;
+                        break;
+                    } else {};
+                    k = k + 1;
+                };
+                if (ok) {
+                    if (blen == slen) {
+                        self.chord_steps = {};
+                        if (b.action == ACT_UNBIND) {
+                            return empty_keybind_match(KB_MATCH_NONE);
+                        } else {};
+                        if (self.table_once and b.action != ACT_ACTIVATE_KEY_TABLE and b.action != ACT_ACTIVATE_KEY_TABLE_ONCE) {
+                            self.deactivate_table();
+                        } else {};
+                        return {
+                            kind = KB_MATCH_ACTION,
+                            action = b.action,
+                            param = b.param,
+                            param_int = b.param_int,
+                            flags = b.flags,
+                        };
+                    } else {
+                        saw_prefix = true;
+                    };
+                } else {};
+            } else {};
+        } else {};
+        bi = bi - 1;
+    };
+
+    if (saw_prefix) {
+        self.chord_steps = seq;
+        self.chord_started_ms = now_ms;
+        return empty_keybind_match(KB_MATCH_PENDING);
+    } else {};
+    if (chord_n > 0) {
+        self.chord_steps = {};
+        return empty_keybind_match(KB_MATCH_PENDING);
+    } else {};
+    return empty_keybind_match(KB_MATCH_NONE);
+};

@@ -14,6 +14,7 @@
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <termios.h>
 #include <unistd.h>
 
 #include <ft2build.h>
@@ -869,6 +870,116 @@ int term_font_has_custom_features(const struct term_font *f) {
     return (f && f->feature_count > 0) ? 1 : 0;
 }
 
+static int cmp_str_ptr(const void *a, const void *b) {
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    return strcmp(sa, sb);
+}
+
+int term_font_list_families(long *out_buf, unsigned long buf_len) {
+    if (!out_buf || buf_len == 0) return 0;
+    void *fc_lib = dlopen_or("libfontconfig.so.1", TERM_LIB_FC);
+    if (!fc_lib) return 0;
+    FcBool (*p_init)(void) = NULL;
+    FcPattern *(*p_pat_create)(void) = NULL;
+    FcBool (*p_pat_add_int)(FcPattern *, const char *, int) = NULL;
+    FcObjectSet *(*p_os_create)(void) = NULL;
+    FcBool (*p_os_add)(FcObjectSet *, const char *) = NULL;
+    FcFontSet *(*p_font_list)(FcConfig *, FcPattern *, FcObjectSet *) = NULL;
+    FcResult (*p_pat_get_str)(const FcPattern *, const char *, int, FcChar8 **) = NULL;
+    void (*p_fs_destroy)(FcFontSet *) = NULL;
+    void (*p_os_destroy)(FcObjectSet *) = NULL;
+    void (*p_pat_destroy)(FcPattern *) = NULL;
+
+    *(void **)&p_init = dlsym(fc_lib, "FcInit");
+    *(void **)&p_pat_create = dlsym(fc_lib, "FcPatternCreate");
+    *(void **)&p_pat_add_int = dlsym(fc_lib, "FcPatternAddInteger");
+    *(void **)&p_os_create = dlsym(fc_lib, "FcObjectSetCreate");
+    *(void **)&p_os_add = dlsym(fc_lib, "FcObjectSetAdd");
+    *(void **)&p_font_list = dlsym(fc_lib, "FcFontList");
+    *(void **)&p_pat_get_str = dlsym(fc_lib, "FcPatternGetString");
+    *(void **)&p_fs_destroy = dlsym(fc_lib, "FcFontSetDestroy");
+    *(void **)&p_os_destroy = dlsym(fc_lib, "FcObjectSetDestroy");
+    *(void **)&p_pat_destroy = dlsym(fc_lib, "FcPatternDestroy");
+
+    if (!p_init || !p_pat_create || !p_pat_add_int || !p_os_create || !p_os_add ||
+        !p_font_list || !p_pat_get_str || !p_fs_destroy || !p_os_destroy || !p_pat_destroy) {
+        dlclose(fc_lib);
+        return 0;
+    }
+
+    p_init();
+    FcPattern *pat = p_pat_create();
+    FcObjectSet *os = p_os_create();
+    if (!pat || !os) {
+        if (os) p_os_destroy(os);
+        if (pat) p_pat_destroy(pat);
+        dlclose(fc_lib);
+        return 0;
+    }
+    p_pat_add_int(pat, FC_SPACING, FC_MONO);
+    p_os_add(os, FC_FAMILY);
+    FcFontSet *fs = p_font_list(NULL, pat, os);
+
+    char **names = NULL;
+    int count = 0;
+    int cap = 0;
+    if (fs && fs->nfont > 0) {
+        cap = fs->nfont;
+        names = (char **)malloc((size_t)cap * sizeof(char *));
+        if (names) {
+            for (int i = 0; i < fs->nfont; i++) {
+                FcChar8 *fam = NULL;
+                if (p_pat_get_str(fs->fonts[i], FC_FAMILY, 0, &fam) == FcResultMatch && fam && fam[0]) {
+                    char *dup = strdup((const char *)fam);
+                    if (dup) names[count++] = dup;
+                }
+            }
+        }
+    }
+    if (fs) p_fs_destroy(fs);
+    p_os_destroy(os);
+    p_pat_destroy(pat);
+    dlclose(fc_lib);
+
+    if (count > 1) qsort(names, (size_t)count, sizeof(char *), cmp_str_ptr);
+    unsigned long pos = 0;
+    for (int i = 0; i < count; i++) {
+        if (i == 0 || strcmp(names[i - 1], names[i]) != 0) {
+            size_t l = strlen(names[i]);
+            if (pos + l + 1u <= buf_len) {
+                for (size_t k = 0; k < l; k++) out_buf[pos++] = (long)(unsigned char)names[i][k];
+                out_buf[pos++] = '\n';
+            }
+        }
+    }
+    for (int i = 0; i < count; i++) {
+        free(names[i]);
+    }
+    free(names);
+    return (int)pos;
+}
+
+static struct termios g_saved_termios;
+static int g_saved_termios_valid = 0;
+
+int term_tty_raw_mode(int fd, int enable) {
+    if (fd < 0) return -1;
+    if (enable) {
+        struct termios cur;
+        if (tcgetattr(fd, &cur) != 0) return -1;
+        g_saved_termios = cur;
+        g_saved_termios_valid = 1;
+        struct termios raw = cur;
+        cfmakeraw(&raw);
+        return tcsetattr(fd, TCSANOW, &raw) == 0 ? 0 : -1;
+    }
+    if (!g_saved_termios_valid) return 0;
+    int rc = tcsetattr(fd, TCSANOW, &g_saved_termios);
+    g_saved_termios_valid = 0;
+    return rc == 0 ? 0 : -1;
+}
+
 int term_font_is_narrow_symbol(const struct term_font *f, int cp) {
     if (!f || cp < 0) return 0;
     uint32_t u = (uint32_t)cp;
@@ -1028,6 +1139,44 @@ static FT_Face select_glyph_face(
         return nf;
     }
     return NULL;
+}
+
+int term_font_debug_face(struct term_font *f, int codepoint, long *out_buf, unsigned long buf_len) {
+    if (!f || !out_buf || buf_len == 0) return 0;
+    FT_UInt gidx = 0;
+    int sb = 0, si = 0;
+    FT_Face face = select_glyph_face(f, codepoint, 0, &gidx, &sb, &si, NULL);
+    char msg[1024];
+    if (!face) {
+        snprintf(msg, sizeof(msg), "(missing)");
+    } else {
+        const char *fam = face->family_name ? face->family_name : f->family;
+        const char *path = f->base_path;
+        int idx = f->base_index;
+        int matched = 0;
+        for (int s = 0; s < 4; s++) {
+            if (f->faces[s] == face) {
+                if (f->face_paths[s][0]) path = f->face_paths[s];
+                idx = f->face_indices[s];
+                matched = 1;
+                break;
+            }
+        }
+        if (!matched) {
+            for (int i = 0; i < f->fb_count; i++) {
+                if (f->fallbacks[i] == face) {
+                    path = f->fb_paths[i];
+                    idx = f->fb_indices[i];
+                    break;
+                }
+            }
+        }
+        snprintf(msg, sizeof(msg), "%.255s (%.511s#%d)", fam ? fam : "unknown", path ? path : "", idx);
+    }
+    size_t len = strlen(msg);
+    if (len > buf_len) len = (size_t)buf_len;
+    for (size_t i = 0; i < len; i++) out_buf[i] = (long)(unsigned char)msg[i];
+    return (int)len;
 }
 
 static void downscale_bgra_to_rgba(

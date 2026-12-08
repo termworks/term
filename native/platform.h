@@ -25,6 +25,14 @@ int term_font_rasterize(
     long *out_alpha,
     unsigned long alpha_len
 );
+int term_font_list_families(long *out_buf, unsigned long buf_len);
+int term_font_debug_face(
+    struct term_font *font,
+    int codepoint,
+    long *out_buf,
+    unsigned long buf_len
+);
+int term_tty_raw_mode(int fd, int enable);
 
 int term_xkb_open(struct term_xkb **out_xkb);
 void term_xkb_close(struct term_xkb *xkb);
@@ -146,6 +154,56 @@ void term_gpu_draw_sized_text(
 );
 int term_gpu_end_frame(struct term_gpu *gpu, int slot);
 int term_gpu_present_kms(struct term_gpu *gpu, struct term_kms *kms);
+void term_gpu_set_visual_opts(
+    struct term_gpu *gpu,
+    int inactive_text_alpha_pct,
+    int focused,
+    int cursor_opacity_pct,
+    int cursor_invert_fg_bg,
+    int cursor_text_rgb
+);
+void term_gpu_set_marker_colors(struct term_gpu *gpu, int m1_rgb, int m2_rgb, int m3_rgb);
+void term_gpu_set_trans_bg(
+    struct term_gpu *gpu,
+    int c0,
+    int c1,
+    int c2,
+    int c3,
+    int c4,
+    int c5,
+    int c6
+);
+void term_gpu_set_palette16(
+    struct term_gpu *gpu,
+    const long *pal16,
+    unsigned long pal16_len
+);
+void term_gpu_set_cursor_trail(
+    struct term_gpu *gpu,
+    int trail_ms,
+    int decay_fast_ms,
+    int decay_slow_ms,
+    int start_threshold
+);
+int term_gpu_set_shaders(struct term_gpu *gpu, const char *paths_nl, int anim_mode);
+int term_gpu_set_bg_image(
+    struct term_gpu *gpu,
+    const char *path,
+    int layout,
+    int opacity_pct,
+    int tint_pct
+);
+int term_gpu_has_bg_image(const struct term_gpu *gpu);
+int term_gpu_needs_anim(const struct term_gpu *gpu);
+void term_gpu_draw_rect_blend(
+    struct term_gpu *gpu,
+    int x,
+    int y,
+    int w,
+    int h,
+    int rgb,
+    int alpha_255
+);
 
 int term_media_open(struct term_media **out_media);
 void term_media_close(struct term_media *media);

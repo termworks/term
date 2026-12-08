@@ -83,24 +83,16 @@ pro kms_encode_xkb_key(
 };
 
 pro resolve_program(cfg: app::Config): str = {
-    if (cfg.login_mode) {
-        return "/bin/login";
-    } else {};
-    if (.len(cfg.shell) > 0) {
-        return cfg.shell;
-    } else {};
+    if (cfg.login_mode) { return "/bin/login"; } else {};
+    if (.len(cfg.shell) > 0) { return cfg.shell; } else {};
     var env_shell: str = std::os::env("SHELL");
-    if (.len(env_shell) > 0) {
-        return env_shell;
-    } else {};
+    if (.len(env_shell) > 0) { return env_shell; } else {};
     return "/bin/sh";
 };
 
 pro write_all_pty(master: int, data[bor]: vec[int]): non = {
     var total: int = .len(data);
-    if (total == 0) {
-        return;
-    } else {};
+    if (total == 0) { return; } else {};
     var[mut] sent: int = 0;
     var[mut] tries: int = 0;
     loop (sent < total and tries < 64) {
@@ -126,17 +118,11 @@ pro write_all_pty(master: int, data[bor]: vec[int]): non = {
 };
 
 pro open_cfg_watcher(cfg_path: str): int = {
-    if (.len(cfg_path) == 0) {
-        return 0 - 1;
-    } else {};
+    if (.len(cfg_path) == 0) { return 0 - 1; } else {};
     var dir: str = std::path::parent(cfg_path);
-    if (.len(dir) == 0 or not .is_dir(dir)) {
-        return 0 - 1;
-    } else {};
+    if (.len(dir) == 0 or not .is_dir(dir)) { return 0 - 1; } else {};
     var ino: int = std::fs::inotify_open();
-    if (ino < 0) {
-        return 0 - 1;
-    } else {};
+    if (ino < 0) { return 0 - 1; } else {};
     var mask: int = std::fs::IN_CLOSE_WRITE + std::fs::IN_MOVED_TO + std::fs::IN_CREATE;
     var wd: int = std::fs::inotify_watch(ino, dir, mask);
     if (wd < 0) {
@@ -175,6 +161,8 @@ pro kms_event_loop(
     initial_atlas: render::FontAtlas,
     initial_cfg: app::Config,
     cfg_path: str,
+    cli_overrides[bor]: vec[str],
+    initial_watched_dirs[bor]: vec[str],
 ): int = {
     var[mut] cfg: app::Config = initial_cfg;
     var[mut] atlas: render::FontAtlas = initial_atlas;
@@ -194,64 +182,85 @@ pro kms_event_loop(
     var master: int = pty_fds[0];
     var slave: int = pty_fds[1];
 
-    var prog: str = resolve_program(cfg);
-    var[mut] prog_args: vec[str] = {};
-    if (cfg.login_mode) {
-        prog_args.push("-p");
-    } else {};
-    var child: int = std::term::pty_spawn(slave, prog, prog_args, "", app::pty_env_overrides());
+    var sp: KmsSpawnSpec = build_kms_spawn_spec(cfg);
+    var child: int = std::term::pty_spawn(slave, sp.prog, sp.args, sp.cwd, sp.env);
     var cl_slave: int = std::unix::close(slave);
     if (child < 0) {
         var cl_m: int = std::unix::close(master);
-        std::io::write_err("term: failed to spawn " + prog + "\n");
+        std::io::write_err("term: failed to spawn " + sp.prog + "\n");
         return 1;
     } else {};
     var nb: int = std::unix::set_nonblock(master, true);
 
-    var[mut] screen: grid::Screen = grid::new_screen(g.cols, g.rows, cfg.fg_rgb, cfg.bg_rgb);
-    screen.set_pixel_size(g.cols * cfg.cell_w, g.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
+    var[mut] init_screen: grid::Screen = grid::new_screen(g.cols, g.rows, cfg.fg_rgb, cfg.bg_rgb);
+    init_screen.set_pixel_size(g.cols * cfg.cell_w, g.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
+    init_screen.set_term_name(sp.term_name);
+    var init_kbs: vec[str] = cfg.keybind_specs;
+    var[mut] ctx: KmsCtx = {
+        screen = init_screen,
+        kb_table = input::compile_keybinds([bor]init_kbs),
+        kb_state = input::new_keybind_state(),
+        clipboard = "",
+    };
+    ctx.apply_screen_theme(cfg, false);
+
     var kms_fd: int = .widen(plat::term_kms_fd(kms));
     var blink_fd: int = std::unix::timerfd_open(true);
     if (blink_fd >= 0) {
         var armed: int = std::unix::timerfd_arm(blink_fd, app::CURSOR_BLINK_MS, app::CURSOR_BLINK_MS);
     } else {};
-    var sig_fd: int = std::unix::signalfd_open({ std::os::SIGINT, std::os::SIGTERM });
-    var ino_fd: int = open_cfg_watcher(cfg_path);
+    var sig_fd: int = std::unix::signalfd_open({ std::os::SIGINT, std::os::SIGTERM, std::os::SIGUSR1, std::os::SIGUSR2 });
+    var[mut] ino_fd: int = open_kms_watcher_dirs(initial_watched_dirs);
+    if (ino_fd < 0) { ino_fd = open_cfg_watcher(cfg_path); } else {};
 
     var[mut] blink_on: bol = true;
     var[mut] running: bol = true;
     var[mut] dirty: bol = true;
-    var[mut] clipboard: str = "";
+    var[mut] want_reload: bol = false;
     var[mut] sync_w: KmsSyncWatch = { start_ms = 0, last_seq = 0 };
 
     loop (running) {
-        if (screen.clipboard_dirty) {
-            screen.clipboard_dirty = false;
-            clipboard = screen.clipboard_out;
+        ctx.flush_screen_io(master);
+
+        if (want_reload) {
+            want_reload = false;
+            var prev_cfg: app::Config = cfg;
+            var rb: KmsReloadBundle = reload_kms_config(prev_cfg, cfg_path, cli_overrides);
+            cfg = rb.cfg;
+            if (cfg.font_family != prev_cfg.font_family or cfg.font_size != prev_cfg.font_size or cfg.font_variation != prev_cfg.font_variation or cfg.symbol_map != prev_cfg.symbol_map or cfg.adjust_cell_w != prev_cfg.adjust_cell_w or cfg.adjust_cell_h != prev_cfg.adjust_cell_h or cfg.adjust_baseline != prev_cfg.adjust_baseline) {
+                atlas = render::load_font_atlas_cfg(cfg);
+                live_face = false;
+                cfg.cell_w = atlas.cell_w;
+                cfg.cell_h = atlas.cell_h;
+            } else {};
+            ctx.apply_screen_theme(cfg, true);
+            ctx.reload_keybinds(cfg);
+            var rg: app::Grid = app::compute_grid_sized(fb_w, fb_h, cfg.padding, cfg.cell_w, cfg.cell_h);
+            ctx.screen.resize(rg.cols, rg.rows);
+            ctx.screen.set_pixel_size(rg.cols * cfg.cell_w, rg.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
+            var rzp: int = std::term::pty_resize(master, rg.cols, rg.rows, fb_w, fb_h);
+            if (ino_fd >= 0) { var ci0: int = std::unix::close(ino_fd); } else {};
+            ino_fd = open_kms_watcher_dirs([bor]rb.watched_dirs);
+            if (ino_fd < 0) { ino_fd = open_cfg_watcher(cfg_path); } else {};
+            ctx.screen.mark_all_dirty();
+            dirty = true;
         } else {};
 
-        if (.len(screen.replies) > 0) {
-            var rep: vec[int] = screen.replies;
-            screen.replies = {};
-            write_all_pty(master, [bor]rep);
+        if (sync_w.check(ctx.screen.sync_output, ctx.screen.sync_seq)) {
+            ctx.end_sync_timeout();
         } else {};
-
-        if (sync_w.check(screen.sync_output, screen.sync_seq)) {
-            screen.sync_output = false;
-            screen.mark_all_dirty();
-        } else {};
-        if (screen.tick_kitty_animations(std::time::now_ms())) { dirty = true; } else {};
-        var gops: vec[kitty::KittyGfxOp] = screen.take_gfx_ops();
+        if (ctx.screen.tick_kitty_animations(std::time::now_ms())) { dirty = true; } else {};
+        var gops: vec[kitty::KittyGfxOp] = ctx.screen.take_gfx_ops();
         if (.len(gops) > 0) { render::sync_kitty_media_cpu(media, [bor]gops); } else {};
         var active: bol = plat::term_kms_active(kms) != 0;
-        if (running and active and (dirty or screen.has_dirty()) and not screen.sync_output) {
+        if (running and active and (dirty or ctx.screen.has_dirty()) and not ctx.screen.sync_output) {
             if (live_face) {
-                render::draw_screen_kms_ft(kms, media, cfg, [bor]screen, [bor]atlas, face, blink_on);
+                render::draw_screen_kms_ft(kms, media, cfg, [bor]ctx.screen, [bor]atlas, face, blink_on);
             } else {
-                render::draw_screen_kms(kms, media, cfg, [bor]screen, [bor]atlas, blink_on);
+                render::draw_screen_kms(kms, media, cfg, [bor]ctx.screen, [bor]atlas, blink_on);
             };
             var fl: i32 = plat::term_kms_present(kms);
-            screen.clear_dirty();
+            ctx.screen.clear_dirty();
             dirty = false;
         } else {};
 
@@ -259,18 +268,13 @@ pro kms_event_loop(
             var[mut] handles: vec[int] = { master };
             var[mut] events: vec[int] = { std::unix::POLL_IN };
             var[mut] poll_ms: int = 0 - 1;
-            if (kms_fd >= 0) {
-                handles.push(kms_fd);
-                events.push(std::unix::POLL_IN);
-            } else {
-                poll_ms = 8;
-            };
+            if (kms_fd >= 0) { handles.push(kms_fd); events.push(std::unix::POLL_IN); } else { poll_ms = 8; };
             if (blink_fd >= 0) { handles.push(blink_fd); events.push(std::unix::POLL_IN); } else {};
             if (sig_fd >= 0) { handles.push(sig_fd); events.push(std::unix::POLL_IN); } else {};
             if (ino_fd >= 0) { handles.push(ino_fd); events.push(std::unix::POLL_IN); } else {};
 
-            poll_ms = sync_w.poll_timeout(screen.sync_output, poll_ms);
-            poll_ms = kms_fold_timeout(poll_ms, screen.next_kitty_anim_ms(std::time::now_ms()));
+            poll_ms = sync_w.poll_timeout(ctx.screen.sync_output, poll_ms);
+            poll_ms = kms_fold_timeout(poll_ms, ctx.screen.next_kitty_anim_ms(std::time::now_ms()));
             var ready: vec[int] = std::unix::poll(handles, events, poll_ms);
             var[mut] check_kms: bol = kms_fd < 0;
             var[mut] ri: int = 0;
@@ -289,7 +293,7 @@ pro kms_event_loop(
                                     if (std::os::error_kind() != std::os::ERR_WOULD_BLOCK) { running = false; } else {};
                                     reads = 16;
                                 } else {
-                                    screen.feed([bor]data);
+                                    ctx.screen.feed([bor]data);
                                     reads = reads + 1;
                                 };
                             };
@@ -303,30 +307,18 @@ pro kms_event_loop(
                         } else {
                             if (fd == sig_fd) {
                                 var info: vec[int] = std::unix::signalfd_read(sig_fd);
-                                if (.len(info) > 0) { running = false; } else {};
+                                if (.len(info) > 0) {
+                                    var sn: int = info[0];
+                                    if (sn == std::os::SIGUSR1 or sn == std::os::SIGUSR2) {
+                                        want_reload = true;
+                                    } else {
+                                        running = false;
+                                    };
+                                } else {};
                             } else {
                                 if (fd == ino_fd) {
                                     var changed: vec[str] = std::fs::inotify_read(ino_fd);
-                                    if (.len(changed) > 0) {
-                                        var prev_cfg: app::Config = cfg;
-                                        cfg = config::load_config(cfg, cfg_path);
-                                        if (cfg.font_family != prev_cfg.font_family or cfg.font_size != prev_cfg.font_size or cfg.font_variation != prev_cfg.font_variation or cfg.symbol_map != prev_cfg.symbol_map or cfg.adjust_cell_w != prev_cfg.adjust_cell_w or cfg.adjust_cell_h != prev_cfg.adjust_cell_h or cfg.adjust_baseline != prev_cfg.adjust_baseline) {
-                                            atlas = render::load_font_atlas_cfg(cfg);
-                                            live_face = false;
-                                            cfg.cell_w = atlas.cell_w;
-                                            cfg.cell_h = atlas.cell_h;
-                                        } else {};
-                                        screen.default_bg = cfg.bg_rgb;
-                                        screen.default_fg = cfg.fg_rgb;
-                                        screen.cursor_shape = cfg.cursor_shape;
-                                        kms_notify_theme(master, [bor]screen, prev_cfg.bg_rgb, cfg.bg_rgb);
-                                        var rg: app::Grid = app::compute_grid_sized(fb_w, fb_h, cfg.padding, cfg.cell_w, cfg.cell_h);
-                                        screen.resize(rg.cols, rg.rows);
-                                        screen.set_pixel_size(rg.cols * cfg.cell_w, rg.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
-                                        var rzp: int = std::term::pty_resize(master, rg.cols, rg.rows, fb_w, fb_h);
-                                        screen.mark_all_dirty();
-                                        dirty = true;
-                                    } else {};
+                                    if (.len(changed) > 0) { want_reload = true; } else {};
                                 } else {};
                             };
                         };
@@ -348,7 +340,7 @@ pro kms_event_loop(
                             running = false;
                         } else {
                             if (ev == KMS_EV_SEAT_ENABLED) {
-                                screen.mark_all_dirty();
+                                ctx.screen.mark_all_dirty();
                                 dirty = true;
                             } else {
                                 if (ev == KMS_EV_KEY_PRESS or ev == KMS_EV_KEY_REPEAT) {
@@ -359,33 +351,31 @@ pro kms_event_loop(
                                         var vt32: i32 = .narrow(target_vt) || 1;
                                         var sw: i32 = plat::term_kms_switch_vt(kms, vt32);
                                     } else {
-                                        if (input::has_ctrl(b) and input::has_shift(b) and a == input::KEY_V) {
-                                            if (.len(clipboard) > 0) {
-                                                var pasted: vec[int] = input::wrap_paste(clipboard, screen.bracketed_paste);
-                                                write_all_pty(master, [bor]pasted);
-                                            } else {};
+                                        var a32: i32 = .narrow(a) || 0;
+                                        var b32: i32 = .narrow(b) || 0;
+                                        var cp_u: int = .widen(plat::term_xkb_key_utf32(xkb, a32, b32));
+                                        var unsh_u: int = .widen(plat::term_xkb_key_level(xkb, a32, 0));
+                                        if (ctx.screen.search_active) {
+                                            ctx.screen.search_handle_key(a, b, cp_u);
+                                            dirty = true;
                                         } else {
-                                            if (input::has_shift(b) and a == input::KEY_PAGEUP) {
-                                                screen.scroll_view(screen.rows / 2);
-                                                dirty = true;
-                                            } else {
-                                                if (input::has_shift(b) and a == input::KEY_PAGEDOWN) {
-                                                    screen.scroll_view(0 - (screen.rows / 2));
+                                            var act: KmsActionOut = ctx.dispatch_keybind(master, cfg, a, b, cp_u, unsh_u);
+                                            if (act.quit) { running = false; } else {};
+                                            if (act.want_reload) { want_reload = true; } else {};
+                                            if (act.dirty) { dirty = true; } else {};
+                                            if (not act.handled) {
+                                                var encoded: vec[int] = kms_encode_xkb_key(xkb, [bor]ctx.screen, a, b, kev_t);
+                                                if (.len(encoded) > 0) {
+                                                    write_all_pty(master, [bor]encoded);
+                                                    blink_on = true;
                                                     dirty = true;
-                                                } else {
-                                                    var encoded: vec[int] = kms_encode_xkb_key(xkb, [bor]screen, a, b, kev_t);
-                                                    if (.len(encoded) > 0) {
-                                                        write_all_pty(master, [bor]encoded);
-                                                        blink_on = true;
-                                                        dirty = true;
-                                                    } else {};
-                                                };
-                                            };
+                                                } else {};
+                                            } else {};
                                         };
                                     };
                                 } else {
-                                    if (ev == KMS_EV_KEY_RELEASE and screen.kitty_kbd_flags > 0) {
-                                        var rel: vec[int] = kms_encode_xkb_key(xkb, [bor]screen, a, b, input::KEY_EV_RELEASE);
+                                    if (ev == KMS_EV_KEY_RELEASE and ctx.screen.kitty_kbd_flags > 0) {
+                                        var rel: vec[int] = kms_encode_xkb_key(xkb, [bor]ctx.screen, a, b, input::KEY_EV_RELEASE);
                                         if (.len(rel) > 0) { write_all_pty(master, [bor]rel); } else {};
                                     } else {};
                                 };
@@ -414,9 +404,11 @@ pro try_kms_gpu(
     face[bor]: plat::FontFace,
     cfg: app::Config,
     cfg_path: str,
+    cli_overrides[bor]: vec[str],
+    watched_dirs[bor]: vec[str],
 ): int = {
-    var gpu: plat::GpuRenderer = plat::term_gpu_open_kms(kms) || return kms_event_loop(kms, media, xkb, face, true, render::build_atlas_ft(face), cfg, cfg_path);
-    var rc: int = kms_gpu_loop([bor]gpu, media, kms, xkb, face, cfg, cfg_path);
+    var gpu: plat::GpuRenderer = plat::term_gpu_open_kms(kms) || return kms_event_loop(kms, media, xkb, face, true, render::build_atlas_ft(face), cfg, cfg_path, cli_overrides, watched_dirs);
+    var rc: int = kms_gpu_loop([bor]gpu, media, kms, xkb, face, cfg, cfg_path, cli_overrides, watched_dirs);
     plat::term_gpu_close([mov]gpu);
     return rc;
 };
@@ -427,34 +419,60 @@ pro run_with_font(
     xkb[bor]: plat::XkbMap,
     cfg: app::Config,
     cfg_path: str,
+    cli_overrides[bor]: vec[str],
+    watched_dirs[bor]: vec[str],
 ): int = {
     var scaled_px: int = kms_scaled_px(kms, cfg.font_size);
     var sz32: i32 = .narrow(scaled_px) || 15;
     var face: plat::FontFace = plat::term_font_open([bor]cfg.font_family, sz32) || return kms_loop_no_face(kms, media, xkb, cfg, cfg_path);
     render::apply_font_config([bor]face, cfg);
-    var rc: int = try_kms_gpu(kms, media, xkb, [bor]face, cfg, cfg_path);
+    var rc: int = try_kms_gpu(kms, media, xkb, [bor]face, cfg, cfg_path, cli_overrides, watched_dirs);
     plat::term_font_close([mov]face);
     return rc;
 };
 
-pro run_with_media(kms[bor]: plat::KmsSession, xkb[bor]: plat::XkbMap, cfg: app::Config, cfg_path: str): int = {
+pro run_with_media(
+    kms[bor]: plat::KmsSession,
+    xkb[bor]: plat::XkbMap,
+    cfg: app::Config,
+    cfg_path: str,
+    cli_overrides[bor]: vec[str],
+    watched_dirs[bor]: vec[str],
+): int = {
     var media: plat::MediaStore = plat::term_media_open() || return 2;
-    var rc: int = run_with_font(kms, [bor]media, xkb, cfg, cfg_path);
+    var rc: int = run_with_font(kms, [bor]media, xkb, cfg, cfg_path, cli_overrides, watched_dirs);
     plat::term_media_close([mov]media);
     return rc;
 };
 
-pro run_with_xkb(kms[bor]: plat::KmsSession, cfg: app::Config, cfg_path: str): int = {
+pro run_with_xkb(
+    kms[bor]: plat::KmsSession,
+    cfg: app::Config,
+    cfg_path: str,
+    cli_overrides[bor]: vec[str],
+    watched_dirs[bor]: vec[str],
+): int = {
     var xkb: plat::XkbMap = plat::term_xkb_open() || return 2;
-    var rc: int = run_with_media(kms, [bor]xkb, cfg, cfg_path);
+    var rc: int = run_with_media(kms, [bor]xkb, cfg, cfg_path, cli_overrides, watched_dirs);
     plat::term_xkb_close([mov]xkb);
     return rc;
 };
 
-pro[exp] run_kms(cfg: app::Config, cfg_path: str): int = {
+pro[exp] run_kms_ex(
+    cfg: app::Config,
+    cfg_path: str,
+    cli_overrides[bor]: vec[str],
+    watched_dirs[bor]: vec[str],
+): int = {
     var vt32: i32 = .narrow(cfg.vt_num) || 0;
     var kms: plat::KmsSession = plat::term_kms_open(vt32) || return 3;
-    var rc: int = run_with_xkb([bor]kms, cfg, cfg_path);
+    var rc: int = run_with_xkb([bor]kms, cfg, cfg_path, cli_overrides, watched_dirs);
     plat::term_kms_close([mov]kms);
     return rc;
+};
+
+pro[exp] run_kms(cfg: app::Config, cfg_path: str): int = {
+    var empty_ov: vec[str] = {};
+    var empty_wd: vec[str] = {};
+    return run_kms_ex(cfg, cfg_path, [bor]empty_ov, [bor]empty_wd);
 };

@@ -201,6 +201,7 @@ local function ensure_native()
     { "TERM_LIB_GBM", "gbm", "libgbm.so.1" },
     { "TERM_LIB_Z", "zlib", "libz.so.1" },
     { "TERM_LIB_PNG", "libpng", "libpng16.so.16" },
+    { "TERM_LIB_TURBOJPEG", "libturbojpeg", "libturbojpeg.so.0" },
     { "TERM_LIB_SYSTEMD", "libsystemd", "libsystemd.so.0" },
   }
   for _, entry in ipairs(lib_defs) do
@@ -215,7 +216,7 @@ local function ensure_native()
   for flag in (cflags_res.out or ""):gmatch("%S+") do
     base[#base + 1] = flag
   end
-  local sources = { "native/platform.c", "native/gpu.c", "native/sprites.c", "native/media.c", "native/dbus.c" }
+  local sources = { "native/platform.c", "native/gpu.c", "native/shaders.c", "native/sprites.c", "native/media.c", "native/dbus.c" }
   local objs = {}
   for _, src in ipairs(sources) do
     local obj = src:gsub("%.c$", ".o")
@@ -234,11 +235,30 @@ local function ensure_native()
   for _, obj in ipairs(objs) do sh.rm("-f", obj) end
 end
 
+local function ensure_terminfo()
+  local src = "share/terminfo/xterm-term.terminfo"
+  if not oslo.fs.stat(src) then return end
+  local has_tic = oslo.run{ "sh", "-c", "command -v tic", capture = true }
+  if not has_tic.ok then return end
+  oslo.run{ "tic", "-x", "-o", "share/terminfo", src }
+end
+
+make.recipe{
+  name = "terminfo",
+  desc = "compile share/terminfo/xterm-term.terminfo",
+  run = function()
+    need("tic", "tic (ncurses) is required to compile xterm-term.terminfo")
+    sh.tic("-x", "-o", "share/terminfo", "share/terminfo/xterm-term.terminfo")
+    print("compiled -> share/terminfo/x/xterm-term")
+  end,
+}
+
 make.recipe{
   name = "build",
   desc = "the binary",
   run = function()
     ensure_native()
+    ensure_terminfo()
     sh.fol("code", "--profile", PROFILE, "build")
     report(".fol/install/bin/" .. NAME)
   end,
@@ -317,7 +337,7 @@ make.recipe{
   desc = "remove every build output",
   run = function()
     oslo.run{ "fol", "tool", "clean" }
-    sh.rm("-rf", ".fol", NAME, "native/libterm_platform.a", "native/platform.o", "native/gpu.o", "native/sprites.o", "native/media.o", "native/dbus.o")
+    sh.rm("-rf", ".fol", NAME, "native/libterm_platform.a", "native/platform.o", "native/gpu.o", "native/shaders.o", "native/sprites.o", "native/media.o", "native/dbus.o")
   end,
 }
 
@@ -326,11 +346,19 @@ make.alias("c", "compile")
 
 make.recipe{
   name = "install",
-  desc = "put the binary in $PREFIX/bin",
+  desc = "put the binary, terminfo, and shell integration in $PREFIX",
   deps = { "build" },
   run = function()
     sh.install("-d", PREFIX .. "/bin")
     sh.install("-m", "0755", ".fol/install/bin/" .. NAME, PREFIX .. "/bin/" .. NAME)
+    if oslo.fs.stat("share/terminfo/x/xterm-term") then
+      sh.install("-d", PREFIX .. "/share/terminfo/x")
+      sh.install("-m", "0644", "share/terminfo/x/xterm-term", PREFIX .. "/share/terminfo/x/xterm-term")
+    end
+    if oslo.fs.stat("share/shell-integration/") then
+      sh.install("-d", PREFIX .. "/share/term/shell-integration")
+      sh.cp("-r", "share/shell-integration/.", PREFIX .. "/share/term/shell-integration/")
+    end
     print("installed -> " .. PREFIX .. "/bin/" .. NAME)
   end,
 }

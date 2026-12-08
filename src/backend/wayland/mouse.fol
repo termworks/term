@@ -1,0 +1,257 @@
+// Wayland mouse buttons, rectangular/semantic selection, draggable scrollbar, and drag auto-scroll.
+
+pro (WaylandCtx[mut, bor])copy_selection_by_policy(cfg: app::Config): non = {
+    var sel_t: str = self.screen.selected_text_ext(cfg.clipboard_trim_trailing_spaces);
+    if (.len(sel_t) == 0) { return; } else {};
+    self.client.set_primary(sel_t);
+    if (cfg.copy_on_select == app::COPY_ON_SELECT_CLIPBOARD) {
+        self.client.set_clipboard(sel_t);
+    } else {};
+    return;
+};
+
+pro (WaylandCtx[mut, bor])handle_mouse_button(
+    master: int,
+    cfg: app::Config,
+    code: int,
+    pressed: bol,
+): non = {
+    self.st.set_pointer_hidden_typing(false);
+    var es: int = self.client.effective_scale_120();
+    var px: int = self.client.pointer_x;
+    var py: int = self.client.pointer_y;
+    var mods: int = self.client.mods;
+
+    if (code == 272 and not pressed and self.st.sb_dragging) {
+        self.st.set_sb_drag(false, 0);
+        self.client.mark_dirty();
+        return;
+    } else {};
+
+    if (code == 272 and pressed and not self.screen.in_alt) {
+        var sbg: app::ScrollbarGeom = app::compute_scrollbar(
+            self.client.width, self.client.height, self.screen.sb_rows, self.screen.rows,
+            self.screen.view_offset, es, cfg.scrollbar_mode, self.st.sb_hover, self.st.sb_dragging,
+        );
+        if (sbg.visible and px >= sbg.hit_x) {
+            var pad_v: int = wayland::scale_px(4, es);
+            if (py >= sbg.thumb_y and py <= sbg.thumb_y + sbg.thumb_h) {
+                self.st.set_sb_drag(true, py - sbg.thumb_y);
+            } else {
+                var grab: int = sbg.thumb_h / 2;
+                self.st.set_sb_drag(true, grab);
+                var target: int = app::scrollbar_y_to_offset(py, grab, pad_v, sbg.track_h, self.screen.sb_rows);
+                self.screen.scroll_view(target - self.screen.view_offset);
+                self.st.set_full_upload(true);
+            };
+            self.client.mark_dirty();
+            return;
+        } else {};
+    } else {};
+
+    var pr: app::PadRect = app::compute_padding(
+        self.client.width, self.client.height, cfg.padding, cfg.cell_w, cfg.cell_h,
+        self.screen.cols, self.screen.rows, cfg.window_padding_balance,
+    );
+    var col: int = app::clamp_cursor((px - pr.left) / cfg.cell_w, self.screen.cols);
+    var row: int = app::clamp_cursor((py - pr.top) / cfg.cell_h, self.screen.rows);
+    var shift_bypass: bol = cfg.mouse_shift_capture and input::has_shift(mods);
+    var grabbed: bol = self.screen.mouse_mode > 0 and not shift_bypass;
+    var use_tui: bol = grabbed and (pressed or not self.st.local_sel_drag);
+
+    if (pressed) {
+        var press_act: int = input::match_mouse_map([bor]self.mm_table, code, input::MOUSE_EV_PRESS, mods, grabbed);
+        if (press_act == input::MACT_PASTE_SELECTION) {
+            var ptxt: str = self.client.read_primary();
+            if (.len(ptxt) > 0) { self.handle_paste_text(master, cfg, ptxt); } else {};
+            return;
+        } else {};
+        if (press_act == input::MACT_PASTE_CLIPBOARD) {
+            var ctxt: str = self.client.read_clipboard();
+            if (.len(ctxt) > 0) { self.handle_paste_text(master, cfg, ctxt); } else {};
+            return;
+        } else {};
+    } else {};
+
+    if (use_tui) {
+        var btn: int = input::evdev_mouse_button(code);
+        if (btn >= 0) {
+            if (pressed) {
+                self.st.set_mouse_held(btn);
+                self.st.set_last_mouse(col, row);
+            } else {
+                if (self.st.mouse_btn_held == btn) { self.st.set_mouse_held(0 - 1); } else {};
+            };
+            send_mouse_btn(master, [bor]self.screen, cfg, pr.left, pr.top, px, py, code, mods, pressed);
+        } else {};
+        return;
+    } else {};
+
+    if (code == 272) {
+        if (pressed) {
+            if (input::has_alt(mods) and not input::has_ctrl(mods)) {
+                self.screen.start_selection(col, row, 1, true);
+                self.st.set_local_drag(true);
+                self.client.mark_dirty();
+                return;
+            } else {};
+            if (input::has_shift(mods) and not input::has_ctrl(mods) and self.screen.sel_active) {
+                self.screen.extend_selection(col, row);
+                self.st.set_local_drag(true);
+                self.client.mark_dirty();
+                return;
+            } else {};
+            var cc: int = self.st.record_click(std::time::now_ms(), col, row, cfg.click_repeat_interval);
+            var[mut] mev: int = input::MOUSE_EV_CLICK;
+            if (cc == 2) { mev = input::MOUSE_EV_DOUBLE; } else {};
+            if (cc >= 3) { mev = input::MOUSE_EV_TRIPLE; } else {};
+            var mact: int = input::match_mouse_map([bor]self.mm_table, code, mev, mods, grabbed);
+            if (mact == input::MACT_OPEN_URL) {
+                var clicked_url: str = self.screen.url_at(col, row);
+                if (.len(clicked_url) > 0) {
+                    open_url_with_rules(clicked_url, cfg);
+                    self.st.set_local_drag(false);
+                    return;
+                } else {};
+            } else {};
+            if (mact == input::MACT_SELECT_OUTPUT) {
+                if (self.screen.select_output_at(row)) {
+                    self.copy_selection_by_policy(cfg);
+                    self.st.set_full_upload(true);
+                    self.client.mark_dirty();
+                } else {};
+                self.st.set_local_drag(false);
+                return;
+            } else {};
+            if (mact == input::MACT_EXTEND_SELECTION and self.screen.sel_active) {
+                self.screen.extend_selection(col, row);
+                self.st.set_local_drag(true);
+                self.client.mark_dirty();
+                return;
+            } else {};
+            if (not input::has_ctrl(mods)) {
+                self.screen.start_selection(col, row, cc, false);
+                if (cc >= 2) { self.copy_selection_by_policy(cfg); } else {};
+                self.client.mark_dirty();
+            } else {
+                self.st.set_local_drag(false);
+            };
+        } else {
+            self.st.set_local_drag(false);
+            self.st.set_drag_autoscroll(0, 0, 1);
+            if (self.st.click_count == 1 and not self.screen.sel_rect and self.screen.sel_start_col == self.screen.sel_end_col and self.screen.sel_start_row == self.screen.sel_end_row) {
+                self.screen.clear_selection();
+                if (cfg.cursor_click_to_move) {
+                    var mseq: vec[int] = self.screen.prompt_click_move_seq(col, row);
+                    if (.len(mseq) > 0) { write_all_pty(master, [bor]mseq); } else {};
+                } else {};
+                self.client.mark_dirty();
+            } else {
+                if (self.screen.sel_active) {
+                    self.copy_selection_by_policy(cfg);
+                } else {};
+            };
+        };
+    } else {};
+    return;
+};
+
+pro (WaylandCtx[mut, bor])handle_mouse_motion(
+    master: int,
+    cfg: app::Config,
+    px: int,
+    py: int,
+): non = {
+    self.st.set_pointer_hidden_typing(false);
+    var es: int = self.client.effective_scale_120();
+
+    if (self.st.sb_dragging and not self.screen.in_alt) {
+        var sbg: app::ScrollbarGeom = app::compute_scrollbar(
+            self.client.width, self.client.height, self.screen.sb_rows, self.screen.rows,
+            self.screen.view_offset, es, cfg.scrollbar_mode, true, true,
+        );
+        var pad_v: int = wayland::scale_px(4, es);
+        var target: int = app::scrollbar_y_to_offset(py, self.st.sb_grab_y, pad_v, sbg.track_h, self.screen.sb_rows);
+        if (target != self.screen.view_offset) {
+            self.screen.scroll_view(target - self.screen.view_offset);
+            self.st.set_full_upload(true);
+            self.client.mark_dirty();
+        } else {};
+        return;
+    } else {};
+
+    if (not self.screen.in_alt and self.screen.sb_rows > 0 and cfg.scrollbar_mode != app::SCROLLBAR_NEVER) {
+        var hit_x: int = .max(0, self.client.width - wayland::scale_px(16, es));
+        var now_hov: bol = px >= hit_x;
+        if (now_hov != self.st.sb_hover) {
+            self.st.set_sb_hover(now_hov);
+            self.client.mark_dirty();
+        } else {};
+    } else {
+        if (self.st.sb_hover) { self.st.set_sb_hover(false); self.client.mark_dirty(); } else {};
+    };
+
+    var pr: app::PadRect = app::compute_padding(
+        self.client.width, self.client.height, cfg.padding, cfg.cell_w, cfg.cell_h,
+        self.screen.cols, self.screen.rows, cfg.window_padding_balance,
+    );
+    var mods: int = self.client.mods;
+    var col: int = app::clamp_cursor((px - pr.left) / cfg.cell_w, self.screen.cols);
+    var row: int = app::clamp_cursor((py - pr.top) / cfg.cell_h, self.screen.rows);
+    var shift_bypass: bol = cfg.mouse_shift_capture and input::has_shift(mods);
+
+    if (self.st.local_sel_drag) {
+        var grid_bot: int = pr.top + (self.screen.rows * cfg.cell_h);
+        if (py < pr.top) {
+            var[mut] lines: int = 1;
+            if (pr.top - py > cfg.cell_h * 2) { lines = 2; } else {};
+            self.st.set_drag_autoscroll(0 - 1, col, lines);
+        } else {
+            if (py >= grid_bot) {
+                var[mut] lines: int = 1;
+                if (py - grid_bot > cfg.cell_h * 2) { lines = 2; } else {};
+                self.st.set_drag_autoscroll(1, col, lines);
+            } else {
+                self.st.set_drag_autoscroll(0, col, 1);
+            };
+        };
+        if (col != self.screen.sel_end_col or row != self.screen.sel_end_row) {
+            self.screen.update_sel_end(col, row);
+            self.client.mark_dirty();
+        } else {};
+        return;
+    } else {};
+
+    if (self.screen.mouse_mode > 0 and not shift_bypass) {
+        if (not self.screen.mouse_sgr_pixels and col == self.st.last_mouse_col and row == self.st.last_mouse_row) {
+            return;
+        } else {};
+        self.st.set_last_mouse(col, row);
+        var held: int = self.st.mouse_btn_held;
+        send_mouse_motion(master, [bor]self.screen, cfg, pr.left, pr.top, px, py, held, mods);
+    } else {
+        self.screen.set_hover_url(col, row, input::has_ctrl(mods));
+    };
+    return;
+};
+
+pro (WaylandCtx[mut, bor])handle_mouse_leave(master: int, cfg: app::Config): non = {
+    self.screen.set_hover_url(0 - 1, 0 - 1, false);
+    self.st.set_mouse_held(0 - 1);
+    self.st.set_last_mouse(0 - 1, 0 - 1);
+    if (self.st.sb_hover) { self.st.set_sb_hover(false); self.client.mark_dirty(); } else {};
+    if (self.screen.mouse_mode == 1003 and (self.screen.mouse_sgr or self.screen.mouse_sgr_pixels)) {
+        var pr: app::PadRect = app::compute_padding(
+            self.client.width, self.client.height, cfg.padding, cfg.cell_w, cfg.cell_h,
+            self.screen.cols, self.screen.rows, cfg.window_padding_balance,
+        );
+        var col: int = app::clamp_cursor((self.client.pointer_x - pr.left) / cfg.cell_w, self.screen.cols);
+        var row: int = app::clamp_cursor((self.client.pointer_y - pr.top) / cfg.cell_h, self.screen.rows);
+        var px_x: int = clamp_px(self.client.pointer_x, pr.left, self.screen.cols * cfg.cell_w);
+        var px_y: int = clamp_px(self.client.pointer_y, pr.top, self.screen.rows * cfg.cell_h);
+        var fmt: int = input::mouse_format_for(self.screen.mouse_sgr_pixels, self.screen.mouse_sgr, self.screen.mouse_urxvt, self.screen.mouse_utf8);
+        var seq: vec[int] = input::encode_mouse_event(1003, fmt, 35, self.client.mods, col, row, px_x, px_y, false);
+        write_all_pty(master, [bor]seq);
+    } else {};
+    return;
+};

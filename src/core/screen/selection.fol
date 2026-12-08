@@ -1,0 +1,235 @@
+// Linear and rectangular selection, scrollback-safe text extraction, and drag auto-scroll.
+
+fun is_word_cp_with(cp: int, extra[bor]: vec[int]): bol = {
+    if ((cp >= 48 and cp <= 57) or (cp >= 65 and cp <= 90) or (cp >= 97 and cp <= 122)) {
+        return true;
+    } else {};
+    if (cp >= 128) { return true; } else {};
+    var n: int = .len(extra);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (cp == extra[i]) { return true; } else {};
+        i = i + 1;
+    };
+    return false;
+};
+
+pro[exp] (Screen[mut, bor])set_selection_word_chars(chars: str): non = {
+    self.sel_word_chars = chars;
+    return;
+};
+
+pro[exp] (Screen[mut, bor])start_selection(col: int, row: int, clicks: int, rect: bol): non = {
+    if (not rect and clicks >= 3) {
+        self.sel_rect = false;
+        self.select_line(row);
+        return;
+    } else {};
+    if (not rect and clicks == 2) {
+        self.sel_rect = false;
+        self.select_word(col, row);
+        return;
+    } else {};
+    self.sel_active = true;
+    self.sel_rect = rect;
+    self.sel_start_col = col;
+    self.sel_start_row = row;
+    self.sel_end_col = col;
+    self.sel_end_row = row;
+    self.mark_all_dirty();
+    return;
+};
+
+pro[exp] (Screen[mut, bor])extend_selection(col: int, row: int): non = {
+    if (not self.sel_active) {
+        self.sel_active = true;
+        self.sel_rect = false;
+        self.sel_start_col = col;
+        self.sel_start_row = row;
+    } else {};
+    self.sel_end_col = col;
+    self.sel_end_row = row;
+    self.mark_all_dirty();
+    return;
+};
+
+pro[exp] (Screen[mut, bor])autoscroll_drag(dir: int, col: int, lines: int): non = {
+    if (not self.sel_active or lines <= 0) { return; } else {};
+    if (dir < 0) {
+        self.scroll_view(lines);
+        self.sel_end_row = 0;
+        self.sel_end_col = app::clamp_cursor(col, self.cols);
+        self.mark_all_dirty();
+        return;
+    } else {};
+    if (dir > 0) {
+        self.scroll_view(0 - lines);
+        self.sel_end_row = self.rows - 1;
+        self.sel_end_col = app::clamp_cursor(col, self.cols);
+        self.mark_all_dirty();
+    } else {};
+    return;
+};
+
+fun[exp] (Screen[bor])is_selected(col: int, row: int): bol = {
+    if (not self.sel_active) { return false; } else {};
+    if (self.sel_rect) {
+        var r0: int = .min(self.sel_start_row, self.sel_end_row);
+        var r1: int = .max(self.sel_start_row, self.sel_end_row);
+        var c0: int = .min(self.sel_start_col, self.sel_end_col);
+        var c1: int = .max(self.sel_start_col, self.sel_end_col);
+        return row >= r0 and row <= r1 and col >= c0 and col <= c1;
+    } else {};
+    var[mut] r0: int = self.sel_start_row;
+    var[mut] c0: int = self.sel_start_col;
+    var[mut] r1: int = self.sel_end_row;
+    var[mut] c1: int = self.sel_end_col;
+    if (r0 > r1 or (r0 == r1 and c0 > c1)) {
+        var tr: int = r0;
+        var tc: int = c0;
+        r0 = r1;
+        c0 = c1;
+        r1 = tr;
+        c1 = tc;
+    } else {};
+    if (row < r0 or row > r1) { return false; } else {};
+    if (row == r0 and col < c0) { return false; } else {};
+    if (row == r1 and col > c1) { return false; } else {};
+    return true;
+};
+
+fun[exp] (Screen[bor])selected_text_ext(trim_trailing: bol): str = {
+    if (not self.sel_active) { return ""; } else {};
+    var rect: bol = self.sel_rect;
+    var[mut] r0: int = self.sel_start_row;
+    var[mut] c0: int = self.sel_start_col;
+    var[mut] r1: int = self.sel_end_row;
+    var[mut] c1: int = self.sel_end_col;
+    if (rect) {
+        r0 = .min(self.sel_start_row, self.sel_end_row);
+        r1 = .max(self.sel_start_row, self.sel_end_row);
+        c0 = .min(self.sel_start_col, self.sel_end_col);
+        c1 = .max(self.sel_start_col, self.sel_end_col);
+    } else {
+        if (r0 > r1 or (r0 == r1 and c0 > c1)) {
+            var tr: int = r0;
+            var tc: int = c0;
+            r0 = r1;
+            c0 = c1;
+            r1 = tr;
+            c1 = tc;
+        } else {};
+    };
+    var live_cells: vec[Cell] = self.cells;
+    var live_wrap: vec[int] = self.wrapped;
+    var sb_cells: vec[Cell] = self.sb_cells;
+    var sb_wrap: vec[int] = self.sb_wrapped;
+    var cl_cps: vec[int] = self.cluster_cps;
+    var cl_off: vec[int] = self.cluster_off;
+    var cl_len: vec[int] = self.cluster_len;
+    var cl_off_n: int = .len(cl_off);
+    var cl_cps_n: int = .len(cl_cps);
+    var cols: int = self.cols;
+    var rows: int = self.rows;
+    var sb_cols: int = self.sb_cols;
+    var sb_rows: int = self.sb_rows;
+    var sb_head: int = self.sb_head;
+    var[mut] view_off: int = 0;
+    if (not self.in_alt) { view_off = self.view_offset; } else {};
+    var[mut] out: str = "";
+    var[mut] prev_wrapped: bol = false;
+    var[mut] r: int = r0;
+    loop (r <= r1) {
+        var[mut] cs: int = 0;
+        var[mut] ce: int = cols - 1;
+        if (rect) {
+            cs = .max(0, c0);
+            ce = .min(cols - 1, c1);
+        } else {
+            if (r == r0) { cs = .max(0, c0); } else {};
+            if (r == r1) { ce = .min(cols - 1, c1); } else {};
+        };
+        var[mut] abs_r: int = r;
+        if (not self.in_alt) { abs_r = sb_rows - view_off + r; } else {};
+        var[mut] row_wrapped: bol = false;
+        if (not rect) {
+            if (not self.in_alt and abs_r >= 0 and abs_r < sb_rows) {
+                var pw: int = (sb_head + abs_r) % MAX_SCROLLBACK;
+                if (pw >= 0 and pw < .len(sb_wrap)) { row_wrapped = sb_wrap[pw] != 0; } else {};
+            } else {
+                var[mut] lrw: int = abs_r;
+                if (not self.in_alt) { lrw = abs_r - sb_rows; } else {};
+                if (lrw >= 0 and lrw < .len(live_wrap)) { row_wrapped = live_wrap[lrw] != 0; } else {};
+            };
+        } else {};
+        var[mut] line_bytes: vec[int] = {};
+        var[mut] last_nonspace: int = 0 - 1;
+        var[mut] c: int = cs;
+        loop (c <= ce) {
+            var[mut] cp: int = 32;
+            var[mut] flags: int = 0;
+            var[mut] cid: int = 0;
+            if (not self.in_alt and abs_r >= 0 and abs_r < sb_rows) {
+                if (c < sb_cols) {
+                    var phys: int = (sb_head + abs_r) % MAX_SCROLLBACK;
+                    var soff: int = (phys * sb_cols) + c;
+                    if (soff >= 0 and soff < .len(sb_cells)) {
+                        cp = sb_cells[soff].cp;
+                        flags = sb_cells[soff].flags;
+                        cid = sb_cells[soff].cluster_id;
+                    } else {};
+                } else {};
+            } else {
+                var[mut] lr: int = abs_r;
+                if (not self.in_alt) { lr = abs_r - sb_rows; } else {};
+                if (lr >= 0 and lr < rows and c >= 0 and c < cols) {
+                    var lc: Cell = live_cells[(lr * cols) + c];
+                    cp = lc.cp;
+                    flags = lc.flags;
+                    cid = lc.cluster_id;
+                } else {};
+            };
+            if (.bit_and(flags, FLAG_WIDE_TAIL + FLAG_WIDE_SPACER) == 0) {
+                if (cid > 0 and cid <= cl_off_n) {
+                    var off: int = cl_off[cid - 1];
+                    var clen: int = cl_len[cid - 1];
+                    var[mut] k: int = 0;
+                    loop (k < clen and off + k < cl_cps_n) {
+                        var ubytes: vec[int] = encode_utf8_cp(cl_cps[off + k]);
+                        var[mut] ui: int = 0;
+                        loop (ui < .len(ubytes)) { line_bytes.push(ubytes[ui]); ui = ui + 1; };
+                        k = k + 1;
+                    };
+                    last_nonspace = .len(line_bytes) - 1;
+                } else {
+                    var ubytes: vec[int] = encode_utf8_cp(cp);
+                    var[mut] ui: int = 0;
+                    loop (ui < .len(ubytes)) { line_bytes.push(ubytes[ui]); ui = ui + 1; };
+                    if (cp != 32 and cp >= 32) { last_nonspace = .len(line_bytes) - 1; } else {};
+                };
+            } else {};
+            c = c + 1;
+        };
+        if (r > r0 and (rect or not prev_wrapped)) {
+            out = out + "\n";
+        } else {};
+        if (not rect and row_wrapped and r < r1 and not trim_trailing) {
+            if (.len(line_bytes) > 0) { out = out + .str_from_bytes(line_bytes); } else {};
+        } else {
+            var[mut] trimmed: vec[int] = {};
+            var[mut] i: int = 0;
+            loop (i <= last_nonspace) {
+                trimmed.push(line_bytes[i]);
+                i = i + 1;
+            };
+            if (.len(trimmed) > 0) { out = out + .str_from_bytes(trimmed); } else {};
+        };
+        prev_wrapped = row_wrapped;
+        r = r + 1;
+    };
+    return out;
+};
+
+fun[exp] (Screen[bor])selected_text(): str = {
+    return self.selected_text_ext(false);
+};

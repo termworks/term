@@ -10,6 +10,7 @@ let
     pkgs.harfbuzz
     pkgs.zlib
     pkgs.libpng
+    pkgs.libjpeg_turbo
     pkgs.libxkbcommon
     pkgs.libdrm
     pkgs.libglvnd

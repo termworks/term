@@ -1,0 +1,205 @@
+// Built-in '+' utility subcommands: show-config, validate-config, list-themes, install-terminfo, ssh.
+use std: pkg = {"std"};
+use plat: pkg = {"plat"};
+use app: loc = {"../core/app"};
+use config: loc = {"../core/config"};
+use osc: loc = {"../core/screen/osc"};
+
+fun cli_bytes_to_str(buf[bor]: vec[int], count: int): str = {
+    var n: int = .min(count, .len(buf));
+    var[mut] out: str = "";
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var b: int = buf[i];
+        if (b >= 0 and b <= 255) { out = out + .byte_to_str(b); } else {};
+        i = i + 1;
+    };
+    return out;
+};
+
+fun ansi_swatch(rgb: int): str = {
+    if (rgb < 0) { return "  "; } else {};
+    var r: int = .bit_and(rgb / 65536, 255);
+    var g: int = .bit_and(rgb / 256, 255);
+    var b: int = .bit_and(rgb, 255);
+    var esc: str = .byte_to_str(27);
+    return esc + "[48;2;" + std::fmt::int_to_str(r) + ";" + std::fmt::int_to_str(g) + ";" + std::fmt::int_to_str(b) + "m  " + esc + "[0m";
+};
+
+fun pad_right(s: str, width: int): str = {
+    var[mut] out: str = s;
+    loop (.len(out) < width) { out = out + " "; };
+    return out;
+};
+
+pro cmd_show_config(args[bor]: vec[str]): int = {
+    var[mut] cfg_path: str = config::default_config_path();
+    var[mut] scheme: int = 1;
+    var[mut] pass_args: vec[str] = {};
+    var n: int = .len(args);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var a: str = args[i];
+        if ((a == "-c" or a == "--config") and i + 1 < n) {
+            cfg_path = args[i + 1];
+            i = i + 2;
+        } else {
+            if (std::strn::starts_with(a, "--config=")) {
+                cfg_path = std::strn::sub(a, 9, .len(a) - 9);
+                i = i + 1;
+            } else {
+                if (a == "--scheme" and i + 1 < n) {
+                    if (args[i + 1] == "light") { scheme = 2; } else { scheme = 1; };
+                    i = i + 2;
+                } else {
+                    pass_args.push(a);
+                    i = i + 1;
+                };
+            };
+        };
+    };
+    var res: config::LoadResult = config::load_config_full(app::default_config(), cfg_path, false);
+    var[mut] cfg: app::Config = res.cfg;
+    if (.len(pass_args) > 0) {
+        var home: str = std::os::env("HOME");
+        var cli_res: config::CliApplyResult = config::apply_cli_args(cfg, [bor]pass_args, home);
+        if (not cli_res.ok) {
+            std::io::write_err(cli_res.err + "\n");
+            return 2;
+        } else {};
+        cfg = cli_res.cfg;
+    } else {};
+    var themed: app::Config = config::apply_theme_for_scheme(cfg, scheme);
+    std::io::echo_str(config::format_active_config(themed));
+    return 0;
+};
+
+pro cmd_validate_config(args[bor]: vec[str]): int = {
+    var[mut] cfg_path: str = config::default_config_path();
+    var n: int = .len(args);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var a: str = args[i];
+        if ((a == "-c" or a == "--config") and i + 1 < n) {
+            cfg_path = args[i + 1];
+            i = i + 2;
+        } else {
+            i = i + 1;
+        };
+    };
+    var res: config::LoadResult = config::load_config_full(app::default_config(), cfg_path, true);
+    var ds: vec[config::ConfigDiag] = res.diags;
+    var dn: int = .len(ds);
+    var[mut] di: int = 0;
+    loop (di < dn) {
+        var d: config::ConfigDiag = ds[di];
+        var[mut] sev: str = "warn";
+        if (d.level == config::DIAG_ERROR) { sev = "error"; } else {};
+        std::io::write_err(d.file + ":" + std::fmt::int_to_str(d.line) + ": [" + sev + "] " + d.message + "\n");
+        di = di + 1;
+    };
+    if (res.had_errors) {
+        return 1;
+    } else {};
+    var fcnt: int = .len(res.loaded_files);
+    std::io::echo_str("OK (" + std::fmt::int_to_str(fcnt) + " files checked)");
+    return 0;
+};
+
+pro cmd_list_themes(): int = {
+    var names: vec[str] = config::list_all_theme_names();
+    var n: int = .len(names);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var nm: str = names[i];
+        var td: config::ThemeDef = config::resolve_theme(nm);
+        var[mut] line: str = pad_right(nm, 22) + " ";
+        if (td.found) {
+            line = line + ansi_swatch(td.bg_rgb) + ansi_swatch(td.fg_rgb) + ansi_swatch(td.cursor_rgb) + " ";
+            var pal: vec[int] = td.palette;
+            var[mut] pi: int = 0;
+            loop (pi < 16 and pi < .len(pal)) {
+                line = line + ansi_swatch(pal[pi]);
+                pi = pi + 1;
+            };
+        } else {};
+        std::io::echo_str(line);
+        i = i + 1;
+    };
+    return 0;
+};
+
+pro find_terminfo_src(): str = {
+    var env_dir: str = std::os::env("TERM_RESOURCES_DIR");
+    if (.len(env_dir) > 0) {
+        var p0: str = std::path::join(std::path::join(env_dir, "terminfo"), "xterm-term.terminfo");
+        if (.file_exists(p0)) { return p0; } else {};
+    } else {};
+    var pwd: str = std::os::env("PWD");
+    if (.len(pwd) > 0) {
+        var p1: str = std::path::join(std::path::join(std::path::join(pwd, "share"), "terminfo"), "xterm-term.terminfo");
+        if (.file_exists(p1)) { return p1; } else {};
+    } else {};
+    if (.file_exists("share/terminfo/xterm-term.terminfo")) { return "share/terminfo/xterm-term.terminfo"; } else {};
+    if (.file_exists("/usr/local/share/term/terminfo/xterm-term.terminfo")) { return "/usr/local/share/term/terminfo/xterm-term.terminfo"; } else {};
+    if (.file_exists("/usr/share/term/terminfo/xterm-term.terminfo")) { return "/usr/share/term/terminfo/xterm-term.terminfo"; } else {};
+    return "";
+};
+
+pro cmd_install_terminfo(): int = {
+    var src: str = find_terminfo_src();
+    if (.len(src) == 0) {
+        std::io::write_err("term +install-terminfo: xterm-term.terminfo not found\n");
+        return 1;
+    } else {};
+    var home: str = std::os::env("HOME");
+    var[mut] out_dir: str = "";
+    if (.len(home) > 0) { out_dir = std::path::join(home, ".terminfo"); } else {};
+    var[mut] argv: vec[str] = { "-x" };
+    if (.len(out_dir) > 0) {
+        argv.push("-o");
+        argv.push(out_dir);
+    } else {};
+    argv.push(src);
+    var pid: int = std::os::spawn("tic", argv);
+    if (pid < 0) {
+        std::io::write_err("term +install-terminfo: failed to spawn tic\n");
+        return 1;
+    } else {};
+    var rc: int = std::os::await_child(pid);
+    if (rc == 0) {
+        std::io::echo_str("installed xterm-term terminfo into " + out_dir);
+    } else {};
+    return rc;
+};
+
+pro cmd_ssh(args[bor]: vec[str]): int = {
+    var[mut] argv: vec[str] = { "TERM=xterm-256color", "ssh" };
+    var n: int = .len(args);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        argv.push(args[i]);
+        i = i + 1;
+    };
+    var pid: int = std::os::spawn("env", argv);
+    if (pid < 0) {
+        std::io::write_err("term +ssh: failed to spawn ssh\n");
+        return 1;
+    } else {};
+    return std::os::await_child(pid);
+};
+
+pro[exp] run_subcommand(sub: str, args[bor]: vec[str]): int = {
+    if (sub == "+show-config") { return cmd_show_config(args); } else {};
+    if (sub == "+validate-config") { return cmd_validate_config(args); } else {};
+    if (sub == "+list-themes") { return cmd_list_themes(); } else {};
+    if (sub == "+list-fonts") { return cmd_list_fonts(); } else {};
+    if (sub == "+show-key") { return cmd_show_key(); } else {};
+    if (sub == "+icat") { return cmd_icat(args); } else {};
+    if (sub == "+show-face") { return cmd_show_face(args); } else {};
+    if (sub == "+install-terminfo") { return cmd_install_terminfo(); } else {};
+    if (sub == "+ssh") { return cmd_ssh(args); } else {};
+    std::io::write_err("unknown subcommand: " + sub + "\n");
+    std::io::write_err("available: +show-config +validate-config +list-themes +list-fonts +show-key +icat +show-face +install-terminfo +ssh\n");
+    return 2;
+};

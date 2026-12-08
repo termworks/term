@@ -1,0 +1,243 @@
+// Safe URL/path parser and configurable shell-free open_actions command dispatcher.
+
+typ[exp] OpenCmd: rec = {
+    valid: bol,
+    prog: str,
+    args: vec[str],
+};
+
+typ ParsedTarget: rec = {
+    valid: bol,
+    url: str,
+    scheme: str,
+    path: str,
+    fragment: str,
+    ext: str,
+};
+
+fun oa_split_ws(s: str): vec[str] = {
+    var bs: vec[int] = .str_bytes(s);
+    var n: int = .len(bs);
+    var[mut] out: vec[str] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        loop (i < n and (bs[i] == 32 or bs[i] == 9)) { i = i + 1; };
+        var st: int = i;
+        loop (i < n and bs[i] != 32 and bs[i] != 9) { i = i + 1; };
+        if (i > st) { out.push(std::strn::sub(s, st, i - st)); } else {};
+    };
+    return out;
+};
+
+fun oa_is_digits(s: str): bol = {
+    var bs: vec[int] = .str_bytes(s);
+    var n: int = .len(bs);
+    if (n == 0) { return false; } else {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (bs[i] < 48 or bs[i] > 57) { return false; } else {};
+        i = i + 1;
+    };
+    return true;
+};
+
+fun oa_ext_of(path: str): str = {
+    var bs: vec[int] = .str_bytes(path);
+    var n: int = .len(bs);
+    var[mut] i: int = n - 1;
+    loop (i >= 0) {
+        if (bs[i] == 47) { return ""; } else {};
+        if (bs[i] == 46 and i + 1 < n) {
+            return ascii_lower(std::strn::sub(path, i + 1, n - i - 1));
+        } else {};
+        i = i - 1;
+    };
+    return "";
+};
+
+fun parse_open_target(raw: str): ParsedTarget = {
+    var empty: ParsedTarget = { valid = false, url = "", scheme = "", path = "", fragment = "", ext = "" };
+    var t: str = std::strn::trim(raw);
+    var bs: vec[int] = .str_bytes(t);
+    var n: int = .len(bs);
+    if (n < 2 or n > 2048 or bs[0] == 45) { return empty; } else {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (bs[i] < 32 or bs[i] == 127) { return empty; } else {};
+        i = i + 1;
+    };
+    var low: str = ascii_lower(t);
+    if (std::strn::starts_with(low, "javascript:") or std::strn::starts_with(low, "data:") or std::strn::starts_with(low, "vbscript:")) {
+        return empty;
+    } else {};
+
+    var[mut] scheme: str = "";
+    var[mut] body: str = t;
+    var[mut] url: str = t;
+    if (std::strn::starts_with(low, "https://")) { scheme = "https"; body = std::strn::sub(t, 8, n - 8); } else {
+        if (std::strn::starts_with(low, "http://")) { scheme = "http"; body = std::strn::sub(t, 7, n - 7); } else {
+            if (std::strn::starts_with(low, "file://")) { scheme = "file"; body = std::strn::sub(t, 7, n - 7); } else {
+                if (std::strn::starts_with(low, "mailto:")) { scheme = "mailto"; body = std::strn::sub(t, 7, n - 7); } else {
+                    if (std::strn::starts_with(low, "ssh://")) { scheme = "ssh"; body = std::strn::sub(t, 6, n - 6); } else {
+                        if (std::strn::starts_with(t, "/") or std::strn::starts_with(t, "./") or std::strn::starts_with(t, "~/")) {
+                            scheme = "file";
+                            body = t;
+                            url = "file://" + t;
+                        } else {
+                            return empty;
+                        };
+                    };
+                };
+            };
+        };
+    };
+
+    var[mut] path: str = body;
+    var[mut] frag: str = "";
+    var hash_pos: int = std::strn::find(body, "#");
+    if (hash_pos >= 0) {
+        path = std::strn::sub(body, 0, hash_pos);
+        frag = std::strn::sub(body, hash_pos + 1, .len(body) - hash_pos - 1);
+    } else {
+        if (scheme == "file") {
+            var pbs: vec[int] = .str_bytes(body);
+            var pn: int = .len(pbs);
+            var[mut] ci: int = pn - 1;
+            loop (ci > 0) {
+                if (pbs[ci] == 47) { break; } else {};
+                if (pbs[ci] == 58) {
+                    var tail: str = std::strn::sub(body, ci + 1, pn - ci - 1);
+                    if (oa_is_digits(tail)) {
+                        var head: str = std::strn::sub(body, 0, ci);
+                        path = head;
+                        frag = tail;
+                        var[mut] ci2: int = ci - 1;
+                        loop (ci2 > 0) {
+                            if (pbs[ci2] == 47) { break; } else {};
+                            if (pbs[ci2] == 58) {
+                                var mid: str = std::strn::sub(body, ci2 + 1, ci - ci2 - 1);
+                                if (oa_is_digits(mid)) {
+                                    path = std::strn::sub(body, 0, ci2);
+                                    frag = mid;
+                                } else {};
+                                break;
+                            } else {};
+                            ci2 = ci2 - 1;
+                        };
+                    } else {};
+                    break;
+                } else {};
+                ci = ci - 1;
+            };
+        } else {};
+    };
+    if (.len(path) == 0 or std::strn::starts_with(path, "-")) { return empty; } else {};
+    return { valid = true, url = url, scheme = scheme, path = path, fragment = frag, ext = oa_ext_of(path) };
+};
+
+fun oa_in_csv(csv: str, needle: str): bol = {
+    var parts: vec[str] = split_by(csv, ",");
+    var n: int = .len(parts);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (ascii_lower(std::strn::trim(parts[i])) == needle) { return true; } else {};
+        i = i + 1;
+    };
+    return false;
+};
+
+fun oa_subst(tok: str, tgt: ParsedTarget, editor_env: str): str = {
+    var[mut] out: str = tok;
+    var[mut] line_v: str = "1";
+    if (oa_is_digits(tgt.fragment)) { line_v = tgt.fragment; } else {};
+    out = oa_replace_all(out, "{url}", tgt.url);
+    out = oa_replace_all(out, "{path}", tgt.path);
+    out = oa_replace_all(out, "{fragment}", tgt.fragment);
+    out = oa_replace_all(out, "{line}", line_v);
+    out = oa_replace_all(out, "{editor}", editor_env);
+    return out;
+};
+
+fun oa_replace_all(s: str, needle: str, rep: str): str = {
+    var nlen: int = .len(needle);
+    if (nlen == 0) { return s; } else {};
+    var[mut] cur: str = s;
+    var[mut] out: str = "";
+    var[mut] guard: int = 0;
+    loop (guard < 16) {
+        var idx: int = std::strn::find(cur, needle);
+        if (idx < 0) { return out + cur; } else {};
+        out = out + std::strn::sub(cur, 0, idx) + rep;
+        cur = std::strn::sub(cur, idx + nlen, .len(cur) - idx - nlen);
+        guard = guard + 1;
+    };
+    return out + cur;
+};
+
+fun match_open_rule(rule: str, tgt: ParsedTarget, editor_env: str): OpenCmd = {
+    var empty: OpenCmd = { valid = false, prog = "", args = {} };
+    var arrow: int = std::strn::find(rule, "=>");
+    if (arrow <= 0) { return empty; } else {};
+    var lhs: str = std::strn::trim(std::strn::sub(rule, 0, arrow));
+    var rhs: str = std::strn::trim(std::strn::sub(rule, arrow + 2, .len(rule) - arrow - 2));
+    if (.len(lhs) == 0 or .len(rhs) == 0) { return empty; } else {};
+    var clauses: vec[str] = oa_split_ws(lhs);
+    var cn: int = .len(clauses);
+    var[mut] i: int = 0;
+    loop (i < cn) {
+        var cl: str = clauses[i];
+        var col: int = std::strn::find(cl, ":");
+        if (col <= 0) { return empty; } else {};
+        var ck: str = ascii_lower(std::strn::sub(cl, 0, col));
+        var cv: str = std::strn::sub(cl, col + 1, .len(cl) - col - 1);
+        if (ck == "protocol") {
+            if (not oa_in_csv(cv, tgt.scheme)) { return empty; } else {};
+        } else {
+            if (ck == "ext") {
+                if (.len(tgt.ext) == 0 or not oa_in_csv(cv, tgt.ext)) { return empty; } else {};
+            } else {
+                if (ck == "fragment") {
+                    var low_v: str = ascii_lower(cv);
+                    if (low_v == "any" and .len(tgt.fragment) == 0) { return empty; } else {};
+                    if (low_v == "num" and not oa_is_digits(tgt.fragment)) { return empty; } else {};
+                } else {
+                    if (ck == "url") {
+                        if (std::strn::find(tgt.url, cv) < 0) { return empty; } else {};
+                    } else {
+                        return empty;
+                    };
+                };
+            };
+        };
+        i = i + 1;
+    };
+    var toks: vec[str] = oa_split_ws(rhs);
+    if (.len(toks) == 0) { return empty; } else {};
+    var prog: str = oa_subst(toks[0], tgt, editor_env);
+    if (.len(prog) == 0) { return empty; } else {};
+    var[mut] args: vec[str] = {};
+    var[mut] ti: int = 1;
+    loop (ti < .len(toks)) {
+        var sub: str = oa_subst(toks[ti], tgt, editor_env);
+        if (.len(sub) > 0) { args.push(sub); } else {};
+        ti = ti + 1;
+    };
+    return { valid = true, prog = prog, args = args };
+};
+
+fun[exp] resolve_open_command(raw_target: str, rules[bor]: vec[str], editor_env: str): OpenCmd = {
+    var empty: OpenCmd = { valid = false, prog = "", args = {} };
+    var tgt: ParsedTarget = parse_open_target(raw_target);
+    if (not tgt.valid) { return empty; } else {};
+    var rn: int = .len(rules);
+    var[mut] i: int = 0;
+    loop (i < rn) {
+        var cmd: OpenCmd = match_open_rule(rules[i], tgt, editor_env);
+        if (cmd.valid) { return cmd; } else {};
+        i = i + 1;
+    };
+    if (tgt.scheme == "file" and oa_is_digits(tgt.fragment) and .len(editor_env) > 0) {
+        return { valid = true, prog = editor_env, args = { "+" + tgt.fragment, tgt.path } };
+    } else {};
+    return { valid = true, prog = "xdg-open", args = { tgt.url } };
+};

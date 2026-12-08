@@ -1,0 +1,312 @@
+// Wayland canonical keybind action executor, safe paste, banners, hints, and scrollback export.
+
+pro open_url_with_rules(raw_url: str, cfg: app::Config): non = {
+    var rules: vec[str] = cfg.open_actions;
+    var editor: str = std::os::env("EDITOR");
+    var cmd: osc::OpenCmd = osc::resolve_open_command(raw_url, [bor]rules, editor);
+    if (not cmd.valid or .len(cmd.prog) == 0) { return; } else {};
+    var pid: int = std::os::spawn(cmd.prog, cmd.args);
+    return;
+};
+
+pro (WaylandCtx[mut, bor])commit_paste_raw(master: int, cfg: app::Config, raw: str): non = {
+    var at_prompt: bol = self.screen.shell.in_prompt and not self.screen.shell.cmd_running;
+    var prepped: str = grid::prepare_paste_text(
+        raw, cfg.clipboard_trim_trailing_spaces, cfg.quote_urls_at_prompt, at_prompt,
+    );
+    var pasted: vec[int] = input::wrap_paste(prepped, self.screen.bracketed_paste);
+    write_all_pty(master, [bor]pasted);
+    self.client.mark_dirty();
+    return;
+};
+
+pro (WaylandCtx[mut, bor])handle_paste_text(master: int, cfg: app::Config, raw: str): non = {
+    if (.len(raw) == 0) { return; } else {};
+    var chk: grid::PasteCheck = grid::classify_paste(
+        raw, self.screen.bracketed_paste, cfg.clipboard_paste_protection, cfg.paste_confirm_large,
+    );
+    if (chk.needs_confirm) {
+        self.screen.open_paste_banner(raw, chk.reason, chk.line_count, chk.byte_len);
+        self.st.set_full_upload(true);
+        self.client.mark_dirty();
+        return;
+    } else {};
+    self.commit_paste_raw(master, cfg, raw);
+    return;
+};
+
+pro (WaylandCtx[mut, bor])handle_banner_key(master: int, cfg: app::Config, evdev: int, mods: int, utf32: int): non = {
+    var is_yes: bol = (evdev == input::KEY_ENTER) or (utf32 == 121) or (utf32 == 89);
+    var is_no: bol = (evdev == input::KEY_ESC) or (utf32 == 110) or (utf32 == 78) or (input::has_ctrl(mods) and evdev == input::KEY_C);
+    if (is_yes) {
+        var bkind: int = self.screen.banner_kind;
+        var pend: str = self.screen.pending_paste;
+        self.screen.clear_banner();
+        self.st.set_full_upload(true);
+        if (bkind == app::BANNER_PASTE and .len(pend) > 0) {
+            self.commit_paste_raw(master, cfg, pend);
+        } else {
+            if (bkind == app::BANNER_CLOSE) {
+                self.client.mark_closed();
+            } else {};
+        };
+        return;
+    } else {};
+    if (is_no) {
+        self.screen.clear_banner();
+        self.st.set_full_upload(true);
+        self.client.mark_dirty();
+    } else {};
+    return;
+};
+
+pro (WaylandCtx[mut, bor])handle_hints_key(master: int, cfg: app::Config, evdev: int, utf32: int): non = {
+    var out: grid::HintKeyOutcome = self.screen.hints_handle_key(evdev, utf32);
+    self.st.set_full_upload(true);
+    self.client.mark_dirty();
+    if (not out.matched or .len(out.text) == 0) { return; } else {};
+    if (out.action == grid::HINT_ACT_OPEN) {
+        open_url_with_rules(out.text, cfg);
+        return;
+    } else {};
+    if (out.action == grid::HINT_ACT_COPY) {
+        self.client.set_clipboard(out.text);
+        self.client.set_primary(out.text);
+        return;
+    } else {};
+    if (out.action == grid::HINT_ACT_INSERT) {
+        self.commit_paste_raw(master, cfg, out.text);
+    } else {};
+    return;
+};
+
+pro (WaylandCtx[mut, bor])export_scrollback_action(master: int, cfg: app::Config, mode: str, last_cmd_only: bol): non = {
+    var include_ansi: bol = mode != "plain";
+    var data: str = self.screen.dump_scrollback_ansi(include_ansi, last_cmd_only);
+    var path: str = "/tmp/term-scrollback-" + int_tag(std::os::ppid()) + "-" + int_tag(std::time::now_ms()) + ".txt";
+    var wrc: int = std::fs::write_file(path, data);
+    if (wrc < 0) { return; } else {};
+    if (mode == "copy") {
+        self.client.set_clipboard(path);
+        self.client.set_primary(path);
+        return;
+    } else {};
+    if (mode == "paste") {
+        self.commit_paste_raw(master, cfg, path);
+        return;
+    } else {};
+    var[mut] pager: str = cfg.scrollback_pager;
+    if (pager == "$EDITOR") {
+        var ed: str = std::os::env("EDITOR");
+        if (.len(ed) > 0) { pager = ed; } else { pager = "less -R +G"; };
+    } else {};
+    var[mut] bin: str = std::os::env("TERM_BIN");
+    if (.len(bin) == 0) { bin = "term"; } else {};
+    var sh_cmd: str = pager + " \"$1\"; rm -f \"$1\"";
+    var pid: int = std::os::spawn(bin, { "--title", "term scrollback", "-e", "/bin/sh", "-c", sh_cmd, "_", path });
+    return;
+};
+
+pro (WaylandCtx[mut, bor])open_hints_param(param: str, cfg: app::Config): bol = {
+    var[mut] mode: int = grid::HINT_URL;
+    var[mut] act: int = grid::HINT_ACT_OPEN;
+    var[mut] rx: str = "";
+    var p: str = std::strn::trim(param);
+    if (.len(p) > 0) {
+        var c1: int = std::strn::find(p, ":");
+        var[mut] m_str: str = p;
+        var[mut] rest: str = "";
+        if (c1 > 0) {
+            m_str = std::strn::sub(p, 0, c1);
+            rest = std::strn::sub(p, c1 + 1, .len(p) - c1 - 1);
+        } else {};
+        if (m_str == "path" or m_str == "paths") { mode = grid::HINT_PATH; } else {};
+        if (m_str == "hash" or m_str == "hashes") { mode = grid::HINT_HASH; } else {};
+        if (m_str == "ip" or m_str == "ips") { mode = grid::HINT_IP; } else {};
+        if (m_str == "line" or m_str == "lines") { mode = grid::HINT_LINE; } else {};
+        if (m_str == "regex") { mode = grid::HINT_REGEX; } else {};
+        if (.len(rest) > 0) {
+            var c2: int = std::strn::find(rest, ":");
+            var[mut] a_str: str = rest;
+            if (c2 > 0) {
+                a_str = std::strn::sub(rest, 0, c2);
+                rx = std::strn::sub(rest, c2 + 1, .len(rest) - c2 - 1);
+            } else {};
+            if (a_str == "copy") { act = grid::HINT_ACT_COPY; } else {};
+            if (a_str == "insert") { act = grid::HINT_ACT_INSERT; } else {};
+        } else {};
+    } else {};
+    var lps: vec[str] = cfg.link_patterns;
+    var ok: bol = self.screen.open_hints(mode, act, rx, cfg.hints_alphabet, [bor]lps);
+    if (ok) {
+        self.st.set_full_upload(true);
+        self.client.mark_dirty();
+    } else {};
+    return ok;
+};
+
+pro (WaylandCtx[mut, bor])execute_action(
+    m: input::KeybindMatch,
+    master: int,
+    cfg: app::Config,
+    base_font_size: int,
+    base_opacity: int,
+    allow_zoom_search: bol,
+): bol = {
+    var act: int = m.action;
+    if (act == input::ACT_COPY_TO_CLIPBOARD) {
+        if (not self.screen.sel_active) { return false; } else {};
+        var sel: str = self.screen.selected_text_ext(cfg.clipboard_trim_trailing_spaces);
+        if (.len(sel) == 0) { return false; } else {};
+        self.client.set_clipboard(sel);
+        if (cfg.selection_clear_on_copy) { self.screen.clear_selection(); self.client.mark_dirty(); } else {};
+        return true;
+    } else {};
+    if (act == input::ACT_PASTE_FROM_CLIPBOARD) {
+        var clip: str = self.client.read_clipboard();
+        if (.len(clip) > 0) { self.handle_paste_text(master, cfg, clip); return true; } else {};
+        return false;
+    } else {};
+    if (act == input::ACT_PASTE_FROM_SELECTION) {
+        var prim: str = self.client.read_primary();
+        if (.len(prim) > 0) { self.handle_paste_text(master, cfg, prim); return true; } else {};
+        return false;
+    } else {};
+    if (act == input::ACT_INCREASE_FONT_SIZE and allow_zoom_search) {
+        var step: int = .max(1, m.param_int);
+        var next: int = .min(72, cfg.font_size + step);
+        if (next != cfg.font_size) { self.st.set_zoom(next); return true; } else {};
+        return false;
+    } else {};
+    if (act == input::ACT_DECREASE_FONT_SIZE and allow_zoom_search) {
+        var step: int = .max(1, m.param_int);
+        var next: int = .max(8, cfg.font_size - step);
+        if (next != cfg.font_size) { self.st.set_zoom(next); return true; } else {};
+        return false;
+    } else {};
+    if (act == input::ACT_RESET_FONT_SIZE and allow_zoom_search) {
+        if (base_font_size != cfg.font_size) { self.st.set_zoom(base_font_size); return true; } else {};
+        return false;
+    } else {};
+    if (act == input::ACT_SCROLL_PAGE_UP) {
+        self.screen.scroll_view(.max(1, self.screen.rows / 2));
+        self.st.set_full_upload(true);
+        self.client.mark_dirty();
+        return true;
+    } else {};
+    if (act == input::ACT_SCROLL_PAGE_DOWN) {
+        self.screen.scroll_view(0 - .max(1, self.screen.rows / 2));
+        self.st.set_full_upload(true);
+        self.client.mark_dirty();
+        return true;
+    } else {};
+    if (act == input::ACT_SCROLL_PAGE_LINES) {
+        self.screen.scroll_view(m.param_int);
+        self.st.set_full_upload(true);
+        self.client.mark_dirty();
+        return true;
+    } else {};
+    if (act == input::ACT_SCROLL_TO_TOP) {
+        self.screen.scroll_view(self.screen.sb_rows);
+        self.st.set_full_upload(true);
+        self.client.mark_dirty();
+        return true;
+    } else {};
+    if (act == input::ACT_SCROLL_TO_BOTTOM) {
+        self.screen.scroll_view(0 - self.screen.view_offset);
+        self.st.set_full_upload(true);
+        self.client.mark_dirty();
+        return true;
+    } else {};
+    if (act == input::ACT_SCROLL_TO_PROMPT) {
+        var[mut] dir: int = m.param_int;
+        if (dir == 0) { dir = 0 - 1; } else {};
+        self.screen.jump_prompt(dir);
+        self.st.set_full_upload(true);
+        self.client.mark_dirty();
+        return true;
+    } else {};
+    if (act == input::ACT_START_SEARCH and allow_zoom_search) {
+        if (m.param == "regex") { self.screen.set_search_regex(true); } else {};
+        self.screen.open_search();
+        self.st.set_full_upload(true);
+        self.client.mark_dirty();
+        return true;
+    } else {};
+    if (act == input::ACT_SEARCH_NEXT) { self.screen.search_step(1); self.st.set_full_upload(true); self.client.mark_dirty(); return true; } else {};
+    if (act == input::ACT_SEARCH_PREV) { self.screen.search_step(0 - 1); self.st.set_full_upload(true); self.client.mark_dirty(); return true; } else {};
+    if (act == input::ACT_CLEAR_SCREEN) {
+        var clr: vec[int] = .str_bytes(.byte_to_str(27) + "[3J" + .byte_to_str(27) + "[2J" + .byte_to_str(27) + "[H");
+        self.screen.feed([bor]clr);
+        self.st.set_full_upload(true);
+        self.client.mark_dirty();
+        return true;
+    } else {};
+    if (act == input::ACT_RESET) { self.screen.full_reset(); self.st.set_full_upload(true); self.client.mark_dirty(); return true; } else {};
+    if (act == input::ACT_RELOAD_CONFIG) { self.st.set_pending_reload(true); return true; } else {};
+    if (act == input::ACT_HINTS) { return self.open_hints_param(m.param, cfg); } else {};
+    if (act == input::ACT_WRITE_SCROLLBACK_FILE) { self.export_scrollback_action(master, cfg, m.param, false); return true; } else {};
+    if (act == input::ACT_OPEN_SCROLLBACK_PAGER) { self.export_scrollback_action(master, cfg, "open", m.param == "output"); return true; } else {};
+    if (act == input::ACT_SHOW_LAST_CMD_OUTPUT) { self.export_scrollback_action(master, cfg, "open", true); return true; } else {};
+    if (act == input::ACT_INCREASE_OPACITY and cfg.dynamic_background_opacity) {
+        var next: int = .min(100, cfg.opacity + .max(1, m.param_int));
+        self.st.set_pending_opacity(next);
+        return true;
+    } else {};
+    if (act == input::ACT_DECREASE_OPACITY and cfg.dynamic_background_opacity) {
+        var next: int = .max(0, cfg.opacity - .max(1, m.param_int));
+        self.st.set_pending_opacity(next);
+        return true;
+    } else {};
+    if (act == input::ACT_RESET_OPACITY and cfg.dynamic_background_opacity) {
+        self.st.set_pending_opacity(base_opacity);
+        return true;
+    } else {};
+    if (act == input::ACT_SET_BG_OPACITY and cfg.dynamic_background_opacity) {
+        self.st.set_pending_opacity(.max(0, .min(100, m.param_int)));
+        return true;
+    } else {};
+    if (act == input::ACT_TOGGLE_MARKER) {
+        var col: int = std::strn::find(m.param, ":");
+        if (col > 0) {
+            var sl: int = std::strn::to_int(std::strn::sub(m.param, 0, col), 1);
+            var pat: str = std::strn::sub(m.param, col + 1, .len(m.param) - col - 1);
+            var ok: bol = self.screen.toggle_marker(sl, pat, true);
+            self.st.set_full_upload(true);
+            self.client.mark_dirty();
+            return true;
+        } else {};
+        return false;
+    } else {};
+    if (act == input::ACT_REMOVE_MARKER) {
+        var sl: int = std::strn::to_int(m.param, 0);
+        self.screen.clear_markers(sl);
+        self.st.set_full_upload(true);
+        self.client.mark_dirty();
+        return true;
+    } else {};
+    if (act == input::ACT_SCROLL_TO_MARK) {
+        var[mut] dir: int = 0 - 1;
+        if (m.param == "next" or m.param == "1") { dir = 1; } else {};
+        var ok: bol = self.screen.scroll_to_mark(dir);
+        if (ok) { self.st.set_full_upload(true); self.client.mark_dirty(); } else {};
+        return ok;
+    } else {};
+    if (act == input::ACT_SELECT_LAST_OUTPUT) {
+        if (self.screen.select_output_at(self.screen.cur_row)) {
+            self.copy_selection_by_policy(cfg);
+            self.st.set_full_upload(true);
+            self.client.mark_dirty();
+            return true;
+        } else {};
+        return false;
+    } else {};
+    if (act == input::ACT_ACTIVATE_KEY_TABLE) { self.st.activate_kb_table(m.param, false); return true; } else {};
+    if (act == input::ACT_ACTIVATE_KEY_TABLE_ONCE) { self.st.activate_kb_table(m.param, true); return true; } else {};
+    if (act == input::ACT_DEACTIVATE_KEY_TABLE) { self.st.deactivate_kb_table(); return true; } else {};
+    if (act == input::ACT_DEACTIVATE_ALL_KEY_TABLES) { self.st.deactivate_all_kb_tables(); return true; } else {};
+    if (act == input::ACT_TEXT) { var b: vec[int] = .str_bytes(m.param); write_all_pty(master, [bor]b); return true; } else {};
+    if (act == input::ACT_CSI) { var b: vec[int] = .str_bytes(.byte_to_str(27) + "[" + m.param); write_all_pty(master, [bor]b); return true; } else {};
+    if (act == input::ACT_ESC) { var b: vec[int] = .str_bytes(.byte_to_str(27) + m.param); write_all_pty(master, [bor]b); return true; } else {};
+    return false;
+};

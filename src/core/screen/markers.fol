@@ -1,0 +1,153 @@
+// Persistent live regex markers (mark1..3) with per-row flag evaluation and jump.
+
+fun make_empty_markers(): vec[str] = {
+    return { "", "", "" };
+};
+
+fun make_empty_marker_progs(): vec[RegexProg] = {
+    var empty: RegexProg = { ops = {}, classes = {}, valid = false, icase = false };
+    return { empty, empty, empty };
+};
+
+fun marker_bit_for(slot: int): int = {
+    if (slot == 1) { return FLAG_MARK1; } else {};
+    if (slot == 2) { return FLAG_MARK2; } else {};
+    return FLAG_MARK3;
+};
+
+pro[exp] (Screen[mut, bor])toggle_marker(slot: int, pattern: str, icase: bol): bol = {
+    var[mut] s: int = slot;
+    if (s < 1) { s = 1; } else {};
+    if (s > 3) { s = 3; } else {};
+    var idx: int = s - 1;
+    var[mut] pats: vec[str] = self.marker_patterns;
+    var[mut] progs: vec[RegexProg] = self.marker_progs;
+    if (.len(pattern) == 0 or pats[idx] == pattern) {
+        pats[idx] = "";
+        progs[idx] = { ops = {}, classes = {}, valid = false, icase = false };
+        self.marker_patterns = pats;
+        self.marker_progs = progs;
+        self.mark_all_dirty();
+        return false;
+    } else {};
+    var compiled: RegexProg = regex_compile(pattern, icase);
+    if (not compiled.valid) { return false; } else {};
+    pats[idx] = pattern;
+    progs[idx] = compiled;
+    self.marker_patterns = pats;
+    self.marker_progs = progs;
+    self.mark_all_dirty();
+    return true;
+};
+
+pro[exp] (Screen[mut, bor])clear_markers(slot: int): non = {
+    if (slot <= 0) {
+        self.marker_patterns = make_empty_markers();
+        self.marker_progs = make_empty_marker_progs();
+        self.mark_all_dirty();
+        return;
+    } else {};
+    if (slot >= 1 and slot <= 3) {
+        var[mut] pats: vec[str] = self.marker_patterns;
+        var[mut] progs: vec[RegexProg] = self.marker_progs;
+        pats[slot - 1] = "";
+        progs[slot - 1] = { ops = {}, classes = {}, valid = false, icase = false };
+        self.marker_patterns = pats;
+        self.marker_progs = progs;
+        self.mark_all_dirty();
+    } else {};
+    return;
+};
+
+fun[exp] (Screen[bor])has_active_markers(): bol = {
+    var pats: vec[str] = self.marker_patterns;
+    var[mut] i: int = 0;
+    loop (i < .len(pats)) {
+        if (.len(pats[i]) > 0) { return true; } else {};
+        i = i + 1;
+    };
+    return false;
+};
+
+fun[exp] (Screen[bor])row_marker_flags(vis_row: int): vec[int] = {
+    if (not self.has_active_markers()) { return {}; } else {};
+    var cols: int = self.cols;
+    if (vis_row < 0 or vis_row >= self.rows or cols <= 0) { return {}; } else {};
+    var line_bytes: vec[int] = .str_bytes(self.row_ascii_line(vis_row));
+    var[mut] out: vec[int] = {};
+    var[mut] c: int = 0;
+    loop (c < cols) { out.push(0); c = c + 1; };
+    var progs: vec[RegexProg] = self.marker_progs;
+    var[mut] slot: int = 0;
+    loop (slot < 3 and slot < .len(progs)) {
+        var prog: RegexProg = progs[slot];
+        if (prog.valid) {
+            var bit: int = marker_bit_for(slot + 1);
+            var hits: vec[int] = regex_find_all([bor]prog, [bor]line_bytes, 64);
+            var hn: int = .len(hits);
+            var[mut] hi: int = 0;
+            loop (hi + 1 < hn) {
+                var c0: int = hits[hi];
+                var clen: int = hits[hi + 1];
+                var[mut] k: int = 0;
+                loop (k < clen and c0 + k < cols) {
+                    out[c0 + k] = .bit_or(out[c0 + k], bit);
+                    k = k + 1;
+                };
+                hi = hi + 2;
+            };
+        } else {};
+        slot = slot + 1;
+    };
+    return out;
+};
+
+fun (Screen[bor])abs_row_matches_any_marker(live[bor]: vec[Cell], sb[bor]: vec[Cell], abs_row: int): bol = {
+    var cols: int = self.cols;
+    var[mut] row_b: vec[int] = {};
+    var[mut] c: int = 0;
+    loop (c < cols) {
+        var cp: int = self.abs_row_cp(live, sb, abs_row, c);
+        if (cp >= 32 and cp < 127) { row_b.push(cp); } else { row_b.push(32); };
+        c = c + 1;
+    };
+    var progs: vec[RegexProg] = self.marker_progs;
+    var[mut] s: int = 0;
+    loop (s < 3 and s < .len(progs)) {
+        var p: RegexProg = progs[s];
+        if (p.valid) {
+            var hit: vec[int] = regex_find_all([bor]p, [bor]row_b, 1);
+            if (.len(hit) >= 2 and hit[1] > 0) { return true; } else {};
+        } else {};
+        s = s + 1;
+    };
+    return false;
+};
+
+pro[exp] (Screen[mut, bor])scroll_to_mark(dir: int): bol = {
+    if (self.in_alt or not self.has_active_markers()) { return false; } else {};
+    var live: vec[Cell] = self.cells;
+    var sb: vec[Cell] = self.sb_cells;
+    var total: int = self.sb_rows + self.rows;
+    var cur_top: int = self.sb_rows - self.view_offset;
+    if (dir < 0) {
+        var[mut] r: int = cur_top - 1;
+        loop (r >= 0) {
+            if (self.abs_row_matches_any_marker([bor]live, [bor]sb, r)) {
+                self.scroll_to_abs_row(r);
+                return true;
+            } else {};
+            r = r - 1;
+        };
+    } else {
+        var[mut] r: int = cur_top + 1;
+        loop (r < total) {
+            if (self.abs_row_matches_any_marker([bor]live, [bor]sb, r)) {
+                self.scroll_to_abs_row(r);
+                return true;
+            } else {};
+            r = r + 1;
+        };
+    };
+    return false;
+};
