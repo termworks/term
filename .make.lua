@@ -199,6 +199,8 @@ local function ensure_native()
     { "TERM_LIB_EGL", "egl", "libEGL.so.1" },
     { "TERM_LIB_GLES", "glesv2", "libGLESv2.so.2" },
     { "TERM_LIB_GBM", "gbm", "libgbm.so.1" },
+    { "TERM_LIB_Z", "zlib", "libz.so.1" },
+    { "TERM_LIB_PNG", "libpng", "libpng16.so.16" },
   }
   for _, entry in ipairs(lib_defs) do
     local path = pkg_lib_path(entry[2], entry[3])
@@ -209,7 +211,7 @@ local function ensure_native()
   for flag in (cflags_res.out or ""):gmatch("%S+") do
     base[#base + 1] = flag
   end
-  local sources = { "native/platform.c", "native/gpu.c", "native/sprites.c" }
+  local sources = { "native/platform.c", "native/gpu.c", "native/sprites.c", "native/media.c" }
   local objs = {}
   for _, src in ipairs(sources) do
     local obj = src:gsub("%.c$", ".o")
@@ -311,7 +313,7 @@ make.recipe{
   desc = "remove every build output",
   run = function()
     oslo.run{ "fol", "tool", "clean" }
-    sh.rm("-rf", ".fol", NAME, "native/libterm_platform.a", "native/platform.o", "native/gpu.o", "native/sprites.o")
+    sh.rm("-rf", ".fol", NAME, "native/libterm_platform.a", "native/platform.o", "native/gpu.o", "native/sprites.o", "native/media.o")
   end,
 }
 

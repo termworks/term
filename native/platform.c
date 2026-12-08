@@ -21,6 +21,7 @@
 #include FT_MULTIPLE_MASTERS_H
 #include <fontconfig/fontconfig.h>
 #include <xkbcommon/xkbcommon.h>
+#include <xkbcommon/xkbcommon-compose.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 #include <libseat.h>
@@ -37,12 +38,16 @@
 #define KMS_EV_SEAT_DISABLED 4
 #define KMS_EV_CLOSED 5
 #define KMS_EV_RESIZED 6
+#define KMS_EV_KEY_REPEAT 7
 
 #define MOD_SHIFT 1
 #define MOD_CTRL 2
 #define MOD_ALT 4
 #define MOD_SUPER 8
 #define MOD_CAPS 16
+#define MOD_NUM 32
+#define MOD_HYPER 64
+#define MOD_META 128
 
 void *term_dlopen_or(const char *soname, const char *fallback) {
     void *h = dlopen(soname, RTLD_NOW | RTLD_LOCAL);
@@ -1541,7 +1546,22 @@ struct xkb_api {
         struct xkb_state *, xkb_mod_mask_t, xkb_mod_mask_t, xkb_mod_mask_t,
         xkb_layout_index_t, xkb_layout_index_t, xkb_layout_index_t);
     uint32_t (*state_key_get_utf32)(struct xkb_state *, xkb_keycode_t);
+    xkb_keysym_t (*state_key_get_one_sym)(struct xkb_state *, xkb_keycode_t);
+    uint32_t (*keysym_to_utf32)(xkb_keysym_t);
+    int (*keymap_key_get_syms_by_level)(
+        struct xkb_keymap *, xkb_keycode_t, xkb_layout_index_t, xkb_level_index_t, const xkb_keysym_t **);
     xkb_mod_index_t (*keymap_mod_get_index)(struct xkb_keymap *, const char *);
+    struct xkb_compose_table *(*compose_table_new_from_locale)(
+        struct xkb_context *, const char *, enum xkb_compose_compile_flags);
+    void (*compose_table_unref)(struct xkb_compose_table *);
+    struct xkb_compose_state *(*compose_state_new)(
+        struct xkb_compose_table *, enum xkb_compose_state_flags);
+    void (*compose_state_unref)(struct xkb_compose_state *);
+    enum xkb_compose_feed_result (*compose_state_feed)(struct xkb_compose_state *, xkb_keysym_t);
+    enum xkb_compose_status (*compose_state_get_status)(struct xkb_compose_state *);
+    xkb_keysym_t (*compose_state_get_one_sym)(struct xkb_compose_state *);
+    int (*compose_state_get_utf8)(struct xkb_compose_state *, char *, size_t);
+    void (*compose_state_reset)(struct xkb_compose_state *);
 };
 
 struct term_xkb {
@@ -1554,6 +1574,12 @@ struct term_xkb {
     xkb_mod_mask_t alt_bit;
     xkb_mod_mask_t super_bit;
     xkb_mod_mask_t caps_bit;
+    xkb_mod_mask_t num_bit;
+    xkb_mod_mask_t hyper_bit;
+    xkb_mod_mask_t meta_bit;
+    xkb_layout_index_t active_group;
+    struct xkb_compose_table *compose_table;
+    struct xkb_compose_state *compose_state;
 };
 
 static void cache_xkb_mod_bits(struct term_xkb *x) {
@@ -1561,7 +1587,10 @@ static void cache_xkb_mod_bits(struct term_xkb *x) {
     x->caps_bit = 2u;
     x->ctrl_bit = 4u;
     x->alt_bit = 8u;
+    x->num_bit = 16u;
+    x->hyper_bit = 32u;
     x->super_bit = 64u;
+    x->meta_bit = 0u;
     if (!x->keymap || !x->api.keymap_mod_get_index) return;
     xkb_mod_index_t idx;
     idx = x->api.keymap_mod_get_index(x->keymap, XKB_MOD_NAME_SHIFT);
@@ -1572,8 +1601,55 @@ static void cache_xkb_mod_bits(struct term_xkb *x) {
     if (idx != XKB_MOD_INVALID) x->ctrl_bit = 1u << idx;
     idx = x->api.keymap_mod_get_index(x->keymap, XKB_MOD_NAME_ALT);
     if (idx != XKB_MOD_INVALID) x->alt_bit = 1u << idx;
+    idx = x->api.keymap_mod_get_index(x->keymap, XKB_MOD_NAME_NUM);
+    if (idx != XKB_MOD_INVALID) x->num_bit = 1u << idx;
+    idx = x->api.keymap_mod_get_index(x->keymap, "Hyper");
+    if (idx == XKB_MOD_INVALID) idx = x->api.keymap_mod_get_index(x->keymap, "Mod3");
+    if (idx != XKB_MOD_INVALID) x->hyper_bit = 1u << idx;
     idx = x->api.keymap_mod_get_index(x->keymap, XKB_MOD_NAME_LOGO);
     if (idx != XKB_MOD_INVALID) x->super_bit = 1u << idx;
+    idx = x->api.keymap_mod_get_index(x->keymap, "Meta");
+    if (idx != XKB_MOD_INVALID) x->meta_bit = 1u << idx;
+}
+
+static uint32_t utf8_first_cp(const char *s, int len) {
+    if (!s || len <= 0) return 0;
+    const uint8_t *u = (const uint8_t *)s;
+    if (u[0] < 0x80u) return u[0];
+    if ((u[0] & 0xE0u) == 0xC0u && len >= 2) {
+        return ((uint32_t)(u[0] & 0x1Fu) << 6) | (uint32_t)(u[1] & 0x3Fu);
+    }
+    if ((u[0] & 0xF0u) == 0xE0u && len >= 3) {
+        return ((uint32_t)(u[0] & 0x0Fu) << 12) | ((uint32_t)(u[1] & 0x3Fu) << 6) | (uint32_t)(u[2] & 0x3Fu);
+    }
+    if ((u[0] & 0xF8u) == 0xF0u && len >= 4) {
+        return ((uint32_t)(u[0] & 0x07u) << 18) | ((uint32_t)(u[1] & 0x3Fu) << 12) |
+               ((uint32_t)(u[2] & 0x3Fu) << 6) | (uint32_t)(u[3] & 0x3Fu);
+    }
+    return 0;
+}
+
+static void xkb_init_compose(struct term_xkb *x) {
+    if (!x->api.compose_table_new_from_locale || !x->api.compose_state_new ||
+        !x->api.compose_state_feed || !x->api.compose_state_get_status ||
+        !x->api.compose_state_reset) {
+        return;
+    }
+    const char *loc = getenv("LC_ALL");
+    if (!loc || !loc[0]) loc = getenv("LC_CTYPE");
+    if (!loc || !loc[0]) loc = getenv("LANG");
+    if (!loc || !loc[0]) loc = "C.UTF-8";
+
+    x->compose_table = x->api.compose_table_new_from_locale(x->ctx, loc, XKB_COMPOSE_COMPILE_NO_FLAGS);
+    if (!x->compose_table) {
+        x->compose_table = x->api.compose_table_new_from_locale(x->ctx, "en_US.UTF-8", XKB_COMPOSE_COMPILE_NO_FLAGS);
+    }
+    if (!x->compose_table) {
+        x->compose_table = x->api.compose_table_new_from_locale(x->ctx, "C", XKB_COMPOSE_COMPILE_NO_FLAGS);
+    }
+    if (x->compose_table) {
+        x->compose_state = x->api.compose_state_new(x->compose_table, XKB_COMPOSE_STATE_NO_FLAGS);
+    }
 }
 
 int term_xkb_open(struct term_xkb **out_xkb) {
@@ -1595,7 +1671,19 @@ int term_xkb_open(struct term_xkb **out_xkb) {
     *(void **)&x->api.state_unref = dlsym(x->api.lib, "xkb_state_unref");
     *(void **)&x->api.state_update_mask = dlsym(x->api.lib, "xkb_state_update_mask");
     *(void **)&x->api.state_key_get_utf32 = dlsym(x->api.lib, "xkb_state_key_get_utf32");
+    *(void **)&x->api.state_key_get_one_sym = dlsym(x->api.lib, "xkb_state_key_get_one_sym");
+    *(void **)&x->api.keysym_to_utf32 = dlsym(x->api.lib, "xkb_keysym_to_utf32");
+    *(void **)&x->api.keymap_key_get_syms_by_level = dlsym(x->api.lib, "xkb_keymap_key_get_syms_by_level");
     *(void **)&x->api.keymap_mod_get_index = dlsym(x->api.lib, "xkb_keymap_mod_get_index");
+    *(void **)&x->api.compose_table_new_from_locale = dlsym(x->api.lib, "xkb_compose_table_new_from_locale");
+    *(void **)&x->api.compose_table_unref = dlsym(x->api.lib, "xkb_compose_table_unref");
+    *(void **)&x->api.compose_state_new = dlsym(x->api.lib, "xkb_compose_state_new");
+    *(void **)&x->api.compose_state_unref = dlsym(x->api.lib, "xkb_compose_state_unref");
+    *(void **)&x->api.compose_state_feed = dlsym(x->api.lib, "xkb_compose_state_feed");
+    *(void **)&x->api.compose_state_get_status = dlsym(x->api.lib, "xkb_compose_state_get_status");
+    *(void **)&x->api.compose_state_get_one_sym = dlsym(x->api.lib, "xkb_compose_state_get_one_sym");
+    *(void **)&x->api.compose_state_get_utf8 = dlsym(x->api.lib, "xkb_compose_state_get_utf8");
+    *(void **)&x->api.compose_state_reset = dlsym(x->api.lib, "xkb_compose_state_reset");
 
     if (!x->api.context_new || !x->api.context_unref || !x->api.keymap_new_from_names ||
         !x->api.keymap_new_from_string || !x->api.keymap_unref || !x->api.state_new ||
@@ -1615,12 +1703,15 @@ int term_xkb_open(struct term_xkb **out_xkb) {
         x->state = x->api.state_new(x->keymap);
         cache_xkb_mod_bits(x);
     }
+    xkb_init_compose(x);
     *out_xkb = x;
     return 0;
 }
 
 void term_xkb_close(struct term_xkb *x) {
     if (!x) return;
+    if (x->compose_state && x->api.compose_state_unref) x->api.compose_state_unref(x->compose_state);
+    if (x->compose_table && x->api.compose_table_unref) x->api.compose_table_unref(x->compose_table);
     if (x->state && x->api.state_unref) x->api.state_unref(x->state);
     if (x->keymap && x->api.keymap_unref) x->api.keymap_unref(x->keymap);
     if (x->ctx && x->api.context_unref) x->api.context_unref(x->ctx);
@@ -1642,18 +1733,88 @@ int term_xkb_load_keymap(struct term_xkb *x, const char *keymap_str) {
     if (x->keymap) x->api.keymap_unref(x->keymap);
     x->keymap = km;
     x->state = st;
+    x->active_group = 0;
     cache_xkb_mod_bits(x);
+    if (x->compose_state && x->api.compose_state_reset) {
+        x->api.compose_state_reset(x->compose_state);
+    }
     return 0;
 }
 
-int term_xkb_key_utf32(struct term_xkb *x, int evdev_code, int mods_mask) {
-    if (!x || !x->state || evdev_code < 0) return 0;
+void term_xkb_set_group(struct term_xkb *x, int group) {
+    if (!x) return;
+    x->active_group = (group >= 0) ? (xkb_layout_index_t)group : 0u;
+}
+
+static void xkb_apply_text_mods(struct term_xkb *x, int mods_mask) {
     xkb_mod_mask_t depressed = 0;
     xkb_mod_mask_t locked = 0;
     if (mods_mask & MOD_SHIFT) depressed |= x->shift_bit;
     if (mods_mask & MOD_CAPS) locked |= x->caps_bit;
-    x->api.state_update_mask(x->state, depressed, 0, locked, 0, 0, 0);
+    if (mods_mask & MOD_NUM) locked |= x->num_bit;
+    x->api.state_update_mask(x->state, depressed, 0, locked, 0, 0, x->active_group);
+}
+
+int term_xkb_key_utf32(struct term_xkb *x, int evdev_code, int mods_mask) {
+    if (!x || !x->state || evdev_code < 0) return 0;
+    xkb_apply_text_mods(x, mods_mask);
     return (int)x->api.state_key_get_utf32(x->state, (xkb_keycode_t)(evdev_code + 8));
+}
+
+int term_xkb_key_feed(struct term_xkb *x, int evdev_code, int mods_mask) {
+    if (!x || !x->state || evdev_code < 0) return 0;
+    xkb_apply_text_mods(x, mods_mask);
+    xkb_keycode_t kc = (xkb_keycode_t)(evdev_code + 8);
+    if ((mods_mask & (MOD_CTRL | MOD_ALT | MOD_SUPER | MOD_HYPER | MOD_META)) != 0) {
+        return (int)x->api.state_key_get_utf32(x->state, kc);
+    }
+    if (x->compose_state && x->api.state_key_get_one_sym) {
+        xkb_keysym_t sym = x->api.state_key_get_one_sym(x->state, kc);
+        if (sym != XKB_KEY_NoSymbol) {
+            enum xkb_compose_feed_result res = x->api.compose_state_feed(x->compose_state, sym);
+            enum xkb_compose_status st = x->api.compose_state_get_status(x->compose_state);
+            if (res == XKB_COMPOSE_FEED_ACCEPTED && st == XKB_COMPOSE_COMPOSING) {
+                return -1;
+            }
+            if (st == XKB_COMPOSE_COMPOSED) {
+                uint32_t cp = 0;
+                if (x->api.compose_state_get_one_sym && x->api.keysym_to_utf32) {
+                    xkb_keysym_t csym = x->api.compose_state_get_one_sym(x->compose_state);
+                    if (csym != XKB_KEY_NoSymbol) cp = x->api.keysym_to_utf32(csym);
+                }
+                if (cp == 0 && x->api.compose_state_get_utf8) {
+                    char buf[32];
+                    int n = x->api.compose_state_get_utf8(x->compose_state, buf, sizeof(buf));
+                    if (n > 0) cp = utf8_first_cp(buf, n);
+                }
+                x->api.compose_state_reset(x->compose_state);
+                return (int)cp;
+            }
+            if (st == XKB_COMPOSE_CANCELLED) {
+                x->api.compose_state_reset(x->compose_state);
+                return -2;
+            }
+        }
+    }
+    return (int)x->api.state_key_get_utf32(x->state, kc);
+}
+
+int term_xkb_key_level(struct term_xkb *x, int evdev_code, int level) {
+    if (!x || !x->keymap || evdev_code < 0 || !x->api.keymap_key_get_syms_by_level || !x->api.keysym_to_utf32) {
+        return 0;
+    }
+    xkb_layout_index_t group = (level == 2) ? 0u : x->active_group;
+    xkb_level_index_t lvl = (level == 1) ? 1u : 0u;
+    const xkb_keysym_t *syms = NULL;
+    int n = x->api.keymap_key_get_syms_by_level(x->keymap, (xkb_keycode_t)(evdev_code + 8), group, lvl, &syms);
+    if (n <= 0 || !syms) return 0;
+    return (int)x->api.keysym_to_utf32(syms[0]);
+}
+
+int term_xkb_key_sym(struct term_xkb *x, int evdev_code, int mods_mask) {
+    if (!x || !x->state || evdev_code < 0 || !x->api.state_key_get_one_sym) return 0;
+    xkb_apply_text_mods(x, mods_mask);
+    return (int)x->api.state_key_get_one_sym(x->state, (xkb_keycode_t)(evdev_code + 8));
 }
 
 /* DRM/KMS + libseat + libudev + evdev boot VT backend. */
@@ -2231,6 +2392,9 @@ static void kms_update_mod(struct term_kms *k, int code, int val) {
     else if (code == KEY_CAPSLOCK && val == 1) {
         k->mods ^= MOD_CAPS;
         return;
+    } else if (code == KEY_NUMLOCK && val == 1) {
+        k->mods ^= MOD_NUM;
+        return;
     }
     if (bit) {
         if (val != 0) k->mods |= bit;
@@ -2335,8 +2499,10 @@ int term_kms_poll_event(struct term_kms *k, int timeout_ms) {
                 while (read(k->input_fds[i], &iev, sizeof(iev)) == (ssize_t)sizeof(iev)) {
                     if (iev.type == EV_KEY) {
                         kms_update_mod(k, (int)iev.code, (int)iev.value);
-                        if (iev.value == 1 || iev.value == 2) {
+                        if (iev.value == 1) {
                             kms_push_ev(k, KMS_EV_KEY_PRESS, (int)iev.code, k->mods);
+                        } else if (iev.value == 2) {
+                            kms_push_ev(k, KMS_EV_KEY_REPEAT, (int)iev.code, k->mods);
                         } else if (iev.value == 0) {
                             kms_push_ev(k, KMS_EV_KEY_RELEASE, (int)iev.code, k->mods);
                         }
@@ -2432,6 +2598,55 @@ void term_kms_blit_alpha(
             uint32_t gg = (fg * a + bg * inv + 127u) / 255u;
             uint32_t b2 = (fb * a + bb * inv + 127u) / 255u;
             row[dx] = 0xFF000000u | (rr << 16) | (gg << 8) | b2;
+        }
+    }
+}
+
+void term_kms_blit_rgba(
+    struct term_kms *k,
+    const uint8_t *rgba,
+    int img_w,
+    int img_h,
+    int src_x,
+    int src_y,
+    int src_w,
+    int src_h,
+    int dst_x,
+    int dst_y,
+    int dst_w,
+    int dst_h
+) {
+    if (!k || !rgba || img_w < 1 || img_h < 1 || src_w < 1 || src_h < 1 || dst_w < 1 || dst_h < 1) return;
+    int back = 1 - k->front;
+    uint32_t *pix = k->fbs[back].pixels;
+    if (!pix) return;
+    for (int dy = 0; dy < dst_h; dy++) {
+        int ty = dst_y + dy;
+        if (ty < 0 || ty >= k->height) continue;
+        int sy = src_y + (int)(((int64_t)dy * src_h) / dst_h);
+        if (sy < 0 || sy >= img_h) continue;
+        uint32_t *row = pix + (size_t)ty * (size_t)k->stride_px;
+        for (int dx = 0; dx < dst_w; dx++) {
+            int tx = dst_x + dx;
+            if (tx < 0 || tx >= k->width) continue;
+            int sx = src_x + (int)(((int64_t)dx * src_w) / dst_w);
+            if (sx < 0 || sx >= img_w) continue;
+            const uint8_t *sp = rgba + ((size_t)sy * (size_t)img_w + (size_t)sx) * 4u;
+            uint32_t a = sp[3];
+            if (a == 0) continue;
+            if (a == 255) {
+                row[tx] = 0xFF000000u | ((uint32_t)sp[0] << 16) | ((uint32_t)sp[1] << 8) | (uint32_t)sp[2];
+                continue;
+            }
+            uint32_t dp = row[tx];
+            uint32_t dr = (dp >> 16) & 255u;
+            uint32_t dg = (dp >> 8) & 255u;
+            uint32_t db = dp & 255u;
+            uint32_t inv = 255u - a;
+            uint32_t rr = (sp[0] * a + dr * inv + 127u) / 255u;
+            uint32_t gg = (sp[1] * a + dg * inv + 127u) / 255u;
+            uint32_t bb = (sp[2] * a + db * inv + 127u) / 255u;
+            row[tx] = 0xFF000000u | (rr << 16) | (gg << 8) | bb;
         }
     }
 }

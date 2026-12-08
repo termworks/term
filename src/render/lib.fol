@@ -2,6 +2,7 @@ use std: pkg = {"std"};
 use plat: pkg = {"plat"};
 use app: loc = {"../core/app"};
 use grid: loc = {"../core/screen"};
+use kitty: loc = {"../core/screen/kitty"};
 use font: loc = {"../core/font"};
 
 typ[exp] FontAtlas: rec = {
@@ -188,4 +189,128 @@ fun blend_dim_rgb(fg: int, bg: int, faint_pct: int): int = {
     var g: int = ((.bit_and(.shr(fg, 8), 255) * p) + (.bit_and(.shr(bg, 8), 255) * q)) / 100;
     var b: int = ((.bit_and(fg, 255) * p) + (.bit_and(bg, 255) * q)) / 100;
     return (r * 65536) + (g * 256) + b;
+};
+
+typ PreeditRow: rec = {
+    start_col: int,
+    cps: vec[int],
+    flags: vec[int],
+};
+
+fun build_preedit_row(text: str, c0: int, c1: int, start_col: int, cols: int): PreeditRow = {
+    var raw: vec[int] = .str_bytes(text);
+    var n: int = .len(raw);
+    var[mut] cps: vec[int] = {};
+    var[mut] flags: vec[int] = {};
+    var[mut] i: int = 0;
+    var[mut] col: int = start_col;
+    loop (i < n and col < cols) {
+        var b0: int = raw[i];
+        var boff: int = i;
+        var[mut] cp: int = b0;
+        var[mut] step: int = 1;
+        if (b0 >= 240 and i + 3 < n) {
+            cp = (.bit_and(b0, 7) * 262144) + (.bit_and(raw[i + 1], 63) * 4096) + (.bit_and(raw[i + 2], 63) * 64) + .bit_and(raw[i + 3], 63);
+            step = 4;
+        } else {
+            if (b0 >= 224 and i + 2 < n) {
+                cp = (.bit_and(b0, 15) * 4096) + (.bit_and(raw[i + 1], 63) * 64) + .bit_and(raw[i + 2], 63);
+                step = 3;
+            } else {
+                if (b0 >= 192 and i + 1 < n) {
+                    cp = (.bit_and(b0, 31) * 64) + .bit_and(raw[i + 1], 63);
+                    step = 2;
+                } else {};
+            };
+        };
+        i = i + step;
+        var w: int = grid::char_width(cp);
+        if (w >= 1) {
+            var[mut] fl: int = grid::FLAG_UNDERLINE;
+            if (c1 > c0 and boff >= c0 and boff < c1) {
+                fl = .bit_or(fl, grid::FLAG_INVERSE);
+            } else {};
+            if (w == 2 and col + 1 < cols) {
+                cps.push(cp);
+                flags.push(.bit_or(fl, grid::FLAG_WIDE_LEAD));
+                cps.push(32);
+                flags.push(.bit_or(fl, grid::FLAG_WIDE_TAIL));
+                col = col + 2;
+            } else {
+                if (w == 1) {
+                    cps.push(cp);
+                    flags.push(fl);
+                    col = col + 1;
+                } else {};
+            };
+        } else {};
+    };
+    return { start_col = start_col, cps = cps, flags = flags };
+};
+
+pro sync_one_media_op(media[bor]: plat::MediaStore, op: kitty::KittyGfxOp): non = {
+    if (op.kind == kitty::GFX_OP_UPLOAD_FRAME) {
+        var payload: vec[int] = op.payload;
+        var rc: i32 = plat::term_media_upload_frame(
+            media,
+            to_i32(op.storage_id), to_i32(op.frame_idx), to_i32(op.is_edit),
+            to_i32(op.src_w), to_i32(op.src_h), to_i32(op.fmt), to_i32(op.compressed),
+            to_i32(op.dst_x), to_i32(op.dst_y), to_i32(op.base_frame), to_i32(op.comp_mode),
+            to_i32(op.bg_rgb), to_i32(op.bg_alpha), [bor]payload,
+        );
+        return;
+    } else {};
+    if (op.kind == kitty::GFX_OP_COMPOSE_FRAME) {
+        var rc: i32 = plat::term_media_compose_frame(
+            media,
+            to_i32(op.storage_id), to_i32(op.base_frame), to_i32(op.frame_idx),
+            to_i32(op.src_x), to_i32(op.src_y), to_i32(op.dst_x), to_i32(op.dst_y),
+            to_i32(op.src_w), to_i32(op.src_h), to_i32(op.comp_mode),
+        );
+        return;
+    } else {};
+    if (op.kind == kitty::GFX_OP_DELETE_IMAGE) {
+        plat::term_media_delete_image(media, to_i32(op.storage_id));
+        return;
+    } else {};
+    if (op.kind == kitty::GFX_OP_DELETE_FRAMES) {
+        plat::term_media_delete_frames(media, to_i32(op.storage_id));
+        return;
+    } else {};
+    if (op.kind == kitty::GFX_OP_UNLINK_TEMP) {
+        plat::term_media_unlink_temp([bor]op.path);
+        return;
+    } else {};
+    return;
+};
+
+pro[exp] sync_kitty_media(
+    media[bor]: plat::MediaStore,
+    gpu[bor]: plat::GpuRenderer,
+    ops[bor]: vec[kitty::KittyGfxOp],
+): non = {
+    var n: int = .len(ops);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var op: kitty::KittyGfxOp = ops[i];
+        sync_one_media_op(media, op);
+        if (op.kind == kitty::GFX_OP_DELETE_IMAGE or op.kind == kitty::GFX_OP_DELETE_FRAMES) {
+            plat::term_gpu_kitty_evict(gpu, to_i32(op.storage_id));
+        } else {};
+        i = i + 1;
+    };
+    return;
+};
+
+pro[exp] sync_kitty_media_cpu(
+    media[bor]: plat::MediaStore,
+    ops[bor]: vec[kitty::KittyGfxOp],
+): non = {
+    var n: int = .len(ops);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        sync_one_media_op(media, ops[i]);
+        i = i + 1;
+    };
+    return;
 };

@@ -1,0 +1,148 @@
+// Complete terminal mouse protocol encoders (?9, VT200, ?1005, ?1015, ?1006, ?1016).
+
+con[exp] MOUSE_FMT_LEGACY: int = 0;
+con[exp] MOUSE_FMT_UTF8: int = 1;
+con[exp] MOUSE_FMT_URXVT: int = 2;
+con[exp] MOUSE_FMT_SGR: int = 3;
+con[exp] MOUSE_FMT_SGR_PIXELS: int = 4;
+
+fun[exp] mouse_format_for(sgr_pixels: bol, sgr: bol, urxvt: bol, utf8: bol): int = {
+    if (sgr_pixels) { return MOUSE_FMT_SGR_PIXELS; } else {};
+    if (sgr) { return MOUSE_FMT_SGR; } else {};
+    if (urxvt) { return MOUSE_FMT_URXVT; } else {};
+    if (utf8) { return MOUSE_FMT_UTF8; } else {};
+    return MOUSE_FMT_LEGACY;
+};
+
+fun[exp] mouse_mod_bits(mods: int): int = {
+    var[mut] m: int = 0;
+    if (has_shift(mods)) { m = m + 4; } else {};
+    if (has_alt(mods)) { m = m + 8; } else {};
+    if (has_ctrl(mods)) { m = m + 16; } else {};
+    return m;
+};
+
+fun[exp] evdev_mouse_button(code: int): int = {
+    if (code == 272) { return 0; } else {};
+    if (code == 274) { return 1; } else {};
+    if (code == 273) { return 2; } else {};
+    if (code == 275) { return 128; } else {};
+    if (code == 276) { return 129; } else {};
+    if (code == 277) { return 130; } else {};
+    if (code == 278) { return 131; } else {};
+    return 0 - 1;
+};
+
+fun[exp] wheel_mouse_button(axis: int, delta: int): int = {
+    if (delta == 0) { return 0 - 1; } else {};
+    if (axis == 0) {
+        if (delta < 0) { return 64; } else { return 65; };
+    } else {};
+    if (axis == 1) {
+        if (delta < 0) { return 66; } else { return 67; };
+    } else {};
+    return 0 - 1;
+};
+
+fun[exp] encode_mouse_sgr(button: int, col: int, row: int, pressed: bol): vec[int] = {
+    var esc: str = .byte_to_str(27);
+    var[mut] tail: str = "m";
+    if (pressed) { tail = "M"; } else {};
+    return str_to_vec(
+        esc + "[<" + std::fmt::int_to_str(button) + ";" +
+        std::fmt::int_to_str(col + 1) + ";" +
+        std::fmt::int_to_str(row + 1) + tail
+    );
+};
+
+fun[exp] encode_mouse_sgr_pixels(button: int, px_x: int, px_y: int, pressed: bol): vec[int] = {
+    var esc: str = .byte_to_str(27);
+    var[mut] tail: str = "m";
+    if (pressed) { tail = "M"; } else {};
+    return str_to_vec(
+        esc + "[<" + std::fmt::int_to_str(button) + ";" +
+        std::fmt::int_to_str(px_x) + ";" +
+        std::fmt::int_to_str(px_y) + tail
+    );
+};
+
+fun[exp] encode_mouse_event(
+    mouse_mode: int,
+    fmt: int,
+    button: int,
+    mods: int,
+    col: int,
+    row: int,
+    px_x: int,
+    px_y: int,
+    pressed: bol,
+): vec[int] = {
+    if (mouse_mode <= 0 or button < 0) { return {}; } else {};
+
+    var[mut] cb: int = button;
+    if (mouse_mode == 9) {
+        if (not pressed or button > 2) { return {}; } else {};
+    } else {
+        cb = button + mouse_mod_bits(mods);
+    };
+
+    if (fmt == MOUSE_FMT_SGR_PIXELS) {
+        return encode_mouse_sgr_pixels(cb, px_x, px_y, pressed);
+    } else {};
+    if (fmt == MOUSE_FMT_SGR) {
+        return encode_mouse_sgr(cb, col, row, pressed);
+    } else {};
+
+    if (button >= 128) { return {}; } else {};
+    var[mut] legacy_cb: int = cb;
+    if (not pressed) {
+        if (mouse_mode == 9) { return {}; } else {};
+        legacy_cb = 3 + mouse_mod_bits(mods);
+    } else {};
+
+    var esc: str = .byte_to_str(27);
+    if (fmt == MOUSE_FMT_URXVT) {
+        return str_to_vec(
+            esc + "[" + std::fmt::int_to_str(legacy_cb + 32) + ";" +
+            std::fmt::int_to_str(col + 1) + ";" +
+            std::fmt::int_to_str(row + 1) + "M"
+        );
+    } else {};
+
+    if (fmt == MOUSE_FMT_UTF8) {
+        var cx: int = .min(.max(0, col), 2014) + 33;
+        var cy: int = .min(.max(0, row), 2014) + 33;
+        var[mut] out: vec[int] = { 27, 91, 77 };
+        var b0: vec[int] = encode_utf8(legacy_cb + 32);
+        var b1: vec[int] = encode_utf8(cx);
+        var b2: vec[int] = encode_utf8(cy);
+        var[mut] i: int = 0;
+        loop (i < .len(b0)) { out.push(b0[i]); i = i + 1; };
+        var[mut] j: int = 0;
+        loop (j < .len(b1)) { out.push(b1[j]); j = j + 1; };
+        var[mut] k: int = 0;
+        loop (k < .len(b2)) { out.push(b2[k]); k = k + 1; };
+        return out;
+    } else {};
+
+    var lx: int = .min(.max(0, col), 222) + 33;
+    var ly: int = .min(.max(0, row), 222) + 33;
+    return { 27, 91, 77, legacy_cb + 32, lx, ly };
+};
+
+fun[exp] encode_alt_scroll(up: bol, app_cursor: bol, lines: int): vec[int] = {
+    var esc: str = .byte_to_str(27);
+    var[mut] seq: str = esc + "[B";
+    if (up) {
+        if (app_cursor) { seq = esc + "OA"; } else { seq = esc + "[A"; };
+    } else {
+        if (app_cursor) { seq = esc + "OB"; } else {};
+    };
+    var[mut] out: str = "";
+    var[mut] i: int = 0;
+    loop (i < lines) {
+        out = out + seq;
+        i = i + 1;
+    };
+    return str_to_vec(out);
+};

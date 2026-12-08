@@ -1,0 +1,243 @@
+// Kitty animation engine: a=f (frames), a=a (control), a=c (compose), and timers.
+
+fun[exp] (KittyState[bor])find_image_for_cmd(cmd: KittyCmd): int = {
+    if (cmd.img_id > 0) { return self.find_image_idx(cmd.img_id); } else {};
+    if (cmd.img_num > 0) {
+        var nid: int = self.find_newest_id_by_number(cmd.img_num);
+        if (nid > 0) { return self.find_image_idx(nid); } else {};
+    } else {};
+    return 0 - 1;
+};
+
+fun unpack_bg_rgb(bg_val: int): int = {
+    return .bit_and(.shr(bg_val, 8), 0xFFFFFF);
+};
+
+fun unpack_bg_alpha(bg_val: int): int = {
+    return .bit_and(bg_val, 255);
+};
+
+pro (KittyState[mut, bor])handle_frame_load(cmd: KittyCmd, data[bor]: vec[int]): str = {
+    if (cmd.img_id > 0 and cmd.img_num > 0) {
+        return "EINVAL:cannot specify both i and I";
+    } else {};
+    var idx: int = self.find_image_for_cmd(cmd);
+    if (idx < 0) { return "ENOENT:image not found"; } else {};
+    var[mut] img: KittyImage = self.images[idx];
+
+    var[mut] dec_w: int = cmd.s_w;
+    var[mut] dec_h: int = cmd.v_h;
+    if (cmd.fmt == 100 and .len(data) > 0 and cmd.comp != "z") {
+        var ihdr: PngDims = parse_png_ihdr(data);
+        if (ihdr.ok) { dec_w = ihdr.w; dec_h = ihdr.h; } else {};
+    } else {};
+    if (dec_w <= 0) { dec_w = img.px_w; } else {};
+    if (dec_h <= 0) { dec_h = img.px_h; } else {};
+
+    var[mut] is_edit: int = 0;
+    var[mut] frame_num: int = 0;
+    var frame_bytes: int = img.px_w * img.px_h * 4;
+    if (cmd.frame_r > 0) {
+        if (cmd.frame_r > .len(img.frames)) { return "ENOENT:frame not found"; } else {};
+        is_edit = 1;
+        frame_num = cmd.frame_r;
+        if (cmd.has_z) {
+            var[mut] fm: KittyFrameMeta = img.frames[frame_num - 1];
+            fm.gap_ms = cmd.z;
+            img.frames[frame_num - 1] = fm;
+        } else {};
+    } else {
+        if (frame_bytes > KITTY_MAX_BYTES) { return "ENOMEM:frame exceeds quota"; } else {};
+        self.evict_lru_for(frame_bytes, img.storage_id);
+        idx = self.find_image_idx(img.id);
+        if (idx < 0) { return "ENOMEM:image evicted"; } else {};
+        img = self.images[idx];
+        var[mut] gap: int = 40;
+        if (cmd.has_z) { gap = cmd.z; } else {};
+        img.frames.push({ gap_ms = gap });
+        frame_num = .len(img.frames);
+        img.byte_size = img.byte_size + frame_bytes;
+        self.total_bytes = self.total_bytes + frame_bytes;
+    };
+
+    self.lru_clock = self.lru_clock + 1;
+    img.lru_tick = self.lru_clock;
+    self.images[idx] = img;
+
+    var[mut] compressed: int = 0;
+    if (cmd.comp == "z") { compressed = 1; } else {};
+    self.gfx_ops.push({
+        kind = GFX_OP_UPLOAD_FRAME,
+        storage_id = img.storage_id,
+        frame_idx = frame_num,
+        is_edit = is_edit,
+        src_w = dec_w,
+        src_h = dec_h,
+        fmt = cmd.fmt,
+        compressed = compressed,
+        src_x = 0,
+        src_y = 0,
+        dst_x = cmd.x,
+        dst_y = cmd.y,
+        base_frame = cmd.frame_c,
+        comp_mode = cmd.comp_mode,
+        bg_rgb = unpack_bg_rgb(cmd.bg_val),
+        bg_alpha = unpack_bg_alpha(cmd.bg_val),
+        payload = data,
+        path = "",
+    });
+    return "OK:" + std::fmt::int_to_str(img.id) + ":" + std::fmt::int_to_str(frame_num);
+};
+
+pro (KittyState[mut, bor])handle_anim_control(cmd: KittyCmd, now_ms: int): str = {
+    var idx: int = self.find_image_for_cmd(cmd);
+    if (idx < 0) { return "ENOENT:image not found"; } else {};
+    var[mut] img: KittyImage = self.images[idx];
+    var fcount: int = .len(img.frames);
+
+    if (cmd.frame_r > 0 and cmd.frame_r <= fcount and cmd.has_z) {
+        var[mut] fm: KittyFrameMeta = img.frames[cmd.frame_r - 1];
+        fm.gap_ms = cmd.z;
+        img.frames[cmd.frame_r - 1] = fm;
+    } else {};
+
+    if (cmd.frame_c > 0 and cmd.frame_c <= fcount) {
+        img.cur_frame = cmd.frame_c;
+        if (img.anim_state != ANIM_STOPPED) {
+            var gap: int = img.frames[img.cur_frame - 1].gap_ms;
+            if (gap > 0) { img.next_frame_ms = now_ms + gap; } else { img.next_frame_ms = now_ms + 40; };
+        } else {};
+    } else {};
+
+    if (cmd.anim_v > 0) {
+        if (cmd.anim_v == 1) {
+            img.max_loops = 0;
+        } else {
+            img.max_loops = cmd.anim_v - 1;
+        };
+    } else {};
+
+    if (cmd.anim_s == 1) {
+        img.anim_state = ANIM_STOPPED;
+        img.loops_done = 0;
+        img.next_frame_ms = 0;
+    } else {
+        if (cmd.anim_s == 2 or cmd.anim_s == 3) {
+            if (cmd.anim_s == 2) { img.anim_state = ANIM_LOADING; } else { img.anim_state = ANIM_RUNNING; };
+            img.loops_done = 0;
+            var cur_idx: int = .max(0, .min(fcount - 1, img.cur_frame - 1));
+            var gap: int = img.frames[cur_idx].gap_ms;
+            var eff_gap: int = 40;
+            if (gap > 0) {
+                img.next_frame_ms = now_ms + gap;
+            } else {
+                img.next_frame_ms = now_ms + eff_gap;
+            };
+        } else {};
+    };
+
+    self.images[idx] = img;
+    return "OK:" + std::fmt::int_to_str(img.id);
+};
+
+pro (KittyState[mut, bor])handle_compose(cmd: KittyCmd): str = {
+    var idx: int = self.find_image_for_cmd(cmd);
+    if (idx < 0) { return "ENOENT:image not found"; } else {};
+    var img: KittyImage = self.images[idx];
+    var fcount: int = .len(img.frames);
+    if (cmd.frame_r < 1 or cmd.frame_r > fcount or cmd.frame_c < 1 or cmd.frame_c > fcount) {
+        return "ENOENT:frame out of range";
+    } else {};
+    var[mut] cw: int = cmd.w;
+    var[mut] ch: int = cmd.h;
+    if (cw <= 0) { cw = img.px_w; } else {};
+    if (ch <= 0) { ch = img.px_h; } else {};
+    self.gfx_ops.push({
+        kind = GFX_OP_COMPOSE_FRAME,
+        storage_id = img.storage_id,
+        frame_idx = cmd.frame_c,
+        is_edit = 0,
+        src_w = cw,
+        src_h = ch,
+        fmt = 0,
+        compressed = 0,
+        src_x = cmd.off_x,
+        src_y = cmd.off_y,
+        dst_x = cmd.x,
+        dst_y = cmd.y,
+        base_frame = cmd.frame_r,
+        comp_mode = cmd.no_cursor_move,
+        bg_rgb = 0,
+        bg_alpha = 0,
+        payload = {},
+        path = "",
+    });
+    return "OK:" + std::fmt::int_to_str(img.id);
+};
+
+pro[exp] (KittyState[mut, bor])tick_animations(now_ms: int): bol = {
+    var[mut] imgs: vec[KittyImage] = self.images;
+    var n: int = .len(imgs);
+    var[mut] changed: bol = false;
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var[mut] img: KittyImage = imgs[i];
+        var fcount: int = .len(img.frames);
+        if (img.anim_state != ANIM_STOPPED and fcount > 1 and img.next_frame_ms > 0 and now_ms >= img.next_frame_ms) {
+            var[mut] next_f: int = img.cur_frame + 1;
+            var[mut] steps: int = 0;
+            var[mut] advanced: bol = false;
+            loop (steps < fcount) {
+                if (next_f > fcount) {
+                    if (img.anim_state == ANIM_LOADING) {
+                        img.next_frame_ms = now_ms + 100;
+                        break;
+                    } else {};
+                    img.loops_done = img.loops_done + 1;
+                    if (img.max_loops > 0 and img.loops_done >= img.max_loops) {
+                        img.anim_state = ANIM_STOPPED;
+                        img.next_frame_ms = 0;
+                        break;
+                    } else {};
+                    next_f = 1;
+                } else {};
+                var gap: int = img.frames[next_f - 1].gap_ms;
+                if (gap < 0) {
+                    next_f = next_f + 1;
+                    steps = steps + 1;
+                } else {
+                    img.cur_frame = next_f;
+                    var eff_gap: int = 40;
+                    if (gap > 0) {
+                        img.next_frame_ms = now_ms + gap;
+                    } else {
+                        img.next_frame_ms = now_ms + eff_gap;
+                    };
+                    advanced = true;
+                    break;
+                };
+            };
+            if (advanced) { changed = true; } else {};
+            imgs[i] = img;
+        } else {};
+        i = i + 1;
+    };
+    self.images = imgs;
+    return changed;
+};
+
+fun[exp] (KittyState[bor])next_timeout_ms(now_ms: int): int = {
+    var imgs: vec[KittyImage] = self.images;
+    var n: int = .len(imgs);
+    var[mut] best: int = 0 - 1;
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var img: KittyImage = imgs[i];
+        if (img.anim_state != ANIM_STOPPED and .len(img.frames) > 1 and img.next_frame_ms > 0) {
+            var rem: int = .max(1, img.next_frame_ms - now_ms);
+            if (best < 0 or rem < best) { best = rem; } else {};
+        } else {};
+        i = i + 1;
+    };
+    return best;
+};

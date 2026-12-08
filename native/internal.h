@@ -85,5 +85,33 @@ int term_kms_add_fb_handle(
     uint32_t *out_fb_id
 );
 void term_kms_rm_fb_id(struct term_kms *kms, uint32_t fb_id);
+void term_kms_blit_rgba(
+    struct term_kms *kms,
+    const uint8_t *rgba,
+    int img_w,
+    int img_h,
+    int src_x,
+    int src_y,
+    int src_w,
+    int src_h,
+    int dst_x,
+    int dst_y,
+    int dst_w,
+    int dst_h
+);
+
+struct term_media_frame_view {
+    const uint8_t *rgba;
+    int width;
+    int height;
+    uint64_t generation;
+};
+
+int term_media_get_frame(
+    const struct term_media *media,
+    int storage_id,
+    int frame_idx,
+    struct term_media_frame_view *out_view
+);
 
 #endif

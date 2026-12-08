@@ -1,0 +1,184 @@
+// Slice 5 unit tests: Kitty keyboard flags 1..31, stacks, paste, mouse, config, and Wayland IME.
+
+pro[] test_slice5_kitty_kbd_stack(): int = {
+    var[mut] bad: int = 0;
+    var esc: str = .byte_to_str(27);
+
+    var[mut] s: grid::Screen = grid::new_screen(20, 4, 0xd8dee9, 0x0e1015);
+    var seq: vec[int] = .str_bytes(
+        esc + "[>5u" + esc + "[=16;2u" + esc + "[?u" +
+        esc + "[=4;3u" + esc + "[?u" +
+        esc + "[=3;1u" + esc + "[<99u"
+    );
+    s.feed([bor]seq);
+    var rep: str = .str_from_bytes(s.replies);
+    var stack_ok: bol = std::strn::contains(rep, "[?21u") and std::strn::contains(rep, "[?17u") and s.kitty_kbd_flags == 0 and .len(s.kitty_kbd_stack) == 0;
+
+    // Per-screen stack isolation across ?1049h / ?1049l and RIS clear.
+    var iso: vec[int] = .str_bytes(
+        esc + "[>7u" + esc + "[?1049h" + esc + "[?u" + esc + "[>31u" + esc + "[?1049l" + esc + "[?u"
+    );
+    s.replies = {};
+    s.feed([bor]iso);
+    var irep: str = .str_from_bytes(s.replies);
+    var alt_ok: bol = std::strn::contains(irep, "[?0u") and std::strn::contains(irep, "[?7u") and s.kitty_kbd_flags == 7;
+    var ris: vec[int] = .str_bytes(esc + "c");
+    s.feed([bor]ris);
+    bad = bad + expect_true(
+        "Kitty kbd CSI = (1/2/3), over-pop reset, alt-screen stack isolation, and RIS work",
+        stack_ok and alt_ok and s.kitty_kbd_flags == 0 and .len(s.kitty_kbd_stack) == 0
+    );
+    return bad;
+};
+
+pro[] test_slice5_kitty_kbd_flags(): int = {
+    var[mut] bad: int = 0;
+    var esc: str = .byte_to_str(27);
+
+    // Flag 1: disambiguate (plain a/A, Ctrl+a, Esc, unmodified Enter/Tab/BS vs modified, F3 -> 13~).
+    var f1_a: str = .str_from_bytes(input::encode_key_full(30, 97, 97, 65, 97, 0, 0, 1, false, false, 1, 0, false, false));
+    var f1_cap_a: str = .str_from_bytes(input::encode_key_full(30, 65, 97, 65, 97, 0, input::MOD_SHIFT, 1, false, false, 1, 0, false, false));
+    var f1_ca: str = .str_from_bytes(input::encode_key_full(30, 97, 97, 65, 97, 0, input::MOD_CTRL, 1, false, false, 1, 0, false, false));
+    var f1_esc: str = .str_from_bytes(input::encode_key_full(input::KEY_ESC, 0, 0, 0, 0, 0, 0, 1, false, false, 1, 0, false, false));
+    var f1_ent: str = .str_from_bytes(input::encode_key_full(input::KEY_ENTER, 0, 0, 0, 0, 0, 0, 1, false, false, 1, 0, false, false));
+    var f1_sent: str = .str_from_bytes(input::encode_key_full(input::KEY_ENTER, 0, 0, 0, 0, 0, input::MOD_SHIFT, 1, false, false, 1, 0, false, false));
+    var f1_f3: str = .str_from_bytes(input::encode_key_full(input::KEY_F3, 0, 0, 0, 0, 0, 0, 1, false, false, 1, 0, false, false));
+    var f1_sf3: str = .str_from_bytes(input::encode_key_full(input::KEY_F3, 0, 0, 0, 0, 0, input::MOD_SHIFT, 1, false, false, 1, 0, false, false));
+    bad = bad + expect_true(
+        "Kitty kbd Flag 1 disambiguates Esc/Ctrl/modified Enter/F3 while keeping plain text legacy",
+        f1_a == "a" and f1_cap_a == "A" and f1_ca == (esc + "[97;5u") and f1_esc == (esc + "[27u")
+        and f1_ent == "\r" and f1_sent == (esc + "[13;2u") and f1_f3 == (esc + "[13~") and f1_sf3 == (esc + "[13;2~")
+    );
+
+    // Flag 2 (events): repeat :2, release :3, plain text release ignored without Flag 8.
+    var f2_rep: str = .str_from_bytes(input::encode_key_full(30, 97, 97, 65, 97, 0, input::MOD_CTRL, input::KEY_EV_REPEAT, false, false, 3, 0, false, false));
+    var f2_rel: str = .str_from_bytes(input::encode_key_full(30, 97, 97, 65, 97, 0, input::MOD_CTRL, input::KEY_EV_RELEASE, false, false, 3, 0, false, false));
+    var f2_plain_rel: vec[int] = input::encode_key_full(30, 97, 97, 65, 97, 0, 0, input::KEY_EV_RELEASE, false, false, 3, 0, false, false);
+    bad = bad + expect_true(
+        "Kitty kbd Flag 2 encodes :2 repeat, :3 release, and skips plain text release without Flag 8",
+        f2_rep == (esc + "[97;5:2u") and f2_rel == (esc + "[97;5:3u") and .len(f2_plain_rel) == 0
+    );
+
+    // Flag 4 (alternate keys): Shift+a, Cyrillic с (1089) on physical c (99).
+    var f4_sa: str = .str_from_bytes(input::encode_key_full(30, 65, 97, 65, 97, 0, input::MOD_SHIFT, 1, false, false, 12, 0, false, false));
+    var f4_ru: str = .str_from_bytes(input::encode_key_full(46, 1089, 1089, 1057, 99, 0, input::MOD_CTRL, 1, false, false, 5, 0, false, false));
+    var f4_sru: str = .str_from_bytes(input::encode_key_full(46, 1057, 1089, 1057, 99, 0, input::MOD_CTRL + input::MOD_SHIFT, 1, false, false, 5, 0, false, false));
+    bad = bad + expect_true(
+        "Kitty kbd Flag 4 emits :shifted and ::base alternate keys",
+        f4_sa == (esc + "[97:65;2u") and f4_ru == (esc + "[1089::99;5u") and f4_sru == (esc + "[1089:1057:99;6u")
+    );
+
+    // Flag 8 (all keys + PUA + 8-bit mods) & Flag 16 (associated text).
+    var f8_a: str = .str_from_bytes(input::encode_key_full(30, 97, 97, 65, 97, 0, 0, 1, false, false, 8, 0, false, false));
+    var f8_ent: str = .str_from_bytes(input::encode_key_full(input::KEY_ENTER, 0, 0, 0, 0, 0, 0, 1, false, false, 8, 0, false, false));
+    var f8_lsh: str = .str_from_bytes(input::encode_key_full(input::KEY_LSHIFT, 0, 0, 0, 0, 0, 0, 1, false, false, 8, 0, false, false));
+    var f8_cap: str = .str_from_bytes(input::encode_key_full(input::KEY_CAPSLOCK, 0, 0, 0, 0, 0, 0, 1, false, false, 8, 0, false, false));
+    var f8_f13: str = .str_from_bytes(input::encode_key_full(input::KEY_F13, 0, 0, 0, 0, 0, 0, 1, false, false, 8, 0, false, false));
+    var f8_kp5: str = .str_from_bytes(input::encode_key_full(input::KEY_KP5, 0, 0, 0, 0, 0, input::MOD_NUM, 1, false, false, 8, 0, false, false));
+    var f8_med: str = .str_from_bytes(input::encode_key_full(input::KEY_PLAYPAUSE, 0, 0, 0, 0, 0, 0, 1, false, false, 8, 0, false, false));
+    var f24_a: str = .str_from_bytes(input::encode_key_full(30, 97, 97, 65, 97, 0, 0, 1, false, false, 24, 0, false, false));
+    var f31_p: str = .str_from_bytes(input::encode_key_full(30, 65, 97, 65, 97, 0, input::MOD_SHIFT, 1, false, false, 31, 0, false, false));
+    var f31_r: str = .str_from_bytes(input::encode_key_full(30, 65, 97, 65, 97, 0, input::MOD_SHIFT, 2, false, false, 31, 0, false, false));
+    var f31_u: str = .str_from_bytes(input::encode_key_full(30, 65, 97, 65, 97, 0, input::MOD_SHIFT, 3, false, false, 31, 0, false, false));
+    var f31_e: str = .str_from_bytes(input::encode_key_full(input::KEY_ESC, 0, 0, 0, 0, 0, 0, 1, false, false, 31, 0, false, false));
+    var f31_alta: str = .str_from_bytes(input::encode_key_full(30, 97, 97, 65, 97, 0, input::MOD_ALT, 1, false, false, 31, 0, false, false));
+    bad = bad + expect_true(
+        "Kitty kbd Flags 8 & 16 encode PUA keys, 8-bit mods, and associated text",
+        f8_a == (esc + "[97u") and f8_ent == (esc + "[13u") and f8_lsh == (esc + "[57441u")
+        and f8_cap == (esc + "[57358u") and f8_f13 == (esc + "[57376u") and f8_kp5 == (esc + "[57404;129u")
+        and f8_med == (esc + "[57430u") and f24_a == (esc + "[97;;97u") and f31_p == (esc + "[97:65;2;65u")
+        and f31_r == (esc + "[97:65;2:2;65u") and f31_u == (esc + "[97:65;2:3u") and f31_e == (esc + "[27u")
+        and f31_alta == (esc + "[97;3u")
+    );
+    return bad;
+};
+
+pro[] test_slice5_paste_mouse_ime(): int = {
+    var[mut] bad: int = 0;
+    var esc: str = .byte_to_str(27);
+
+    // Nested bracketed paste sanitization + preserve UTF-8 containing 0x9B (U+259B = E2 96 9B).
+    var nested: str = "A" + esc + "[20" + esc + "[201~1~B" + esc + esc + "[200~C";
+    var wrapped: str = .str_from_bytes(input::wrap_paste(nested, true));
+    var inner: str = std::strn::sub(wrapped, 6, .len(wrapped) - 12);
+    var u9b: vec[int] = { 0xE2, 0x96, 0x9B };
+    var w9b: vec[int] = input::wrap_paste(.str_from_bytes(u9b), true);
+    bad = bad + expect_true(
+        "wrap_paste strips nested CSI 200~/201~ attacks while preserving UTF-8 0x9B",
+        not std::strn::contains(inner, "[201~") and not std::strn::contains(inner, "[200~") and .len(w9b) == 15 and w9b[8] == 0x9B
+    );
+
+    // All mouse encodings: ?9 X10, VT200, ?1005 UTF-8, ?1015 URXVT, ?1006 SGR, ?1016 SGR-Pixels, h-scroll, extra, leave.
+    var m9_p: vec[int] = input::encode_mouse_event(9, input::MOUSE_FMT_LEGACY, 0, input::MOD_CTRL, 4, 2, 0, 0, true);
+    var m9_r: vec[int] = input::encode_mouse_event(9, input::MOUSE_FMT_LEGACY, 0, 0, 4, 2, 0, 0, false);
+    var m_vt: vec[int] = input::encode_mouse_event(1000, input::MOUSE_FMT_LEGACY, 0, input::MOD_SHIFT + input::MOD_CTRL, 300, 1, 0, 0, true);
+    var m_u8: vec[int] = input::encode_mouse_event(1000, input::MOUSE_FMT_UTF8, 0, 0, 100, 1, 0, 0, true);
+    var m_urx_p: str = .str_from_bytes(input::encode_mouse_event(1000, input::MOUSE_FMT_URXVT, 0, 0, 4, 2, 0, 0, true));
+    var m_urx_r: str = .str_from_bytes(input::encode_mouse_event(1000, input::MOUSE_FMT_URXVT, 0, 0, 4, 2, 0, 0, false));
+    var m_hs: str = .str_from_bytes(input::encode_mouse_event(1000, input::MOUSE_FMT_SGR, input::wheel_mouse_button(1, 0 - 1), 0, 0, 0, 0, 0, true));
+    var m_ex: str = .str_from_bytes(input::encode_mouse_event(1000, input::MOUSE_FMT_SGR, input::evdev_mouse_button(275), 0, 1, 1, 0, 0, true));
+    var m_lv: str = .str_from_bytes(input::encode_mouse_event(1003, input::MOUSE_FMT_SGR, 35, 0, 2, 3, 0, 0, false));
+    var m_px: str = .str_from_bytes(input::encode_mouse_event(1000, input::MOUSE_FMT_SGR_PIXELS, 0, 0, 0, 0, 120, 45, true));
+    bad = bad + expect_true(
+        "mouse encoder supports ?9, VT200, ?1005, ?1015, ?1006, ?1016, h-scroll, extra buttons, and leave",
+        .len(m9_p) == 6 and m9_p[3] == 32 and .len(m9_r) == 0
+        and .len(m_vt) == 6 and m_vt[3] == 52 and m_vt[4] == 255
+        and .len(m_u8) == 7 and m_u8[4] == 0xC2 and m_u8[5] == 0x85
+        and m_urx_p == (esc + "[32;5;3M") and m_urx_r == (esc + "[35;5;3M")
+        and m_hs == (esc + "[<66;1;1M") and m_ex == (esc + "[<128;2;2M")
+        and m_lv == (esc + "[<35;3;4m") and m_px == (esc + "[<0;120;45M")
+    );
+
+    // DEC modes ?9, ?1005, ?1015 and mouse_shift_capture config parsing.
+    var[mut] ms: grid::Screen = grid::new_screen(10, 4, 0xd8dee9, 0x0e1015);
+    var mseq: vec[int] = .str_bytes(esc + "[?9h" + esc + "[?1005h" + esc + "[?1015h");
+    ms.feed([bor]mseq);
+    var c_off: app::Config = config::apply_text(app::default_config(), "mouse_shift_capture = never\n");
+    var c_on: app::Config = config::apply_text(c_off, "mouse-shift-capture = always\n");
+    bad = bad + expect_true(
+        "DEC modes ?9/?1005/?1015 and mouse_shift_capture config work",
+        ms.mouse_mode == 9 and ms.mouse_utf8 and ms.mouse_urxvt and (not c_off.mouse_shift_capture) and c_on.mouse_shift_capture
+    );
+
+    // Wayland zwp_text_input_v3 double-buffered preedit (incl. NULL), commit, done, and leave.
+    var[mut] wc: wayland::Client = wayland::new_test_client();
+    var[mut] pe: wayland::WireBuf = wayland::wire_buf();
+    pe.text("nihon");
+    pe.u32(0);
+    pe.u32(5);
+    wc.dispatch_ime_wire(2, [bor]pe.bytes);
+    var before_done_empty: bol = .len(wc.ime_preedit) == 0;
+    var[mut] done_b: wayland::WireBuf = wayland::wire_buf();
+    done_b.u32(1);
+    wc.dispatch_ime_wire(5, [bor]done_b.bytes);
+    var after_preedit: bol = wc.ime_preedit == "nihon" and wc.ime_preedit_c0 == 0 and wc.ime_preedit_c1 == 5;
+
+    var[mut] null_pe: wayland::WireBuf = wayland::wire_buf();
+    null_pe.u32(0);
+    null_pe.u32(0);
+    null_pe.u32(0);
+    var[mut] cm: wayland::WireBuf = wayland::wire_buf();
+    cm.text("日本");
+    wc.dispatch_ime_wire(2, [bor]null_pe.bytes);
+    wc.dispatch_ime_wire(3, [bor]cm.bytes);
+    wc.dispatch_ime_wire(5, [bor]done_b.bytes);
+    var after_commit: bol = .len(wc.ime_preedit) == 0 and wc.ime_commit_out == "日本";
+
+    wc.dispatch_ime_wire(2, [bor]pe.bytes);
+    wc.dispatch_ime_wire(5, [bor]done_b.bytes);
+    var empty_w: vec[int] = {};
+    wc.dispatch_ime_wire(1, [bor]empty_w);
+    bad = bad + expect_true(
+        "Wayland zwp_text_input_v3 double-buffered preedit/null/commit/done/leave work",
+        before_done_empty and after_preedit and after_commit and .len(wc.ime_preedit) == 0
+    );
+    return bad;
+};
+
+pro[] run_slice5_input_tests(): int = {
+    var[mut] bad: int = 0;
+    bad = bad + test_slice5_kitty_kbd_stack();
+    bad = bad + test_slice5_kitty_kbd_flags();
+    bad = bad + test_slice5_paste_mouse_ime();
+    return bad;
+};

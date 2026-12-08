@@ -5,6 +5,7 @@ struct term_font;
 struct term_xkb;
 struct term_kms;
 struct term_gpu;
+struct term_media;
 
 int term_font_open(const char *family, int px_size, struct term_font **out_font);
 void term_font_close(struct term_font *font);
@@ -27,7 +28,11 @@ int term_font_rasterize(
 int term_xkb_open(struct term_xkb **out_xkb);
 void term_xkb_close(struct term_xkb *xkb);
 int term_xkb_load_keymap(struct term_xkb *xkb, const char *keymap_str);
+void term_xkb_set_group(struct term_xkb *xkb, int group);
 int term_xkb_key_utf32(struct term_xkb *xkb, int evdev_code, int mods_mask);
+int term_xkb_key_feed(struct term_xkb *xkb, int evdev_code, int mods_mask);
+int term_xkb_key_level(struct term_xkb *xkb, int evdev_code, int level);
+int term_xkb_key_sym(struct term_xkb *xkb, int evdev_code, int mods_mask);
 
 int term_kms_open(int vt_num, struct term_kms **out_kms);
 void term_kms_close(struct term_kms *kms);
@@ -87,6 +92,14 @@ void term_gpu_upload_row(
 );
 void term_gpu_begin_frame(struct term_gpu *gpu, int slot, int bg_rgb, int opacity);
 void term_gpu_draw_cells(struct term_gpu *gpu, int cur_col, int cur_row, int cur_rgb, int cur_mode);
+void term_gpu_draw_cells_pass(
+    struct term_gpu *gpu,
+    int cur_col,
+    int cur_row,
+    int cur_rgb,
+    int cur_mode,
+    int pass
+);
 void term_gpu_draw_rect(struct term_gpu *gpu, int x, int y, int w, int h, int rgb, int alpha_255);
 void term_gpu_draw_image(
     struct term_gpu *gpu,
@@ -97,8 +110,76 @@ void term_gpu_draw_image(
     const long *rgba,
     unsigned long rgba_len
 );
+void term_gpu_draw_kitty(
+    struct term_gpu *gpu,
+    const struct term_media *media,
+    int storage_id,
+    int frame_idx,
+    int src_x,
+    int src_y,
+    int src_w,
+    int src_h,
+    int dst_x,
+    int dst_y,
+    int dst_w,
+    int dst_h
+);
+void term_gpu_kitty_evict(struct term_gpu *gpu, int storage_id);
+void term_gpu_kitty_clear(struct term_gpu *gpu);
 int term_gpu_end_frame(struct term_gpu *gpu, int slot);
 int term_gpu_present_kms(struct term_gpu *gpu, struct term_kms *kms);
+
+int term_media_open(struct term_media **out_media);
+void term_media_close(struct term_media *media);
+int term_media_upload_frame(
+    struct term_media *media,
+    int storage_id,
+    int frame_idx,
+    int is_edit,
+    int src_w,
+    int src_h,
+    int fmt,
+    int compressed,
+    int dst_x,
+    int dst_y,
+    int base_frame,
+    int comp_mode,
+    int bg_rgb,
+    int bg_alpha,
+    const long *payload,
+    unsigned long payload_len
+);
+int term_media_compose_frame(
+    struct term_media *media,
+    int storage_id,
+    int src_frame,
+    int dst_frame,
+    int src_x,
+    int src_y,
+    int dst_x,
+    int dst_y,
+    int w,
+    int h,
+    int comp_mode
+);
+void term_media_delete_image(struct term_media *media, int storage_id);
+void term_media_delete_frames(struct term_media *media, int storage_id);
+void term_media_clear(struct term_media *media);
+void term_media_unlink_temp(const char *path);
+void term_media_blit_kms(
+    const struct term_media *media,
+    struct term_kms *kms,
+    int storage_id,
+    int frame_idx,
+    int src_x,
+    int src_y,
+    int src_w,
+    int src_h,
+    int dst_x,
+    int dst_y,
+    int dst_w,
+    int dst_h
+);
 
 int term_pam_auth(const char *user, const char *password);
 

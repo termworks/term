@@ -1,189 +1,199 @@
-// Kitty graphics protocol (APC G ... ST) and base64 byte decoder.
-
-fun b64_val(b: int): int = {
-    if (b >= 65 and b <= 90) { return b - 65; } else {};
-    if (b >= 97 and b <= 122) { return b - 71; } else {};
-    if (b >= 48 and b <= 57) { return b + 4; } else {};
-    if (b == 43) { return 62; } else {};
-    if (b == 47) { return 63; } else {};
-    return 0 - 1;
-};
-
-fun[exp] b64_decode_bytes(text: str): vec[int] = {
-    var src: vec[int] = .str_bytes(text);
-    var n: int = .len(src);
-    var[mut] out: vec[int] = {};
-    var[mut] acc: int = 0;
-    var[mut] bits: int = 0;
-    var[mut] i: int = 0;
-    loop (i < n) {
-        var b: int = src[i];
-        if (b == 61) {
-            break;
-        } else {};
-        var v: int = b64_val(b);
-        if (v >= 0) {
-            acc = (acc * 64) + v;
-            bits = bits + 6;
-            if (bits >= 8) {
-                bits = bits - 8;
-                out.push(.bit_and(.shr(acc, bits), 255));
-            } else {};
-        } else {};
-        i = i + 1;
-    };
-    return out;
-};
-
-fun rgb_to_rgba(src[bor]: vec[int]): vec[int] = {
-    var[mut] out: vec[int] = {};
-    var n: int = .len(src);
-    var[mut] i: int = 0;
-    loop (i + 2 < n) {
-        out.push(src[i]);
-        out.push(src[i + 1]);
-        out.push(src[i + 2]);
-        out.push(255);
-        i = i + 3;
-    };
-    return out;
-};
+// Screen-to-Kitty bridge: APC dispatch, cursor movement, animation ticks, and placeholder scanning.
 
 pro (Screen[mut, bor])dispatch_apc(): non = {
     var raw: str = .str_from_bytes(self.apc_buf);
     self.apc_buf = {};
-    if (not std::strn::starts_with(raw, "G")) {
-        return;
-    } else {};
-    var rest: str = std::strn::sub(raw, 1, .len(raw) - 1);
-    var sep: int = std::strn::find(rest, ";");
-    var[mut] header: str = rest;
-    var[mut] payload: str = "";
-    if (sep >= 0) {
-        header = std::strn::sub(rest, 0, sep);
-        payload = std::strn::sub(rest, sep + 1, .len(rest) - sep - 1);
-    } else {};
-
-    var[mut] action: str = "T";
-    var[mut] fmt: int = 32;
-    var[mut] trans: str = "d";
-    var[mut] img_w: int = 0;
-    var[mut] img_h: int = 0;
-    var[mut] img_id: int = 0;
-    var[mut] more: int = 0;
-    var[mut] quiet: int = 0;
-
-    var parts: vec[str] = std::strn::split(header, ",");
-    var[mut] pi: int = 0;
-    loop (pi < .len(parts)) {
-        var kv: str = parts[pi];
-        var eq: int = std::strn::find(kv, "=");
-        if (eq > 0) {
-            var k: str = std::strn::sub(kv, 0, eq);
-            var v: str = std::strn::sub(kv, eq + 1, .len(kv) - eq - 1);
-            if (k == "a") { action = v; } else {};
-            if (k == "f") { fmt = std::strn::to_int(v, 32); } else {};
-            if (k == "t") { trans = v; } else {};
-            if (k == "s") { img_w = std::strn::to_int(v, 0); } else {};
-            if (k == "v") { img_h = std::strn::to_int(v, 0); } else {};
-            if (k == "i") { img_id = std::strn::to_int(v, 0); } else {};
-            if (k == "m") { more = std::strn::to_int(v, 0); } else {};
-            if (k == "q") { quiet = std::strn::to_int(v, 0); } else {};
-        } else {};
-        pi = pi + 1;
+    if (not std::strn::starts_with(raw, "G")) { return; } else {};
+    var now_ms: int = std::time::now_ms();
+    var[mut] res: kitty::KittyDispatchResult = {
+        reply = "", dirty = false, move_cursor = false,
+        placed_cols = 0, placed_rows = 0, need_scroll = 0,
+        next_storage_id = self.kitty_next_storage_id,
     };
-
-    if (action == "q") {
-        if (quiet < 2) {
-            var qid: int = img_id;
-            self.push_reply(.byte_to_str(27) + "_Gi=" + std::fmt::int_to_str(qid) + ";OK" + .byte_to_str(27) + "\\");
-        } else {};
-        return;
-    } else {};
-
-    if (action == "d") {
-        self.images = {};
-        self.mark_all_dirty();
-        return;
-    } else {};
-
-    var[mut] decoded: vec[int] = {};
-    if (trans == "s") {
-        var shm_name: str = std::codec::base64_decode(payload);
-        var shm_fd: int = std::unix::shm_open(shm_name, 0, 0);
-        if (shm_fd >= 0) {
-            var byte_len: int = img_w * img_h * (fmt / 8);
-            if (byte_len > 0) {
-                var map: int = std::unix::mmap_open(shm_fd, 0, byte_len, std::unix::PROT_READ, false);
-                if (map > 0) {
-                    decoded = std::unix::mmap_read_bytes(map, 0, byte_len);
-                    var mc: int = std::unix::mmap_close(map);
-                } else {};
-            } else {};
-            var fc: int = std::unix::close(shm_fd);
-            var ul: int = std::unix::shm_unlink(shm_name);
-        } else {};
+    if (self.in_alt) {
+        res = self.kitty_alt.dispatch_apc_raw(
+            raw, self.cur_col, self.cur_row, 0, self.rows,
+            self.cell_w, self.cell_h, true, self.kitty_next_storage_id, now_ms,
+        );
     } else {
-        if (trans == "f") {
-            var file_path: str = std::codec::base64_decode(payload);
-            decoded = .read_bytes(file_path);
+        res = self.kitty_main.dispatch_apc_raw(
+            raw, self.cur_col, self.cur_row, self.sb_rows, self.rows,
+            self.cell_w, self.cell_h, false, self.kitty_next_storage_id, now_ms,
+        );
+    };
+    self.kitty_next_storage_id = res.next_storage_id;
+    if (.len(res.reply) > 0) { self.push_reply(res.reply); } else {};
+    if (res.move_cursor) {
+        var start_col: int = self.cur_col;
+        var start_row: int = self.cur_row;
+        if (res.need_scroll > 0) {
+            self.scroll_up(0, self.rows - 1, res.need_scroll);
+        } else {};
+        var placed_row: int = .max(0, start_row - res.need_scroll);
+        var next_row: int = .min(self.rows - 1, placed_row + res.placed_rows - 1);
+        var next_col: int = start_col + res.placed_cols;
+        self.clear_last_cell();
+        self.wrap_next = false;
+        self.cur_row = next_row;
+        if (next_col >= self.cols) {
+            self.cur_col = 0;
+            self.linefeed();
         } else {
-            decoded = b64_decode_bytes(payload);
+            self.cur_col = next_col;
         };
-    };
-
-    if (not self.kitty_chunk_active and img_w > 0 and img_h > 0) {
-        self.kitty_chunk_w = img_w;
-        self.kitty_chunk_h = img_h;
-        self.kitty_chunk_fmt = fmt;
-        self.kitty_chunk_id = img_id;
-        self.kitty_chunk_buf = {};
-        self.kitty_chunk_active = true;
     } else {};
-
-    var[mut] chunk_buf: vec[int] = self.kitty_chunk_buf;
-    var[mut] bi: int = 0;
-    loop (bi < .len(decoded)) {
-        chunk_buf.push(decoded[bi]);
-        bi = bi + 1;
-    };
-    self.kitty_chunk_buf = chunk_buf;
-
-    if (more == 1) {
-        return;
-    } else {};
-
-    var final_w: int = self.kitty_chunk_w;
-    var final_h: int = self.kitty_chunk_h;
-    var final_fmt: int = self.kitty_chunk_fmt;
-    var final_id: int = self.kitty_chunk_id;
-    var raw_pixels: vec[int] = self.kitty_chunk_buf;
-    self.kitty_chunk_buf = {};
-    self.kitty_chunk_active = false;
-
-    var[mut] rgba: vec[int] = {};
-    if (final_fmt == 24) {
-        rgba = rgb_to_rgba([bor]raw_pixels);
-    } else {
-        if (final_fmt == 32) {
-            rgba = raw_pixels;
-        } else {};
-    };
-
-    if (final_w > 0 and final_h > 0 and .len(rgba) >= final_w * final_h * 4) {
-        self.images.push({
-            id = final_id,
-            col = self.cur_col,
-            row = self.cur_row,
-            px_w = final_w,
-            px_h = final_h,
-            rgba = rgba,
-        });
-        self.mark_all_dirty();
-        if (quiet == 0 and final_id > 0) {
-            var ok_reply: str = .byte_to_str(27) + "_Gi=" + std::fmt::int_to_str(final_id) + ";OK" + .byte_to_str(27) + "\\";
-            self.push_reply(ok_reply);
-        } else {};
-    } else {};
+    if (res.dirty) { self.mark_all_dirty(); } else {};
     return;
+};
+
+pro[exp] (Screen[mut, bor])take_gfx_ops(): vec[kitty::KittyGfxOp] = {
+    var[mut] out: vec[kitty::KittyGfxOp] = {};
+    var m_ops: vec[kitty::KittyGfxOp] = self.kitty_main.take_gfx_ops();
+    var a_ops: vec[kitty::KittyGfxOp] = self.kitty_alt.take_gfx_ops();
+    var mn: int = .len(m_ops);
+    var[mut] i: int = 0;
+    loop (i < mn) { out.push(m_ops[i]); i = i + 1; };
+    var an: int = .len(a_ops);
+    var[mut] j: int = 0;
+    loop (j < an) { out.push(a_ops[j]); j = j + 1; };
+    return out;
+};
+
+pro[exp] (Screen[mut, bor])tick_kitty_animations(now_ms: int): bol = {
+    var[mut] changed: bol = false;
+    if (self.in_alt) {
+        changed = self.kitty_alt.tick_animations(now_ms);
+    } else {
+        changed = self.kitty_main.tick_animations(now_ms);
+    };
+    if (changed) { self.mark_all_dirty(); } else {};
+    return changed;
+};
+
+fun[exp] (Screen[bor])next_kitty_anim_ms(now_ms: int): int = {
+    if (self.in_alt) { return self.kitty_alt.next_timeout_ms(now_ms); } else {};
+    return self.kitty_main.next_timeout_ms(now_ms);
+};
+
+fun[exp] (Screen[bor])scan_placeholder_runs(): vec[kitty::PlaceholderRun] = {
+    var[mut] row_runs: vec[kitty::PlaceholderRun] = {};
+    var rows: int = self.rows;
+    var cols: int = self.cols;
+    var[mut] r: int = 0;
+    loop (r < rows) {
+        var[mut] prev_valid: bol = false;
+        var[mut] prev_id: int = 0;
+        var[mut] prev_pid: int = 0;
+        var[mut] prev_row: int = 0;
+        var[mut] prev_col: int = 0;
+        var[mut] has_run: bol = false;
+        var[mut] run_c0: int = 0;
+        var[mut] run_len: int = 0;
+        var[mut] run_id: int = 0;
+        var[mut] run_pid: int = 0;
+        var[mut] run_tr: int = 0;
+        var[mut] run_tc: int = 0;
+        var[mut] c: int = 0;
+        loop (c < cols) {
+            var cell: Cell = self.cell_at(c, r);
+            if (cell.cp == kitty::KITTY_PLACEHOLDER_CP) {
+                var cps: vec[int] = self.cluster_cps_of(cell);
+                var pc: kitty::PlaceholderCell = kitty::decode_placeholder_cell(
+                    cell.fg, cell.ul_color, [bor]cps,
+                    prev_valid, prev_id, prev_pid, prev_row, prev_col,
+                );
+                if (pc.valid) {
+                    if (has_run and pc.image_id == run_id and pc.placement_id == run_pid
+                        and pc.tile_row == run_tr and pc.tile_col == run_tc + run_len) {
+                        run_len = run_len + 1;
+                    } else {
+                        if (has_run) {
+                            row_runs.push({
+                                screen_row = r, screen_col0 = run_c0, run_cols = run_len, run_rows = 1,
+                                image_id = run_id, placement_id = run_pid, tile_row0 = run_tr, tile_col0 = run_tc,
+                            });
+                        } else {};
+                        has_run = true;
+                        run_c0 = c;
+                        run_len = 1;
+                        run_id = pc.image_id;
+                        run_pid = pc.placement_id;
+                        run_tr = pc.tile_row;
+                        run_tc = pc.tile_col;
+                    };
+                    prev_valid = true;
+                    prev_id = pc.image_id;
+                    prev_pid = pc.placement_id;
+                    prev_row = pc.tile_row;
+                    prev_col = pc.tile_col;
+                } else {
+                    if (has_run) {
+                        row_runs.push({
+                            screen_row = r, screen_col0 = run_c0, run_cols = run_len, run_rows = 1,
+                            image_id = run_id, placement_id = run_pid, tile_row0 = run_tr, tile_col0 = run_tc,
+                        });
+                        has_run = false;
+                    } else {};
+                    prev_valid = false;
+                };
+            } else {
+                if (has_run) {
+                    row_runs.push({
+                        screen_row = r, screen_col0 = run_c0, run_cols = run_len, run_rows = 1,
+                        image_id = run_id, placement_id = run_pid, tile_row0 = run_tr, tile_col0 = run_tc,
+                    });
+                    has_run = false;
+                } else {};
+                prev_valid = false;
+            };
+            c = c + 1;
+        };
+        if (has_run) {
+            row_runs.push({
+                screen_row = r, screen_col0 = run_c0, run_cols = run_len, run_rows = 1,
+                image_id = run_id, placement_id = run_pid, tile_row0 = run_tr, tile_col0 = run_tc,
+            });
+        } else {};
+        r = r + 1;
+    };
+    return kitty::merge_placeholder_runs([bor]row_runs);
+};
+
+fun[exp] (Screen[bor])resolve_kitty_draws(pad_left: int, pad_top: int, cw: int, ch: int): vec[kitty::KittyResolvedDraw] = {
+    var[mut] out: vec[kitty::KittyResolvedDraw] = {};
+    var[mut] view_off: int = 0;
+    if (not self.in_alt) { view_off = self.view_offset; } else {};
+    var[mut] direct: vec[kitty::KittyResolvedDraw] = {};
+    if (self.in_alt) {
+        direct = self.kitty_alt.resolve_visible_placements(0, 0, self.rows, pad_left, pad_top, cw, ch, true);
+    } else {
+        direct = self.kitty_main.resolve_visible_placements(self.sb_rows, view_off, self.rows, pad_left, pad_top, cw, ch, false);
+    };
+    var dn: int = .len(direct);
+    var[mut] i: int = 0;
+    loop (i < dn) { out.push(direct[i]); i = i + 1; };
+
+    var[mut] has_virt: bol = false;
+    var pls: vec[kitty::KittyPlacement] = self.kitty_main.placements;
+    var a_pls: vec[kitty::KittyPlacement] = self.kitty_alt.placements;
+    if (self.in_alt) {
+        var[mut] k: int = 0;
+        loop (k < .len(a_pls)) { if (a_pls[k].is_virtual) { has_virt = true; break; } else {}; k = k + 1; };
+    } else {
+        var[mut] k: int = 0;
+        loop (k < .len(pls)) { if (pls[k].is_virtual) { has_virt = true; break; } else {}; k = k + 1; };
+    };
+    if (has_virt) {
+        var runs: vec[kitty::PlaceholderRun] = self.scan_placeholder_runs();
+        var[mut] vdraws: vec[kitty::KittyResolvedDraw] = {};
+        if (self.in_alt) {
+            vdraws = self.kitty_alt.resolve_placeholder_draws([bor]runs, pad_left, pad_top, cw, ch);
+        } else {
+            vdraws = self.kitty_main.resolve_placeholder_draws([bor]runs, pad_left, pad_top, cw, ch);
+        };
+        var vn: int = .len(vdraws);
+        var[mut] vi: int = 0;
+        loop (vi < vn) { out.push(vdraws[vi]); vi = vi + 1; };
+    } else {};
+    return out;
 };

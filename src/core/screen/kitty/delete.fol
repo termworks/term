@@ -1,0 +1,239 @@
+// Kitty a=d deletion engine covering all 11 selectors (a/A..z/Z) and cascade cleanup.
+
+fun has_placement_in(pls[bor]: vec[KittyPlacement], img_id: int): bol = {
+    var n: int = .len(pls);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (pls[i].image_id == img_id) { return true; } else {};
+        i = i + 1;
+    };
+    return false;
+};
+
+fun (KittyState[bor])image_has_placements(img_id: int): bol = {
+    var pls: vec[KittyPlacement] = self.placements;
+    return has_placement_in([bor]pls, img_id);
+};
+
+pro (KittyState[mut, bor])delete_image_at(idx: int): non = {
+    var imgs: vec[KittyImage] = self.images;
+    var n: int = .len(imgs);
+    if (idx < 0 or idx >= n) { return; } else {};
+    var target: KittyImage = imgs[idx];
+    self.total_bytes = .max(0, self.total_bytes - target.byte_size);
+    self.push_delete_image_op(target.storage_id);
+    var[mut] next: vec[KittyImage] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (i != idx) { next.push(imgs[i]); } else {};
+        i = i + 1;
+    };
+    self.images = next;
+    return;
+};
+
+pro (KittyState[mut, bor])delete_image_by_id(img_id: int): non = {
+    var idx: int = self.find_image_idx(img_id);
+    if (idx >= 0) { self.delete_image_at(idx); } else {};
+    return;
+};
+
+pro (KittyState[mut, bor])prune_unreferenced_images(only_ids[bor]: vec[int], all_unreferenced: bol): non = {
+    var imgs: vec[KittyImage] = self.images;
+    var pls: vec[KittyPlacement] = self.placements;
+    var n: int = .len(imgs);
+    var only_n: int = .len(only_ids);
+    var[mut] next: vec[KittyImage] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var img: KittyImage = imgs[i];
+        var[mut] candidate: bol = all_unreferenced;
+        if (not candidate) {
+            var[mut] k: int = 0;
+            loop (k < only_n) {
+                if (only_ids[k] == img.id) { candidate = true; break; } else {};
+                k = k + 1;
+            };
+        } else {};
+        if (candidate and not has_placement_in([bor]pls, img.id)) {
+            self.total_bytes = .max(0, self.total_bytes - img.byte_size);
+            self.push_delete_image_op(img.storage_id);
+        } else {
+            next.push(img);
+        };
+        i = i + 1;
+    };
+    self.images = next;
+    return;
+};
+
+pro (KittyState[mut, bor])delete_extra_frames_for(target_id: int): bol = {
+    var[mut] imgs: vec[KittyImage] = self.images;
+    var n: int = .len(imgs);
+    var[mut] changed: bol = false;
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var[mut] img: KittyImage = imgs[i];
+        if ((target_id <= 0 or img.id == target_id) and .len(img.frames) > 1) {
+            var root_bytes: int = img.px_w * img.px_h * 4;
+            var freed: int = .max(0, img.byte_size - root_bytes);
+            self.total_bytes = .max(0, self.total_bytes - freed);
+            var f0: KittyFrameMeta = img.frames[0];
+            img.frames = { f0 };
+            img.byte_size = root_bytes;
+            img.cur_frame = 1;
+            img.anim_state = ANIM_STOPPED;
+            img.loops_done = 0;
+            img.next_frame_ms = 0;
+            imgs[i] = img;
+            self.push_delete_frames_op(img.storage_id);
+            changed = true;
+        } else {};
+        i = i + 1;
+    };
+    self.images = imgs;
+    return changed;
+};
+
+fun sel_is_upper(sel: str): bol = {
+    var b: vec[int] = .str_bytes(sel);
+    if (.len(b) == 0) { return false; } else {};
+    return b[0] >= 65 and b[0] <= 90;
+};
+
+fun sel_lower_code(sel: str): int = {
+    var b: vec[int] = .str_bytes(sel);
+    if (.len(b) == 0) { return 97; } else {};
+    var c: int = b[0];
+    if (c >= 65 and c <= 90) { return c + 32; } else {};
+    return c;
+};
+
+pro (KittyState[mut, bor])handle_delete(
+    cmd: KittyCmd,
+    cur_col: int,
+    cur_row: int,
+    sb_rows: int,
+    screen_rows: int,
+    cell_w: int,
+    cell_h: int,
+    in_alt: bol,
+): bol = {
+    var upper: bol = sel_is_upper(cmd.del_sel);
+    var code: int = sel_lower_code(cmd.del_sel);
+    var[mut] base_row: int = sb_rows;
+    if (in_alt) { base_row = 0; } else {};
+
+    if (code == 102) {
+        var[mut] tid: int = cmd.img_id;
+        if (tid <= 0 and cmd.img_num > 0) { tid = self.find_newest_id_by_number(cmd.img_num); } else {};
+        return self.delete_extra_frames_for(tid);
+    } else {};
+
+    var[mut] target_num_id: int = 0;
+    if (code == 110) {
+        target_num_id = self.find_newest_id_by_number(cmd.img_num);
+        if (target_num_id <= 0) { return false; } else {};
+    } else {};
+
+    var pls: vec[KittyPlacement] = self.placements;
+    var n: int = .len(pls);
+    var[mut] keep: vec[KittyPlacement] = {};
+    var[mut] touched_ids: vec[int] = {};
+    var[mut] removed_any: bol = false;
+
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var p: KittyPlacement = pls[i];
+        var[mut] hit: bol = false;
+        var rc: ResolvedCellBox = resolve_cell_box_in([bor]pls, p, base_row, cell_w, cell_h);
+        var vis: bol = (not p.is_virtual) and rc.valid and (rc.row1 > 0 and rc.row0 < screen_rows);
+
+        if (code == 97) {
+            if (p.is_virtual or vis) { hit = true; } else {};
+        } else {};
+        if (code == 105) {
+            if (cmd.img_id > 0 and p.image_id == cmd.img_id) {
+                if (cmd.pid == 0 or p.placement_id == cmd.pid) { hit = true; } else {};
+            } else {};
+        } else {};
+        if (code == 110) {
+            if (p.image_id == target_num_id) {
+                if (cmd.pid == 0 or p.placement_id == cmd.pid) { hit = true; } else {};
+            } else {};
+        } else {};
+        if (code == 99 and not p.is_virtual and rc.valid) {
+            if (cur_col >= rc.col0 and cur_col < rc.col1 and cur_row >= rc.row0 and cur_row < rc.row1) { hit = true; } else {};
+        } else {};
+        if ((code == 112 or code == 113) and not p.is_virtual and rc.valid) {
+            var tx: int = .max(0, cmd.x - 1);
+            var ty: int = .max(0, cmd.y - 1);
+            if (tx >= rc.col0 and tx < rc.col1 and ty >= rc.row0 and ty < rc.row1) {
+                if (code == 112 or p.z_index == cmd.z) { hit = true; } else {};
+            } else {};
+        } else {};
+        if (code == 114) {
+            if (p.image_id >= cmd.x and p.image_id <= cmd.y) { hit = true; } else {};
+        } else {};
+        if (code == 120 and vis) {
+            var tx: int = .max(0, cmd.x - 1);
+            if (tx >= rc.col0 and tx < rc.col1) { hit = true; } else {};
+        } else {};
+        if (code == 121 and vis) {
+            var ty: int = .max(0, cmd.y - 1);
+            if (ty >= rc.row0 and ty < rc.row1) { hit = true; } else {};
+        } else {};
+        if (code == 122 and vis) {
+            if (p.z_index == cmd.z) { hit = true; } else {};
+        } else {};
+
+        if (hit) {
+            removed_any = true;
+            touched_ids.push(p.image_id);
+        } else {
+            keep.push(p);
+        };
+        i = i + 1;
+    };
+
+    self.placements = keep;
+    if (removed_any) {
+        self.cascade_delete_orphaned_children();
+    } else {};
+
+    if (upper) {
+        if (code == 97) {
+            self.prune_unreferenced_images([bor]touched_ids, true);
+            removed_any = true;
+        } else {
+            if (code == 105 and cmd.img_id > 0) {
+                if (cmd.pid == 0 or not self.image_has_placements(cmd.img_id)) {
+                    self.delete_image_by_id(cmd.img_id);
+                    removed_any = true;
+                } else {};
+            } else {
+                if (code == 110 and target_num_id > 0) {
+                    if (cmd.pid == 0 or not self.image_has_placements(target_num_id)) {
+                        self.delete_image_by_id(target_num_id);
+                        removed_any = true;
+                    } else {};
+                } else {
+                    if (code == 114) {
+                        var imgs: vec[KittyImage] = self.images;
+                        var[mut] rids: vec[int] = {};
+                        var[mut] ri: int = 0;
+                        loop (ri < .len(imgs)) {
+                            if (imgs[ri].id >= cmd.x and imgs[ri].id <= cmd.y) { rids.push(imgs[ri].id); } else {};
+                            ri = ri + 1;
+                        };
+                        self.prune_unreferenced_images([bor]rids, false);
+                        if (.len(rids) > 0) { removed_any = true; } else {};
+                    } else {
+                        self.prune_unreferenced_images([bor]touched_ids, false);
+                    };
+                };
+            };
+        };
+    } else {};
+    return removed_any;
+};

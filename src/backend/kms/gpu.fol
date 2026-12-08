@@ -2,6 +2,7 @@
 
 pro kms_gpu_loop(
     gpu[bor]: plat::GpuRenderer,
+    media[bor]: plat::MediaStore,
     kms[bor]: plat::KmsSession,
     xkb[bor]: plat::XkbMap,
     face[bor]: plat::FontFace,
@@ -72,6 +73,9 @@ pro kms_gpu_loop(
             screen.sync_output = false;
             screen.mark_all_dirty();
         } else {};
+        if (screen.tick_kitty_animations(std::time::now_ms())) { dirty = true; } else {};
+        var gops: vec[kitty::KittyGfxOp] = screen.take_gfx_ops();
+        if (.len(gops) > 0) { render::sync_kitty_media(media, gpu, [bor]gops); } else {};
         if (screen.cur_col != prev_cur_col or screen.cur_row != prev_cur_row) {
             screen.mark_row(prev_cur_row);
             screen.mark_row(screen.cur_row);
@@ -80,7 +84,7 @@ pro kms_gpu_loop(
         } else {};
         var active: bol = plat::term_kms_active(kms) != 0;
         if (running and active and (dirty or screen.has_dirty()) and not screen.sync_output) {
-            render::draw_screen_gpu(gpu, face, 0, fb_w, fb_h, cfg, [bor]screen, true, blink_on, full_upload);
+            render::draw_screen_gpu(gpu, media, face, 0, fb_w, fb_h, cfg, [bor]screen, true, blink_on, full_upload);
             full_upload = false;
             var fl: i32 = plat::term_gpu_present_kms(gpu, kms);
             screen.clear_dirty();
@@ -97,6 +101,7 @@ pro kms_gpu_loop(
             if (ino_fd >= 0) { handles.push(ino_fd); events.push(std::unix::POLL_IN); } else {};
 
             poll_ms = sync_w.poll_timeout(screen.sync_output, poll_ms);
+            poll_ms = kms_fold_timeout(poll_ms, screen.next_kitty_anim_ms(std::time::now_ms()));
             var ready: vec[int] = std::unix::poll(handles, events, poll_ms);
             var[mut] check_kms: bol = kms_fd < 0;
             var[mut] ri: int = 0;
@@ -186,9 +191,11 @@ pro kms_gpu_loop(
                                     full_upload = true;
                                     dirty = true;
                                 } else {
-                                    if (ev == KMS_EV_KEY_PRESS) {
+                                    if (ev == KMS_EV_KEY_PRESS or ev == KMS_EV_KEY_REPEAT) {
+                                        var[mut] kev_t: int = input::KEY_EV_PRESS;
+                                        if (ev == KMS_EV_KEY_REPEAT) { kev_t = input::KEY_EV_REPEAT; } else {};
                                         var target_vt: int = input::vt_switch_target(a, b);
-                                        if (target_vt > 0) {
+                                        if (target_vt > 0 and ev == KMS_EV_KEY_PRESS) {
                                             var vt32: i32 = .narrow(target_vt) || 1;
                                             var sw: i32 = plat::term_kms_switch_vt(kms, vt32);
                                         } else {
@@ -229,10 +236,7 @@ pro kms_gpu_loop(
                                                             full_upload = true;
                                                             dirty = true;
                                                         } else {
-                                                            var a32: i32 = .narrow(a) || 0;
-                                                            var b32: i32 = .narrow(b) || 0;
-                                                            var u32_cp: int = .widen(plat::term_xkb_key_utf32(xkb, a32, b32));
-                                                            var encoded: vec[int] = kms_encode_key([bor]screen, a, u32_cp, b);
+                                                            var encoded: vec[int] = kms_encode_xkb_key(xkb, [bor]screen, a, b, kev_t);
                                                             if (.len(encoded) > 0) {
                                                                 write_all_pty(master, [bor]encoded);
                                                                 blink_on = true;
@@ -243,7 +247,12 @@ pro kms_gpu_loop(
                                                 };
                                             };
                                         };
-                                    } else {};
+                                    } else {
+                                        if (ev == KMS_EV_KEY_RELEASE and screen.kitty_kbd_flags > 0) {
+                                            var rel: vec[int] = kms_encode_xkb_key(xkb, [bor]screen, a, b, input::KEY_EV_RELEASE);
+                                            if (.len(rel) > 0) { write_all_pty(master, [bor]rel); } else {};
+                                        } else {};
+                                    };
                                 };
                             };
                         };

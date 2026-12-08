@@ -62,8 +62,43 @@ pro[exp] reload_gpu_font_if_changed(
     return false;
 };
 
+pro draw_kitty_tier(
+    gpu[bor]: plat::GpuRenderer,
+    media[bor]: plat::MediaStore,
+    draws[bor]: vec[kitty::KittyResolvedDraw],
+    tier: int,
+): non = {
+    var z_bg: int = 0 - kitty::KITTY_Z_BG_ABS;
+    var n: int = .len(draws);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var d: kitty::KittyResolvedDraw = draws[i];
+        var[mut] match: bol = false;
+        if (tier == 0) {
+            match = (not d.is_virtual) and (d.z_index < z_bg);
+        } else {
+            if (tier == 1) {
+                match = d.is_virtual or (d.z_index >= z_bg and d.z_index < 0);
+            } else {
+                match = (not d.is_virtual) and (d.z_index >= 0);
+            };
+        };
+        if (match) {
+            plat::term_gpu_draw_kitty(
+                gpu, media,
+                to_i32(d.storage_id), to_i32(d.frame_idx),
+                to_i32(d.src_x), to_i32(d.src_y), to_i32(d.src_w), to_i32(d.src_h),
+                to_i32(d.dst_x), to_i32(d.dst_y), to_i32(d.dst_w), to_i32(d.dst_h),
+            );
+        } else {};
+        i = i + 1;
+    };
+    return;
+};
+
 pro[exp] draw_screen_gpu(
     gpu[bor]: plat::GpuRenderer,
+    media[bor]: plat::MediaStore,
     face[bor]: plat::FontFace,
     slot: int,
     fb_w: int,
@@ -120,11 +155,18 @@ pro[exp] draw_screen_gpu(
         bar_bytes = .str_bytes(" Search: " + screen.search_query + "  [" + counter + "]  (Enter/Shift+Enter, Esc)");
     } else {};
     var bar_len: int = .len(bar_bytes);
+    var has_preedit: bol = .len(screen.ime_preedit) > 0 and view_off == 0 and not search_active;
+    var[mut] pre: PreeditRow = { start_col = 0, cps = {}, flags = {} };
+    if (has_preedit) {
+        pre = build_preedit_row(screen.ime_preedit, screen.ime_cursor_begin, screen.ime_cursor_end, screen.cur_col, cols);
+    } else {};
+    var pre_len: int = .len(pre.cps);
 
     var[mut] r: int = 0;
     loop (r < rows) {
         var is_search_bar: bol = search_active and r == rows - 1;
-        var row_dirty: bol = full_upload or is_search_bar or (r < .len(dirty) and dirty[r] != 0);
+        var is_preedit_row: bol = has_preedit and pre_len > 0 and r == screen.cur_row;
+        var row_dirty: bol = full_upload or is_search_bar or is_preedit_row or (r < .len(dirty) and dirty[r] != 0);
         if (row_dirty) {
             var[mut] row_buf: vec[int] = {};
             var[mut] cluster_tail: vec[int] = {};
@@ -140,51 +182,60 @@ pro[exp] draw_screen_gpu(
                     row_buf.push(grid::FLAG_BOLD);
                     row_buf.push(0 - 1);
                 } else {
-                    var[mut] cell: grid::Cell = cells[row_base + c];
-                    if (view_off > 0) {
-                        cell = fetch_cell([bor]cells, [bor]sb_cells, cols, rows, sb_cols, sb_rows, sb_head, view_off, def_fg, def_bg, c, r);
-                    } else {};
-                    var[mut] flags: int = cell.flags;
-                    if (rev_video) {
-                        if (.bit_and(flags, grid::FLAG_INVERSE) != 0) {
-                            flags = .bit_and(flags, .bit_not(grid::FLAG_INVERSE));
-                        } else {
-                            flags = .bit_or(flags, grid::FLAG_INVERSE);
-                        };
-                    } else {};
-                    if (sel_active and screen.is_selected(c, r)) {
-                        flags = .bit_or(flags, GPU_FLAG_SELECTED);
-                    } else {};
-                    if (search_active and .len(search_matches) >= 3) {
-                        var sflag: int = screen.search_flag_at([bor]search_matches, c, r);
-                        if (sflag != 0) { flags = .bit_or(flags, sflag); } else {};
-                    } else {};
-                    if (r == hover_row and c >= hover_c0 and c <= hover_c1) {
-                        flags = .bit_or(flags, grid::FLAG_UNDERLINE);
-                    } else {};
-                    var cid: int = cell.cluster_id;
-                    if (cid > 0 and cid <= cl_off_n) {
-                        var coff: int = cl_off[cid - 1];
-                        var clen: int = cl_len[cid - 1];
-                        if (clen >= 1 and coff + clen <= cl_cps_n) {
-                            var tpos: int = .len(cluster_tail);
-                            cluster_tail.push(clen);
-                            var[mut] ck: int = 0;
-                            loop (ck < clen) {
-                                cluster_tail.push(cl_cps[coff + ck]);
-                                ck = ck + 1;
+                    if (is_preedit_row and c >= pre.start_col and c < pre.start_col + pre_len) {
+                        var pi: int = c - pre.start_col;
+                        row_buf.push(pre.cps[pi]);
+                        row_buf.push(def_fg);
+                        row_buf.push(def_bg);
+                        row_buf.push(pre.flags[pi]);
+                        row_buf.push(0x7aa2f7);
+                    } else {
+                        var[mut] cell: grid::Cell = cells[row_base + c];
+                        if (view_off > 0) {
+                            cell = fetch_cell([bor]cells, [bor]sb_cells, cols, rows, sb_cols, sb_rows, sb_head, view_off, def_fg, def_bg, c, r);
+                        } else {};
+                        var[mut] flags: int = cell.flags;
+                        if (rev_video) {
+                            if (.bit_and(flags, grid::FLAG_INVERSE) != 0) {
+                                flags = .bit_and(flags, .bit_not(grid::FLAG_INVERSE));
+                            } else {
+                                flags = .bit_or(flags, grid::FLAG_INVERSE);
                             };
-                            row_buf.push(0 - (1 + tpos));
+                        } else {};
+                        if (sel_active and screen.is_selected(c, r)) {
+                            flags = .bit_or(flags, GPU_FLAG_SELECTED);
+                        } else {};
+                        if (search_active and .len(search_matches) >= 3) {
+                            var sflag: int = screen.search_flag_at([bor]search_matches, c, r);
+                            if (sflag != 0) { flags = .bit_or(flags, sflag); } else {};
+                        } else {};
+                        if (r == hover_row and c >= hover_c0 and c <= hover_c1) {
+                            flags = .bit_or(flags, grid::FLAG_UNDERLINE);
+                        } else {};
+                        var cid: int = cell.cluster_id;
+                        if (cid > 0 and cid <= cl_off_n) {
+                            var coff: int = cl_off[cid - 1];
+                            var clen: int = cl_len[cid - 1];
+                            if (clen >= 1 and coff + clen <= cl_cps_n) {
+                                var tpos: int = .len(cluster_tail);
+                                cluster_tail.push(clen);
+                                var[mut] ck: int = 0;
+                                loop (ck < clen) {
+                                    cluster_tail.push(cl_cps[coff + ck]);
+                                    ck = ck + 1;
+                                };
+                                row_buf.push(0 - (1 + tpos));
+                            } else {
+                                row_buf.push(cell.cp);
+                            };
                         } else {
                             row_buf.push(cell.cp);
                         };
-                    } else {
-                        row_buf.push(cell.cp);
+                        row_buf.push(grid::resolve_fg(cell, bold_bright, bold_col, def_fg));
+                        row_buf.push(cell.bg);
+                        row_buf.push(flags);
+                        row_buf.push(cell.ul_color);
                     };
-                    row_buf.push(grid::resolve_fg(cell, bold_bright, bold_col, def_fg));
-                    row_buf.push(cell.bg);
-                    row_buf.push(flags);
-                    row_buf.push(cell.ul_color);
                 };
                 c = c + 1;
             };
@@ -226,14 +277,23 @@ pro[exp] draw_screen_gpu(
     var[mut] clear_bg: int = def_bg;
     if (rev_video) { clear_bg = def_fg; } else {};
 
+    var draws: vec[kitty::KittyResolvedDraw] = screen.resolve_kitty_draws(pr.left, pr.top, cw, ch);
     plat::term_gpu_begin_frame(gpu, to_i32(slot), to_i32(clear_bg), to_i32(cfg.opacity));
-    plat::term_gpu_draw_cells(
-        gpu,
-        to_i32(screen.cur_col),
-        to_i32(screen.cur_row),
-        to_i32(cur_rgb),
-        to_i32(cur_mode),
-    );
+    if (.len(draws) == 0) {
+        plat::term_gpu_draw_cells_pass(
+            gpu, to_i32(screen.cur_col), to_i32(screen.cur_row), to_i32(cur_rgb), to_i32(cur_mode), 2,
+        );
+    } else {
+        draw_kitty_tier(gpu, media, [bor]draws, 0);
+        plat::term_gpu_draw_cells_pass(
+            gpu, to_i32(screen.cur_col), to_i32(screen.cur_row), to_i32(cur_rgb), to_i32(cur_mode), 0,
+        );
+        draw_kitty_tier(gpu, media, [bor]draws, 1);
+        plat::term_gpu_draw_cells_pass(
+            gpu, to_i32(screen.cur_col), to_i32(screen.cur_row), to_i32(cur_rgb), to_i32(cur_mode), 1,
+        );
+        draw_kitty_tier(gpu, media, [bor]draws, 2);
+    };
 
     if (view_off > 0 and sb_rows > 0) {
         var total_h: int = fb_h;
@@ -246,25 +306,6 @@ pro[exp] draw_screen_gpu(
         var bar_x: int = .max(0, fb_w - 6);
         plat::term_gpu_draw_rect(gpu, to_i32(bar_x), to_i32(thumb_y), 4, to_i32(thumb_h), to_i32(0x7aa2f7), 200);
     } else {};
-
-    var imgs: vec[grid::ImagePlacement] = screen.images;
-    var icount: int = .len(imgs);
-    var[mut] idx: int = 0;
-    loop (idx < icount) {
-        var img: grid::ImagePlacement = imgs[idx];
-        var ox: int = app::cell_x(img.col, pr.left, cw);
-        var oy: int = app::cell_y(img.row, pr.top, ch);
-        var rgba: vec[int] = img.rgba;
-        plat::term_gpu_draw_image(
-            gpu,
-            to_i32(ox),
-            to_i32(oy),
-            to_i32(img.px_w),
-            to_i32(img.px_h),
-            [bor]rgba,
-        );
-        idx = idx + 1;
-    };
 
     var done: i32 = plat::term_gpu_end_frame(gpu, to_i32(slot));
     return;

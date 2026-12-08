@@ -70,6 +70,8 @@
           freetype
           fontconfig
           harfbuzz
+          zlib
+          libpng
           libdrm
           seatd
           linux-pam

@@ -1,6 +1,11 @@
 // Wayland bitmap fallback loop used when FreeType cannot load a font.
 
-pro wayland_loop_no_face(xkb[bor]: plat::XkbMap, initial_cfg: app::Config, cfg_path: str): int = {
+pro wayland_loop_no_face(
+    xkb[bor]: plat::XkbMap,
+    media[bor]: plat::MediaStore,
+    initial_cfg: app::Config,
+    cfg_path: str,
+): int = {
     var[mut] cfg: app::Config = initial_cfg;
     var atlas: render::FontAtlas = render::build_atlas_fallback();
     cfg.cell_w = atlas.cell_w;
@@ -38,73 +43,80 @@ pro wayland_loop_no_face(xkb[bor]: plat::XkbMap, initial_cfg: app::Config, cfg_p
     var[mut] screen: grid::Screen = grid::new_screen(g.cols, g.rows, cfg.fg_rgb, cfg.bg_rgb);
     screen.set_pixel_size(g.cols * cfg.cell_w, g.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
     var sig_fd: int = std::unix::signalfd_open({ std::os::SIGINT, std::os::SIGTERM });
+    var init_focused: bol = client.focused;
+    var[mut] ctx: WaylandCtx = {
+        client = [mov]client,
+        screen = screen,
+        st = new_input_state(init_focused),
+    };
     var[mut] sync_w: SyncWatch = { start_ms = 0, last_seq = 0 };
 
-    loop (not client.closed) {
-        if (client.resized) {
-            client.resized = false;
-            var ng: app::Grid = app::compute_grid_sized(client.width, client.height, cfg.padding, cfg.cell_w, cfg.cell_h);
-            screen.resize(ng.cols, ng.rows);
-            screen.set_pixel_size(ng.cols * cfg.cell_w, ng.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
-            var rz: int = std::term::pty_resize(master, ng.cols, ng.rows, client.width, client.height);
-            client.dirty = true;
+    loop (not ctx.client.closed) {
+        if (ctx.client.resized) {
+            ctx.client.clear_resized();
+            var ng: app::Grid = app::compute_grid_sized(ctx.client.width, ctx.client.height, cfg.padding, cfg.cell_w, cfg.cell_h);
+            ctx.screen.resize(ng.cols, ng.rows);
+            ctx.screen.set_pixel_size(ng.cols * cfg.cell_w, ng.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
+            var rz: int = std::term::pty_resize(master, ng.cols, ng.rows, ctx.client.width, ctx.client.height);
+            ctx.client.mark_dirty();
         } else {};
+        var evs: vec[int] = ctx.client.take_events();
         var[mut] ei: int = 0;
-        loop (ei + 3 < .len(client.events) and not client.closed) {
-            if (client.events[ei] == wayland::EV_KEY_PRESS) {
-                var a: int = client.events[ei + 1];
-                var b: int = client.events[ei + 2];
-                var a32: i32 = .narrow(a) || 0;
-                var b32: i32 = .narrow(b) || 0;
-                var u32: int = .widen(plat::term_xkb_key_utf32(xkb, a32, b32));
-                var enc: vec[int] = encode_screen_key([bor]screen, a, u32, b);
-                if (.len(enc) > 0) { write_all_pty(master, [bor]enc); client.dirty = true; } else {};
+        loop (ei + 3 < .len(evs) and not ctx.client.closed) {
+            if (evs[ei] == wayland::EV_KEY_PRESS) {
+                var a: int = evs[ei + 1];
+                var b: int = evs[ei + 2];
+                var enc: vec[int] = encode_xkb_key(xkb, [bor]ctx.screen, a, b, input::KEY_EV_PRESS);
+                if (.len(enc) > 0) { write_all_pty(master, [bor]enc); ctx.client.mark_dirty(); } else {};
             } else {};
             ei = ei + 4;
         };
-        client.events = {};
-        if (.len(screen.replies) > 0) {
-            var rep: vec[int] = screen.replies;
-            screen.replies = {};
+        if (.len(ctx.screen.replies) > 0) {
+            var rep: vec[int] = ctx.screen.take_replies();
             write_all_pty(master, [bor]rep);
         } else {};
-        if (sync_w.check(screen.sync_output, screen.sync_seq)) {
-            screen.sync_output = false;
-            screen.mark_all_dirty();
+        if (sync_w.check(ctx.screen.sync_output, ctx.screen.sync_seq)) {
+            ctx.screen.clear_sync_output();
         } else {};
-        if (not client.closed and (client.dirty or screen.has_dirty()) and not screen.sync_output) {
-            var map: int = client.acquire_backbuffer();
+        ctx.sync_ime(master, cfg);
+        var gops: vec[kitty::KittyGfxOp] = ctx.screen.take_gfx_ops();
+        if (.len(gops) > 0) { render::sync_kitty_media_cpu(media, [bor]gops); } else {};
+        if (not ctx.client.closed and (ctx.client.dirty or ctx.screen.has_dirty()) and not ctx.screen.sync_output) {
+            var map: int = ctx.client.acquire_backbuffer();
             if (map <= 0) {
-                client.closed = true;
+                ctx.client.mark_closed();
             } else {
-                render::draw_screen_mmap(map, client.width, client.width, client.height, cfg, [bor]screen, [bor]atlas, client.focused, true);
-                if (not client.present()) { client.closed = true; } else { screen.clear_dirty(); };
+                var dw: int = ctx.client.width;
+                var dh: int = ctx.client.height;
+                var dfoc: bol = ctx.client.focused;
+                render::draw_screen_mmap(map, dw, dw, dh, cfg, [bor]ctx.screen, [bor]atlas, dfoc, true);
+                if (not ctx.client.present()) { ctx.client.mark_closed(); } else { ctx.screen.clear_dirty(); };
             };
         } else {};
-        if (not client.closed) {
-            var[mut] handles: vec[int] = { client.sock, master };
+        if (not ctx.client.closed) {
+            var[mut] handles: vec[int] = { ctx.client.sock, master };
             var[mut] events: vec[int] = { std::unix::POLL_IN, std::unix::POLL_IN };
             if (sig_fd >= 0) { handles.push(sig_fd); events.push(std::unix::POLL_IN); } else {};
-            var poll_ms: int = sync_w.poll_timeout(screen.sync_output, 0 - 1);
+            var poll_ms: int = sync_w.poll_timeout(ctx.screen.sync_output, 0 - 1);
             var ready: vec[int] = std::unix::poll(handles, events, poll_ms);
             var[mut] r: int = 0;
             loop (r + 1 < .len(ready)) {
                 var fd: int = ready[r];
                 var rev: int = ready[r + 1];
-                if (fd == client.sock) {
-                    if (.bit_and(rev, std::unix::POLL_HUP) != 0) { client.closed = true; } else { var d: int = client.drain_socket(); };
+                if (fd == ctx.client.sock) {
+                    if (.bit_and(rev, std::unix::POLL_HUP) != 0) { ctx.client.mark_closed(); } else { var d: int = ctx.client.drain_socket(); };
                 } else {
                     if (fd == master) {
                         var data: vec[int] = std::unix::read(master, 8192);
                         if (.len(data) == 0 and std::os::error_kind() != std::os::ERR_WOULD_BLOCK) {
-                            client.closed = true;
+                            ctx.client.mark_closed();
                         } else {
-                            if (.len(data) > 0) { screen.feed([bor]data); } else {};
+                            if (.len(data) > 0) { ctx.screen.feed([bor]data); } else {};
                         };
                     } else {
                         if (fd == sig_fd) {
                             var info: vec[int] = std::unix::signalfd_read(sig_fd);
-                            if (.len(info) > 0) { client.closed = true; } else {};
+                            if (.len(info) > 0) { ctx.client.mark_closed(); } else {};
                         } else {};
                     };
                 };
@@ -116,6 +128,6 @@ pro wayland_loop_no_face(xkb[bor]: plat::XkbMap, initial_cfg: app::Config, cfg_p
     var cm: int = std::unix::close(master);
     if (std::os::child_running(child)) { var kg: int = std::os::signal_child(child, std::os::SIGHUP); } else {};
     var wr: int = std::os::await_child(child);
-    client.close();
+    ctx.client.close();
     return 0;
 };

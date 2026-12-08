@@ -3,6 +3,7 @@ use plat: pkg = {"plat"};
 use app: loc = {"../../core/app"};
 use config: loc = {"../../core/config"};
 use grid: loc = {"../../core/screen"};
+use kitty: loc = {"../../core/screen/kitty"};
 use input: loc = {"../../core/input"};
 use render: loc = {"../../render"};
 
@@ -13,6 +14,7 @@ con KMS_EV_SEAT_ENABLED: i32 = 3;
 con KMS_EV_SEAT_DISABLED: i32 = 4;
 con KMS_EV_CLOSED: i32 = 5;
 con KMS_EV_RESIZED: i32 = 6;
+con KMS_EV_KEY_REPEAT: i32 = 7;
 con KMS_SYNC_TIMEOUT_MS: int = 250;
 
 typ KmsSyncWatch: rec = {
@@ -46,16 +48,37 @@ pro (KmsSyncWatch[bor])poll_timeout(sync_output: bol, base_ms: int): int = {
     return base_ms;
 };
 
-fun kms_encode_key(screen[bor]: grid::Screen, evdev: int, utf32: int, mods: int): vec[int] = {
-    return input::encode_key_ex(
-        evdev,
-        utf32,
-        mods,
-        screen.app_cursor_keys,
-        screen.kitty_kbd_flags,
-        screen.modify_other_keys,
-        screen.backarrow_bs,
-        screen.lnm,
+fun kms_fold_timeout(base_ms: int, extra_ms: int): int = {
+    if (extra_ms < 0) { return base_ms; } else {};
+    if (base_ms < 0 or extra_ms < base_ms) { return extra_ms; } else {};
+    return base_ms;
+};
+
+pro kms_encode_xkb_key(
+    xkb[bor]: plat::XkbMap,
+    screen[bor]: grid::Screen,
+    evdev: int,
+    mods: int,
+    ev_type: int,
+): vec[int] = {
+    var a32: i32 = .narrow(evdev) || 0;
+    var b32: i32 = .narrow(mods) || 0;
+    var[mut] cp: int = 0;
+    if (ev_type == input::KEY_EV_PRESS) {
+        cp = .widen(plat::term_xkb_key_feed(xkb, a32, b32));
+        if (cp < 0) { return {}; } else {};
+    } else {
+        cp = .widen(plat::term_xkb_key_utf32(xkb, a32, b32));
+    };
+    var unsh: int = .widen(plat::term_xkb_key_level(xkb, a32, 0));
+    var shft: int = .widen(plat::term_xkb_key_level(xkb, a32, 1));
+    var[mut] base: int = .widen(plat::term_xkb_key_level(xkb, a32, 2));
+    if (base <= 0 or base > 127) { base = input::evdev_to_ascii(evdev, false); } else {};
+    var ksym: int = .widen(plat::term_xkb_key_sym(xkb, a32, b32));
+    return input::encode_key_full(
+        evdev, cp, unsh, shft, base, ksym, mods, ev_type,
+        screen.app_cursor_keys, screen.app_keypad, screen.kitty_kbd_flags,
+        screen.modify_other_keys, screen.backarrow_bs, screen.lnm,
     );
 };
 
@@ -145,6 +168,7 @@ pro kms_notify_theme(master: int, screen[bor]: grid::Screen, prev_bg: int, next_
 
 pro kms_event_loop(
     kms[bor]: plat::KmsSession,
+    media[bor]: plat::MediaStore,
     xkb[bor]: plat::XkbMap,
     face[bor]: plat::FontFace,
     has_face: bol,
@@ -216,12 +240,15 @@ pro kms_event_loop(
             screen.sync_output = false;
             screen.mark_all_dirty();
         } else {};
+        if (screen.tick_kitty_animations(std::time::now_ms())) { dirty = true; } else {};
+        var gops: vec[kitty::KittyGfxOp] = screen.take_gfx_ops();
+        if (.len(gops) > 0) { render::sync_kitty_media_cpu(media, [bor]gops); } else {};
         var active: bol = plat::term_kms_active(kms) != 0;
         if (running and active and (dirty or screen.has_dirty()) and not screen.sync_output) {
             if (live_face) {
-                render::draw_screen_kms_ft(kms, cfg, [bor]screen, [bor]atlas, face, blink_on);
+                render::draw_screen_kms_ft(kms, media, cfg, [bor]screen, [bor]atlas, face, blink_on);
             } else {
-                render::draw_screen_kms(kms, cfg, [bor]screen, [bor]atlas, blink_on);
+                render::draw_screen_kms(kms, media, cfg, [bor]screen, [bor]atlas, blink_on);
             };
             var fl: i32 = plat::term_kms_present(kms);
             screen.clear_dirty();
@@ -243,6 +270,7 @@ pro kms_event_loop(
             if (ino_fd >= 0) { handles.push(ino_fd); events.push(std::unix::POLL_IN); } else {};
 
             poll_ms = sync_w.poll_timeout(screen.sync_output, poll_ms);
+            poll_ms = kms_fold_timeout(poll_ms, screen.next_kitty_anim_ms(std::time::now_ms()));
             var ready: vec[int] = std::unix::poll(handles, events, poll_ms);
             var[mut] check_kms: bol = kms_fd < 0;
             var[mut] ri: int = 0;
@@ -323,9 +351,11 @@ pro kms_event_loop(
                                 screen.mark_all_dirty();
                                 dirty = true;
                             } else {
-                                if (ev == KMS_EV_KEY_PRESS) {
+                                if (ev == KMS_EV_KEY_PRESS or ev == KMS_EV_KEY_REPEAT) {
+                                    var[mut] kev_t: int = input::KEY_EV_PRESS;
+                                    if (ev == KMS_EV_KEY_REPEAT) { kev_t = input::KEY_EV_REPEAT; } else {};
                                     var target_vt: int = input::vt_switch_target(a, b);
-                                    if (target_vt > 0) {
+                                    if (target_vt > 0 and ev == KMS_EV_KEY_PRESS) {
                                         var vt32: i32 = .narrow(target_vt) || 1;
                                         var sw: i32 = plat::term_kms_switch_vt(kms, vt32);
                                     } else {
@@ -343,10 +373,7 @@ pro kms_event_loop(
                                                     screen.scroll_view(0 - (screen.rows / 2));
                                                     dirty = true;
                                                 } else {
-                                                    var a32: i32 = .narrow(a) || 0;
-                                                    var b32: i32 = .narrow(b) || 0;
-                                                    var u32_cp: int = .widen(plat::term_xkb_key_utf32(xkb, a32, b32));
-                                                    var encoded: vec[int] = kms_encode_key([bor]screen, a, u32_cp, b);
+                                                    var encoded: vec[int] = kms_encode_xkb_key(xkb, [bor]screen, a, b, kev_t);
                                                     if (.len(encoded) > 0) {
                                                         write_all_pty(master, [bor]encoded);
                                                         blink_on = true;
@@ -356,7 +383,12 @@ pro kms_event_loop(
                                             };
                                         };
                                     };
-                                } else {};
+                                } else {
+                                    if (ev == KMS_EV_KEY_RELEASE and screen.kitty_kbd_flags > 0) {
+                                        var rel: vec[int] = kms_encode_xkb_key(xkb, [bor]screen, a, b, input::KEY_EV_RELEASE);
+                                        if (.len(rel) > 0) { write_all_pty(master, [bor]rel); } else {};
+                                    } else {};
+                                };
                             };
                         };
                         drained_ev = drained_ev + 1;
@@ -377,30 +409,44 @@ pro kms_event_loop(
 
 pro try_kms_gpu(
     kms[bor]: plat::KmsSession,
+    media[bor]: plat::MediaStore,
     xkb[bor]: plat::XkbMap,
     face[bor]: plat::FontFace,
     cfg: app::Config,
     cfg_path: str,
 ): int = {
-    var gpu: plat::GpuRenderer = plat::term_gpu_open_kms(kms) || return kms_event_loop(kms, xkb, face, true, render::build_atlas_ft(face), cfg, cfg_path);
-    var rc: int = kms_gpu_loop([bor]gpu, kms, xkb, face, cfg, cfg_path);
+    var gpu: plat::GpuRenderer = plat::term_gpu_open_kms(kms) || return kms_event_loop(kms, media, xkb, face, true, render::build_atlas_ft(face), cfg, cfg_path);
+    var rc: int = kms_gpu_loop([bor]gpu, media, kms, xkb, face, cfg, cfg_path);
     plat::term_gpu_close([mov]gpu);
     return rc;
 };
 
-pro run_with_font(kms[bor]: plat::KmsSession, xkb[bor]: plat::XkbMap, cfg: app::Config, cfg_path: str): int = {
+pro run_with_font(
+    kms[bor]: plat::KmsSession,
+    media[bor]: plat::MediaStore,
+    xkb[bor]: plat::XkbMap,
+    cfg: app::Config,
+    cfg_path: str,
+): int = {
     var scaled_px: int = kms_scaled_px(kms, cfg.font_size);
     var sz32: i32 = .narrow(scaled_px) || 15;
-    var face: plat::FontFace = plat::term_font_open([bor]cfg.font_family, sz32) || return kms_loop_no_face(kms, xkb, cfg, cfg_path);
+    var face: plat::FontFace = plat::term_font_open([bor]cfg.font_family, sz32) || return kms_loop_no_face(kms, media, xkb, cfg, cfg_path);
     render::apply_font_config([bor]face, cfg);
-    var rc: int = try_kms_gpu(kms, xkb, [bor]face, cfg, cfg_path);
+    var rc: int = try_kms_gpu(kms, media, xkb, [bor]face, cfg, cfg_path);
     plat::term_font_close([mov]face);
+    return rc;
+};
+
+pro run_with_media(kms[bor]: plat::KmsSession, xkb[bor]: plat::XkbMap, cfg: app::Config, cfg_path: str): int = {
+    var media: plat::MediaStore = plat::term_media_open() || return 2;
+    var rc: int = run_with_font(kms, [bor]media, xkb, cfg, cfg_path);
+    plat::term_media_close([mov]media);
     return rc;
 };
 
 pro run_with_xkb(kms[bor]: plat::KmsSession, cfg: app::Config, cfg_path: str): int = {
     var xkb: plat::XkbMap = plat::term_xkb_open() || return 2;
-    var rc: int = run_with_font(kms, [bor]xkb, cfg, cfg_path);
+    var rc: int = run_with_media(kms, [bor]xkb, cfg, cfg_path);
     plat::term_xkb_close([mov]xkb);
     return rc;
 };

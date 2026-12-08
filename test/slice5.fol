@@ -1,0 +1,281 @@
+// Slice 5 unit tests: complete Kitty graphics protocol, placeholders, animations, and quota.
+
+fun utf8_str_cp(cp: int): str = {
+    var[mut] b: vec[int] = {};
+    if (cp < 128) {
+        b.push(cp);
+    } else {
+        if (cp < 2048) {
+            b.push(192 + .shr(cp, 6));
+            b.push(128 + .bit_and(cp, 63));
+        } else {
+            if (cp < 65536) {
+                b.push(224 + .shr(cp, 12));
+                b.push(128 + .bit_and(.shr(cp, 6), 63));
+                b.push(128 + .bit_and(cp, 63));
+            } else {
+                b.push(240 + .shr(cp, 18));
+                b.push(128 + .bit_and(.shr(cp, 12), 63));
+                b.push(128 + .bit_and(.shr(cp, 6), 63));
+                b.push(128 + .bit_and(cp, 63));
+            };
+        };
+    };
+    return .str_from_bytes(b);
+};
+
+pro[] test_slice5_kitty_transports_ids(): int = {
+    var[mut] bad: int = 0;
+    var esc: str = .byte_to_str(27);
+    var st: str = esc + "\\";
+
+    var[mut] s: grid::Screen = grid::new_screen(20, 6, 0xd8dee9, 0x0e1015);
+    s.set_pixel_size(160, 96, 8, 16);
+
+    // Non-4-aligned chunked base64 split ("/wAA/w==" split as "/wA" + "A/w==").
+    var c1: vec[int] = .str_bytes(esc + "_Ga=T,f=32,s=1,v=1,i=10,m=1;/wA" + st);
+    var c2: vec[int] = .str_bytes(esc + "_Gm=0;A/w==" + st);
+    s.feed([bor]c1);
+    s.feed([bor]c2);
+    var ops = s.take_gfx_ops();
+    bad = bad + expect_true(
+        "Kitty non-4-aligned base64 chunk split decodes accurately",
+        .len(ops) == 1 and .len(ops[0].payload) == 4 and ops[0].payload[0] == 255 and ops[0].payload[3] == 255
+    );
+
+    // PNG IHDR parsing (minimal 24-byte PNG signature + 16x8 IHDR).
+    var png_hdr: vec[int] = {
+        137, 80, 78, 71, 13, 10, 26, 10,
+        0, 0, 0, 13, 73, 72, 68, 82,
+        0, 0, 0, 16, 0, 0, 0, 8,
+    };
+    var ihdr: kitty::PngDims = kitty::parse_png_ihdr([bor]png_hdr);
+    bad = bad + expect_true(
+        "Kitty PNG IHDR parser extracts big-endian dimensions",
+        ihdr.ok and ihdr.w == 16 and ihdr.h == 8
+    );
+
+    // i= and I= mutual exclusion, quiet modes q=0/1/2, I= auto-ID & newest lookup.
+    s.replies = {};
+    var both_err: vec[int] = .str_bytes(esc + "_Ga=t,f=32,s=1,v=1,i=5,I=9;/wAA/w==" + st);
+    s.feed([bor]both_err);
+    var rep_err: str = .str_from_bytes(s.replies);
+    s.replies = {};
+    var q1_ok: vec[int] = .str_bytes(esc + "_Ga=t,f=32,s=1,v=1,I=77,q=1;/wAA/w==" + st);
+    s.feed([bor]q1_ok);
+    var rep_q1: str = .str_from_bytes(s.replies);
+    var q0_ok: vec[int] = .str_bytes(esc + "_Ga=t,f=32,s=1,v=1,I=77,q=0;/wAA/w==" + st);
+    s.feed([bor]q0_ok);
+    var rep_q0: str = .str_from_bytes(s.replies);
+    var q2_err: vec[int] = .str_bytes(esc + "_Ga=p,i=9999,q=2" + st);
+    s.replies = {};
+    s.feed([bor]q2_err);
+    var rep_q2: str = .str_from_bytes(s.replies);
+    bad = bad + expect_true(
+        "Kitty i/I mutual exclusion, I= auto-ID, and q=0/1/2 suppression work",
+        std::strn::contains(rep_err, "EINVAL") and .len(rep_q1) == 0 and std::strn::contains(rep_q0, "I=77;OK") and .len(rep_q2) == 0
+    );
+
+    // File transport t=f rejects /dev/ and t=t rejects paths without tty-graphics-protocol.
+    s.replies = {};
+    var bad_dev: vec[int] = .str_bytes(esc + "_Ga=q,t=f,f=32,s=1,v=1,i=3;L2Rldi9udWxs" + st);
+    s.feed([bor]bad_dev);
+    var rep_dev: str = .str_from_bytes(s.replies);
+    s.replies = {};
+    var bad_tmp: vec[int] = .str_bytes(esc + "_Ga=q,t=t,f=32,s=1,v=1,i=4;L3RtcC9mb28=" + st);
+    s.feed([bor]bad_tmp);
+    var rep_tmp: str = .str_from_bytes(s.replies);
+    bad = bad + expect_true(
+        "Kitty t=f rejects /dev/ and t=t requires tty-graphics-protocol substring",
+        std::strn::contains(rep_dev, "EBADF") and std::strn::contains(rep_tmp, "EBADF")
+    );
+
+    // Placement upsert (i, p) + C=0 cursor advance + C=1 fixed cursor.
+    var[mut] cs: grid::Screen = grid::new_screen(20, 4, 0xd8dee9, 0x0e1015);
+    cs.set_pixel_size(160, 64, 8, 16);
+    var p_up: vec[int] = .str_bytes(
+        esc + "_Ga=t,f=32,s=1,v=1,i=50;/wAA/w==" + st +
+        esc + "_Ga=p,i=50,p=2,c=3,r=2,C=0" + st +
+        esc + "_Ga=p,i=50,p=2,c=4,r=2,C=1" + st
+    );
+    cs.feed([bor]p_up);
+    bad = bad + expect_true(
+        "Kitty a=p upserts (i,p) in place and respects C=0 vs C=1 cursor motion",
+        .len(cs.kitty_main.placements) == 1 and cs.kitty_main.placements[0].cols == 4 and cs.cur_col == 3 and cs.cur_row == 1
+    );
+    return bad;
+};
+
+pro[] test_slice5_kitty_geometry_delete(): int = {
+    var[mut] bad: int = 0;
+    var esc: str = .byte_to_str(27);
+    var st: str = esc + "\\";
+
+    // Z-index tiers, sort order, relative placement P/Q/H/V, ECYCLE, cascade delete.
+    var[mut] s: grid::Screen = grid::new_screen(20, 10, 0xd8dee9, 0x0e1015);
+    s.set_pixel_size(160, 160, 8, 16);
+    var setup: vec[int] = .str_bytes(
+        esc + "_Ga=T,f=32,s=1,v=1,i=1,p=1,z=5,C=1;/wAA/w==" + st +
+        esc + "_Ga=T,f=32,s=1,v=1,i=2,p=1,z=-1,C=1;/wAA/w==" + st +
+        esc + "_Ga=T,f=32,s=1,v=1,i=3,p=1,z=-1073741825,C=1;/wAA/w==" + st +
+        esc + "_Ga=p,i=2,p=2,P=1,Q=1,H=2,V=1,z=0" + st
+    );
+    s.feed([bor]setup);
+    var draws = s.resolve_kitty_draws(0, 0, 8, 16);
+    var z_order_ok: bol = .len(draws) == 4
+    and draws[0].z_index == (0 - 1073741825)
+    and draws[1].z_index == (0 - 1)
+    and draws[2].z_index == 0 and draws[2].dst_x == 16 and draws[2].dst_y == 16
+    and draws[3].z_index == 5;
+
+    s.replies = {};
+    var cyc: vec[int] = .str_bytes(esc + "_Ga=p,i=1,p=1,P=2,Q=2" + st);
+    s.feed([bor]cyc);
+    var cyc_ok: bol = std::strn::contains(.str_from_bytes(s.replies), "ECYCLE");
+
+    var del_par: vec[int] = .str_bytes(esc + "_Ga=d,d=i,i=1,p=1" + st);
+    s.feed([bor]del_par);
+    var casc_ok: bol = .len(s.kitty_main.placements) == 2;
+    bad = bad + expect_true(
+        "Kitty z-index sorting, P/Q/H/V relative placement, ECYCLE, and cascade delete work",
+        z_order_ok and cyc_ok and casc_ok
+    );
+
+    // All 11 a=d selectors: a/A, i/I, n/N, c/C, f/F, p/P, q/Q, r/R, x/X, y/Y, z/Z.
+    var[mut] d: grid::Screen = grid::new_screen(20, 10, 0xd8dee9, 0x0e1015);
+    d.set_pixel_size(160, 160, 8, 16);
+    var d_init: vec[int] = .str_bytes(
+        esc + "[1;1H" + esc + "_Ga=T,f=32,s=1,v=1,i=10,p=1,z=3,C=1;/wAA/w==" + st +
+        esc + "[3;4H" + esc + "_Ga=T,f=32,s=1,v=1,i=11,p=1,z=7,C=1;/wAA/w==" + st +
+        esc + "[5;6H" + esc + "_Ga=T,f=32,s=1,v=1,I=99,p=1,z=9,C=1;/wAA/w==" + st
+    );
+    d.feed([bor]d_init);
+    var sel_c: vec[int] = .str_bytes(esc + "[1;1H" + esc + "_Ga=d,d=c" + st);
+    d.feed([bor]sel_c);
+    var c_ok: bol = .len(d.kitty_main.placements) == 2 and .len(d.kitty_main.images) == 3;
+    var sel_q: vec[int] = .str_bytes(esc + "_Ga=d,d=Q,x=4,y=3,z=7" + st);
+    d.feed([bor]sel_q);
+    var q_ok: bol = .len(d.kitty_main.placements) == 1 and .len(d.kitty_main.images) == 2;
+    var sel_n: vec[int] = .str_bytes(esc + "_Ga=d,d=N,I=99" + st);
+    d.feed([bor]sel_n);
+    var n_ok: bol = .len(d.kitty_main.placements) == 0 and .len(d.kitty_main.images) == 1;
+    var sel_r: vec[int] = .str_bytes(esc + "_Ga=d,d=R,x=1,y=20" + st);
+    d.feed([bor]sel_r);
+    var r_ok: bol = .len(d.kitty_main.images) == 0;
+
+    var d2_init: vec[int] = .str_bytes(
+        esc + "[2;2H" + esc + "_Ga=T,f=32,s=1,v=1,i=20,z=4,C=1;/wAA/w==" + st +
+        esc + "[4;5H" + esc + "_Ga=T,f=32,s=1,v=1,i=21,z=8,C=1;/wAA/w==" + st +
+        esc + "[6;8H" + esc + "_Ga=T,f=32,s=1,v=1,i=22,z=12,C=1;/wAA/w==" + st +
+        esc + "_Ga=d,d=X,x=2" + st +
+        esc + "_Ga=d,d=Y,y=4" + st +
+        esc + "_Ga=d,d=Z,z=12" + st
+    );
+    d.feed([bor]d2_init);
+    var xyz_ok: bol = .len(d.kitty_main.placements) == 0 and .len(d.kitty_main.images) == 0;
+
+    // Alt-screen isolation + scrollback anchoring.
+    var iso: vec[int] = .str_bytes(
+        esc + "[1;1H" + esc + "_Ga=T,f=32,s=1,v=1,i=30,C=1;/wAA/w==" + st +
+        esc + "[?1049h" + esc + "_Ga=T,f=32,s=1,v=1,i=31,C=1;/wAA/w==" + st
+    );
+    d.feed([bor]iso);
+    var in_alt_ok: bol = .len(d.kitty_alt.images) == 1 and .len(d.kitty_main.images) == 1;
+    var leave_alt: vec[int] = .str_bytes(esc + "[?1049l");
+    d.feed([bor]leave_alt);
+    var left_ok: bol = .len(d.kitty_alt.images) == 0 and .len(d.kitty_main.images) == 1;
+    bad = bad + expect_true(
+        "Kitty a=d selectors (c/Q/N/R/X/Y/Z) and main/alt screen isolation work",
+        c_ok and q_ok and n_ok and r_ok and xyz_ok and in_alt_ok and left_ok
+    );
+    return bad;
+};
+
+pro[] test_slice5_kitty_unicode_and_anim(): int = {
+    var[mut] bad: int = 0;
+    var esc: str = .byte_to_str(27);
+    var st: str = esc + "\\";
+
+    // Verify exact 297-entry sorted Kitty diacritic table.
+    var dtab: vec[int] = kitty::diacritic_table();
+    var[mut] sorted: bol = .len(dtab) == 297;
+    var[mut] di: int = 1;
+    loop (di < .len(dtab)) {
+        if (dtab[di] <= dtab[di - 1]) { sorted = false; } else {};
+        di = di + 1;
+    };
+    bad = bad + expect_true(
+        "Kitty diacritic table has exact 297 sorted entries with binary search",
+        sorted and kitty::diacritic_index(0x0305) == 0 and kitty::diacritic_index(0x1D244) == 296 and kitty::diacritic_index(0x0300) == (0 - 1)
+    );
+
+    // U=1 virtual Unicode placeholder with 38;5;N, 58;5;P, diacritics, and 2D run merge.
+    var ph: str = utf8_str_cp(0x10EEEE);
+    var d0: str = utf8_str_cp(0x0305);
+    var d1: str = utf8_str_cp(0x030D);
+    var[mut] u2: grid::Screen = grid::new_screen(10, 4, 0xd8dee9, 0x0e1015);
+    u2.set_pixel_size(80, 64, 8, 16);
+    var u2_seq: vec[int] = .str_bytes(
+        esc + "_Ga=T,U=1,f=32,s=1,v=1,i=42,p=3,c=2,r=2;/wAA/w==" + st +
+        esc + "[38;5;42;58;5;3m" + ph + d0 + d0 + ph + "\r\n" +
+        ph + d1 + d0 + ph + esc + "[0m"
+    );
+    u2.feed([bor]u2_seq);
+    var runs = u2.scan_placeholder_runs();
+    var vdraws = u2.resolve_kitty_draws(0, 0, 8, 16);
+    // Test 3rd diacritic MSB (d296 -> index 296 -> & 255 = 40; 40<<24 | 42) and non-Latin attach.
+    var c3: vec[int] = { 0x10EEEE, 0x030D, 0x0305, 0x030D };
+    var dec3: kitty::PlaceholderCell = kitty::decode_placeholder_cell(42, 3, [bor]c3, false, 0, 0, 0, 0);
+    bad = bad + expect_true(
+        "Kitty U=1 U+10EEEE decodes 38;5/58;5 IDs, 3rd-diacritic MSB, and merges 2D runs",
+        .len(runs) == 1 and runs[0].run_cols == 2 and runs[0].run_rows == 2 and runs[0].image_id == 42 and runs[0].placement_id == 3
+        and .len(vdraws) == 1 and vdraws[0].is_virtual
+        and dec3.valid and dec3.image_id == (16777216 + 42) and dec3.tile_row == 1 and dec3.tile_col == 0
+    );
+
+    // Animations: a=f append/edit, a=a running + loop count + negative gap skip, a=c compose, a=d d=f.
+    var[mut] a: grid::Screen = grid::new_screen(10, 4, 0xd8dee9, 0x0e1015);
+    var a_seq: vec[int] = .str_bytes(
+        esc + "_Ga=T,f=32,s=1,v=1,i=88;/wAA/w==" + st +
+        esc + "_Ga=f,i=88,f=32,s=1,v=1,z=-1;/wAA/w==" + st +
+        esc + "_Ga=f,i=88,f=32,s=1,v=1,z=50;/wAA/w==" + st +
+        esc + "_Ga=c,i=88,r=1,c=3,X=2,Y=3,x=4,y=5,w=1,h=1,C=1" + st +
+        esc + "_Ga=a,i=88,s=3,v=2" + st
+    );
+    a.feed([bor]a_seq);
+    var a_ops = a.take_gfx_ops();
+    var has_comp: bol = .len(a_ops) >= 4 and a_ops[3].kind == kitty::GFX_OP_COMPOSE_FRAME
+    and a_ops[3].src_x == 2 and a_ops[3].src_y == 3 and a_ops[3].dst_x == 4 and a_ops[3].dst_y == 5 and a_ops[3].comp_mode == 1;
+    var fcount_before: int = .len(a.kitty_main.images[0].frames);
+    var t0: int = a.kitty_main.images[0].next_frame_ms;
+    var adv1: bol = a.tick_kitty_animations(t0 + 1);
+    var jumped_to_3: bol = adv1 and a.kitty_main.images[0].cur_frame == 3;
+    var t1: int = a.kitty_main.images[0].next_frame_ms;
+    var adv2: bol = a.tick_kitty_animations(t1 + 1);
+    var stopped_after_loop: bol = (not adv2) and a.kitty_main.images[0].anim_state == kitty::ANIM_STOPPED;
+    var df_seq: vec[int] = .str_bytes(esc + "_Ga=d,d=f,i=88" + st);
+    a.feed([bor]df_seq);
+    var df_ok: bol = .len(a.kitty_main.images[0].frames) == 1;
+    bad = bad + expect_true(
+        "Kitty animations (a=f, a=c, a=a loop/gapless skip, a=d d=f) work",
+        has_comp and fcount_before == 3 and jumped_to_3 and stopped_after_loop and df_ok
+    );
+
+    // 320 MiB LRU quota eviction test.
+    var[mut] q: kitty::KittyState = kitty::new_kitty_state();
+    var r1: kitty::KittyDispatchResult = q.dispatch_apc_raw("Ga=t,f=32,o=z,s=8000,v=6000,i=1;AA==", 0, 0, 0, 24, 8, 16, false, 1, 0);
+    var r2: kitty::KittyDispatchResult = q.dispatch_apc_raw("Ga=t,f=32,o=z,s=8000,v=6000,i=2;AA==", 0, 0, 0, 24, 8, 16, false, r1.next_storage_id, 0);
+    bad = bad + expect_true(
+        "Kitty 320 MiB LRU quota evicts oldest image when exceeded",
+        .len(q.images) == 1 and q.images[0].id == 2 and q.total_bytes == (8000 * 6000 * 4)
+    );
+    return bad;
+};
+
+pro[] run_slice5_tests(): int = {
+    var[mut] bad: int = 0;
+    bad = bad + test_slice5_kitty_transports_ids();
+    bad = bad + test_slice5_kitty_geometry_delete();
+    bad = bad + test_slice5_kitty_unicode_and_anim();
+    return bad;
+};

@@ -1,0 +1,205 @@
+// Pure-FOL Wayland zwp_text_input_v3 IME protocol requests and double-buffered events.
+
+pro (Client[mut, bor])ime_send_commit(): non = {
+    if (self.sock < 0 or self.text_input_id == 0) { return; } else {};
+    var empty: vec[int] = {};
+    var s: int = send_msg(self.sock, self.text_input_id, 7, [bor]empty);
+    self.ime_commit_serial = self.ime_commit_serial + 1;
+    return;
+};
+
+pro (Client[mut, bor])ime_init(): non = {
+    if (self.sock < 0 or self.text_input_mgr_id == 0 or self.seat_id == 0 or self.text_input_id != 0) {
+        return;
+    } else {};
+    var ti: int = self.alloc_id();
+    var[mut] req: WireBuf = wire_buf();
+    req.u32(ti);
+    req.u32(self.seat_id);
+    if (send_msg(self.sock, self.text_input_mgr_id, 1, [bor]req.bytes) >= 0) {
+        self.text_input_id = ti;
+    } else {};
+    return;
+};
+
+pro (Client[mut, bor])ime_close(): non = {
+    if (self.sock < 0) { return; } else {};
+    var empty: vec[int] = {};
+    if (self.text_input_id != 0) {
+        var s1: int = send_msg(self.sock, self.text_input_id, 0, [bor]empty);
+        self.text_input_id = 0;
+    } else {};
+    if (self.text_input_mgr_id != 0) {
+        var s2: int = send_msg(self.sock, self.text_input_mgr_id, 0, [bor]empty);
+        self.text_input_mgr_id = 0;
+    } else {};
+    return;
+};
+
+pro[exp] (Client[mut, bor])ime_update_cursor_rect(x: int, y: int, w: int, h: int): non = {
+    if (not self.ime_entered or self.text_input_id == 0 or self.sock < 0) { return; } else {};
+    var cx: int = .max(0, x);
+    var cy: int = .max(0, y);
+    var cw: int = .max(1, w);
+    var ch: int = .max(1, h);
+    if (cx == self.ime_rect_x and cy == self.ime_rect_y and cw == self.ime_rect_w and ch == self.ime_rect_h) {
+        return;
+    } else {};
+    self.ime_rect_x = cx;
+    self.ime_rect_y = cy;
+    self.ime_rect_w = cw;
+    self.ime_rect_h = ch;
+    var[mut] req: WireBuf = wire_buf();
+    req.u32(cx);
+    req.u32(cy);
+    req.u32(cw);
+    req.u32(ch);
+    var s: int = send_msg(self.sock, self.text_input_id, 6, [bor]req.bytes);
+    self.ime_send_commit();
+    return;
+};
+
+pro (Client[mut, bor])handle_ime_event_buf(buf[bor]: vec[int], opcode: int, body_off: int, body_len: int): non = {
+    if (opcode == 0) {
+        self.ime_entered = true;
+        self.ime_rect_x = 0 - 1;
+        if (self.sock >= 0 and self.text_input_id != 0) {
+            var empty: vec[int] = {};
+            var s1: int = send_msg(self.sock, self.text_input_id, 1, [bor]empty);
+            var[mut] ct: WireBuf = wire_buf();
+            ct.u32(0);
+            ct.u32(13);
+            var s2: int = send_msg(self.sock, self.text_input_id, 5, [bor]ct.bytes);
+            self.ime_send_commit();
+        } else {};
+        return;
+    } else {};
+    if (opcode == 1) {
+        self.ime_entered = false;
+        self.ime_preedit = "";
+        self.ime_preedit_c0 = 0;
+        self.ime_preedit_c1 = 0;
+        self.ime_pending_preedit = "";
+        self.ime_pending_c0 = 0;
+        self.ime_pending_c1 = 0;
+        self.ime_has_pending_preedit = false;
+        self.ime_pending_commit = "";
+        self.ime_has_pending_commit = false;
+        self.ime_dirty = true;
+        self.dirty = true;
+        if (self.sock >= 0 and self.text_input_id != 0) {
+            var empty: vec[int] = {};
+            var s1: int = send_msg(self.sock, self.text_input_id, 2, [bor]empty);
+            self.ime_send_commit();
+        } else {};
+        return;
+    } else {};
+    if (opcode == 2 and body_len >= 4) {
+        var wire_len: int = read_u32(buf, body_off);
+        var txt: str = read_wl_string(buf, body_off);
+        var c_off: int = body_off + 4 + padded_len(wire_len);
+        var[mut] c0: int = 0;
+        var[mut] c1: int = 0;
+        if (c_off + 8 <= body_off + body_len) {
+            c0 = read_i32(buf, c_off);
+            c1 = read_i32(buf, c_off + 4);
+        } else {};
+        self.ime_pending_preedit = txt;
+        self.ime_pending_c0 = c0;
+        self.ime_pending_c1 = c1;
+        self.ime_has_pending_preedit = true;
+        return;
+    } else {};
+    if (opcode == 3 and body_len >= 4) {
+        self.ime_pending_commit = read_wl_string(buf, body_off);
+        self.ime_has_pending_commit = true;
+        return;
+    } else {};
+    if (opcode == 4) {
+        return;
+    } else {};
+    if (opcode == 5) {
+        if (self.ime_has_pending_commit and .len(self.ime_pending_commit) > 0) {
+            self.ime_commit_out = self.ime_commit_out + self.ime_pending_commit;
+        } else {};
+        if (self.ime_has_pending_preedit) {
+            self.ime_preedit = self.ime_pending_preedit;
+            self.ime_preedit_c0 = self.ime_pending_c0;
+            self.ime_preedit_c1 = self.ime_pending_c1;
+        } else {
+            self.ime_preedit = "";
+            self.ime_preedit_c0 = 0;
+            self.ime_preedit_c1 = 0;
+        };
+        self.ime_pending_preedit = "";
+        self.ime_pending_c0 = 0;
+        self.ime_pending_c1 = 0;
+        self.ime_has_pending_preedit = false;
+        self.ime_pending_commit = "";
+        self.ime_has_pending_commit = false;
+        self.ime_dirty = true;
+        self.dirty = true;
+        return;
+    } else {};
+    return;
+};
+
+pro (Client[mut, bor])handle_ime_event(opcode: int, body_off: int, body_len: int): non = {
+    var rx_copy: vec[int] = self.rx;
+    self.handle_ime_event_buf([bor]rx_copy, opcode, body_off, body_len);
+    return;
+};
+
+pro[exp] (Client[mut, bor])dispatch_ime_wire(opcode: int, payload[bor]: vec[int]): non = {
+    self.handle_ime_event_buf(payload, opcode, 0, .len(payload));
+    return;
+};
+
+pro[exp] (Client[mut, bor])mark_dirty(): non = { self.dirty = true; return; };
+pro[exp] (Client[mut, bor])mark_closed(): non = { self.closed = true; return; };
+pro[exp] (Client[mut, bor])clear_resized(): non = { self.resized = false; return; };
+pro[exp] (Client[mut, bor])clear_keymap_fd(): non = { self.keymap_fd = 0 - 1; return; };
+pro[exp] (Client[mut, bor])clear_ime_dirty(): non = { self.ime_dirty = false; return; };
+
+pro[exp] (Client[mut, bor])take_events(): vec[int] = {
+    var evs: vec[int] = self.events;
+    self.events = {};
+    return evs;
+};
+
+pro[exp] (Client[mut, bor])take_ime_commit(): str = {
+    var s: str = self.ime_commit_out;
+    self.ime_commit_out = "";
+    return s;
+};
+
+fun[exp] new_test_client(): Client = {
+    return {
+        sock = 0 - 1, next_id = 2,
+        registry_id = 0, compositor_id = 0, shm_id = 0, dmabuf_id = 0,
+        xdg_wm_base_id = 0, seat_id = 0, decor_mgr_id = 0,
+        output_id = 0, frac_mgr_id = 0, frac_scale_id = 0,
+        data_mgr_id = 0, data_dev_id = 0, data_src_id = 0, sel_offer_id = 0,
+        surface_id = 0, xdg_surface_id = 0, xdg_toplevel_id = 0, decor_id = 0,
+        keyboard_id = 0, pointer_id = 0,
+        text_input_mgr_id = 0, text_input_id = 0,
+        ime_entered = false, ime_commit_serial = 0,
+        ime_rect_x = 0 - 1, ime_rect_y = 0 - 1, ime_rect_w = 0, ime_rect_h = 0,
+        ime_pending_preedit = "", ime_pending_c0 = 0, ime_pending_c1 = 0, ime_has_pending_preedit = false,
+        ime_pending_commit = "", ime_has_pending_commit = false,
+        ime_preedit = "", ime_preedit_c0 = 0, ime_preedit_c1 = 0,
+        ime_commit_out = "", ime_dirty = false, mods_group = 0,
+        sync_cb_id = 0, sync_done = false,
+        frame_cb_id = 0, frame_pending = false,
+        buf0_id = 0, map0 = 0, buf0_w = 0, buf0_h = 0, buf0_busy = false,
+        buf1_id = 0, map1 = 0, buf1_w = 0, buf1_h = 0, buf1_busy = false,
+        dmabuf_buf0_id = 0, dmabuf_buf1_id = 0, dmabuf_busy0 = false, dmabuf_busy1 = false,
+        dmabuf_w = 0, dmabuf_h = 0, active_slot = 0,
+        width = 800, height = 600, pending_w = 0, pending_h = 0,
+        scale_120 = 120, scale_changed = false,
+        configured = false, resized = false, closed = true, focused = true, dirty = false,
+        mods = 0, last_serial = 0, repeat_rate = 25, repeat_delay = 400,
+        pointer_x = 0, pointer_y = 0, keymap_fd = 0 - 1, keymap_size = 0,
+        clip_owned = "", rx = {}, rx_fds = {}, events = {},
+    };
+};

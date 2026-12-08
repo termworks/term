@@ -8,6 +8,8 @@ let
     pkgs.freetype
     pkgs.fontconfig
     pkgs.harfbuzz
+    pkgs.zlib
+    pkgs.libpng
     pkgs.libxkbcommon
     pkgs.libdrm
     pkgs.libglvnd

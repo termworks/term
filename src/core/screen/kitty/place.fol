@@ -1,0 +1,489 @@
+// Kitty placement geometry, relative placement chains, scrollback anchoring, and draw sorting.
+
+typ[exp] ResolvedOrigin: rec = {
+    valid: bol,
+    col: int,
+    abs_row: int,
+};
+
+typ[exp] ResolvedCellBox: rec = {
+    valid: bol,
+    col0: int,
+    row0: int,
+    col1: int,
+    row1: int,
+    dst_w: int,
+    dst_h: int,
+};
+
+typ[exp] PlaceOutcome: rec = {
+    err: str,
+    span_cols: int,
+    span_rows: int,
+};
+
+fun find_placement_in(pls[bor]: vec[KittyPlacement], img_id: int, pid: int): int = {
+    var n: int = .len(pls);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (pls[i].image_id == img_id and pls[i].placement_id == pid) { return i; } else {};
+        i = i + 1;
+    };
+    return 0 - 1;
+};
+
+fun find_image_in(imgs[bor]: vec[KittyImage], img_id: int): int = {
+    var n: int = .len(imgs);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (imgs[i].id == img_id) { return i; } else {};
+        i = i + 1;
+    };
+    return 0 - 1;
+};
+
+fun (KittyState[bor])find_placement_idx(img_id: int, pid: int): int = {
+    var pls: vec[KittyPlacement] = self.placements;
+    return find_placement_in([bor]pls, img_id, pid);
+};
+
+fun resolve_origin_in(pls[bor]: vec[KittyPlacement], pl: KittyPlacement): ResolvedOrigin = {
+    if (pl.parent_img_id <= 0) {
+        return { valid = true, col = pl.col, abs_row = pl.abs_row };
+    } else {};
+    var[mut] acc_c: int = pl.rel_h;
+    var[mut] acc_r: int = pl.rel_v;
+    var[mut] cur_img: int = pl.parent_img_id;
+    var[mut] cur_pid: int = pl.parent_pid;
+    var[mut] depth: int = 0;
+    loop (depth < 32) {
+        var pidx: int = find_placement_in(pls, cur_img, cur_pid);
+        if (pidx < 0) {
+            return { valid = false, col = 0, abs_row = 0 };
+        } else {};
+        var par: KittyPlacement = pls[pidx];
+        if (par.parent_img_id <= 0) {
+            return { valid = true, col = par.col + acc_c, abs_row = par.abs_row + acc_r };
+        } else {};
+        acc_c = acc_c + par.rel_h;
+        acc_r = acc_r + par.rel_v;
+        cur_img = par.parent_img_id;
+        cur_pid = par.parent_pid;
+        depth = depth + 1;
+    };
+    return { valid = false, col = 0, abs_row = 0 };
+};
+
+fun[exp] (KittyState[bor])resolve_origin(pl: KittyPlacement): ResolvedOrigin = {
+    var pls: vec[KittyPlacement] = self.placements;
+    return resolve_origin_in([bor]pls, pl);
+};
+
+fun (KittyState[bor])would_create_cycle(img_id: int, pid: int, par_img: int, par_pid: int): bol = {
+    if (pid > 0 and img_id == par_img and pid == par_pid) { return true; } else {};
+    var pls: vec[KittyPlacement] = self.placements;
+    var[mut] cur_img: int = par_img;
+    var[mut] cur_pid: int = par_pid;
+    var[mut] depth: int = 0;
+    loop (depth < 32) {
+        var idx: int = find_placement_in([bor]pls, cur_img, cur_pid);
+        if (idx < 0) { return false; } else {};
+        var par: KittyPlacement = pls[idx];
+        if (par.parent_img_id <= 0) { return false; } else {};
+        if (pid > 0 and par.parent_img_id == img_id and par.parent_pid == pid) { return true; } else {};
+        cur_img = par.parent_img_id;
+        cur_pid = par.parent_pid;
+        depth = depth + 1;
+    };
+    return true;
+};
+
+fun resolve_cell_box_in(pls[bor]: vec[KittyPlacement], pl: KittyPlacement, base_row: int, cell_w: int, cell_h: int): ResolvedCellBox = {
+    var orig: ResolvedOrigin = resolve_origin_in(pls, pl);
+    if (not orig.valid) {
+        return { valid = false, col0 = 0, row0 = 0, col1 = 0, row1 = 0, dst_w = 0, dst_h = 0 };
+    } else {};
+    var cw: int = .max(1, cell_w);
+    var ch: int = .max(1, cell_h);
+    var sw: int = .max(1, pl.src_w);
+    var sh: int = .max(1, pl.src_h);
+    var[mut] dw: int = sw;
+    var[mut] dh: int = sh;
+    if (pl.cols > 0 and pl.rows > 0) {
+        dw = pl.cols * cw;
+        dh = pl.rows * ch;
+    } else {
+        if (pl.cols > 0) {
+            dw = pl.cols * cw;
+            dh = .max(1, ((dw * sh) + (sw / 2)) / sw);
+        } else {
+            if (pl.rows > 0) {
+                dh = pl.rows * ch;
+                dw = .max(1, ((dh * sw) + (sh / 2)) / sh);
+            } else {};
+        };
+    };
+    var span_c: int = .max(1, (dw + pl.off_x + cw - 1) / cw);
+    var span_r: int = .max(1, (dh + pl.off_y + ch - 1) / ch);
+    var r0: int = orig.abs_row - base_row;
+    return {
+        valid = true,
+        col0 = orig.col,
+        row0 = r0,
+        col1 = orig.col + span_c,
+        row1 = r0 + span_r,
+        dst_w = dw,
+        dst_h = dh,
+    };
+};
+
+pro (KittyState[mut, bor])cascade_delete_orphaned_children(): non = {
+    var[mut] pass: int = 0;
+    loop (pass < 32) {
+        var pls: vec[KittyPlacement] = self.placements;
+        var n: int = .len(pls);
+        var[mut] next: vec[KittyPlacement] = {};
+        var[mut] removed: bol = false;
+        var[mut] i: int = 0;
+        loop (i < n) {
+            var p: KittyPlacement = pls[i];
+            if (p.parent_img_id > 0 and find_placement_in([bor]pls, p.parent_img_id, p.parent_pid) < 0) {
+                removed = true;
+            } else {
+                next.push(p);
+            };
+            i = i + 1;
+        };
+        self.placements = next;
+        if (not removed) { break; } else {};
+        pass = pass + 1;
+    };
+    return;
+};
+
+pro (KittyState[mut, bor])upsert_placement(
+    img_idx: int,
+    cmd: KittyCmd,
+    cur_col: int,
+    abs_row: int,
+    cell_w: int,
+    cell_h: int,
+): PlaceOutcome = {
+    var img: KittyImage = self.images[img_idx];
+    var is_virt: bol = cmd.is_virtual != 0;
+    if (is_virt and cmd.parent_id > 0) {
+        return { err = "EINVAL:virtual placement cannot be relative", span_cols = 0, span_rows = 0 };
+    } else {};
+    if (cmd.parent_id > 0) {
+        if (self.find_placement_idx(cmd.parent_id, cmd.parent_pid) < 0) {
+            return { err = "ENOENT:parent placement not found", span_cols = 0, span_rows = 0 };
+        } else {};
+        if (self.would_create_cycle(img.id, cmd.pid, cmd.parent_id, cmd.parent_pid)) {
+            return { err = "ECYCLE:relative placement cycle", span_cols = 0, span_rows = 0 };
+        } else {};
+    } else {};
+
+    var cw: int = .max(1, cell_w);
+    var ch: int = .max(1, cell_h);
+    var sx: int = .max(0, .min(cmd.x, img.px_w - 1));
+    var sy: int = .max(0, .min(cmd.y, img.px_h - 1));
+    var max_sw: int = .max(1, img.px_w - sx);
+    var max_sh: int = .max(1, img.px_h - sy);
+    var[mut] sw: int = max_sw;
+    var[mut] sh: int = max_sh;
+    if (cmd.w > 0) { sw = .min(cmd.w, max_sw); } else {};
+    if (cmd.h > 0) { sh = .min(cmd.h, max_sh); } else {};
+
+    var ox: int = .max(0, .min(cmd.off_x, cw - 1));
+    var oy: int = .max(0, .min(cmd.off_y, ch - 1));
+    var[mut] req_c: int = .max(0, cmd.cols);
+    var[mut] req_r: int = .max(0, cmd.rows);
+
+    var[mut] span_c: int = 1;
+    var[mut] span_r: int = 1;
+    if (is_virt) {
+        if (req_c > 0 and req_r > 0) {
+            span_c = req_c;
+            span_r = req_r;
+        } else {
+            if (req_c > 0) {
+                span_c = req_c;
+                span_r = .max(1, (((req_c * cw * sh) / sw) + ch - 1) / ch);
+            } else {
+                if (req_r > 0) {
+                    span_r = req_r;
+                    span_c = .max(1, (((req_r * ch * sw) / sh) + cw - 1) / cw);
+                } else {
+                    span_c = .max(1, (sw + cw - 1) / cw);
+                    span_r = .max(1, (sh + ch - 1) / ch);
+                };
+            };
+        };
+        req_c = span_c;
+        req_r = span_r;
+    } else {
+        var[mut] dw: int = sw;
+        var[mut] dh: int = sh;
+        if (req_c > 0 and req_r > 0) {
+            dw = req_c * cw;
+            dh = req_r * ch;
+        } else {
+            if (req_c > 0) {
+                dw = req_c * cw;
+                dh = .max(1, ((dw * sh) + (sw / 2)) / sw);
+            } else {
+                if (req_r > 0) {
+                    dh = req_r * ch;
+                    dw = .max(1, ((dh * sw) + (sh / 2)) / sh);
+                } else {};
+            };
+        };
+        span_c = .max(1, (dw + ox + cw - 1) / cw);
+        span_r = .max(1, (dh + oy + ch - 1) / ch);
+    };
+
+    var pl: KittyPlacement = {
+        image_id = img.id,
+        placement_id = cmd.pid,
+        abs_row = abs_row,
+        col = cur_col,
+        src_x = sx,
+        src_y = sy,
+        src_w = sw,
+        src_h = sh,
+        off_x = ox,
+        off_y = oy,
+        cols = req_c,
+        rows = req_r,
+        z_index = cmd.z,
+        is_virtual = is_virt,
+        parent_img_id = cmd.parent_id,
+        parent_pid = cmd.parent_pid,
+        rel_h = cmd.rel_h,
+        rel_v = cmd.rel_v,
+    };
+
+    if (cmd.pid > 0) {
+        var existing: int = self.find_placement_idx(img.id, cmd.pid);
+        if (existing >= 0) {
+            self.placements[existing] = pl;
+            return { err = "", span_cols = span_c, span_rows = span_r };
+        } else {};
+    } else {};
+    self.placements.push(pl);
+    return { err = "", span_cols = span_c, span_rows = span_r };
+};
+
+pro[exp] (KittyState[mut, bor])on_scroll_up(
+    top: int,
+    bottom: int,
+    count: int,
+    push_sb: bol,
+    sb_rows: int,
+    screen_rows: int,
+    in_alt: bol,
+): non = {
+    if (count <= 0) { return; } else {};
+    if (push_sb and not in_alt and top == 0 and bottom == screen_rows - 1) { return; } else {};
+    var[mut] base_row: int = sb_rows;
+    if (in_alt) { base_row = 0; } else {};
+    var pls: vec[KittyPlacement] = self.placements;
+    var n: int = .len(pls);
+    var[mut] next: vec[KittyPlacement] = {};
+    var[mut] removed: bol = false;
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var[mut] p: KittyPlacement = pls[i];
+        if (p.is_virtual or p.parent_img_id > 0) {
+            next.push(p);
+        } else {
+            var vr: int = p.abs_row - base_row;
+            if (vr >= top and vr <= bottom) {
+                if (vr - count < top) {
+                    removed = true;
+                } else {
+                    p.abs_row = p.abs_row - count;
+                    next.push(p);
+                };
+            } else {
+                next.push(p);
+            };
+        };
+        i = i + 1;
+    };
+    self.placements = next;
+    if (removed) { self.cascade_delete_orphaned_children(); } else {};
+    return;
+};
+
+pro[exp] (KittyState[mut, bor])on_scroll_down(
+    top: int,
+    bottom: int,
+    count: int,
+    sb_rows: int,
+    in_alt: bol,
+): non = {
+    if (count <= 0) { return; } else {};
+    var[mut] base_row: int = sb_rows;
+    if (in_alt) { base_row = 0; } else {};
+    var pls: vec[KittyPlacement] = self.placements;
+    var n: int = .len(pls);
+    var[mut] next: vec[KittyPlacement] = {};
+    var[mut] removed: bol = false;
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var[mut] p: KittyPlacement = pls[i];
+        if (p.is_virtual or p.parent_img_id > 0) {
+            next.push(p);
+        } else {
+            var vr: int = p.abs_row - base_row;
+            if (vr >= top and vr <= bottom) {
+                if (vr + count > bottom) {
+                    removed = true;
+                } else {
+                    p.abs_row = p.abs_row + count;
+                    next.push(p);
+                };
+            } else {
+                next.push(p);
+            };
+        };
+        i = i + 1;
+    };
+    self.placements = next;
+    if (removed) { self.cascade_delete_orphaned_children(); } else {};
+    return;
+};
+
+pro[exp] (KittyState[mut, bor])on_scrollback_drop(dropped: int, cell_h: int): non = {
+    if (dropped <= 0) { return; } else {};
+    var ch: int = .max(1, cell_h);
+    var pls: vec[KittyPlacement] = self.placements;
+    var n: int = .len(pls);
+    var[mut] next: vec[KittyPlacement] = {};
+    var[mut] removed: bol = false;
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var[mut] p: KittyPlacement = pls[i];
+        if (p.is_virtual or p.parent_img_id > 0) {
+            next.push(p);
+        } else {
+            p.abs_row = p.abs_row - dropped;
+            var span_r: int = .max(1, .max(p.rows, (p.src_h + ch - 1) / ch));
+            if (p.abs_row + span_r <= 0) {
+                removed = true;
+            } else {
+                next.push(p);
+            };
+        };
+        i = i + 1;
+    };
+    self.placements = next;
+    if (removed) { self.cascade_delete_orphaned_children(); } else {};
+    return;
+};
+
+pro[exp] (KittyState[mut, bor])on_erase_display(mode: int, sb_rows: int, screen_rows: int, in_alt: bol): non = {
+    if (mode == 22) { return; } else {};
+    if (mode == 3) {
+        self.placements = {};
+        return;
+    } else {};
+    if (mode == 2) {
+        var[mut] base_row: int = sb_rows;
+        if (in_alt) { base_row = 0; } else {};
+        var pls: vec[KittyPlacement] = self.placements;
+        var n: int = .len(pls);
+        var[mut] next: vec[KittyPlacement] = {};
+        var[mut] removed: bol = false;
+        var[mut] i: int = 0;
+        loop (i < n) {
+            var p: KittyPlacement = pls[i];
+            if (p.is_virtual) {
+                next.push(p);
+            } else {
+                var orig: ResolvedOrigin = resolve_origin_in([bor]pls, p);
+                var vr: int = orig.abs_row - base_row;
+                if (orig.valid and vr >= 0 and vr < screen_rows) {
+                    removed = true;
+                } else {
+                    next.push(p);
+                };
+            };
+            i = i + 1;
+        };
+        self.placements = next;
+        if (removed) { self.cascade_delete_orphaned_children(); } else {};
+    } else {};
+    return;
+};
+
+fun draw_less(a: KittyResolvedDraw, b: KittyResolvedDraw): bol = {
+    if (a.z_index != b.z_index) { return a.z_index < b.z_index; } else {};
+    if (a.image_id != b.image_id) { return a.image_id < b.image_id; } else {};
+    return a.placement_id < b.placement_id;
+};
+
+fun[exp] (KittyState[bor])resolve_visible_placements(
+    sb_rows: int,
+    view_offset: int,
+    screen_rows: int,
+    pad_left: int,
+    pad_top: int,
+    cell_w: int,
+    cell_h: int,
+    in_alt: bol,
+): vec[KittyResolvedDraw] = {
+    var[mut] out: vec[KittyResolvedDraw] = {};
+    var cw: int = .max(1, cell_w);
+    var ch: int = .max(1, cell_h);
+    var[mut] top_abs: int = sb_rows - view_offset;
+    if (in_alt) { top_abs = 0; } else {};
+    var pls: vec[KittyPlacement] = self.placements;
+    var imgs: vec[KittyImage] = self.images;
+    var n: int = .len(pls);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var pl: KittyPlacement = pls[i];
+        if (not pl.is_virtual) {
+            var img_idx: int = find_image_in([bor]imgs, pl.image_id);
+            if (img_idx >= 0) {
+                var rc: ResolvedCellBox = resolve_cell_box_in([bor]pls, pl, top_abs, cw, ch);
+                if (rc.valid and rc.row1 > 0 and rc.row0 < screen_rows) {
+                    var img: KittyImage = imgs[img_idx];
+                    out.push({
+                        storage_id = img.storage_id,
+                        frame_idx = img.cur_frame,
+                        src_x = pl.src_x,
+                        src_y = pl.src_y,
+                        src_w = pl.src_w,
+                        src_h = pl.src_h,
+                        dst_x = pad_left + (rc.col0 * cw) + pl.off_x,
+                        dst_y = pad_top + (rc.row0 * ch) + pl.off_y,
+                        dst_w = rc.dst_w,
+                        dst_h = rc.dst_h,
+                        z_index = pl.z_index,
+                        image_id = img.id,
+                        placement_id = pl.placement_id,
+                        is_virtual = false,
+                    });
+                } else {};
+            } else {};
+        } else {};
+        i = i + 1;
+    };
+
+    var m: int = .len(out);
+    var[mut] si: int = 1;
+    loop (si < m) {
+        var key: KittyResolvedDraw = out[si];
+        var[mut] sj: int = si - 1;
+        loop (sj >= 0 and draw_less(key, out[sj])) {
+            out[sj + 1] = out[sj];
+            sj = sj - 1;
+        };
+        out[sj + 1] = key;
+        si = si + 1;
+    };
+    return out;
+};

@@ -43,6 +43,7 @@
 #define COLOR_ATLAS_SIZE 1024
 #define GLYPH_CAP 8192
 #define GLYPH_MASK (GLYPH_CAP - 1)
+#define GPU_KITTY_TEX_CAP 256
 
 #define FLAG_BOLD 1
 #define FLAG_DIM 2
@@ -191,6 +192,16 @@ struct kms_bo_fb {
     uint32_t fb_id;
 };
 
+struct gpu_kitty_tex {
+    int storage_id;
+    int frame_idx;
+    int w;
+    int h;
+    uint64_t generation;
+    uint64_t last_use;
+    GLuint tex;
+};
+
 struct term_gpu {
     struct egl_api egl;
     struct gl_api gl;
@@ -244,14 +255,19 @@ struct term_gpu {
     GLint u_default_bg;
     GLint u_atlas_tex;
     GLint u_color_atlas_tex;
+    GLint u_pass;
 
     GLuint img_prog;
     GLuint img_vao;
     GLuint img_tex;
     GLint u_img_rect;
+    GLint u_img_uv;
     GLint u_img_fb;
     GLint u_img_flip;
     GLint u_img_tex;
+
+    struct gpu_kitty_tex kitty_tex[GPU_KITTY_TEX_CAP];
+    uint64_t kitty_use_clock;
 
     GLuint atlas_tex;
     int atlas_x;
@@ -298,6 +314,7 @@ static const char *CELL_VS =
     "flat out uint v_flags;\n"
     "flat out uint v_has_glyph;\n"
     "flat out int v_cur_mode;\n"
+    "flat out int v_is_def_bg;\n"
     "vec3 unpack_rgb(uint c) {\n"
     "  return vec3(float((c >> 16u) & 255u), float((c >> 8u) & 255u), float(c & 255u)) / 255.0;\n"
     "}\n"
@@ -361,12 +378,13 @@ static const char *CELL_VS =
     "  if ((flags & 2u) != 0u) { fg = mix(bg, fg, u_render_opts.y); }\n"
     "  bool is_def_bg = all(lessThan(abs(bg - u_default_bg.rgb), vec3(0.004)));\n"
     "  float bg_a = is_def_bg ? u_default_bg.a : 1.0;\n"
+    "  v_is_def_bg = is_def_bg ? 1 : 0;\n"
     "  v_pad_bg = bg;\n"
     "  v_pad_alpha = bg_a;\n"
     "  v_cur_mode = 0;\n"
     "  if (int(col) == int(u_cursor.x) && int(row) == int(u_cursor.y)) {\n"
     "    int cm = int(u_cursor.z);\n"
-    "    if (cm == 1) { bg = u_cursor_rgb.rgb; fg = vec3(0.063, 0.078, 0.110); bg_a = 1.0; }\n"
+    "    if (cm == 1) { bg = u_cursor_rgb.rgb; fg = vec3(0.063, 0.078, 0.110); bg_a = 1.0; v_cur_mode = 1; }\n"
     "    else if (cm >= 2) { v_cur_mode = cm; }\n"
     "  }\n"
     "  fg = enforce_contrast(fg, bg, u_render_opts.x);\n"
@@ -393,14 +411,89 @@ static const char *CELL_FS =
     "flat in uint v_flags;\n"
     "flat in uint v_has_glyph;\n"
     "flat in int v_cur_mode;\n"
+    "flat in int v_is_def_bg;\n"
     "uniform vec4 u_render_opts;\n"
     "uniform vec4 u_cursor;\n"
     "uniform vec4 u_cursor_rgb;\n"
     "uniform sampler2D u_atlas_tex;\n"
     "uniform sampler2D u_color_atlas_tex;\n"
+    "uniform int u_pass;\n"
     "out vec4 o_color;\n"
     "void main() {\n"
     "  bool in_cell = all(greaterThanEqual(v_local, vec2(0.0))) && all(lessThan(v_local, vec2(1.0)));\n"
+    "  if (u_pass == 0) {\n"
+    "    if (v_is_def_bg != 0) discard;\n"
+    "    if (!in_cell) { o_color = vec4(v_pad_bg * v_pad_alpha, v_pad_alpha); return; }\n"
+    "    o_color = vec4(v_pad_bg, 1.0);\n"
+    "    return;\n"
+    "  }\n"
+    "  if (u_pass == 1) {\n"
+    "    if (!in_cell) discard;\n"
+    "    vec2 p = v_local * v_cell_dim;\n"
+    "    vec3 fg_rgb = vec3(0.0);\n"
+    "    float fg_a = 0.0;\n"
+    "    if (v_cur_mode == 1) { fg_rgb = u_cursor_rgb.rgb; fg_a = 1.0; }\n"
+    "    bool conceal = (v_flags & 65536u) != 0u;\n"
+    "    bool hide_glyph = conceal || (((v_flags & 32768u) != 0u) && (u_cursor.w < 0.5));\n"
+    "    if (v_has_glyph != 0u && !hide_glyph) {\n"
+    "      ivec2 max_p = max(ivec2(v_cell_dim) - ivec2(1), ivec2(0));\n"
+    "      ivec2 tc = ivec2(v_atlas_origin) + clamp(ivec2(floor(p)), ivec2(0), max_p);\n"
+    "      if (v_has_glyph == 2u) {\n"
+    "        vec4 ce = texelFetch(u_color_atlas_tex, tc, 0);\n"
+    "        if ((v_flags & 2u) != 0u) { ce *= u_render_opts.y; }\n"
+    "        if (v_cur_mode == 1) { fg_rgb = ce.rgb + fg_rgb * (1.0 - ce.a); fg_a = 1.0; }\n"
+    "        else { fg_rgb = ce.rgb; fg_a = ce.a; }\n"
+    "      } else {\n"
+    "        float a = texelFetch(u_atlas_tex, tc, 0).r;\n"
+    "        if (a > 0.0 && a < 1.0) {\n"
+    "          float fg_l = dot(v_fg, vec3(0.299, 0.587, 0.114));\n"
+    "          float bg_l = dot(v_bg, vec3(0.299, 0.587, 0.114));\n"
+    "          if (fg_l > bg_l) a = pow(a, u_render_opts.z);\n"
+    "        }\n"
+    "        if (v_cur_mode == 1) { fg_rgb = mix(fg_rgb, v_fg, a); fg_a = 1.0; }\n"
+    "        else { fg_rgb = v_fg * a; fg_a = a; }\n"
+    "      }\n"
+    "    }\n"
+    "    if ((v_flags & 8u) != 0u && !conceal) {\n"
+    "      if ((v_flags & 64u) != 0u) {\n"
+    "        float wave = v_cell_dim.y - 2.0 + sin(p.x * 1.5707963) * 1.0;\n"
+    "        if (abs(p.y - wave) < 0.85) { fg_rgb = v_ul; fg_a = 1.0; }\n"
+    "      } else if ((v_flags & 4096u) != 0u) {\n"
+    "        if ((p.y >= v_cell_dim.y - 1.0 && p.y < v_cell_dim.y) || (p.y >= v_cell_dim.y - 3.0 && p.y < v_cell_dim.y - 2.0)) {\n"
+    "          fg_rgb = v_ul; fg_a = 1.0;\n"
+    "        }\n"
+    "      } else if ((v_flags & 8192u) != 0u) {\n"
+    "        if (p.y >= v_cell_dim.y - 2.0 && p.y < v_cell_dim.y - 1.0 && mod(floor(p.x), 2.0) < 1.0) {\n"
+    "          fg_rgb = v_ul; fg_a = 1.0;\n"
+    "        }\n"
+    "      } else if ((v_flags & 16384u) != 0u) {\n"
+    "        if (p.y >= v_cell_dim.y - 2.0 && p.y < v_cell_dim.y - 1.0 && mod(floor(p.x), 5.0) < 3.0) {\n"
+    "          fg_rgb = v_ul; fg_a = 1.0;\n"
+    "        }\n"
+    "      } else if (p.y >= v_cell_dim.y - 2.0 && p.y < v_cell_dim.y - 1.0) {\n"
+    "        fg_rgb = v_ul; fg_a = 1.0;\n"
+    "      }\n"
+    "    }\n"
+    "    if ((v_flags & 32u) != 0u && !conceal) {\n"
+    "      float mid = floor(v_cell_dim.y * 0.5);\n"
+    "      if (p.y >= mid && p.y < mid + 1.0) { fg_rgb = v_fg; fg_a = 1.0; }\n"
+    "    }\n"
+    "    if ((v_flags & 131072u) != 0u && !conceal) {\n"
+    "      if (p.y < 1.0) { fg_rgb = v_fg; fg_a = 1.0; }\n"
+    "    }\n"
+    "    if (v_cur_mode == 2) {\n"
+    "      if (p.x < 1.0 || p.x >= v_cell_dim.x - 1.0 || p.y < 1.0 || p.y >= v_cell_dim.y - 1.0) {\n"
+    "        fg_rgb = u_cursor_rgb.rgb; fg_a = 1.0;\n"
+    "      }\n"
+    "    } else if (v_cur_mode == 3) {\n"
+    "      if (p.y >= v_cell_dim.y - 2.0) { fg_rgb = u_cursor_rgb.rgb; fg_a = 1.0; }\n"
+    "    } else if (v_cur_mode == 4) {\n"
+    "      if (p.x < 2.0) { fg_rgb = u_cursor_rgb.rgb; fg_a = 1.0; }\n"
+    "    }\n"
+    "    if (fg_a <= 0.0) discard;\n"
+    "    o_color = vec4(fg_rgb, fg_a);\n"
+    "    return;\n"
+    "  }\n"
     "  if (!in_cell) {\n"
     "    o_color = vec4(v_pad_bg * v_pad_alpha, v_pad_alpha);\n"
     "    return;\n"
@@ -472,6 +565,7 @@ static const char *IMG_VS =
     "#version 300 es\n"
     "precision highp float;\n"
     "uniform vec4 u_img_rect;\n"
+    "uniform vec4 u_img_uv;\n"
     "uniform vec2 u_img_fb;\n"
     "uniform float u_img_flip;\n"
     "out vec2 v_uv;\n"
@@ -481,7 +575,7 @@ static const char *IMG_VS =
     "  float nx = (px.x / u_img_fb.x) * 2.0 - 1.0;\n"
     "  float ny = ((px.y / u_img_fb.y) * 2.0 - 1.0) * u_img_flip;\n"
     "  gl_Position = vec4(nx, ny, 0.0, 1.0);\n"
-    "  v_uv = c;\n"
+    "  v_uv = u_img_uv.xy + c * u_img_uv.zw;\n"
     "}\n";
 
 static const char *IMG_FS =
@@ -491,7 +585,8 @@ static const char *IMG_FS =
     "uniform sampler2D u_img_tex;\n"
     "out vec4 o_color;\n"
     "void main() {\n"
-    "  o_color = texture(u_img_tex, v_uv);\n"
+    "  vec4 c = texture(u_img_tex, v_uv);\n"
+    "  o_color = vec4(c.rgb * c.a, c.a);\n"
     "}\n";
 
 static int load_gpu_apis(struct term_gpu *g) {
@@ -648,8 +743,10 @@ static int gpu_init_gl_objects(struct term_gpu *g) {
     g->u_default_bg = g->gl.get_uniform_loc(g->cell_prog, "u_default_bg");
     g->u_atlas_tex = g->gl.get_uniform_loc(g->cell_prog, "u_atlas_tex");
     g->u_color_atlas_tex = g->gl.get_uniform_loc(g->cell_prog, "u_color_atlas_tex");
+    g->u_pass = g->gl.get_uniform_loc(g->cell_prog, "u_pass");
 
     g->u_img_rect = g->gl.get_uniform_loc(g->img_prog, "u_img_rect");
+    g->u_img_uv = g->gl.get_uniform_loc(g->img_prog, "u_img_uv");
     g->u_img_fb = g->gl.get_uniform_loc(g->img_prog, "u_img_fb");
     g->u_img_flip = g->gl.get_uniform_loc(g->img_prog, "u_img_flip");
     g->u_img_tex = g->gl.get_uniform_loc(g->img_prog, "u_img_tex");
@@ -949,6 +1046,12 @@ void term_gpu_close(struct term_gpu *g) {
         if (g->atlas_tex) g->gl.delete_textures(1, &g->atlas_tex);
         if (g->color_atlas_tex) g->gl.delete_textures(1, &g->color_atlas_tex);
         if (g->img_tex) g->gl.delete_textures(1, &g->img_tex);
+        for (int i = 0; i < GPU_KITTY_TEX_CAP; i++) {
+            if (g->kitty_tex[i].tex) {
+                g->gl.delete_textures(1, &g->kitty_tex[i].tex);
+                g->kitty_tex[i].tex = 0;
+            }
+        }
         if (g->cell_vbo) g->gl.delete_buffers(1, &g->cell_vbo);
         if (g->cell_vao) g->gl.delete_vaos(1, &g->cell_vao);
         if (g->img_vao) g->gl.delete_vaos(1, &g->img_vao);
@@ -1506,6 +1609,10 @@ void term_gpu_upload_row(
                 if (clen >= 1 && clen <= 16 && toff + 1u + (size_t)clen <= row_data_len) {
                     uint32_t cps[16];
                     for (int k = 0; k < clen; k++) cps[k] = (uint32_t)row_data[toff + 1u + (size_t)k];
+                    if (cps[0] == 0x10EEEEu) {
+                        c++;
+                        continue;
+                    }
                     uint16_t ax = 0, ay = 0;
                     int kind = gpu_ensure_cluster(g, font, cps, clen, style, wide, &ax, &ay);
                     g->row_scratch[c].atlas_xy = ((uint32_t)ay << 16) | (uint32_t)ax;
@@ -1517,7 +1624,7 @@ void term_gpu_upload_row(
         }
 
         int cp = (int)raw_cp;
-        if (cp <= 32) {
+        if (cp <= 32 || cp == 0x10EEEE) {
             c++;
             continue;
         }
@@ -1629,9 +1736,21 @@ void term_gpu_begin_frame(struct term_gpu *g, int slot, int bg_rgb, int opacity)
     g->gl.clear(GL_COLOR_BUFFER_BIT);
 }
 
-void term_gpu_draw_cells(struct term_gpu *g, int cur_col, int cur_row, int cur_rgb, int cur_mode) {
+void term_gpu_draw_cells_pass(
+    struct term_gpu *g,
+    int cur_col,
+    int cur_row,
+    int cur_rgb,
+    int cur_mode,
+    int pass
+) {
     if (!g || g->cols < 1 || g->rows < 1) return;
-    g->gl.disable(GL_BLEND);
+    if (pass == 1) {
+        g->gl.enable(GL_BLEND);
+        g->gl.blend_func(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    } else {
+        g->gl.disable(GL_BLEND);
+    }
     g->gl.use_program(g->cell_prog);
     g->gl.uniform2f(g->u_fb_size, (float)g->width, (float)g->height);
     g->gl.uniform2f(g->u_cell_size, (float)g->cell_w, (float)g->cell_h);
@@ -1652,6 +1771,7 @@ void term_gpu_draw_cells(struct term_gpu *g, int cur_col, int cur_row, int cur_r
 
     g->gl.uniform1i(g->u_atlas_tex, 0);
     g->gl.uniform1i(g->u_color_atlas_tex, 1);
+    g->gl.uniform1i(g->u_pass, pass);
     int cm = cur_mode & 15;
     float blink_vis = (cur_mode & 16) ? 1.0f : 0.0f;
     g->gl.uniform4f(g->u_cursor, (float)cur_col, (float)cur_row, (float)cm, blink_vis);
@@ -1680,6 +1800,11 @@ void term_gpu_draw_cells(struct term_gpu *g, int cur_col, int cur_row, int cur_r
     g->gl.active_texture(GL_TEXTURE0);
     g->gl.bind_vertex_array(g->cell_vao);
     g->gl.draw_arrays_instanced(GL_TRIANGLE_STRIP, 0, 4, g->cols * g->rows);
+    if (pass == 1) g->gl.disable(GL_BLEND);
+}
+
+void term_gpu_draw_cells(struct term_gpu *g, int cur_col, int cur_row, int cur_rgb, int cur_mode) {
+    term_gpu_draw_cells_pass(g, cur_col, cur_row, cur_rgb, cur_mode, 2);
 }
 
 void term_gpu_draw_rect(struct term_gpu *g, int x, int y, int w, int h, int rgb, int alpha_255) {
@@ -1715,9 +1840,10 @@ void term_gpu_draw_image(
         px[i] = v < 0 ? 0 : (v > 255 ? 255 : (uint8_t)v);
     }
     g->gl.enable(GL_BLEND);
-    g->gl.blend_func(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    g->gl.blend_func(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     g->gl.use_program(g->img_prog);
     g->gl.uniform4f(g->u_img_rect, (float)x, (float)y, (float)w, (float)h);
+    g->gl.uniform4f(g->u_img_uv, 0.0f, 0.0f, 1.0f, 1.0f);
     g->gl.uniform2f(g->u_img_fb, (float)g->width, (float)g->height);
     g->gl.uniform1i(g->u_img_tex, 0);
     if (g->gl.uniform1f) g->gl.uniform1f(g->u_img_flip, g->is_kms ? -1.0f : 1.0f);
@@ -1730,6 +1856,117 @@ void term_gpu_draw_image(
     g->gl.draw_arrays(GL_TRIANGLE_STRIP, 0, 4);
     g->gl.disable(GL_BLEND);
     free(px);
+}
+
+void term_gpu_kitty_evict(struct term_gpu *g, int storage_id) {
+    if (!g || storage_id <= 0) return;
+    for (int i = 0; i < GPU_KITTY_TEX_CAP; i++) {
+        if (g->kitty_tex[i].storage_id == storage_id) {
+            if (g->kitty_tex[i].tex) g->gl.delete_textures(1, &g->kitty_tex[i].tex);
+            memset(&g->kitty_tex[i], 0, sizeof(g->kitty_tex[i]));
+        }
+    }
+}
+
+void term_gpu_kitty_clear(struct term_gpu *g) {
+    if (!g) return;
+    for (int i = 0; i < GPU_KITTY_TEX_CAP; i++) {
+        if (g->kitty_tex[i].tex) g->gl.delete_textures(1, &g->kitty_tex[i].tex);
+        memset(&g->kitty_tex[i], 0, sizeof(g->kitty_tex[i]));
+    }
+}
+
+void term_gpu_draw_kitty(
+    struct term_gpu *g,
+    const struct term_media *media,
+    int storage_id,
+    int frame_idx,
+    int src_x,
+    int src_y,
+    int src_w,
+    int src_h,
+    int dst_x,
+    int dst_y,
+    int dst_w,
+    int dst_h
+) {
+    if (!g || !media || storage_id <= 0 || src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0) return;
+    if (frame_idx < 1) frame_idx = 1;
+    struct term_media_frame_view view;
+    if (!term_media_get_frame(media, storage_id, frame_idx, &view)) return;
+    if (view.width < 1 || view.height < 1 || !view.rgba) return;
+
+    if (src_x < 0) { src_w += src_x; src_x = 0; }
+    if (src_y < 0) { src_h += src_y; src_y = 0; }
+    if (src_x >= view.width || src_y >= view.height) return;
+    if (src_w > view.width - src_x) src_w = view.width - src_x;
+    if (src_h > view.height - src_y) src_h = view.height - src_y;
+    if (src_w <= 0 || src_h <= 0) return;
+
+    int found = -1;
+    int free_i = -1;
+    int lru_i = 0;
+    uint64_t lru_t = UINT64_MAX;
+    for (int i = 0; i < GPU_KITTY_TEX_CAP; i++) {
+        if (g->kitty_tex[i].storage_id == storage_id && g->kitty_tex[i].frame_idx == frame_idx) {
+            found = i;
+            break;
+        }
+        if (g->kitty_tex[i].storage_id == 0 && free_i < 0) free_i = i;
+        if (g->kitty_tex[i].last_use < lru_t) {
+            lru_t = g->kitty_tex[i].last_use;
+            lru_i = i;
+        }
+    }
+
+    int idx = found;
+    if (idx < 0) {
+        idx = (free_i >= 0) ? free_i : lru_i;
+        if (g->kitty_tex[idx].tex) {
+            g->gl.delete_textures(1, &g->kitty_tex[idx].tex);
+        }
+        memset(&g->kitty_tex[idx], 0, sizeof(g->kitty_tex[idx]));
+        g->kitty_tex[idx].storage_id = storage_id;
+        g->kitty_tex[idx].frame_idx = frame_idx;
+    }
+
+    struct gpu_kitty_tex *slot = &g->kitty_tex[idx];
+    slot->last_use = ++g->kitty_use_clock;
+    g->gl.active_texture(GL_TEXTURE0);
+    if (!slot->tex || slot->generation != view.generation || slot->w != view.width || slot->h != view.height) {
+        if (!slot->tex) g->gl.gen_textures(1, &slot->tex);
+        g->gl.bind_texture(GL_TEXTURE_2D, slot->tex);
+        g->gl.tex_parami(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        g->gl.tex_parami(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        g->gl.tex_parami(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        g->gl.tex_parami(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        g->gl.pixel_storei(GL_UNPACK_ALIGNMENT, 4);
+        g->gl.tex_image2d(
+            GL_TEXTURE_2D, 0, GL_RGBA8, view.width, view.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, view.rgba
+        );
+        slot->generation = view.generation;
+        slot->w = view.width;
+        slot->h = view.height;
+    } else {
+        g->gl.bind_texture(GL_TEXTURE_2D, slot->tex);
+    }
+
+    float u0 = (float)src_x / (float)view.width;
+    float v0 = (float)src_y / (float)view.height;
+    float du = (float)src_w / (float)view.width;
+    float dv = (float)src_h / (float)view.height;
+
+    g->gl.enable(GL_BLEND);
+    g->gl.blend_func(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    g->gl.use_program(g->img_prog);
+    g->gl.uniform4f(g->u_img_rect, (float)dst_x, (float)dst_y, (float)dst_w, (float)dst_h);
+    g->gl.uniform4f(g->u_img_uv, u0, v0, du, dv);
+    g->gl.uniform2f(g->u_img_fb, (float)g->width, (float)g->height);
+    g->gl.uniform1i(g->u_img_tex, 0);
+    if (g->gl.uniform1f) g->gl.uniform1f(g->u_img_flip, g->is_kms ? -1.0f : 1.0f);
+    g->gl.bind_vertex_array(g->img_vao);
+    g->gl.draw_arrays(GL_TRIANGLE_STRIP, 0, 4);
+    g->gl.disable(GL_BLEND);
 }
 
 int term_gpu_end_frame(struct term_gpu *g, int slot) {

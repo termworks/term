@@ -1,0 +1,237 @@
+// Kitty graphics key=value parser, base64 decoder, PNG IHDR probe, transport reader, and reply formatter.
+
+fun parse_signed_int(s: str, fallback: int): int = {
+    if (.len(s) == 0) { return fallback; } else {};
+    if (std::strn::starts_with(s, "-")) {
+        var rest: str = std::strn::sub(s, 1, .len(s) - 1);
+        var mag: int = std::strn::to_int(rest, 0 - 1);
+        if (mag < 0) { return fallback; } else {};
+        return 0 - mag;
+    } else {};
+    if (std::strn::starts_with(s, "+")) {
+        return std::strn::to_int(std::strn::sub(s, 1, .len(s) - 1), fallback);
+    } else {};
+    return std::strn::to_int(s, fallback);
+};
+
+fun[exp] parse_cmd(header: str): KittyCmd = {
+    var[mut] c: KittyCmd = default_cmd();
+    var parts: vec[str] = std::strn::split(header, ",");
+    var n: int = .len(parts);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var kv: str = parts[i];
+        var eq: int = std::strn::find(kv, "=");
+        if (eq > 0) {
+            var k: str = std::strn::sub(kv, 0, eq);
+            var v: str = std::strn::sub(kv, eq + 1, .len(kv) - eq - 1);
+            if (k == "a") { c.action = v; } else {};
+            if (k == "f") { c.fmt = std::strn::to_int(v, 32); } else {};
+            if (k == "t") { c.trans = v; } else {};
+            if (k == "o") { c.comp = v; } else {};
+            if (k == "s") { c.s_w = std::strn::to_int(v, 0); c.anim_s = c.s_w; } else {};
+            if (k == "v") { c.v_h = std::strn::to_int(v, 0); c.anim_v = c.v_h; } else {};
+            if (k == "i") { c.img_id = std::strn::to_int(v, 0); } else {};
+            if (k == "I") { c.img_num = std::strn::to_int(v, 0); } else {};
+            if (k == "p") { c.pid = std::strn::to_int(v, 0); } else {};
+            if (k == "m") { c.more = std::strn::to_int(v, 0); } else {};
+            if (k == "q") { c.quiet = std::strn::to_int(v, 0); } else {};
+            if (k == "d") { c.del_sel = v; } else {};
+            if (k == "x") { c.x = std::strn::to_int(v, 0); } else {};
+            if (k == "y") { c.y = std::strn::to_int(v, 0); } else {};
+            if (k == "w") { c.w = std::strn::to_int(v, 0); } else {};
+            if (k == "h") { c.h = std::strn::to_int(v, 0); } else {};
+            if (k == "X") { c.off_x = std::strn::to_int(v, 0); c.comp_mode = c.off_x; } else {};
+            if (k == "Y") { c.off_y = std::strn::to_int(v, 0); c.bg_val = c.off_y; } else {};
+            if (k == "c") { c.cols = std::strn::to_int(v, 0); c.frame_c = c.cols; } else {};
+            if (k == "r") { c.rows = std::strn::to_int(v, 0); c.frame_r = c.rows; } else {};
+            if (k == "C") { c.no_cursor_move = std::strn::to_int(v, 0); } else {};
+            if (k == "z") { c.z = parse_signed_int(v, 0); c.has_z = true; } else {};
+            if (k == "U") { c.is_virtual = std::strn::to_int(v, 0); } else {};
+            if (k == "P") { c.parent_id = std::strn::to_int(v, 0); } else {};
+            if (k == "Q") { c.parent_pid = std::strn::to_int(v, 0); } else {};
+            if (k == "H") { c.rel_h = parse_signed_int(v, 0); } else {};
+            if (k == "V") { c.rel_v = parse_signed_int(v, 0); } else {};
+            if (k == "S") { c.size_limit = std::strn::to_int(v, 0); } else {};
+            if (k == "O") { c.offset = std::strn::to_int(v, 0); } else {};
+        } else {};
+        i = i + 1;
+    };
+    return c;
+};
+
+fun b64_val(b: int): int = {
+    if (b >= 65 and b <= 90) { return b - 65; } else {};
+    if (b >= 97 and b <= 122) { return b - 71; } else {};
+    if (b >= 48 and b <= 57) { return b + 4; } else {};
+    if (b == 43) { return 62; } else {};
+    if (b == 47) { return 63; } else {};
+    return 0 - 1;
+};
+
+fun b64_decode_chunk(text: str, prev_carry[bor]: vec[int], flush: bol): B64ChunkRes = {
+    var src: vec[int] = .str_bytes(text);
+    var[mut] vals: vec[int] = {};
+    var pn: int = .len(prev_carry);
+    var[mut] pi: int = 0;
+    loop (pi < pn) { vals.push(prev_carry[pi]); pi = pi + 1; };
+    var sn: int = .len(src);
+    var[mut] si: int = 0;
+    var[mut] saw_pad: bol = false;
+    loop (si < sn) {
+        var b: int = src[si];
+        if (b == 61) { saw_pad = true; break; } else {};
+        var v: int = b64_val(b);
+        if (v >= 0) { vals.push(v); } else {};
+        si = si + 1;
+    };
+    var vn: int = .len(vals);
+    var quads: int = vn / 4;
+    var[mut] out: vec[int] = {};
+    var[mut] q: int = 0;
+    loop (q < quads) {
+        var base: int = q * 4;
+        var v0: int = vals[base];
+        var v1: int = vals[base + 1];
+        var v2: int = vals[base + 2];
+        var v3: int = vals[base + 3];
+        out.push(.bit_or(.shl(v0, 2), .shr(v1, 4)));
+        out.push(.bit_or(.shl(.bit_and(v1, 15), 4), .shr(v2, 2)));
+        out.push(.bit_or(.shl(.bit_and(v2, 3), 6), v3));
+        q = q + 1;
+    };
+    var rem_off: int = quads * 4;
+    var rem: int = vn - rem_off;
+    var[mut] carry: vec[int] = {};
+    if (flush or saw_pad) {
+        if (rem >= 2) {
+            var v0: int = vals[rem_off];
+            var v1: int = vals[rem_off + 1];
+            out.push(.bit_or(.shl(v0, 2), .shr(v1, 4)));
+            if (rem >= 3) {
+                var v2: int = vals[rem_off + 2];
+                out.push(.bit_or(.shl(.bit_and(v1, 15), 4), .shr(v2, 2)));
+            } else {};
+        } else {};
+    } else {
+        var[mut] ri: int = rem_off;
+        loop (ri < vn) { carry.push(vals[ri]); ri = ri + 1; };
+    };
+    return { bytes = out, carry = carry };
+};
+
+fun[exp] b64_decode_bytes(text: str): vec[int] = {
+    var empty: vec[int] = {};
+    var res: B64ChunkRes = b64_decode_chunk(text, [bor]empty, true);
+    return res.bytes;
+};
+
+fun[exp] parse_png_ihdr(bytes[bor]: vec[int]): PngDims = {
+    if (.len(bytes) < 24) { return { ok = false, w = 0, h = 0 }; } else {};
+    if (bytes[0] != 137 or bytes[1] != 80 or bytes[2] != 78 or bytes[3] != 71
+        or bytes[4] != 13 or bytes[5] != 10 or bytes[6] != 26 or bytes[7] != 10) {
+        return { ok = false, w = 0, h = 0 };
+    } else {};
+    if (bytes[12] != 73 or bytes[13] != 72 or bytes[14] != 68 or bytes[15] != 82) {
+        return { ok = false, w = 0, h = 0 };
+    } else {};
+    var w: int = (bytes[16] * 16777216) + (bytes[17] * 65536) + (bytes[18] * 256) + bytes[19];
+    var h: int = (bytes[20] * 16777216) + (bytes[21] * 65536) + (bytes[22] * 256) + bytes[23];
+    if (w < 1 or h < 1 or w > 16384 or h > 16384) {
+        return { ok = false, w = 0, h = 0 };
+    } else {};
+    return { ok = true, w = w, h = h };
+};
+
+fun slice_bytes(src[bor]: vec[int], offset: int, limit: int): vec[int] = {
+    var n: int = .len(src);
+    var start: int = .max(0, offset);
+    if (start >= n) { return {}; } else {};
+    var[mut] stop: int = n;
+    if (limit > 0 and start + limit < stop) { stop = start + limit; } else {};
+    if (start == 0 and stop == n) { return src; } else {};
+    var[mut] out: vec[int] = {};
+    var[mut] i: int = start;
+    loop (i < stop) { out.push(src[i]); i = i + 1; };
+    return out;
+};
+
+pro (KittyState[mut, bor])read_transport(cmd: KittyCmd, raw_payload[bor]: vec[int]): TransportRes = {
+    if (cmd.trans == "d" or .len(cmd.trans) == 0) {
+        return { ok = true, err = "", bytes = raw_payload };
+    } else {};
+    var path: str = .str_from_bytes(raw_payload);
+    if (.len(path) == 0) {
+        return { ok = false, err = "ENOENT:empty path", bytes = {} };
+    } else {};
+    if (cmd.trans == "f" or cmd.trans == "t") {
+        if (cmd.trans == "t" and not std::strn::contains(path, "tty-graphics-protocol")) {
+            return { ok = false, err = "EBADF:temp path missing tty-graphics-protocol", bytes = {} };
+        } else {};
+        if (std::strn::starts_with(path, "/dev/") or std::strn::starts_with(path, "/proc/") or std::strn::starts_with(path, "/sys/")) {
+            return { ok = false, err = "EBADF:disallowed special path", bytes = {} };
+        } else {};
+        if (.is_dir(path)) {
+            return { ok = false, err = "EBADF:path is a directory", bytes = {} };
+        } else {};
+        if (not .file_exists(path)) {
+            return { ok = false, err = "ENOENT:file not found", bytes = {} };
+        } else {};
+        var data: vec[int] = .read_bytes(path);
+        if (cmd.trans == "t") {
+            self.gfx_ops.push({
+                kind = GFX_OP_UNLINK_TEMP,
+                storage_id = 0, frame_idx = 0, is_edit = 0, src_w = 0, src_h = 0,
+                fmt = 0, compressed = 0, src_x = 0, src_y = 0, dst_x = 0, dst_y = 0,
+                base_frame = 0, comp_mode = 0, bg_rgb = 0, bg_alpha = 0,
+                payload = {}, path = path,
+            });
+        } else {};
+        return { ok = true, err = "", bytes = slice_bytes([bor]data, cmd.offset, cmd.size_limit) };
+    } else {};
+    if (cmd.trans == "s") {
+        var shm_fd: int = std::unix::shm_open(path, 0, 0);
+        if (shm_fd < 0) { return { ok = false, err = "ENOENT:shm_open failed", bytes = {} }; } else {};
+        var[mut] blen: int = cmd.size_limit;
+        if (blen <= 0 and cmd.fmt != 100) {
+            blen = cmd.s_w * cmd.v_h * (cmd.fmt / 8);
+        } else {};
+        var off: int = .max(0, cmd.offset);
+        var[mut] decoded: vec[int] = {};
+        if (blen > 0) {
+            var map: int = std::unix::mmap_open(shm_fd, 0, off + blen, std::unix::PROT_READ, false);
+            if (map > 0) {
+                decoded = std::unix::mmap_read_bytes(map, off, blen);
+                var mc: int = std::unix::mmap_close(map);
+            } else {};
+        } else {};
+        var fc: int = std::unix::close(shm_fd);
+        var ul: int = std::unix::shm_unlink(path);
+        return { ok = true, err = "", bytes = decoded };
+    } else {};
+    return { ok = false, err = "EINVAL:unsupported transmission medium", bytes = {} };
+};
+
+fun format_reply(quiet: int, img_id: int, img_num: int, pid: int, frame_r: int, msg: str, force_anon: bol): str = {
+    if (quiet >= 2) { return ""; } else {};
+    if (quiet == 1 and msg == "OK") { return ""; } else {};
+    if (not force_anon and img_id <= 0 and img_num <= 0 and msg == "OK") { return ""; } else {};
+    var[mut] head: str = "";
+    if (img_id > 0 or (force_anon and img_num <= 0)) {
+        head = "i=" + std::fmt::int_to_str(.max(0, img_id));
+    } else {};
+    if (img_num > 0) {
+        if (.len(head) > 0) { head = head + ","; } else {};
+        head = head + "I=" + std::fmt::int_to_str(img_num);
+    } else {};
+    if (pid > 0) {
+        if (.len(head) > 0) { head = head + ","; } else {};
+        head = head + "p=" + std::fmt::int_to_str(pid);
+    } else {};
+    if (frame_r > 0) {
+        if (.len(head) > 0) { head = head + ","; } else {};
+        head = head + "r=" + std::fmt::int_to_str(frame_r);
+    } else {};
+    var esc: str = .byte_to_str(27);
+    return esc + "_G" + head + ";" + msg + esc + "\\";
+};
