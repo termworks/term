@@ -30,6 +30,9 @@ typ InputState: rec = {
     bell_flash_start_ms: int,
     pointer_hidden_typing: bol,
     last_typing_ms: int,
+    tab_bar_rows: int,
+    pending_tab_op: int,
+    pending_tab_arg: int,
     kb_state: input::KeybindState,
 };
 
@@ -64,6 +67,9 @@ fun new_input_state(focused: bol): InputState = {
         bell_flash_start_ms = 0,
         pointer_hidden_typing = false,
         last_typing_ms = 0,
+        tab_bar_rows = 0,
+        pending_tab_op = 0,
+        pending_tab_arg = 0,
         kb_state = input::new_keybind_state(),
     };
 };
@@ -127,6 +133,8 @@ pro (InputState[mut, bor])set_last_autoscroll_ms(ms: int): non = { self.last_aut
 pro (InputState[mut, bor])set_bell_flash_start(ms: int): non = { self.bell_flash_start_ms = ms; return; };
 pro (InputState[mut, bor])set_pointer_hidden_typing(v: bol): non = { self.pointer_hidden_typing = v; return; };
 pro (InputState[mut, bor])set_last_typing_ms(ms: int): non = { self.last_typing_ms = ms; return; };
+pro (InputState[mut, bor])set_tab_bar_rows(r: int): non = { self.tab_bar_rows = r; return; };
+pro (InputState[mut, bor])set_tab_op(op: int, arg: int): non = { self.pending_tab_op = op; self.pending_tab_arg = arg; return; };
 pro (InputState[mut, bor])activate_kb_table(name: str, once: bol): non = { self.kb_state.activate_table(name, once); return; };
 pro (InputState[mut, bor])deactivate_kb_table(): non = { self.kb_state.deactivate_table(); return; };
 pro (InputState[mut, bor])deactivate_all_kb_tables(): non = { self.kb_state.deactivate_all_tables(); return; };
@@ -152,6 +160,10 @@ typ WaylandCtx: rec = {
     st: InputState,
     kb_table: input::KeybindTable,
     mm_table: input::MouseMapTable,
+    tabs: TabManager,
+    ipc_srv: IpcServer,
+    si_srv: SingleInstanceServer,
+    watchers: WatcherRunner,
 };
 
 pro (WaylandCtx[mut, bor])reload_input_tables(cfg: app::Config): non = {
@@ -185,7 +197,7 @@ pro (WaylandCtx[mut, bor])sync_ime(master: int, cfg: app::Config): non = {
     var xy: vec[int] = self.screen.cursor_pixel_xy(cw, ch, cfg.padding, cfg.cell_w, cfg.cell_h, cfg.window_padding_balance);
     var es: int = self.client.effective_scale_120();
     var lx: int = wayland::unscale_px(xy[0], es);
-    var ly: int = wayland::unscale_px(xy[1], es);
+    var ly: int = wayland::unscale_px(xy[1] + (self.st.tab_bar_rows * cfg.cell_h), es);
     var lw: int = .max(1, wayland::unscale_px(cfg.cell_w, es));
     var lh: int = .max(1, wayland::unscale_px(cfg.cell_h, es));
     self.client.ime_update_cursor_rect(lx, ly, lw, lh);
@@ -226,60 +238,75 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                 var bu32: int = .widen(plat::term_xkb_key_utf32(xkb, a32, b32));
                 self.handle_banner_key(master, cfg, a, b, bu32);
             } else {
-                if (self.screen.hints.active) {
-                    var hu32: int = .widen(plat::term_xkb_key_utf32(xkb, a32, b32));
-                    self.handle_hints_key(master, cfg, a, hu32);
+                if (self.screen.palette.active) {
+                    var pu32: int = .widen(plat::term_xkb_key_utf32(xkb, a32, b32));
+                    self.handle_palette_key(master, cfg, base_font_size, base_opacity, allow_zoom_search, a, b, pu32);
                 } else {
-                    if (allow_zoom_search and self.screen.search_active) {
-                        var su32: int = .widen(plat::term_xkb_key_utf32(xkb, a32, b32));
-                        self.screen.search_handle_key(a, b, su32);
-                        self.st.set_full_upload(true);
-                        self.client.mark_dirty();
-                    } else {
-                        var unsh: int = .widen(plat::term_xkb_key_level(xkb, a32, 0));
-                        var now_ms: int = std::time::now_ms();
-                        var kbm: input::KeybindMatch = self.st.kb_state.match_key(
-                            [bor]self.kb_table, a, unsh, b, now_ms, cfg.chord_timeout_ms,
-                        );
-                        var[mut] consumed: bol = false;
-                        if (kbm.kind == input::KB_MATCH_PENDING) {
-                            consumed = true;
+                    var[mut] insp_used: bol = false;
+                    if (self.screen.inspector.active) {
+                        var iu32: int = .widen(plat::term_xkb_key_utf32(xkb, a32, b32));
+                        insp_used = self.handle_inspector_key(a, b, iu32);
+                    } else {};
+                    if (not insp_used) {
+                        if (self.screen.hints.active) {
+                            var hu32: int = .widen(plat::term_xkb_key_utf32(xkb, a32, b32));
+                            self.handle_hints_key(master, cfg, a, hu32);
                         } else {
-                            if (kbm.kind == input::KB_MATCH_ACTION) {
-                                var performed: bol = self.execute_action(
-                                    kbm, master, cfg, base_font_size, base_opacity, allow_zoom_search,
-                                );
-                                var uncons: bol = .bit_and(kbm.flags, input::KB_FLAG_UNCONSUMED) != 0;
-                                var perf_only: bol = .bit_and(kbm.flags, input::KB_FLAG_PERFORMABLE) != 0;
-                                if (not uncons and (not perf_only or performed)) {
-                                    consumed = true;
-                                } else {};
-                            } else {};
-                        };
-                        if (not consumed) {
-                            var encoded: vec[int] = encode_xkb_key(xkb, [bor]self.screen, a, b, input::KEY_EV_PRESS);
-                            if (.len(encoded) > 0) {
-                                if (cfg.selection_clear_on_typing and self.screen.sel_active) {
-                                    self.screen.clear_selection();
-                                } else {};
-                                if (cfg.mouse_hide_while_typing) {
-                                    self.st.set_pointer_hidden_typing(true);
-                                } else {};
-                                self.st.set_last_typing_ms(now_ms);
-                                write_all_pty(master, [bor]encoded);
-                                self.st.set_repeat(a, b);
-                                if (repeat_fd >= 0 and self.client.repeat_rate > 0) {
-                                    var interval: int = .max(1, 1000 / self.client.repeat_rate);
-                                    var arm_r: int = std::unix::timerfd_arm(repeat_fd, self.client.repeat_delay, interval);
-                                } else {};
-                                self.st.set_blink(true);
-                                if (blink_fd >= 0) {
-                                    var arm_b: int = std::unix::timerfd_arm(blink_fd, app::CURSOR_BLINK_MS, app::CURSOR_BLINK_MS);
-                                } else {};
+                            if (allow_zoom_search and self.screen.search_active) {
+                                var su32: int = .widen(plat::term_xkb_key_utf32(xkb, a32, b32));
+                                self.screen.search_handle_key(a, b, su32);
+                                self.st.set_full_upload(true);
                                 self.client.mark_dirty();
-                            } else {};
-                        } else {};
-                    };
+                            } else {
+                                var unsh: int = .widen(plat::term_xkb_key_level(xkb, a32, 0));
+                                var now_ms: int = std::time::now_ms();
+                                var kbm: input::KeybindMatch = self.st.kb_state.match_key(
+                                    [bor]self.kb_table, a, unsh, b, now_ms, cfg.chord_timeout_ms,
+                                );
+                                var[mut] consumed: bol = false;
+                                if (kbm.kind == input::KB_MATCH_PENDING) {
+                                    consumed = true;
+                                } else {
+                                    if (kbm.kind == input::KB_MATCH_ACTION) {
+                                        var performed: bol = self.execute_action(
+                                            kbm, master, cfg, base_font_size, base_opacity, allow_zoom_search,
+                                        );
+                                        var uncons: bol = .bit_and(kbm.flags, input::KB_FLAG_UNCONSUMED) != 0;
+                                        var perf_only: bol = .bit_and(kbm.flags, input::KB_FLAG_PERFORMABLE) != 0;
+                                        if (not uncons and (not perf_only or performed)) {
+                                            consumed = true;
+                                        } else {};
+                                    } else {};
+                                };
+                                if (not consumed) {
+                                    var encoded: vec[int] = encode_xkb_key(xkb, [bor]self.screen, a, b, input::KEY_EV_PRESS);
+                                    if (.len(encoded) > 0) {
+                                        if (self.screen.inspector.active) {
+                                            self.screen.inspector_log_key(a, b, [bor]encoded);
+                                        } else {};
+                                        if (cfg.selection_clear_on_typing and self.screen.sel_active) {
+                                            self.screen.clear_selection();
+                                        } else {};
+                                        if (cfg.mouse_hide_while_typing) {
+                                            self.st.set_pointer_hidden_typing(true);
+                                        } else {};
+                                        self.st.set_last_typing_ms(now_ms);
+                                        write_all_pty(master, [bor]encoded);
+                                        self.st.set_repeat(a, b);
+                                        if (repeat_fd >= 0 and self.client.repeat_rate > 0) {
+                                            var interval: int = .max(1, 1000 / self.client.repeat_rate);
+                                            var arm_r: int = std::unix::timerfd_arm(repeat_fd, self.client.repeat_delay, interval);
+                                        } else {};
+                                        self.st.set_blink(true);
+                                        if (blink_fd >= 0) {
+                                            var arm_b: int = std::unix::timerfd_arm(blink_fd, app::CURSOR_BLINK_MS, app::CURSOR_BLINK_MS);
+                                        } else {};
+                                        self.client.mark_dirty();
+                                    } else {};
+                                } else {};
+                            };
+                        };
+                    } else {};
                 };
             };
         } else {
@@ -288,7 +315,7 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                     self.st.set_repeat(0, 0);
                     if (repeat_fd >= 0) { var disarm: int = std::unix::timerfd_arm(repeat_fd, 0, 0); } else {};
                 } else {};
-                if (self.screen.kitty_kbd_flags > 0 and not self.screen.search_active and not self.screen.hints.active and self.screen.banner_kind == app::BANNER_NONE) {
+                if (self.screen.kitty_kbd_flags > 0 and not self.screen.search_active and not self.screen.hints.active and not self.screen.palette.active and self.screen.banner_kind == app::BANNER_NONE) {
                     var rel: vec[int] = encode_xkb_key(xkb, [bor]self.screen, a, b, input::KEY_EV_RELEASE);
                     if (.len(rel) > 0) { write_all_pty(master, [bor]rel); } else {};
                 } else {};
@@ -301,14 +328,15 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                     } else {
                         if (kind == wayland::EV_MOUSE_WHEEL) {
                             self.st.set_pointer_hidden_typing(false);
+                            var w_off: int = self.st.tab_bar_rows;
                             var pr: app::PadRect = app::compute_padding(
                                 self.client.width, self.client.height, cfg.padding, cfg.cell_w, cfg.cell_h,
-                                self.screen.cols, self.screen.rows, cfg.window_padding_balance,
+                                self.screen.cols, self.screen.rows + w_off, cfg.window_padding_balance,
                             );
                             var px: int = self.client.pointer_x;
                             var py: int = self.client.pointer_y;
                             var mods: int = self.client.mods;
-                            var sd: int = handle_wheel(master, [bor]self.screen, cfg, pr.left, pr.top, px, py, a, b, mods);
+                            var sd: int = handle_wheel(master, [bor]self.screen, cfg, pr.left, pr.top + (w_off * cfg.cell_h), px, py, a, b, mods);
                             if (sd != 0) {
                                 self.screen.scroll_view(sd);
                                 self.st.set_full_upload(true);
@@ -329,7 +357,7 @@ pro (WaylandCtx[mut, bor])dispatch_events(
 };
 
 pro (WaylandCtx[bor])handle_repeat_tick(xkb[bor]: plat::XkbMap, master: int): non = {
-    if (self.st.repeat_key <= 0 or self.screen.search_active or self.screen.hints.active or self.screen.banner_kind != app::BANNER_NONE) { return; } else {};
+    if (self.st.repeat_key <= 0 or self.screen.search_active or self.screen.hints.active or self.screen.palette.active or self.screen.banner_kind != app::BANNER_NONE) { return; } else {};
     var rk: int = self.st.repeat_key;
     var rm: int = self.st.repeat_mods;
     var rep_bytes: vec[int] = encode_xkb_key(xkb, [bor]self.screen, rk, rm, input::KEY_EV_REPEAT);

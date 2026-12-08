@@ -1,0 +1,163 @@
+// Slice 8 IPC, Watchers, VT Inspector, Command Palette, Layer-Shell, systemd Scope, and Tab Bar tests.
+
+pro run_slice8_ipc_tests(): int = {
+    var[mut] bad: int = 0;
+    var esc: str = .byte_to_str(27);
+    var st: str = esc + "\\";
+
+    // 1. JSON codec round-trip & malformed rejection.
+    var j_raw: str = "{\"v\":1,\"cmd\":\"send-text\",\"no_response\":true,\"args\":{\"text\":\"hi\\n\\\"there\\\"\\\\ok\",\"keys\":[\"ctrl+c\",\"enter\"]}}";
+    var j_obj: ipc::JsonObj = ipc::json_parse_obj(j_raw);
+    var j_args: ipc::JsonObj = ipc::json_parse_obj(ipc::json_get_raw([bor]j_obj, "args"));
+    var j_keys: vec[str] = ipc::json_parse_str_array(ipc::json_get_raw([bor]j_args, "keys"));
+    var j_bad: ipc::JsonObj = ipc::json_parse_obj("{\"unterminated");
+    bad = bad + expect_true(
+        "Slice 8 IPC JSON codec round-trips escapes, bools, ints, nested args, and rejects malformed JSON",
+        j_obj.ok and ipc::json_get_int([bor]j_obj, "v", 0) == 1 and ipc::json_get_str([bor]j_obj, "cmd", "") == "send-text"
+        and ipc::json_get_bool([bor]j_obj, "no_response", false)
+        and ipc::json_get_str([bor]j_args, "text", "") == "hi\n\"there\"\\ok"
+        and .len(j_keys) == 2 and j_keys[0] == "ctrl+c" and j_keys[1] == "enter" and not j_bad.ok
+    );
+
+    // 2. IPC constant-time auth policy & address resolution.
+    var ipc_no: app::IpcConfig = { allow_remote_control = app::RC_NO, listen_on = "", remote_control_password = "" };
+    var ipc_sock: app::IpcConfig = { allow_remote_control = app::RC_SOCKET_ONLY, listen_on = "auto", remote_control_password = "" };
+    var ipc_pw: app::IpcConfig = { allow_remote_control = app::RC_PASSWORD, listen_on = "", remote_control_password = "secret" };
+    bad = bad + expect_true(
+        "Slice 8 IPC auth matrix, const_time_eq, and resolve_listen_addr work",
+        ipc::const_time_eq("abc", "abc") and not ipc::const_time_eq("abc", "abd") and not ipc::const_time_eq("abc", "ab")
+        and .len(ipc::check_ipc_auth(ipc_no, false, "")) > 0
+        and .len(ipc::check_ipc_auth(ipc_sock, false, "")) == 0
+        and .len(ipc::check_ipc_auth(ipc_sock, true, "")) > 0
+        and .len(ipc::check_ipc_auth(ipc_pw, true, "wrong")) > 0
+        and .len(ipc::check_ipc_auth(ipc_pw, true, "secret")) == 0
+        and ipc::resolve_listen_addr("auto", "/run/user/1000", 42) == "unix:/run/user/1000/term-42.sock"
+        and ipc::resolve_listen_addr("unix:/tmp/t-{term_pid}.sock", "", 77) == "unix:/tmp/t-77.sock"
+        and ipc::is_abstract_addr("unix:@term-ipc")
+    );
+
+    // 3. --match recursive-descent boolean DSL.
+    var tgt: ipc::MatchTarget = {
+        id = 2, pid = 1234, title = "nvim main.fol", cwd = "file://host/home/u/proj",
+        cmdline = "cargo test", focused = true, active = true, in_alt = false,
+        cmd_running = true, in_prompt = false,
+        user_var_keys = { "env", "role" }, user_var_vals = { "prod", "dev" },
+    };
+    var m1: ipc::MatchEvalResult = ipc::eval_match_expr("title:nvim and (state:focused or state:alt) and not state:prompt", [bor]tgt);
+    var m2: ipc::MatchEvalResult = ipc::eval_match_expr("id:2 and pid:1234 and cwd:^/home/u/ and var:env=prod", [bor]tgt);
+    var m3: ipc::MatchEvalResult = ipc::eval_match_expr("title:zsh or state:alt", [bor]tgt);
+    var m_bad: ipc::MatchEvalResult = ipc::eval_match_expr("bogus:123", [bor]tgt);
+    bad = bad + expect_true(
+        "Slice 8 IPC --match DSL evaluates boolean precedence, regex, cwd normalization, and user vars",
+        m1.ok and m1.matched and m2.ok and m2.matched and m3.ok and not m3.matched and not m_bad.ok
+    );
+
+    // 4. In-band DCS @term-cmd queuing + viewport export.
+    var[mut] dscr: grid::Screen = grid::new_screen(12, 2, 0xd8dee9, 0x0e1015);
+    var dbytes: vec[int] = .str_bytes("OLD\r\nLINE1\r\nLINE2" + esc + "P@term-cmd {\"v\":1,\"cmd\":\"ls\"}" + st);
+    dscr.feed([bor]dbytes);
+    var dcmds: vec[str] = dscr.take_dcs_cmds();
+    var vp_txt: str = dscr.dump_viewport_ansi(false);
+    bad = bad + expect_true(
+        "Slice 8 in-band DCS @term-cmd queues cleanly and dump_viewport_ansi exports visible rows only",
+        .len(dcmds) == 1 and dcmds[0] == "{\"v\":1,\"cmd\":\"ls\"}" and .len(dscr.take_dcs_cmds()) == 0
+        and not std::strn::contains(vp_txt, "OLD") and std::strn::contains(vp_txt, "LINE2")
+    );
+
+    // 5. Watchers config parsing & env builder.
+    var wcfg_res: config::LoadResult = config::apply_text_validated(
+        app::default_config(),
+        "watcher = on_resize:echo hi\nwatcher = on_cmd_startstop:echo cmd\nwatcher = bad_ev:echo x\n",
+        "test.conf", "/home/u", true,
+    );
+    var wenv: vec[str] = config::build_watcher_env(
+        app::WATCH_CMD_STARTSTOP, 99, 1, "zsh", "/tmp", 80, 24, true, "stop", "ls", "0", "dark", "", "", "unix:@t",
+    );
+    bad = bad + expect_true(
+        "Slice 8 watchers config parses valid rules, diagnoses unknown events, and builds TERM_* env",
+        .len(wcfg_res.cfg.watchers) == 2 and wcfg_res.had_errors and .len(wenv) >= 15
+        and wenv[0] == "TERM_EVENT=on_cmd_startstop" and wenv[14] == "TERM_LISTEN_ON=unix:@t"
+    );
+
+    // 6. Live 4-tab VT Inspector zero-overhead ring buffer.
+    var[mut] iscr: grid::Screen = grid::new_screen(40, 12, 0xd8dee9, 0x0e1015);
+    var pre_vt: vec[int] = .str_bytes("silent" + esc + "[1m");
+    iscr.feed([bor]pre_vt);
+    var zero_when_off: bol = iscr.inspector.log_count == 0;
+    iscr.inspector_toggle();
+    var live_vt: vec[int] = .str_bytes("hello" + esc + "[31m" + esc + "]2;t" + .byte_to_str(7));
+    iscr.feed([bor]live_vt);
+    var t0: vec[str] = iscr.inspector_tab_lines();
+    iscr.inspector_set_tab(1);
+    var t1: vec[str] = iscr.inspector_tab_lines();
+    iscr.inspector_set_tab(2);
+    var t2: vec[str] = iscr.inspector_tab_lines();
+    iscr.inspector_set_tab(3);
+    var t3: vec[str] = iscr.inspector_tab_lines();
+    bad = bad + expect_true(
+        "Slice 8 VT Inspector has zero overhead when inactive and records coalesced stream + 4 tabs",
+        zero_when_off and iscr.inspector.log_count >= 3 and .len(t0) >= 3
+        and .len(t1) >= 5 and .len(t2) >= 5 and .len(t3) >= 3
+    );
+
+    // 7. Command Palette catalog, fuzzy ranking, and live KeybindTable hints.
+    var cat: vec[grid::PaletteEntry] = grid::build_palette_catalog();
+    var sc_pre: int = grid::fuzzy_score("insp", "Inspector Toggle", "Tools");
+    var sc_wb: int = grid::fuzzy_score("insp", "Toggle VT Inspector", "Tools");
+    var sc_sub: int = grid::fuzzy_score("insp", "Increase Split Padding", "Tools");
+    var sc_no: int = grid::fuzzy_score("zzz", "Toggle VT Inspector", "Tools");
+    var custom_specs: vec[str] = { "ctrl+shift+i=unbind", "alt+i=toggle_inspector" };
+    var kb_tbl: input::KeybindTable = input::compile_keybinds([bor]custom_specs);
+    var hint_i: str = input::format_keybind_hint([bor]kb_tbl, input::ACT_TOGGLE_INSPECTOR, "", 0);
+    bad = bad + expect_true(
+        "Slice 8 Command Palette has >=45 actions, ranks fuzzy matches accurately, and resolves live keybind hints",
+        .len(cat) >= 45 and sc_pre > sc_wb and sc_wb > sc_sub and sc_no < 0 and hint_i == "Alt+I"
+    );
+
+    // 8. zwlr_layer_shell_v1 wire encoding, geometry clamping, and version guards.
+    var[mut] wneg: wayland::WireBuf = wayland::wire_buf();
+    wneg.i32(0 - 1);
+    var qcfg_top: app::Config = config::apply_text(app::default_config(), "quick_terminal = true\nedge = top\n");
+    var qcfg_ctr: app::Config = config::apply_text(app::default_config(), "quick_terminal = true\nedge = center\n");
+    var g_top: vec[int] = wayland::compute_layer_geom(qcfg_top);
+    var g_ctr: vec[int] = wayland::compute_layer_geom(qcfg_ctr);
+    bad = bad + expect_true(
+        "Slice 8 zwlr_layer_shell_v1 i32(-1), anchor/size safety, and v3/v4 protocol version guards work",
+        wayland::read_u32([bor]wneg.bytes, 0) == 4294967295
+        and g_top[0] == (wayland::ANCHOR_TOP + wayland::ANCHOR_LEFT + wayland::ANCHOR_RIGHT) and g_top[1] == 0 and g_top[2] > 0
+        and g_ctr[0] == 0 and g_ctr[1] > 0 and g_ctr[2] > 0
+        and wayland::clamp_kb_interactivity(app::KB_INTER_ON_DEMAND, 3) == app::KB_INTER_EXCLUSIVE
+        and wayland::clamp_kb_interactivity(app::KB_INTER_ON_DEMAND, 4) == app::KB_INTER_ON_DEMAND
+        and not wayland::should_send_layer_shell_destroy(2) and wayland::should_send_layer_shell_destroy(3)
+    );
+
+    // 9. Slice 8 CLI prescan (@ subcommand), valueless flags, systemd_scope wrapper, and Tab Bar geometry.
+    var at_args: vec[str] = { "@", "ls", "--match", "state:focused" };
+    var pre_at: config::CliPreScan = config::prescan_cli_args([bor]at_args, "/tmp/c");
+    var fl_args: vec[str] = { "--quick-terminal", "--single-instance", "--systemd-scope", "--edge", "bottom" };
+    var cli_fl: config::CliApplyResult = config::apply_cli_args(app::default_config(), [bor]fl_args, "/home/u");
+    var[mut] sd_cfg: app::Config = cli_fl.cfg;
+    var[mut] ins: app::InstanceConfig = sd_cfg.instance;
+    ins.systemd_scope_memory_high = "4G";
+    ins.systemd_scope_tasks_max = 4096;
+    sd_cfg.instance = ins;
+    var sh_args: vec[str] = { "-l" };
+    var wrapped: vec[str] = app::wrap_systemd_scope_spec(sd_cfg, "/bin/zsh", [bor]sh_args, "/usr/bin/systemd-run", "term-s-1", true);
+    var unwrapped: vec[str] = app::wrap_systemd_scope_spec(sd_cfg, "/bin/zsh", [bor]sh_args, "", "term-s-1", true);
+    var t_titles: vec[str] = { "zsh", "nvim" };
+    var t_bells: vec[int] = { 0, 1 };
+    var chip_b: str = app::format_tab_chip(1, "nvim", true, false);
+    bad = bad + expect_true(
+        "Slice 8 CLI @ routing, valueless flags, systemd-run wrapper, and 0px single-tab bar layout work",
+        pre_at.subcommand == "@" and .len(pre_at.sub_args) == 3
+        and cli_fl.ok and cli_fl.cfg.quick.enabled and cli_fl.cfg.quick.edge == app::EDGE_BOTTOM
+        and cli_fl.cfg.instance.single_instance and cli_fl.cfg.instance.systemd_scope
+        and wrapped[0] == "/usr/bin/systemd-run" and unwrapped[0] == "/bin/zsh"
+        and app::compute_tab_bar_rows(1) == 0 and app::compute_tab_bar_rows(2) == 1
+        and std::strn::contains(chip_b, "[!]")
+        and app::hit_test_tab_bar([bor]t_titles, [bor]t_bells, 0, 2) == 0
+        and app::hit_test_tab_bar([bor]t_titles, [bor]t_bells, 0, 14) == 1
+    );
+
+    return bad;
+};

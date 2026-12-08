@@ -1,0 +1,238 @@
+// Non-blocking Unix socket IPC server lifecycle, client framing, idle reaping, and DCS @term-cmd drain.
+
+typ IpcClient: rec = {
+    fd: int,
+    rx: vec[int],
+    opened_ms: int,
+};
+
+typ IpcServer: rec = {
+    listen_fd: int,
+    listen_addr: str,
+    fs_path: str,
+    clients: vec[IpcClient],
+};
+
+pro open_ipc_server(cfg: app::Config): IpcServer = {
+    var empty: IpcServer = { listen_fd = 0 - 1, listen_addr = "", fs_path = "", clients = {} };
+    if (cfg.ipc.allow_remote_control == app::RC_NO) { return empty; } else {};
+    var rdir: str = std::os::env("XDG_RUNTIME_DIR");
+    var pid: int = ipc::self_pid();
+    var addr: str = ipc::resolve_listen_addr(cfg.ipc.listen_on, rdir, pid);
+    if (.len(addr) == 0) { return empty; } else {};
+    var[mut] sock_addr: str = ipc::strip_unix_prefix(addr);
+    var[mut] fs_path: str = "";
+    var[mut] final_addr: str = addr;
+    if (not ipc::is_abstract_addr(addr)) {
+        fs_path = sock_addr;
+        if (.file_exists(fs_path)) {
+            var probe: int = std::unix::connect(fs_path, std::unix::SOCK_STREAM);
+            if (probe >= 0) {
+                var cp: int = std::unix::close(probe);
+                fs_path = sock_addr + "-" + std::fmt::int_to_str(pid);
+                sock_addr = fs_path;
+                final_addr = "unix:" + fs_path;
+            } else {
+                var rm: int = .remove_file(fs_path);
+            };
+        } else {};
+    } else {};
+    var lfd: int = std::unix::listen(sock_addr, std::unix::SOCK_STREAM, 16);
+    if (lfd < 0) { return empty; } else {};
+    var nb: int = std::unix::set_nonblock(lfd, true);
+    return { listen_fd = lfd, listen_addr = final_addr, fs_path = fs_path, clients = {} };
+};
+
+pro (IpcServer[mut, bor])close(): non = {
+    var cs: vec[IpcClient] = self.clients;
+    var[mut] i: int = 0;
+    loop (i < .len(cs)) {
+        var cl: int = std::unix::close(cs[i].fd);
+        i = i + 1;
+    };
+    self.clients = {};
+    if (self.listen_fd >= 0) {
+        var cl: int = std::unix::close(self.listen_fd);
+        self.listen_fd = 0 - 1;
+    } else {};
+    if (.len(self.fs_path) > 0 and .file_exists(self.fs_path)) {
+        var rm: int = .remove_file(self.fs_path);
+    } else {};
+    return;
+};
+
+pro (IpcServer[mut, bor])set_clients(cs: vec[IpcClient]): non = {
+    self.clients = cs;
+    return;
+};
+
+fun (IpcServer[bor])poll_fds(): vec[int] = {
+    var[mut] out: vec[int] = {};
+    if (self.listen_fd >= 0) { out.push(self.listen_fd); } else {};
+    var cs: vec[IpcClient] = self.clients;
+    var[mut] i: int = 0;
+    loop (i < .len(cs)) { out.push(cs[i].fd); i = i + 1; };
+    return out;
+};
+
+pro ipc_write_all_nb(fd: int, data[bor]: vec[int]): non = {
+    var total: int = .len(data);
+    if (total == 0) { return; } else {};
+    var[mut] off: int = 0;
+    var[mut] stalls: int = 0;
+    loop (off < total and stalls < 20) {
+        var ready: vec[int] = std::unix::poll({ fd }, { std::unix::POLL_OUT }, 100);
+        if (.len(ready) < 2) {
+            stalls = stalls + 1;
+        } else {
+            var rev: int = ready[1];
+            if (.bit_and(rev, std::unix::POLL_ERR) != 0 or .bit_and(rev, std::unix::POLL_HUP) != 0) { break; } else {};
+            var end: int = .min(total, off + 8192);
+            var[mut] chunk: vec[int] = {};
+            var[mut] i: int = off;
+            loop (i < end) { chunk.push(data[i]); i = i + 1; };
+            var w: int = std::unix::write(fd, chunk);
+            if (w > 0) {
+                off = off + w;
+                stalls = 0;
+            } else {
+                if (std::os::error_kind() == std::os::ERR_WOULD_BLOCK) {
+                    stalls = stalls + 1;
+                } else {
+                    break;
+                };
+            };
+        };
+    };
+    return;
+};
+
+pro (IpcServer[mut, bor])reap_idle(): non = {
+    var cs: vec[IpcClient] = self.clients;
+    var n: int = .len(cs);
+    if (n == 0) { return; } else {};
+    var now: int = std::time::now_ms();
+    var[mut] keep: vec[IpcClient] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if ((now - cs[i].opened_ms) > 5000) {
+            var cl: int = std::unix::close(cs[i].fd);
+        } else {
+            keep.push(cs[i]);
+        };
+        i = i + 1;
+    };
+    self.clients = keep;
+    return;
+};
+
+pro (WaylandCtx[mut, bor])handle_ipc_fd(
+    fd: int,
+    cur_master: int,
+    cur_child: int,
+    cfg: app::Config,
+    pcfg: app::Config,
+    base_font_size: int,
+    base_opacity: int,
+): bol = {
+    var now: int = std::time::now_ms();
+    if (self.ipc_srv.listen_fd >= 0 and fd == self.ipc_srv.listen_fd) {
+        var[mut] tries: int = 0;
+        loop (tries < 8) {
+            var cfd: int = std::unix::accept(self.ipc_srv.listen_fd);
+            if (cfd < 0) { break; } else {};
+            if (.len(self.ipc_srv.clients) >= 16) {
+                var cl: int = std::unix::close(cfd);
+            } else {
+                var nb: int = std::unix::set_nonblock(cfd, true);
+                var[mut] cs: vec[IpcClient] = self.ipc_srv.clients;
+                cs.push({ fd = cfd, rx = {}, opened_ms = now });
+                self.ipc_srv.set_clients(cs);
+            };
+            tries = tries + 1;
+        };
+        return true;
+    } else {};
+    var[mut] cs: vec[IpcClient] = self.ipc_srv.clients;
+    var[mut] idx: int = 0 - 1;
+    var[mut] i: int = 0;
+    loop (i < .len(cs)) {
+        if (cs[i].fd == fd) { idx = i; break; } else {};
+        i = i + 1;
+    };
+    if (idx < 0) { return false; } else {};
+    var[mut] cl: IpcClient = cs[idx];
+    var chunk: vec[int] = std::unix::read(cl.fd, 8192);
+    var[mut] drop: bol = false;
+    if (.len(chunk) == 0) {
+        if (std::os::error_kind() != std::os::ERR_WOULD_BLOCK) { drop = true; } else {};
+    } else {
+        var[mut] rx: vec[int] = cl.rx;
+        var[mut] ci: int = 0;
+        loop (ci < .len(chunk)) { rx.push(chunk[ci]); ci = ci + 1; };
+        if (.len(rx) > 262144) {
+            drop = true;
+        } else {
+            var[mut] nl: int = 0 - 1;
+            var[mut] ni: int = 0;
+            loop (ni < .len(rx)) {
+                if (rx[ni] == 10) { nl = ni; break; } else {};
+                ni = ni + 1;
+            };
+            if (nl >= 0) {
+                var[mut] line_bs: vec[int] = {};
+                var[mut] li: int = 0;
+                loop (li < nl) { line_bs.push(rx[li]); li = li + 1; };
+                var line: str = .str_from_bytes(line_bs);
+                var resp: str = self.dispatch_ipc_command(
+                    cur_master, cur_child, cfg, pcfg, base_font_size, base_opacity, line, false,
+                );
+                var rbs: vec[int] = .str_bytes(resp + "\n");
+                ipc_write_all_nb(cl.fd, [bor]rbs);
+                drop = true;
+            } else {
+                cl.rx = rx;
+                cs[idx] = cl;
+            };
+        };
+    };
+    if (drop) {
+        var clc: int = std::unix::close(cl.fd);
+        var[mut] next: vec[IpcClient] = {};
+        var[mut] k: int = 0;
+        loop (k < .len(cs)) {
+            if (k != idx) { next.push(cs[k]); } else {};
+            k = k + 1;
+        };
+        self.ipc_srv.set_clients(next);
+    } else {
+        self.ipc_srv.set_clients(cs);
+    };
+    return true;
+};
+
+pro (WaylandCtx[mut, bor])drain_dcs_ipc_cmds(
+    cur_master: int,
+    cur_child: int,
+    cfg: app::Config,
+    pcfg: app::Config,
+    base_font_size: int,
+    base_opacity: int,
+): non = {
+    if (.len(self.screen.dcs_cmds) == 0) { return; } else {};
+    var cmds: vec[str] = self.screen.take_dcs_cmds();
+    var esc: str = .byte_to_str(27);
+    var[mut] i: int = 0;
+    loop (i < .len(cmds)) {
+        var line: str = cmds[i];
+        var req: ipc::IpcRequest = ipc::parse_ipc_request(line);
+        var resp: str = self.dispatch_ipc_command(
+            cur_master, cur_child, cfg, pcfg, base_font_size, base_opacity, line, true,
+        );
+        if (not req.no_response) {
+            self.screen.push_reply(esc + "P@term-cmd " + resp + esc + "\\");
+        } else {};
+        i = i + 1;
+    };
+    return;
+};

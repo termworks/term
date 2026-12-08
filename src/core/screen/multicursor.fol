@@ -1,0 +1,241 @@
+// Kitty Multiple Cursors protocol (CSI > shape ; coords SP q) parser and state management.
+
+con[exp] MC_SHAPE_BLOCK: int = 1;
+con[exp] MC_SHAPE_BEAM: int = 2;
+con[exp] MC_SHAPE_UNDERLINE: int = 3;
+con[exp] MC_SHAPE_FOLLOW: int = 29;
+con[exp] MAX_EXTRA_CURSORS: int = 256;
+
+pro[exp] (Screen[mut, bor])clear_extra_cursors(): non = {
+    if (.len(self.extra_cursors) > 0) {
+        self.extra_cursors = {};
+        self.mark_all_dirty();
+    } else {};
+    return;
+};
+
+pro[exp] (Screen[mut, bor])prune_extra_cursors(): non = {
+    var ec: vec[int] = self.extra_cursors;
+    var n: int = .len(ec);
+    if (n < 3) { return; } else {};
+    var[mut] out: vec[int] = {};
+    var[mut] i: int = 0;
+    loop (i + 2 < n) {
+        var r: int = ec[i];
+        var c: int = ec[i + 1];
+        var sh: int = ec[i + 2];
+        if (r >= 0 and r < self.rows and c >= 0 and c < self.cols) {
+            out.push(r);
+            out.push(c);
+            out.push(sh);
+        } else {};
+        i = i + 3;
+    };
+    self.extra_cursors = out;
+    return;
+};
+
+pro (Screen[mut, bor])set_extra_cursor(row: int, col: int, shape: int): non = {
+    if (row < 0 or row >= self.rows or col < 0 or col >= self.cols) { return; } else {};
+    var[mut] ec: vec[int] = self.extra_cursors;
+    var n: int = .len(ec);
+    var[mut] found: int = 0 - 1;
+    var[mut] i: int = 0;
+    loop (i + 2 < n) {
+        if (ec[i] == row and ec[i + 1] == col) {
+            found = i;
+            break;
+        } else {};
+        i = i + 3;
+    };
+    if (shape == 0) {
+        if (found >= 0) {
+            var[mut] next: vec[int] = {};
+            var[mut] k: int = 0;
+            loop (k + 2 < n) {
+                if (k != found) {
+                    next.push(ec[k]);
+                    next.push(ec[k + 1]);
+                    next.push(ec[k + 2]);
+                } else {};
+                k = k + 3;
+            };
+            self.extra_cursors = next;
+            self.mark_row(row);
+        } else {};
+        return;
+    } else {};
+    if (found >= 0) {
+        ec[found + 2] = shape;
+        self.extra_cursors = ec;
+        self.mark_row(row);
+        return;
+    } else {};
+    if (n >= MAX_EXTRA_CURSORS * 3) { return; } else {};
+    ec.push(row);
+    ec.push(col);
+    ec.push(shape);
+    self.extra_cursors = ec;
+    self.mark_row(row);
+    return;
+};
+
+pro (Screen[mut, bor])apply_mc_box(shape: int, t1: int, l1: int, b1: int, r1: int): non = {
+    var rect: vec[int] = self.resolve_rect(t1, l1, b1, r1);
+    if (rect[0] == 0) { return; } else {};
+    var top: int = rect[1];
+    var left: int = rect[2];
+    var bot: int = rect[3];
+    var right: int = rect[4];
+    var[mut] r: int = top;
+    loop (r <= bot) {
+        var[mut] c: int = left;
+        loop (c <= right) {
+            self.set_extra_cursor(r, c, shape);
+            c = c + 1;
+        };
+        r = r + 1;
+    };
+    return;
+};
+
+pro (Screen[mut, bor])apply_mc_cell(shape: int, y1: int, x1: int): non = {
+    var[mut] min_r: int = 0;
+    var[mut] max_r: int = self.rows - 1;
+    var[mut] min_c: int = 0;
+    var[mut] max_c: int = self.cols - 1;
+    if (self.origin_mode) {
+        min_r = self.scroll_top;
+        max_r = self.scroll_bottom;
+        min_c = self.eff_left();
+        max_c = self.eff_right();
+    } else {};
+    var r: int = clamp_range(min_r + .max(1, y1) - 1, min_r, max_r);
+    var c: int = clamp_range(min_c + .max(1, x1) - 1, min_c, max_c);
+    self.set_extra_cursor(r, c, shape);
+    return;
+};
+
+fun (Screen[bor])parse_mc_color(): int = {
+    var params: vec[int] = self.csi_params;
+    var pn: int = .len(params);
+    if (pn < 2) { return 0 - 1; } else {};
+    var mode: int = params[1];
+    if (mode == 0) { return 0 - 1; } else {};
+    var slens: vec[int] = self.csi_sub_len;
+    var soffs: vec[int] = self.csi_sub_off;
+    var svals: vec[int] = self.csi_sub_vals;
+    if (1 < .len(slens) and slens[1] > 0) {
+        var off: int = soffs[1];
+        var cnt: int = slens[1];
+        if (mode == 5 and cnt >= 1) {
+            return self.resolve_palette(clamp_range(svals[off], 0, 255));
+        } else {};
+        if (mode == 2 and cnt >= 3) {
+            var[mut] ro: int = off;
+            if (cnt >= 4) { ro = off + 1; } else {};
+            var r: int = clamp_range(svals[ro], 0, 255);
+            var g: int = clamp_range(svals[ro + 1], 0, 255);
+            var b: int = clamp_range(svals[ro + 2], 0, 255);
+            return (r * 65536) + (g * 256) + b;
+        } else {};
+        return 0 - 1;
+    } else {};
+    if (mode == 5 and pn >= 3) {
+        return self.resolve_palette(clamp_range(params[2], 0, 255));
+    } else {};
+    if (mode == 2 and pn >= 5) {
+        var r: int = clamp_range(params[2], 0, 255);
+        var g: int = clamp_range(params[3], 0, 255);
+        var b: int = clamp_range(params[4], 0, 255);
+        return (r * 65536) + (g * 256) + b;
+    } else {};
+    return 0 - 1;
+};
+
+pro (Screen[mut, bor])dispatch_multicursor(): non = {
+    var params: vec[int] = self.csi_params;
+    var pn: int = .len(params);
+    if (pn == 0) {
+        self.clear_extra_cursors();
+        return;
+    } else {};
+    var cmd: int = params[0];
+    if (cmd == 100) {
+        var esc: str = .byte_to_str(27);
+        self.push_reply(esc + "[>100;1;2;3;29;30;40 q");
+        return;
+    } else {};
+    if (cmd == 30) {
+        self.extra_cursor_rgb = self.parse_mc_color();
+        self.mark_all_dirty();
+        return;
+    } else {};
+    if (cmd == 40) {
+        self.extra_cursor_text_rgb = self.parse_mc_color();
+        self.mark_all_dirty();
+        return;
+    } else {};
+    var valid_shape: bol = (cmd == 0 or cmd == MC_SHAPE_BLOCK or cmd == MC_SHAPE_BEAM
+        or cmd == MC_SHAPE_UNDERLINE or cmd == MC_SHAPE_FOLLOW);
+    if (not valid_shape) { return; } else {};
+    if (cmd == 0 and pn == 1) {
+        self.clear_extra_cursors();
+        return;
+    } else {};
+
+    var slens: vec[int] = self.csi_sub_len;
+    var soffs: vec[int] = self.csi_sub_off;
+    var svals: vec[int] = self.csi_sub_vals;
+    var[mut] idx: int = 1;
+    loop (idx < pn) {
+        var kind: int = params[idx];
+        var has_sub: bol = (idx < .len(slens) and slens[idx] > 0);
+        if (has_sub) {
+            var off: int = soffs[idx];
+            var cnt: int = slens[idx];
+            if (kind == 2 and cnt >= 2) {
+                self.apply_mc_cell(cmd, svals[off], svals[off + 1]);
+            } else {
+                if (kind == 3 and cnt >= 3) {
+                    var y: int = svals[off];
+                    self.apply_mc_box(cmd, y, svals[off + 1], y, svals[off + 2]);
+                } else {
+                    if (kind == 4 and cnt >= 4) {
+                        self.apply_mc_box(cmd, svals[off], svals[off + 1], svals[off + 2], svals[off + 3]);
+                    } else {};
+                };
+            };
+            idx = idx + 1;
+        } else {
+            if (kind == 0) {
+                self.clear_extra_cursors();
+                idx = idx + 1;
+            } else {
+                if (kind == 1) {
+                    self.set_extra_cursor(self.cur_row, self.cur_col, cmd);
+                    idx = idx + 1;
+                } else {
+                    if (kind == 2 and idx + 2 < pn) {
+                        self.apply_mc_cell(cmd, params[idx + 1], params[idx + 2]);
+                        idx = idx + 3;
+                    } else {
+                        if (kind == 3 and idx + 3 < pn) {
+                            var y: int = params[idx + 1];
+                            self.apply_mc_box(cmd, y, params[idx + 2], y, params[idx + 3]);
+                            idx = idx + 4;
+                        } else {
+                            if (kind == 4 and idx + 4 < pn) {
+                                self.apply_mc_box(cmd, params[idx + 1], params[idx + 2], params[idx + 3], params[idx + 4]);
+                                idx = idx + 5;
+                            } else {
+                                break;
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return;
+};

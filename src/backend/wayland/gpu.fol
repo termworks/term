@@ -57,19 +57,25 @@ pro wayland_gpu_loop(
         std::io::write_err("term: failed to open PTY\n");
         return 1;
     } else {};
-    var master: int = pty_fds[0];
+    var[mut] master: int = pty_fds[0];
     var slave: int = pty_fds[1];
+    var[mut] ipc_srv: IpcServer = open_ipc_server(cfg);
+    var[mut] si_srv: SingleInstanceServer = open_single_instance_server(cfg);
+    var[mut] watchers: WatcherRunner = new_watcher_runner(ipc::self_pid(), ipc_srv.listen_addr);
 
-    var sp: SpawnSpec = build_spawn_spec(cfg);
-    var child: int = std::term::pty_spawn(slave, sp.prog, sp.args, sp.cwd, sp.env);
+    var sp: SpawnSpec = build_spawn_spec_with_ipc(cfg, ipc_srv.listen_addr);
+    var[mut] child: int = std::term::pty_spawn(slave, sp.prog, sp.args, sp.cwd, sp.env);
     var cl_slave: int = std::unix::close(slave);
     if (child < 0) {
+        ipc_srv.close();
+        si_srv.close();
         var cl_m: int = std::unix::close(master);
         client.close();
         std::io::write_err("term: failed to spawn " + sp.prog + "\n");
         return 1;
     } else {};
     var nb_m: int = std::unix::set_nonblock(master, true);
+    var[mut] tabs: TabManager = new_tab_manager(cfg.title, child);
 
     var[mut] screen: grid::Screen = grid::new_screen(g.cols, g.rows, cfg.fg_rgb, cfg.bg_rgb);
     screen.set_pixel_size(g.cols * cfg.cell_w, g.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
@@ -96,6 +102,10 @@ pro wayland_gpu_loop(
         st = new_input_state(init_focused),
         kb_table = input::compile_keybinds([bor]init_kbs),
         mm_table = input::compile_mouse_maps([bor]init_mms),
+        tabs = tabs,
+        ipc_srv = ipc_srv,
+        si_srv = si_srv,
+        watchers = watchers,
     };
     ctx.sync_screen_config(cfg);
     cfg = ctx.sync_initial_dbus_theme_cfg([bor]dbus, cfg);
@@ -120,11 +130,13 @@ pro wayland_gpu_loop(
                 if (not ctx.client.resized) {
                     var spcfg: app::Config = cfg_for_phys(cfg, es);
                     var sg: app::Grid = app::compute_grid_sized(ctx.client.width, ctx.client.height, spcfg.padding, cfg.cell_w, cfg.cell_h);
-                    ctx.screen.resize(sg.cols, sg.rows);
-                    ctx.screen.set_pixel_size(sg.cols * cfg.cell_w, sg.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
-                    var rzs: int = std::term::pty_resize(master, sg.cols, sg.rows, ctx.client.width, ctx.client.height);
+                    var s_rows: int = .max(1, sg.rows - ctx.tabs.bar_rows());
+                    ctx.screen.resize(sg.cols, s_rows);
+                    ctx.screen.set_pixel_size(sg.cols * cfg.cell_w, s_rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
+                    var rzs: int = std::term::pty_resize(master, sg.cols, s_rows, ctx.client.width, ctx.client.height);
+                    ctx.tabs.resize_all_bg(sg.cols, s_rows, ctx.client.width, ctx.client.height, cfg.cell_w, cfg.cell_h);
                     if (ctx.screen.inband_resize) {
-                        var ibs: vec[int] = .str_bytes(.byte_to_str(27) + "[48;" + std::fmt::int_to_str(sg.rows) + ";" + std::fmt::int_to_str(sg.cols) + ";" + std::fmt::int_to_str(ctx.client.height) + ";" + std::fmt::int_to_str(ctx.client.width) + "t");
+                        var ibs: vec[int] = .str_bytes(.byte_to_str(27) + "[48;" + std::fmt::int_to_str(s_rows) + ";" + std::fmt::int_to_str(sg.cols) + ";" + std::fmt::int_to_str(ctx.client.height) + ";" + std::fmt::int_to_str(ctx.client.width) + "t");
                         write_all_pty(master, [bor]ibs);
                     } else {};
                 } else {};
@@ -155,11 +167,14 @@ pro wayland_gpu_loop(
             if (bound) {
                 var r_pcfg: app::Config = cfg_for_phys(cfg, ctx.client.effective_scale_120());
                 var ng: app::Grid = app::compute_grid_sized(ctx.client.width, ctx.client.height, r_pcfg.padding, cfg.cell_w, cfg.cell_h);
-                ctx.screen.resize(ng.cols, ng.rows);
-                ctx.screen.set_pixel_size(ng.cols * cfg.cell_w, ng.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
-                var rz: int = std::term::pty_resize(master, ng.cols, ng.rows, ctx.client.width, ctx.client.height);
+                var eff_rows: int = .max(1, ng.rows - ctx.tabs.bar_rows());
+                ctx.screen.resize(ng.cols, eff_rows);
+                ctx.screen.set_pixel_size(ng.cols * cfg.cell_w, eff_rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
+                var rz: int = std::term::pty_resize(master, ng.cols, eff_rows, ctx.client.width, ctx.client.height);
+                ctx.tabs.resize_all_bg(ng.cols, eff_rows, ctx.client.width, ctx.client.height, cfg.cell_w, cfg.cell_h);
+                ctx.watchers.fire(cfg, app::WATCH_RESIZE, ctx.tabs.active_id(), ctx.screen.title, ctx.screen.cwd, ng.cols, eff_rows, ctx.client.focused, "", "", "", "", "", "");
                 if (ctx.screen.inband_resize) {
-                    var ib: vec[int] = .str_bytes(.byte_to_str(27) + "[48;" + std::fmt::int_to_str(ng.rows) + ";" + std::fmt::int_to_str(ng.cols) + ";" + std::fmt::int_to_str(ctx.client.height) + ";" + std::fmt::int_to_str(ctx.client.width) + "t");
+                    var ib: vec[int] = .str_bytes(.byte_to_str(27) + "[48;" + std::fmt::int_to_str(eff_rows) + ";" + std::fmt::int_to_str(ng.cols) + ";" + std::fmt::int_to_str(ctx.client.height) + ";" + std::fmt::int_to_str(ctx.client.width) + "t");
                     write_all_pty(master, [bor]ib);
                 } else {};
                 ctx.st.set_full_upload(true);
@@ -172,6 +187,7 @@ pro wayland_gpu_loop(
 
         if (ctx.client.focused != ctx.st.prev_focused) {
             ctx.st.set_focused(ctx.client.focused);
+            ctx.watchers.fire(cfg, app::WATCH_FOCUS, ctx.tabs.active_id(), ctx.screen.title, ctx.screen.cwd, ctx.screen.cols, ctx.screen.rows, ctx.client.focused, "", "", "", "", "", "");
             if (ctx.screen.focus_reporting) {
                 var[mut] ftag: str = "[O";
                 if (ctx.client.focused) { ftag = "[I"; } else {};
@@ -184,9 +200,21 @@ pro wayland_gpu_loop(
         ctx.tick_ux_timers(cfg);
 
         var pcfg: app::Config = cfg_for_phys(cfg, ctx.client.effective_scale_120());
-        ctx.sync_desktop_io([bor]dbus, master, pcfg);
+        ctx.sync_desktop_io([bor]dbus, media, master, pcfg);
+        ctx.drain_screen_watchers(cfg, "");
+        ctx.watchers.reap();
+        ctx.ipc_srv.reap_idle();
+        ctx.drain_dcs_ipc_cmds(master, child, cfg, pcfg, base_font_size, base_opacity);
 
         ctx.dispatch_events(xkb, master, pcfg, base_font_size, base_opacity, blink_fd, repeat_fd, true);
+        if (ctx.st.pending_tab_op != TAB_OP_NONE) {
+            var sw: TabSwapResult = ctx.apply_pending_tab_op(master, child, cfg, pcfg);
+            if (sw.closed_all) {
+                ctx.client.mark_closed();
+            } else {
+                if (sw.changed) { master = sw.master; child = sw.child; } else {};
+            };
+        } else {};
         if (ctx.st.pending_opacity >= 0) {
             cfg.opacity = ctx.st.pending_opacity;
             ctx.st.set_pending_opacity(0 - 1);
@@ -215,9 +243,11 @@ pro wayland_gpu_loop(
             ctx.client.set_blur(cfg.background_blur and cfg.opacity < 100);
             pcfg = cfg_for_phys(cfg, res);
             var rg: app::Grid = app::compute_grid_sized(ctx.client.width, ctx.client.height, pcfg.padding, cfg.cell_w, cfg.cell_h);
-            ctx.screen.resize(rg.cols, rg.rows);
-            ctx.screen.set_pixel_size(rg.cols * cfg.cell_w, rg.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
-            var rzp: int = std::term::pty_resize(master, rg.cols, rg.rows, ctx.client.width, ctx.client.height);
+            var r_rows: int = .max(1, rg.rows - ctx.tabs.bar_rows());
+            ctx.screen.resize(rg.cols, r_rows);
+            ctx.screen.set_pixel_size(rg.cols * cfg.cell_w, r_rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
+            var rzp: int = std::term::pty_resize(master, rg.cols, r_rows, ctx.client.width, ctx.client.height);
+            ctx.tabs.resize_all_bg(rg.cols, r_rows, ctx.client.width, ctx.client.height, cfg.cell_w, cfg.cell_h);
             ctx.st.set_full_upload(true);
             ctx.client.mark_dirty();
         } else {};
@@ -233,9 +263,11 @@ pro wayland_gpu_loop(
                 plat::term_gpu_clear_atlas(gpu);
                 pcfg = cfg_for_phys(cfg, zes);
                 var zg: app::Grid = app::compute_grid_sized(ctx.client.width, ctx.client.height, pcfg.padding, cfg.cell_w, cfg.cell_h);
-                ctx.screen.resize(zg.cols, zg.rows);
-                ctx.screen.set_pixel_size(zg.cols * cfg.cell_w, zg.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
-                var rzz: int = std::term::pty_resize(master, zg.cols, zg.rows, ctx.client.width, ctx.client.height);
+                var z_rows: int = .max(1, zg.rows - ctx.tabs.bar_rows());
+                ctx.screen.resize(zg.cols, z_rows);
+                ctx.screen.set_pixel_size(zg.cols * cfg.cell_w, z_rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
+                var rzz: int = std::term::pty_resize(master, zg.cols, z_rows, ctx.client.width, ctx.client.height);
+                ctx.tabs.resize_all_bg(zg.cols, z_rows, ctx.client.width, ctx.client.height, cfg.cell_w, cfg.cell_h);
                 ctx.st.set_full_upload(true);
                 ctx.client.mark_dirty();
             } else {};
@@ -250,7 +282,9 @@ pro wayland_gpu_loop(
 
         if (ctx.screen.title_dirty) {
             var tt: str = ctx.screen.take_title();
+            ctx.tabs.sync_active_title(tt);
             ctx.client.set_title(tt);
+            ctx.watchers.fire(cfg, app::WATCH_TITLE, ctx.tabs.active_id(), tt, ctx.screen.cwd, ctx.screen.cols, ctx.screen.rows, ctx.client.focused, "", "", "", "", "", "");
         } else {};
 
         if (sync_w.check(ctx.screen.sync_output, ctx.screen.sync_seq)) {
@@ -282,7 +316,10 @@ pro wayland_gpu_loop(
             var sbh: bol = ctx.st.sb_hover;
             var sbd: bol = ctx.st.sb_dragging;
             var bms: int = ctx.st.bell_flash_start_ms;
-            render::draw_screen_gpu_ex(gpu, media, face, slot, dw, dh, pcfg, [bor]ctx.screen, dfoc, dblk, dfup, des, sbh, sbd, bms);
+            var t_titles: vec[str] = ctx.tabs.tab_titles();
+            var t_bells: vec[int] = ctx.tabs.tab_bells();
+            var act_tab: int = ctx.tabs.active_idx;
+            render::draw_screen_gpu_tabs(gpu, media, face, slot, dw, dh, pcfg, [bor]ctx.screen, dfoc, dblk, dfup, des, sbh, sbd, bms, [bor]t_titles, [bor]t_bells, act_tab);
             ctx.st.set_full_upload(false);
             if (not ctx.client.present_dmabuf(slot)) {
                 code = 1;
@@ -300,6 +337,13 @@ pro wayland_gpu_loop(
             if (sig_fd >= 0) { handles.push(sig_fd); events.push(std::unix::POLL_IN); } else {};
             if (ino_fd >= 0) { handles.push(ino_fd); events.push(std::unix::POLL_IN); } else {};
             if (dbus_fd >= 0) { handles.push(dbus_fd); events.push(std::unix::POLL_IN); } else {};
+            var ipc_fds: vec[int] = ctx.ipc_srv.poll_fds();
+            var[mut] ifi: int = 0;
+            loop (ifi < .len(ipc_fds)) { handles.push(ipc_fds[ifi]); events.push(std::unix::POLL_IN); ifi = ifi + 1; };
+            if (ctx.si_srv.listen_fd >= 0) { handles.push(ctx.si_srv.listen_fd); events.push(std::unix::POLL_IN); } else {};
+            var bg_fds: vec[int] = ctx.tabs.bg_poll_fds();
+            var[mut] bfi: int = 0;
+            loop (bfi < .len(bg_fds)) { handles.push(bg_fds[bfi]); events.push(std::unix::POLL_IN); bfi = bfi + 1; };
 
             var[mut] poll_ms: int = sync_w.poll_timeout(ctx.screen.sync_output, 0 - 1);
             poll_ms = fold_timeout_ms(poll_ms, ctx.screen.next_kitty_anim_ms(std::time::now_ms()));
@@ -332,7 +376,9 @@ pro wayland_gpu_loop(
                             loop (reads < 16) {
                                 var data: vec[int] = std::unix::read(master, 8192);
                                 if (.len(data) == 0) {
-                                    if (std::os::error_kind() != std::os::ERR_WOULD_BLOCK) { ctx.client.mark_closed(); } else {};
+                                    if (std::os::error_kind() != std::os::ERR_WOULD_BLOCK) {
+                                        if (ctx.tabs.count() > 1) { ctx.st.set_tab_op(TAB_OP_CLOSE, 0); } else { ctx.client.mark_closed(); };
+                                    } else {};
                                     reads = 16;
                                 } else {
                                     ctx.screen.feed([bor]data);
@@ -340,7 +386,9 @@ pro wayland_gpu_loop(
                                 };
                             };
                         } else {
-                            if (.bit_and(rev, std::unix::POLL_HUP) != 0 or .bit_and(rev, std::unix::POLL_ERR) != 0) { ctx.client.mark_closed(); } else {};
+                            if (.bit_and(rev, std::unix::POLL_HUP) != 0 or .bit_and(rev, std::unix::POLL_ERR) != 0) {
+                                if (ctx.tabs.count() > 1) { ctx.st.set_tab_op(TAB_OP_CLOSE, 0); } else { ctx.client.mark_closed(); };
+                            } else {};
                         };
                     } else {
                         if (fd == blink_fd) {
@@ -377,8 +425,23 @@ pro wayland_gpu_loop(
                                         } else {};
                                     } else {
                                         if (fd == dbus_fd and dbus_fd >= 0) {
+                                            var prev_sch: int = ctx.screen.portal_color_scheme;
                                             cfg = ctx.handle_dbus_poll_cfg([bor]dbus, master, cfg);
-                                        } else {};
+                                            if (ctx.screen.portal_color_scheme != prev_sch) {
+                                                var sch_s: str = "dark";
+                                                if (ctx.screen.portal_color_scheme == 2) { sch_s = "light"; } else {};
+                                                ctx.watchers.fire(cfg, app::WATCH_COLOR_SCHEME, ctx.tabs.active_id(), ctx.screen.title, ctx.screen.cwd, ctx.screen.cols, ctx.screen.rows, ctx.client.focused, "", "", "", sch_s, "", "");
+                                            } else {};
+                                        } else {
+                                            if (ctx.si_srv.listen_fd >= 0 and fd == ctx.si_srv.listen_fd) {
+                                                var si_sw: TabSwapResult = ctx.handle_si_accept(master, child, cfg, pcfg);
+                                                if (si_sw.changed) { master = si_sw.master; child = si_sw.child; } else {};
+                                            } else {
+                                                if (not ctx.handle_ipc_fd(fd, master, child, cfg, pcfg, base_font_size, base_opacity)) {
+                                                    var bg_h: bol = ctx.handle_bg_tab_fd(master, child, fd, rev, cfg, pcfg);
+                                                } else {};
+                                            };
+                                        };
                                     };
                                 };
                             };
@@ -390,6 +453,10 @@ pro wayland_gpu_loop(
         } else {};
     };
 
+    ctx.watchers.fire(cfg, app::WATCH_CLOSE, ctx.tabs.active_id(), ctx.screen.title, ctx.screen.cwd, ctx.screen.cols, ctx.screen.rows, ctx.client.focused, "", "", "", "", "", "");
+    ctx.ipc_srv.close();
+    ctx.si_srv.close();
+    ctx.tabs.close_all_bg();
     if (ino_fd >= 0) { var c1: int = std::unix::close(ino_fd); } else {};
     if (dbus_fd >= 0) { var cd: int = std::unix::close(dbus_fd); } else {};
     plat::term_dbus_close([mov]dbus);

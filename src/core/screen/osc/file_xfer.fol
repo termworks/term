@@ -1,0 +1,360 @@
+// OSC 5113 Kitty TTY file transfer state machine, path traversal defense, and chunk formatter.
+
+con[exp] XFER_IDLE: int = 0;
+con[exp] XFER_PENDING_CONFIRM: int = 1;
+con[exp] XFER_ACTIVE: int = 2;
+
+con[exp] XFER_DIR_SEND: int = 1;
+con[exp] XFER_DIR_RECV: int = 2;
+
+con[exp] XFER_OP_WRITE_FILE: int = 1;
+con[exp] XFER_OP_MKDIR: int = 2;
+con[exp] XFER_OP_SYMLINK: int = 3;
+con[exp] XFER_OP_READ_FILE: int = 4;
+
+con[exp] XFER_MAX_FILE_BYTES: int = 67108864;
+con[exp] XFER_MAX_FILES: int = 256;
+con[exp] XFER_CHUNK_RAW: int = 3072;
+
+typ[exp] FileXferOp: rec = {
+    op_kind: int,
+    id: str,
+    fid: str,
+    rel_path: str,
+    link_target: str,
+    perm: int,
+    compressed: bol,
+    bytes: vec[int],
+    use_bel: bol,
+};
+
+typ[exp] FileXferState: rec = {
+    state: int,
+    direction: int,
+    session_id: str,
+    use_bel: bol,
+    quiet: int,
+    policy: int,
+    cur_fid: str,
+    cur_rel_path: str,
+    cur_ft: str,
+    cur_perm: int,
+    cur_compressed: bol,
+    cur_expected_size: int,
+    cur_buf: vec[int],
+    file_count: int,
+    pending_ops: vec[FileXferOp],
+    need_banner: bol,
+    banner_summary: str,
+};
+
+fun[exp] new_file_xfer_state(policy: int): FileXferState = {
+    return {
+        state = XFER_IDLE,
+        direction = 0,
+        session_id = "",
+        use_bel = false,
+        quiet = 0,
+        policy = policy,
+        cur_fid = "",
+        cur_rel_path = "",
+        cur_ft = "file",
+        cur_perm = 420,
+        cur_compressed = false,
+        cur_expected_size = 0,
+        cur_buf = {},
+        file_count = 0,
+        pending_ops = {},
+        need_banner = false,
+        banner_summary = "",
+    };
+};
+
+fun[exp] sanitize_xfer_rel_path(raw: str): str = {
+    var n: int = .len(raw);
+    if (n == 0 or n > 1024) { return ""; } else {};
+    var bs: vec[int] = .str_bytes(raw);
+    if (bs[0] == 47 or bs[0] == 126) { return ""; } else {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var b: int = bs[i];
+        if (b < 32 or b == 127 or b == 92) { return ""; } else {};
+        i = i + 1;
+    };
+    var segs: vec[str] = split_by(raw, "/");
+    var sn: int = .len(segs);
+    var[mut] out: str = "";
+    var[mut] si: int = 0;
+    loop (si < sn) {
+        var seg: str = segs[si];
+        if (.len(seg) == 0 or seg == "." or seg == "..") { return ""; } else {};
+        if (si > 0) { out = out + "/"; } else {};
+        out = out + seg;
+        si = si + 1;
+    };
+    return out;
+};
+
+fun[exp] format_file_xfer_status(id: str, fid: str, status: str, use_bel: bol): str = {
+    var[mut] out: str = .byte_to_str(27) + "]5113;id=" + id + ";action=status";
+    if (.len(fid) > 0) { out = out + ";fid=" + fid; } else {};
+    out = out + ";status=" + status + osc_term(use_bel);
+    return out;
+};
+
+fun[exp] format_file_xfer_upload_chunks(
+    id: str,
+    fid: str,
+    rel_path: str,
+    raw[bor]: vec[int],
+    use_bel: bol,
+): str = {
+    var total: int = .len(raw);
+    var esc: str = .byte_to_str(27);
+    var term: str = osc_term(use_bel);
+    var[mut] out: str = esc + "]5113;id=" + id + ";action=file;fid=" + fid
+    + ";name=" + rel_path + ";ft=file;size=" + std::fmt::int_to_str(total) + term;
+    var[mut] off: int = 0;
+    loop (off < total) {
+        var end: int = .min(total, off + XFER_CHUNK_RAW);
+        var[mut] slice: vec[int] = {};
+        var[mut] j: int = off;
+        loop (j < end) { slice.push(raw[j]); j = j + 1; };
+        var b64: str = base64_encode_bytes([bor]slice);
+        if (end >= total) {
+            out = out + esc + "]5113;id=" + id + ";action=end_data;fid=" + fid + ";data=" + b64 + term;
+        } else {
+            out = out + esc + "]5113;id=" + id + ";action=data;fid=" + fid + ";data=" + b64 + term;
+        };
+        off = end;
+    };
+    if (total == 0) {
+        out = out + esc + "]5113;id=" + id + ";action=end_data;fid=" + fid + term;
+    } else {};
+    return out;
+};
+
+pro (FileXferState[mut, bor])clear_session(): non = {
+    self.state = XFER_IDLE;
+    self.direction = 0;
+    self.session_id = "";
+    self.cur_fid = "";
+    self.cur_rel_path = "";
+    self.cur_ft = "file";
+    self.cur_perm = 420;
+    self.cur_compressed = false;
+    self.cur_expected_size = 0;
+    self.cur_buf = {};
+    self.file_count = 0;
+    self.need_banner = false;
+    self.banner_summary = "";
+    return;
+};
+
+pro[exp] (FileXferState[mut, bor])reset(): non = {
+    self.clear_session();
+    self.pending_ops = {};
+    return;
+};
+
+pro[exp] (FileXferState[mut, bor])approve(): str = {
+    if (self.state != XFER_PENDING_CONFIRM) { return ""; } else {};
+    self.state = XFER_ACTIVE;
+    self.need_banner = false;
+    return format_file_xfer_status(self.session_id, "", "OK", self.use_bel);
+};
+
+pro[exp] (FileXferState[mut, bor])deny(): str = {
+    if (self.state != XFER_PENDING_CONFIRM) { return ""; } else {};
+    var sid: str = self.session_id;
+    var ub: bol = self.use_bel;
+    self.reset();
+    return format_file_xfer_status(sid, "", "EPERM", ub);
+};
+
+pro[exp] (FileXferState[mut, bor])feed_osc5113(body: str, use_bel: bol): str = {
+    var toks: vec[str] = split_by(body, ";");
+    var tn: int = .len(toks);
+    var[mut] id: str = "";
+    var[mut] action: str = "";
+    var[mut] fid: str = "";
+    var[mut] name: str = "";
+    var[mut] size_v: int = 0;
+    var[mut] ft: str = "file";
+    var[mut] perm_v: int = 420;
+    var[mut] comp: str = "";
+    var[mut] quiet_v: int = 0;
+    var[mut] status_v: str = "";
+    var[mut] data_v: str = "";
+    var[mut] ti: int = 0;
+    loop (ti < tn) {
+        var t: str = toks[ti];
+        var eq: int = std::strn::find(t, "=");
+        if (eq > 0) {
+            var k: str = ascii_lower(std::strn::sub(t, 0, eq));
+            var v: str = std::strn::sub(t, eq + 1, .len(t) - eq - 1);
+            if (k == "id") { id = v; } else {};
+            if (k == "action") { action = ascii_lower(v); } else {};
+            if (k == "fid") { fid = v; } else {};
+            if (k == "name") { name = v; } else {};
+            if (k == "size") { size_v = std::strn::to_int(v, 0); } else {};
+            if (k == "ft") { ft = ascii_lower(v); } else {};
+            if (k == "perm") { perm_v = std::strn::to_int(v, 420); } else {};
+            if (k == "compression") { comp = ascii_lower(v); } else {};
+            if (k == "quiet") { quiet_v = std::strn::to_int(v, 0); } else {};
+            if (k == "status") { status_v = v; } else {};
+            if (k == "data") { data_v = v; } else {};
+        } else {
+            if (ti == tn - 1 and .len(data_v) == 0 and .len(t) > 0) {
+                data_v = t;
+            } else {};
+        };
+        ti = ti + 1;
+    };
+
+    if (action == "send" or action == "receive") {
+        if (.len(id) == 0) {
+            return format_file_xfer_status("", "", "EINVAL", use_bel);
+        } else {};
+        if (self.policy == 0) {
+            self.reset();
+            return format_file_xfer_status(id, "", "EPERM", use_bel);
+        } else {};
+        self.reset();
+        self.session_id = id;
+        self.use_bel = use_bel;
+        self.quiet = quiet_v;
+        if (action == "send") { self.direction = XFER_DIR_SEND; } else { self.direction = XFER_DIR_RECV; };
+        if (self.policy == 2) {
+            self.state = XFER_ACTIVE;
+            return format_file_xfer_status(id, "", "OK", use_bel);
+        } else {};
+        self.state = XFER_PENDING_CONFIRM;
+        self.need_banner = true;
+        self.banner_summary = action + " (id=" + id + ")";
+        return "";
+    } else {};
+
+    if (action == "cancel") {
+        var[mut] cid: str = id;
+        if (.len(cid) == 0) { cid = self.session_id; } else {};
+        self.reset();
+        return format_file_xfer_status(cid, "", "CANCELED", use_bel);
+    } else {};
+
+    if (action == "finish") {
+        var[mut] fid_s: str = id;
+        if (.len(fid_s) == 0) { fid_s = self.session_id; } else {};
+        var q: int = self.quiet;
+        self.clear_session();
+        if (q == 2) { return ""; } else {};
+        return format_file_xfer_status(fid_s, "", "OK", use_bel);
+    } else {};
+
+    if (action == "status") {
+        if (self.direction == XFER_DIR_RECV and status_v != "OK" and .len(status_v) > 0) {
+            self.cur_fid = "";
+            self.cur_buf = {};
+        } else {};
+        return "";
+    } else {};
+
+    if (action == "file") {
+        if (self.state != XFER_ACTIVE or id != self.session_id) {
+            return format_file_xfer_status(id, fid, "EPERM", use_bel);
+        } else {};
+        if (self.file_count >= XFER_MAX_FILES or size_v < 0 or size_v > XFER_MAX_FILE_BYTES) {
+            return format_file_xfer_status(id, fid, "ENOMEM", use_bel);
+        } else {};
+        var safe: str = sanitize_xfer_rel_path(name);
+        if (.len(safe) == 0) {
+            return format_file_xfer_status(id, fid, "EINVAL", use_bel);
+        } else {};
+        if (self.direction == XFER_DIR_SEND) {
+            if (ft == "link" or ft == "symlink") {
+                return format_file_xfer_status(id, fid, "EPERM", use_bel);
+            } else {};
+            self.cur_fid = fid;
+            self.cur_rel_path = safe;
+            self.cur_ft = ft;
+            self.cur_perm = perm_v;
+            self.cur_compressed = (comp == "zlib");
+            self.cur_expected_size = size_v;
+            self.cur_buf = {};
+            self.file_count = self.file_count + 1;
+            if (ft == "directory") {
+                var op: FileXferOp = {
+                    op_kind = XFER_OP_MKDIR, id = id, fid = fid, rel_path = safe,
+                    link_target = "", perm = perm_v, compressed = false, bytes = {}, use_bel = use_bel,
+                };
+                self.pending_ops.push(op);
+            } else {};
+            if (self.quiet == 2) { return ""; } else {};
+            return format_file_xfer_status(id, fid, "OK", use_bel);
+        } else {};
+        if (self.direction == XFER_DIR_RECV) {
+            self.file_count = self.file_count + 1;
+            var op: FileXferOp = {
+                op_kind = XFER_OP_READ_FILE, id = id, fid = fid, rel_path = safe,
+                link_target = "", perm = 420, compressed = false, bytes = {}, use_bel = use_bel,
+            };
+            self.pending_ops.push(op);
+            return "";
+        } else {};
+        return format_file_xfer_status(id, fid, "EINVAL", use_bel);
+    } else {};
+
+    if (action == "data" or action == "end_data") {
+        if (self.state != XFER_ACTIVE or self.direction != XFER_DIR_SEND or id != self.session_id) {
+            return format_file_xfer_status(id, fid, "EPERM", use_bel);
+        } else {};
+        if (fid != self.cur_fid or .len(self.cur_rel_path) == 0) {
+            return format_file_xfer_status(id, fid, "EINVAL", use_bel);
+        } else {};
+        if (.len(data_v) > 0) {
+            if (not is_valid_base64(data_v)) {
+                self.cur_fid = "";
+                self.cur_buf = {};
+                return format_file_xfer_status(id, fid, "EINVAL", use_bel);
+            } else {};
+            var dec: vec[int] = base64_decode_bytes(data_v);
+            var dlen: int = .len(dec);
+            var[mut] buf: vec[int] = self.cur_buf;
+            if (.len(buf) + dlen > XFER_MAX_FILE_BYTES) {
+                self.cur_fid = "";
+                self.cur_buf = {};
+                return format_file_xfer_status(id, fid, "ENOMEM", use_bel);
+            } else {};
+            var[mut] di: int = 0;
+            loop (di < dlen) { buf.push(dec[di]); di = di + 1; };
+            self.cur_buf = buf;
+        } else {};
+        if (action == "end_data") {
+            if (self.cur_ft == "link") {
+                var tgt: str = sanitize_xfer_rel_path(.str_from_bytes(self.cur_buf));
+                self.cur_fid = "";
+                self.cur_buf = {};
+                if (.len(tgt) == 0) {
+                    return format_file_xfer_status(id, fid, "EINVAL", use_bel);
+                } else {};
+                var op: FileXferOp = {
+                    op_kind = XFER_OP_SYMLINK, id = id, fid = fid, rel_path = self.cur_rel_path,
+                    link_target = tgt, perm = self.cur_perm, compressed = false, bytes = {}, use_bel = use_bel,
+                };
+                self.pending_ops.push(op);
+            } else {
+                var op: FileXferOp = {
+                    op_kind = XFER_OP_WRITE_FILE, id = id, fid = fid, rel_path = self.cur_rel_path,
+                    link_target = "", perm = self.cur_perm, compressed = self.cur_compressed,
+                    bytes = self.cur_buf, use_bel = use_bel,
+                };
+                self.pending_ops.push(op);
+                self.cur_fid = "";
+                self.cur_buf = {};
+            };
+        } else {};
+        return "";
+    } else {};
+
+    return "";
+};

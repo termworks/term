@@ -242,6 +242,8 @@ void term_media_delete_image(struct term_media *media, int storage_id);
 void term_media_delete_frames(struct term_media *media, int storage_id);
 void term_media_clear(struct term_media *media);
 void term_media_unlink_temp(const char *path);
+int term_media_zlib_begin(struct term_media *media, const long *src, unsigned long src_len);
+int term_media_zlib_read(struct term_media *media, int offset, long *dst, unsigned long dst_len);
 void term_media_blit_kms(
     const struct term_media *media,
     struct term_kms *kms,

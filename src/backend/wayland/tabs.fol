@@ -1,0 +1,392 @@
+// Lightweight Active-Slot-Swap native TabManager (0px / 0-byte overhead in single-tab mode).
+
+con TAB_OP_NONE: int = 0;
+con TAB_OP_NEW: int = 1;
+con TAB_OP_CLOSE: int = 2;
+con TAB_OP_NEXT: int = 3;
+con TAB_OP_PREV: int = 4;
+con TAB_OP_GOTO: int = 5;
+con TAB_OP_CLOSE_IDX: int = 6;
+
+typ TabMeta: rec = {
+    id: int,
+    title: str,
+    bell: bol,
+    child_pid: int,
+};
+
+typ BgTab: rec = {
+    id: int,
+    master: int,
+    child: int,
+    screen: grid::Screen,
+};
+
+typ TabManager: rec = {
+    active_idx: int,
+    next_id: int,
+    metas: vec[TabMeta],
+    bg_tabs: vec[BgTab],
+};
+
+typ TabSwapResult: rec = {
+    changed: bol,
+    closed_all: bol,
+    master: int,
+    child: int,
+    tab_id: int,
+    bar_rows_changed: bol,
+};
+
+fun new_tab_manager(title: str, child_pid: int): TabManager = {
+    var m: TabMeta = { id = 1, title = title, bell = false, child_pid = child_pid };
+    return { active_idx = 0, next_id = 2, metas = { m }, bg_tabs = {} };
+};
+
+fun (TabManager[bor])count(): int = { return .len(self.metas); };
+fun (TabManager[bor])bar_rows(): int = { return app::compute_tab_bar_rows(.len(self.metas)); };
+pro (TabManager[mut, bor])set_bg_tabs(bgs: vec[BgTab]): non = { self.bg_tabs = bgs; return; };
+pro (TabManager[mut, bor])set_metas(ms: vec[TabMeta]): non = { self.metas = ms; return; };
+pro (TabManager[mut, bor])set_active_idx(idx: int): non = { self.active_idx = idx; return; };
+pro (TabManager[mut, bor])alloc_id(): int = { var id: int = self.next_id; self.next_id = id + 1; return id; };
+
+fun (TabManager[bor])active_id(): int = {
+    if (self.active_idx >= 0 and self.active_idx < .len(self.metas)) { return self.metas[self.active_idx].id; } else {};
+    return 1;
+};
+
+fun (TabManager[bor])tab_titles(): vec[str] = {
+    var ms: vec[TabMeta] = self.metas;
+    var[mut] out: vec[str] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(ms)) { out.push(ms[i].title); i = i + 1; };
+    return out;
+};
+
+fun (TabManager[bor])tab_bells(): vec[int] = {
+    var ms: vec[TabMeta] = self.metas;
+    var[mut] out: vec[int] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(ms)) {
+        if (ms[i].bell) { out.push(1); } else { out.push(0); };
+        i = i + 1;
+    };
+    return out;
+};
+
+pro (TabManager[mut, bor])sync_active_title(title: str): non = {
+    if (self.active_idx < 0 or self.active_idx >= .len(self.metas)) { return; } else {};
+    var[mut] ms: vec[TabMeta] = self.metas;
+    var[mut] m: TabMeta = ms[self.active_idx];
+    m.title = title;
+    ms[self.active_idx] = m;
+    self.metas = ms;
+    return;
+};
+
+fun (TabManager[bor])find_bg_by_id(id: int): int = {
+    var bgs: vec[BgTab] = self.bg_tabs;
+    var[mut] i: int = 0;
+    loop (i < .len(bgs)) {
+        if (bgs[i].id == id) { return i; } else {};
+        i = i + 1;
+    };
+    return 0 - 1;
+};
+
+pro (TabManager[mut, bor])resize_all_bg(cols: int, rows: int, px_w: int, px_h: int, cw: int, ch: int): non = {
+    var[mut] bgs: vec[BgTab] = self.bg_tabs;
+    var[mut] i: int = 0;
+    loop (i < .len(bgs)) {
+        var[mut] b: BgTab = bgs[i];
+        b.screen.resize(cols, rows);
+        b.screen.set_pixel_size(cols * cw, rows * ch, cw, ch);
+        var rz: int = std::term::pty_resize(b.master, cols, rows, px_w, px_h);
+        bgs[i] = b;
+        i = i + 1;
+    };
+    self.bg_tabs = bgs;
+    return;
+};
+
+fun (TabManager[bor])bg_poll_fds(): vec[int] = {
+    var bgs: vec[BgTab] = self.bg_tabs;
+    var[mut] out: vec[int] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(bgs)) { out.push(bgs[i].master); i = i + 1; };
+    return out;
+};
+
+pro (TabManager[mut, bor])close_all_bg(): non = {
+    var bgs: vec[BgTab] = self.bg_tabs;
+    var[mut] i: int = 0;
+    loop (i < .len(bgs)) {
+        var b: BgTab = bgs[i];
+        var cm: int = std::unix::close(b.master);
+        if (std::os::child_running(b.child)) { var kg: int = std::os::signal_child(b.child, std::os::SIGHUP); } else {};
+        var wr: int = std::os::await_child(b.child);
+        i = i + 1;
+    };
+    self.bg_tabs = {};
+    return;
+};
+
+pro (WaylandCtx[mut, bor])open_new_tab(
+    cur_master: int,
+    cur_child: int,
+    cfg: app::Config,
+    pcfg: app::Config,
+    ov_cwd: str,
+    ov_title: str,
+    ov_argv[bor]: vec[str],
+): TabSwapResult = {
+    var prev_bar: int = self.tabs.bar_rows();
+    var[mut] spawn_cfg: app::Config = cfg;
+    if (.len(ov_cwd) > 0) { spawn_cfg.working_directory = ov_cwd; } else {};
+    if (.len(ov_argv) > 0) {
+        var[mut] ea: vec[str] = {};
+        var[mut] ai: int = 0;
+        loop (ai < .len(ov_argv)) { ea.push(ov_argv[ai]); ai = ai + 1; };
+        spawn_cfg.exec_args = ea;
+    } else {};
+    var sp: SpawnSpec = build_spawn_spec_with_ipc(spawn_cfg, self.ipc_srv.listen_addr);
+    var g_full: app::Grid = app::compute_grid_sized(self.client.width, self.client.height, pcfg.padding, cfg.cell_w, cfg.cell_h);
+    var new_rows: int = .max(1, g_full.rows - 1);
+    var pty: vec[int] = std::term::pty_open(g_full.cols, new_rows, self.client.width, self.client.height);
+    if (.len(pty) < 2) {
+        return { changed = false, closed_all = false, master = cur_master, child = cur_child, tab_id = 0, bar_rows_changed = false };
+    } else {};
+    var new_master: int = pty[0];
+    var slave: int = pty[1];
+    var nb: int = std::unix::set_nonblock(new_master, true);
+    var new_child: int = std::term::pty_spawn(slave, sp.prog, sp.args, sp.cwd, sp.env);
+    var cs: int = std::unix::close(slave);
+    if (new_child < 0) {
+        var cm: int = std::unix::close(new_master);
+        return { changed = false, closed_all = false, master = cur_master, child = cur_child, tab_id = 0, bar_rows_changed = false };
+    } else {};
+
+    var cur_id: int = self.tabs.active_id();
+    var[mut] bgs: vec[BgTab] = self.tabs.bg_tabs;
+    bgs.push({ id = cur_id, master = cur_master, child = cur_child, screen = self.screen });
+    self.tabs.set_bg_tabs(bgs);
+
+    var new_id: int = self.tabs.alloc_id();
+    var[mut] ttitle: str = cfg.title;
+    if (.len(ov_title) > 0) { ttitle = ov_title; } else {};
+    var[mut] ms: vec[TabMeta] = self.tabs.metas;
+    ms.push({ id = new_id, title = ttitle, bell = false, child_pid = new_child });
+    self.tabs.set_metas(ms);
+    self.tabs.set_active_idx(.len(self.tabs.metas) - 1);
+
+    var[mut] nscr: grid::Screen = grid::new_screen(g_full.cols, new_rows, cfg.fg_rgb, cfg.bg_rgb);
+    nscr.set_term_name(sp.term_name);
+    nscr.set_pixel_size(g_full.cols * cfg.cell_w, new_rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
+    if (.len(ov_title) > 0) { nscr.title = ov_title; } else {};
+    self.screen = nscr;
+    self.apply_screen_cfg_theme(cfg, false);
+    self.client.set_title(ttitle);
+    self.st.set_tab_bar_rows(self.tabs.bar_rows());
+    self.st.set_full_upload(true);
+    self.client.mark_dirty();
+
+    var bar_chg: bol = self.tabs.bar_rows() != prev_bar;
+    if (bar_chg) {
+        self.tabs.resize_all_bg(g_full.cols, new_rows, self.client.width, self.client.height, cfg.cell_w, cfg.cell_h);
+    } else {};
+    return { changed = true, closed_all = false, master = new_master, child = new_child, tab_id = new_id, bar_rows_changed = bar_chg };
+};
+
+pro (WaylandCtx[mut, bor])switch_tab(
+    cur_master: int,
+    cur_child: int,
+    target_idx: int,
+    cfg: app::Config,
+    pcfg: app::Config,
+): TabSwapResult = {
+    var n: int = self.tabs.count();
+    if (target_idx < 0 or target_idx >= n or target_idx == self.tabs.active_idx) {
+        return { changed = false, closed_all = false, master = cur_master, child = cur_child, tab_id = self.tabs.active_id(), bar_rows_changed = false };
+    } else {};
+    var target_id: int = self.tabs.metas[target_idx].id;
+    var bgi: int = self.tabs.find_bg_by_id(target_id);
+    if (bgi < 0) {
+        return { changed = false, closed_all = false, master = cur_master, child = cur_child, tab_id = self.tabs.active_id(), bar_rows_changed = false };
+    } else {};
+    var[mut] bgs: vec[BgTab] = self.tabs.bg_tabs;
+    var target: BgTab = bgs[bgi];
+    bgs[bgi] = { id = self.tabs.active_id(), master = cur_master, child = cur_child, screen = self.screen };
+    self.tabs.set_bg_tabs(bgs);
+    self.tabs.set_active_idx(target_idx);
+    var[mut] ms: vec[TabMeta] = self.tabs.metas;
+    var[mut] tm: TabMeta = ms[target_idx];
+    tm.bell = false;
+    ms[target_idx] = tm;
+    self.tabs.set_metas(ms);
+
+    self.screen = target.screen;
+    var g_full: app::Grid = app::compute_grid_sized(self.client.width, self.client.height, pcfg.padding, cfg.cell_w, cfg.cell_h);
+    var want_rows: int = .max(1, g_full.rows - self.tabs.bar_rows());
+    if (self.screen.cols != g_full.cols or self.screen.rows != want_rows) {
+        self.screen.resize(g_full.cols, want_rows);
+        self.screen.set_pixel_size(g_full.cols * cfg.cell_w, want_rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
+        var rz: int = std::term::pty_resize(target.master, g_full.cols, want_rows, self.client.width, self.client.height);
+    } else {};
+    self.client.set_title(tm.title);
+    self.st.set_full_upload(true);
+    self.client.mark_dirty();
+    return { changed = true, closed_all = false, master = target.master, child = target.child, tab_id = target_id, bar_rows_changed = false };
+};
+
+pro (WaylandCtx[mut, bor])close_tab(
+    cur_master: int,
+    cur_child: int,
+    target_idx: int,
+    cfg: app::Config,
+    pcfg: app::Config,
+): TabSwapResult = {
+    var n: int = self.tabs.count();
+    if (n <= 1 or target_idx < 0 or target_idx >= n) {
+        return { changed = true, closed_all = true, master = cur_master, child = cur_child, tab_id = 0, bar_rows_changed = false };
+    } else {};
+    var prev_bar: int = self.tabs.bar_rows();
+    var cur_ms: vec[TabMeta] = self.tabs.metas;
+    var cur_bgs: vec[BgTab] = self.tabs.bg_tabs;
+    var target_id: int = cur_ms[target_idx].id;
+    if (target_idx != self.tabs.active_idx) {
+        var bgi: int = self.tabs.find_bg_by_id(target_id);
+        if (bgi >= 0 and bgi < .len(cur_bgs)) {
+            var b: BgTab = cur_bgs[bgi];
+            var cm: int = std::unix::close(b.master);
+            if (std::os::child_running(b.child)) { var kg: int = std::os::signal_child(b.child, std::os::SIGHUP); } else {};
+            var wr: int = std::os::await_child(b.child);
+            var[mut] nbgs: vec[BgTab] = {};
+            var[mut] i: int = 0;
+            loop (i < .len(cur_bgs)) {
+                if (i != bgi) { nbgs.push(cur_bgs[i]); } else {};
+                i = i + 1;
+            };
+            self.tabs.set_bg_tabs(nbgs);
+        } else {};
+        var[mut] nms: vec[TabMeta] = {};
+        var[mut] mi: int = 0;
+        loop (mi < n) { if (mi != target_idx) { nms.push(cur_ms[mi]); } else {}; mi = mi + 1; };
+        self.tabs.set_metas(nms);
+        if (target_idx < self.tabs.active_idx) { self.tabs.set_active_idx(self.tabs.active_idx - 1); } else {};
+        var bar_chg: bol = self.tabs.bar_rows() != prev_bar;
+        self.st.set_tab_bar_rows(self.tabs.bar_rows());
+        if (bar_chg) {
+            var g: app::Grid = app::compute_grid_sized(self.client.width, self.client.height, pcfg.padding, cfg.cell_w, cfg.cell_h);
+            self.screen.resize(g.cols, g.rows);
+            self.screen.set_pixel_size(g.cols * cfg.cell_w, g.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
+            var rz: int = std::term::pty_resize(cur_master, g.cols, g.rows, self.client.width, self.client.height);
+        } else {};
+        self.st.set_full_upload(true);
+        self.client.mark_dirty();
+        return { changed = true, closed_all = false, master = cur_master, child = cur_child, tab_id = self.tabs.active_id(), bar_rows_changed = bar_chg };
+    } else {};
+
+    var cm: int = std::unix::close(cur_master);
+    if (std::os::child_running(cur_child)) { var kg: int = std::os::signal_child(cur_child, std::os::SIGHUP); } else {};
+    var wr: int = std::os::await_child(cur_child);
+    var[mut] nms: vec[TabMeta] = {};
+    var[mut] mi: int = 0;
+    loop (mi < n) { if (mi != target_idx) { nms.push(cur_ms[mi]); } else {}; mi = mi + 1; };
+    self.tabs.set_metas(nms);
+    var next_idx: int = .min(target_idx, .len(nms) - 1);
+    self.tabs.set_active_idx(next_idx);
+    var promo_id: int = nms[next_idx].id;
+    var bgi: int = self.tabs.find_bg_by_id(promo_id);
+    if (bgi < 0 or bgi >= .len(cur_bgs)) {
+        return { changed = true, closed_all = true, master = 0 - 1, child = 0 - 1, tab_id = 0, bar_rows_changed = false };
+    } else {};
+    var promo: BgTab = cur_bgs[bgi];
+    var[mut] nbgs: vec[BgTab] = {};
+    var[mut] bi: int = 0;
+    loop (bi < .len(cur_bgs)) { if (bi != bgi) { nbgs.push(cur_bgs[bi]); } else {}; bi = bi + 1; };
+    self.tabs.set_bg_tabs(nbgs);
+    self.screen = promo.screen;
+    var bar_chg: bol = self.tabs.bar_rows() != prev_bar;
+    self.st.set_tab_bar_rows(self.tabs.bar_rows());
+    var g: app::Grid = app::compute_grid_sized(self.client.width, self.client.height, pcfg.padding, cfg.cell_w, cfg.cell_h);
+    var want_rows: int = .max(1, g.rows - self.tabs.bar_rows());
+    self.screen.resize(g.cols, want_rows);
+    self.screen.set_pixel_size(g.cols * cfg.cell_w, want_rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
+    var rz: int = std::term::pty_resize(promo.master, g.cols, want_rows, self.client.width, self.client.height);
+    self.client.set_title(nms[next_idx].title);
+    self.st.set_full_upload(true);
+    self.client.mark_dirty();
+    return { changed = true, closed_all = false, master = promo.master, child = promo.child, tab_id = promo_id, bar_rows_changed = bar_chg };
+};
+
+pro (WaylandCtx[mut, bor])handle_bg_tab_fd(cur_master: int, cur_child: int, fd: int, rev: int, cfg: app::Config, pcfg: app::Config): bol = {
+    var[mut] bgs: vec[BgTab] = self.tabs.bg_tabs;
+    var[mut] idx: int = 0 - 1;
+    var[mut] i: int = 0;
+    loop (i < .len(bgs)) { if (bgs[i].master == fd) { idx = i; break; } else {}; i = i + 1; };
+    if (idx < 0) { return false; } else {};
+    var[mut] b: BgTab = bgs[idx];
+    var[mut] dead: bol = false;
+    if (.bit_and(rev, std::unix::POLL_IN) != 0) {
+        var data: vec[int] = std::unix::read(b.master, 8192);
+        if (.len(data) == 0) {
+            if (std::os::error_kind() != std::os::ERR_WOULD_BLOCK) { dead = true; } else {};
+        } else {
+            b.screen.feed([bor]data);
+            if (.len(b.screen.replies) > 0) { var rep: vec[int] = b.screen.take_replies(); write_all_pty(b.master, [bor]rep); } else {};
+            var got_bell: bol = b.screen.take_bell();
+            var got_title: bol = b.screen.title_dirty;
+            var new_t: str = b.screen.take_title();
+            var[mut] ms: vec[TabMeta] = self.tabs.metas;
+            var[mut] mi: int = 0;
+            loop (mi < .len(ms)) {
+                if (ms[mi].id == b.id) {
+                    var[mut] m: TabMeta = ms[mi];
+                    if (got_title) { m.title = new_t; } else {};
+                    if (got_bell) { m.bell = true; } else {};
+                    ms[mi] = m;
+                    self.client.mark_dirty();
+                    break;
+                } else {};
+                mi = mi + 1;
+            };
+            self.tabs.set_metas(ms);
+        };
+    } else {
+        if (.bit_and(rev, std::unix::POLL_HUP) != 0 or .bit_and(rev, std::unix::POLL_ERR) != 0) { dead = true; } else {};
+    };
+    bgs[idx] = b;
+    self.tabs.set_bg_tabs(bgs);
+    if (dead) {
+        var cur_ms: vec[TabMeta] = self.tabs.metas;
+        var[mut] midx: int = 0 - 1;
+        var[mut] mi: int = 0;
+        loop (mi < .len(cur_ms)) { if (cur_ms[mi].id == b.id) { midx = mi; break; } else {}; mi = mi + 1; };
+        if (midx >= 0) { var ignored: TabSwapResult = self.close_tab(cur_master, cur_child, midx, cfg, pcfg); } else {};
+    } else {};
+    return true;
+};
+
+pro (WaylandCtx[mut, bor])apply_pending_tab_op(cur_master: int, cur_child: int, cfg: app::Config, pcfg: app::Config): TabSwapResult = {
+    var op: int = self.st.pending_tab_op;
+    var arg: int = self.st.pending_tab_arg;
+    self.st.set_tab_op(TAB_OP_NONE, 0);
+    var empty_argv: vec[str] = {};
+    if (op == TAB_OP_NEW) { return self.open_new_tab(cur_master, cur_child, cfg, pcfg, "", "", [bor]empty_argv); } else {};
+    if (op == TAB_OP_CLOSE) { return self.close_tab(cur_master, cur_child, self.tabs.active_idx, cfg, pcfg); } else {};
+    if (op == TAB_OP_NEXT and self.tabs.count() > 1) { return self.switch_tab(cur_master, cur_child, (self.tabs.active_idx + 1) % self.tabs.count(), cfg, pcfg); } else {};
+    if (op == TAB_OP_PREV and self.tabs.count() > 1) { return self.switch_tab(cur_master, cur_child, (self.tabs.active_idx + self.tabs.count() - 1) % self.tabs.count(), cfg, pcfg); } else {};
+    if (op == TAB_OP_GOTO or op == TAB_OP_CLOSE_IDX) {
+        var[mut] tidx: int = arg;
+        if (arg <= (0 - 1000)) {
+            var ts: vec[str] = self.tabs.tab_titles();
+            var bs: vec[int] = self.tabs.tab_bells();
+            tidx = app::hit_test_tab_bar([bor]ts, [bor]bs, self.tabs.active_idx, (0 - arg) - 1000);
+        } else {};
+        if (tidx >= 0 and tidx < self.tabs.count()) {
+            if (op == TAB_OP_GOTO) { return self.switch_tab(cur_master, cur_child, tidx, cfg, pcfg); } else {};
+            return self.close_tab(cur_master, cur_child, tidx, cfg, pcfg);
+        } else {};
+    } else {};
+    return { changed = false, closed_all = false, master = cur_master, child = cur_child, tab_id = self.tabs.active_id(), bar_rows_changed = false };
+};

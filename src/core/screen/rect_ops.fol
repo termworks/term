@@ -1,0 +1,422 @@
+// VT420 rectangular area editing, selective erase, attribute change/reverse, and checksum operations.
+
+fun (Screen[bor])resolve_rect(pt_raw: int, pl_raw: int, pb_raw: int, pr_raw: int): vec[int] = {
+    var[mut] min_r: int = 0;
+    var[mut] max_r: int = self.rows - 1;
+    var[mut] min_c: int = 0;
+    var[mut] max_c: int = self.cols - 1;
+    if (self.origin_mode) {
+        min_r = self.scroll_top;
+        max_r = self.scroll_bottom;
+        min_c = self.eff_left();
+        max_c = self.eff_right();
+    } else {};
+    var def_b: int = max_r - min_r + 1;
+    var def_r: int = max_c - min_c + 1;
+    var[mut] pt: int = pt_raw;
+    var[mut] pl: int = pl_raw;
+    var[mut] pb: int = pb_raw;
+    var[mut] pr: int = pr_raw;
+    if (pt <= 0) { pt = 1; } else {};
+    if (pl <= 0) { pl = 1; } else {};
+    if (pb <= 0) { pb = def_b; } else {};
+    if (pr <= 0) { pr = def_r; } else {};
+    var top: int = clamp_range(min_r + pt - 1, min_r, max_r);
+    var left: int = clamp_range(min_c + pl - 1, min_c, max_c);
+    var bot: int = clamp_range(min_r + pb - 1, min_r, max_r);
+    var right: int = clamp_range(min_c + pr - 1, min_c, max_c);
+    var[mut] valid: int = 0;
+    if (top <= bot and left <= right) { valid = 1; } else {};
+    return { valid, top, left, bot, right, min_r, max_r, min_c, max_c };
+};
+
+fun (Screen[bor])has_sized_spans(): bol = {
+    if (self.in_alt) { return .len(self.sized_alt) > 0; } else {};
+    return .len(self.sized_main) > 0;
+};
+
+pro (Screen[mut, bor])prune_sized_rect(top: int, left: int, bot: int, right: int): non = {
+    if (not self.has_sized_spans()) { return; } else {};
+    var cols: int = self.cols;
+    var snap: vec[Cell] = self.cells;
+    var[mut] r: int = top;
+    loop (r <= bot) {
+        var base: int = r * cols;
+        var[mut] c: int = left;
+        loop (c <= right) {
+            if (.bit_and(snap[base + c].flags, FLAG_SIZED_TEXT) != 0) {
+                self.sized_on_overwrite(r, c);
+            } else {};
+            c = c + 1;
+        };
+        r = r + 1;
+    };
+    return;
+};
+
+fun repair_rect_wide_edges_buf(
+    buf_in: vec[Cell],
+    cols: int,
+    r: int,
+    left: int,
+    right: int,
+    blank: Cell,
+    respect_prot: bol,
+): vec[Cell] = {
+    var[mut] buf: vec[Cell] = buf_in;
+    var base: int = r * cols;
+    if (left > 0) {
+        var lc: Cell = buf[base + left - 1];
+        if (.bit_and(lc.flags, FLAG_WIDE_LEAD) != 0) {
+            if (not respect_prot or .bit_and(lc.flags, FLAG_PROTECTED) == 0) {
+                buf[base + left - 1] = blank;
+            } else {};
+        } else {};
+    } else {};
+    if (right + 1 < cols) {
+        var rc: Cell = buf[base + right + 1];
+        if (.bit_and(rc.flags, FLAG_WIDE_TAIL) != 0) {
+            if (not respect_prot or .bit_and(rc.flags, FLAG_PROTECTED) == 0) {
+                buf[base + right + 1] = blank;
+            } else {};
+        } else {};
+    } else {};
+    return buf;
+};
+
+pro (Screen[mut, bor])apply_decsca(ps: int): non = {
+    if (ps == 1) {
+        self.char_protected = true;
+    } else {
+        if (ps == 0 or ps == 2) { self.char_protected = false; } else {};
+    };
+    return;
+};
+
+pro (Screen[mut, bor])apply_decsace(ps: int): non = {
+    if (ps == 2) {
+        self.decsace_rect = true;
+    } else {
+        if (ps == 0 or ps == 1) { self.decsace_rect = false; } else {};
+    };
+    return;
+};
+
+pro (Screen[mut, bor])selective_erase_span(r: int, c0: int, c1: int): non = {
+    if (r < 0 or r >= self.rows or c0 > c1) { return; } else {};
+    var cols: int = self.cols;
+    var left: int = clamp_range(c0, 0, cols - 1);
+    var right: int = clamp_range(c1, 0, cols - 1);
+    if (self.has_sized_spans()) {
+        var snap: vec[Cell] = self.cells;
+        var sbase: int = r * cols;
+        var[mut] c: int = left;
+        loop (c <= right) {
+            var f: int = snap[sbase + c].flags;
+            if (.bit_and(f, FLAG_PROTECTED) == 0 and .bit_and(f, FLAG_SIZED_TEXT) != 0) {
+                self.sized_on_overwrite(r, c);
+            } else {};
+            c = c + 1;
+        };
+    } else {};
+    var blank: Cell = self.cur_blank_cell();
+    var[mut] buf: vec[Cell] = self.cells;
+    var base: int = r * cols;
+    var[mut] col: int = left;
+    loop (col <= right) {
+        var cell: Cell = buf[base + col];
+        if (.bit_and(cell.flags, FLAG_PROTECTED) == 0) {
+            if (.bit_and(cell.flags, FLAG_WIDE_TAIL) != 0 and col > 0) {
+                if (.bit_and(buf[base + col - 1].flags, FLAG_PROTECTED) == 0) {
+                    buf[base + col - 1] = blank;
+                } else {};
+            } else {};
+            if (.bit_and(cell.flags, FLAG_WIDE_LEAD) != 0 and col + 1 < cols) {
+                if (.bit_and(buf[base + col + 1].flags, FLAG_PROTECTED) == 0) {
+                    buf[base + col + 1] = blank;
+                } else {};
+            } else {};
+            buf[base + col] = blank;
+        } else {};
+        col = col + 1;
+    };
+    self.cells = buf;
+    self.dirty[r] = 1;
+    return;
+};
+
+pro[exp] (Screen[mut, bor])selective_erase_line(mode: int): non = {
+    self.clear_last_cell();
+    if (mode == 0) {
+        self.selective_erase_span(self.cur_row, self.cur_col, self.cols - 1);
+    } else {
+        if (mode == 1) {
+            self.selective_erase_span(self.cur_row, 0, self.cur_col);
+        } else {
+            if (mode == 2) {
+                self.selective_erase_span(self.cur_row, 0, self.cols - 1);
+            } else {};
+        };
+    };
+    return;
+};
+
+pro[exp] (Screen[mut, bor])selective_erase_display(mode: int): non = {
+    self.clear_last_cell();
+    if (mode == 0) {
+        self.selective_erase_span(self.cur_row, self.cur_col, self.cols - 1);
+        var[mut] r: int = self.cur_row + 1;
+        loop (r < self.rows) {
+            self.selective_erase_span(r, 0, self.cols - 1);
+            r = r + 1;
+        };
+    } else {
+        if (mode == 1) {
+            var[mut] r: int = 0;
+            loop (r < self.cur_row) {
+                self.selective_erase_span(r, 0, self.cols - 1);
+                r = r + 1;
+            };
+            self.selective_erase_span(self.cur_row, 0, self.cur_col);
+        } else {
+            if (mode == 2) {
+                var[mut] r: int = 0;
+                loop (r < self.rows) {
+                    self.selective_erase_span(r, 0, self.cols - 1);
+                    r = r + 1;
+                };
+            } else {};
+        };
+    };
+    return;
+};
+
+pro (Screen[mut, bor])apply_decfra(params[bor]: vec[int]): non = {
+    var pch: int = param_raw(params, 0, 0);
+    if (not ((pch >= 32 and pch <= 126) or (pch >= 160 and pch <= 255))) { return; } else {};
+    var rect: vec[int] = self.resolve_rect(
+        param_raw(params, 1, 0),
+        param_raw(params, 2, 0),
+        param_raw(params, 3, 0),
+        param_raw(params, 4, 0),
+    );
+    if (rect[0] == 0) { return; } else {};
+    self.clear_last_cell();
+    var top: int = rect[1];
+    var left: int = rect[2];
+    var bot: int = rect[3];
+    var right: int = rect[4];
+    self.prune_sized_rect(top, left, bot, right);
+    var[mut] fl: int = self.cur_flags;
+    if (self.char_protected) { fl = .bit_or(fl, FLAG_PROTECTED); } else {};
+    if (self.cur_fg_idx >= 0 and self.cur_fg_idx <= 7) {
+        fl = .bit_or(fl, FLAG_FG_ANSI8 + .shl(self.cur_fg_idx, FLAG_FG_IDX_SHIFT));
+    } else {};
+    var fill: Cell = {
+        cp = pch,
+        fg = self.cur_fg,
+        bg = self.cur_bg,
+        flags = fl,
+        ul_color = self.cur_ul_color,
+        cluster_id = 0,
+        link_id = self.cur_link_id,
+        color_meta = pack_color_meta(self.cur_fg_pal, self.cur_bg_pal),
+    };
+    var blank: Cell = self.cur_blank_cell();
+    var cols: int = self.cols;
+    var[mut] buf: vec[Cell] = self.cells;
+    var[mut] dirty: vec[int] = self.dirty;
+    var[mut] r: int = top;
+    loop (r <= bot) {
+        buf = repair_rect_wide_edges_buf(buf, cols, r, left, right, blank, false);
+        var base: int = r * cols;
+        var[mut] c: int = left;
+        loop (c <= right) {
+            buf[base + c] = fill;
+            c = c + 1;
+        };
+        dirty[r] = 1;
+        r = r + 1;
+    };
+    self.cells = buf;
+    self.dirty = dirty;
+    return;
+};
+
+pro (Screen[mut, bor])apply_decera(params[bor]: vec[int]): non = {
+    var rect: vec[int] = self.resolve_rect(
+        param_raw(params, 0, 0),
+        param_raw(params, 1, 0),
+        param_raw(params, 2, 0),
+        param_raw(params, 3, 0),
+    );
+    if (rect[0] == 0) { return; } else {};
+    self.clear_last_cell();
+    var top: int = rect[1];
+    var left: int = rect[2];
+    var bot: int = rect[3];
+    var right: int = rect[4];
+    self.prune_sized_rect(top, left, bot, right);
+    var blank: Cell = self.cur_blank_cell();
+    var cols: int = self.cols;
+    var[mut] buf: vec[Cell] = self.cells;
+    var[mut] dirty: vec[int] = self.dirty;
+    var[mut] r: int = top;
+    loop (r <= bot) {
+        buf = repair_rect_wide_edges_buf(buf, cols, r, left, right, blank, false);
+        var base: int = r * cols;
+        var[mut] c: int = left;
+        loop (c <= right) {
+            buf[base + c] = blank;
+            c = c + 1;
+        };
+        dirty[r] = 1;
+        r = r + 1;
+    };
+    self.cells = buf;
+    self.dirty = dirty;
+    return;
+};
+
+pro (Screen[mut, bor])apply_decsera(params[bor]: vec[int]): non = {
+    var rect: vec[int] = self.resolve_rect(
+        param_raw(params, 0, 0),
+        param_raw(params, 1, 0),
+        param_raw(params, 2, 0),
+        param_raw(params, 3, 0),
+    );
+    if (rect[0] == 0) { return; } else {};
+    self.clear_last_cell();
+    var top: int = rect[1];
+    var left: int = rect[2];
+    var bot: int = rect[3];
+    var right: int = rect[4];
+    var cols: int = self.cols;
+    if (self.has_sized_spans()) {
+        var snap: vec[Cell] = self.cells;
+        var[mut] sr: int = top;
+        loop (sr <= bot) {
+            var sbase: int = sr * cols;
+            var[mut] sc: int = left;
+            loop (sc <= right) {
+                var f: int = snap[sbase + sc].flags;
+                if (.bit_and(f, FLAG_PROTECTED) == 0 and .bit_and(f, FLAG_SIZED_TEXT) != 0) {
+                    self.sized_on_overwrite(sr, sc);
+                } else {};
+                sc = sc + 1;
+            };
+            sr = sr + 1;
+        };
+    } else {};
+    var clear_mask: int = .bit_not(FLAG_WIDE_LEAD + FLAG_WIDE_TAIL + FLAG_WIDE_SPACER + FLAG_SIZED_TEXT);
+    var[mut] buf: vec[Cell] = self.cells;
+    var[mut] dirty: vec[int] = self.dirty;
+    var[mut] r: int = top;
+    loop (r <= bot) {
+        var base: int = r * cols;
+        if (left > 0 and .bit_and(buf[base + left].flags, FLAG_PROTECTED) == 0) {
+            var[mut] lc: Cell = buf[base + left - 1];
+            if (.bit_and(lc.flags, FLAG_WIDE_LEAD) != 0 and .bit_and(lc.flags, FLAG_PROTECTED) == 0) {
+                lc.cp = 32;
+                lc.cluster_id = 0;
+                lc.flags = .bit_and(lc.flags, clear_mask);
+                buf[base + left - 1] = lc;
+            } else {};
+        } else {};
+        if (right + 1 < cols and .bit_and(buf[base + right].flags, FLAG_PROTECTED) == 0) {
+            var[mut] rc: Cell = buf[base + right + 1];
+            if (.bit_and(rc.flags, FLAG_WIDE_TAIL) != 0 and .bit_and(rc.flags, FLAG_PROTECTED) == 0) {
+                rc.cp = 32;
+                rc.cluster_id = 0;
+                rc.flags = .bit_and(rc.flags, clear_mask);
+                buf[base + right + 1] = rc;
+            } else {};
+        } else {};
+        var[mut] c: int = left;
+        loop (c <= right) {
+            var[mut] cell: Cell = buf[base + c];
+            if (.bit_and(cell.flags, FLAG_PROTECTED) == 0) {
+                cell.cp = 32;
+                cell.cluster_id = 0;
+                cell.flags = .bit_and(cell.flags, clear_mask);
+                buf[base + c] = cell;
+            } else {};
+            c = c + 1;
+        };
+        dirty[r] = 1;
+        r = r + 1;
+    };
+    self.cells = buf;
+    self.dirty = dirty;
+    return;
+};
+
+pro (Screen[mut, bor])apply_deccra(params[bor]: vec[int]): non = {
+    var pps: int = param_or(params, 4, 1);
+    var ppd: int = param_or(params, 7, 1);
+    if (pps != 1 or ppd != 1) { return; } else {};
+    var rect: vec[int] = self.resolve_rect(
+        param_raw(params, 0, 0),
+        param_raw(params, 1, 0),
+        param_raw(params, 2, 0),
+        param_raw(params, 3, 0),
+    );
+    if (rect[0] == 0) { return; } else {};
+    var top: int = rect[1];
+    var left: int = rect[2];
+    var bot: int = rect[3];
+    var right: int = rect[4];
+    var min_r: int = rect[5];
+    var max_r: int = rect[6];
+    var min_c: int = rect[7];
+    var max_c: int = rect[8];
+    var ptd: int = param_or(params, 5, 1);
+    var pld: int = param_or(params, 6, 1);
+    var dst_top: int = min_r + ptd - 1;
+    var dst_left: int = min_c + pld - 1;
+    if (dst_top < min_r or dst_top > max_r or dst_left < min_c or dst_left > max_c) { return; } else {};
+    var copy_h: int = .min(bot - top + 1, max_r - dst_top + 1);
+    var copy_w: int = .min(right - left + 1, max_c - dst_left + 1);
+    if (copy_h <= 0 or copy_w <= 0) { return; } else {};
+
+    self.clear_last_cell();
+    var cols: int = self.cols;
+    var blank: Cell = self.cur_blank_cell();
+    var src_buf: vec[Cell] = self.cells;
+    var[mut] snap: vec[Cell] = {};
+    var[mut] dr: int = 0;
+    loop (dr < copy_h) {
+        var sbase: int = (top + dr) * cols;
+        var[mut] dc: int = 0;
+        loop (dc < copy_w) {
+            var[mut] sc: Cell = src_buf[sbase + left + dc];
+            sc.flags = .bit_and(sc.flags, .bit_not(FLAG_SIZED_TEXT));
+            if (dc == 0 and .bit_and(sc.flags, FLAG_WIDE_TAIL) != 0) { sc = blank; } else {};
+            if (dc == copy_w - 1 and .bit_and(sc.flags, FLAG_WIDE_LEAD) != 0) { sc = blank; } else {};
+            snap.push(sc);
+            dc = dc + 1;
+        };
+        dr = dr + 1;
+    };
+
+    self.prune_sized_rect(dst_top, dst_left, dst_top + copy_h - 1, dst_left + copy_w - 1);
+    var[mut] buf: vec[Cell] = self.cells;
+    var[mut] dirty: vec[int] = self.dirty;
+    var[mut] wr: int = 0;
+    loop (wr < copy_h) {
+        var rr: int = dst_top + wr;
+        buf = repair_rect_wide_edges_buf(buf, cols, rr, dst_left, dst_left + copy_w - 1, blank, false);
+        var dbase: int = rr * cols;
+        var snap_base: int = wr * copy_w;
+        var[mut] wc: int = 0;
+        loop (wc < copy_w) {
+            buf[dbase + dst_left + wc] = snap[snap_base + wc];
+            wc = wc + 1;
+        };
+        dirty[rr] = 1;
+        wr = wr + 1;
+    };
+    self.cells = buf;
+    self.dirty = dirty;
+    return;
+};

@@ -1,0 +1,356 @@
+// OSC 5522 Kitty rich MIME clipboard state machine and wire reply formatter.
+
+con[exp] CLIP5522_MAX_MIMES: int = 32;
+con[exp] CLIP5522_MAX_TOTAL_BYTES: int = 16777216;
+con[exp] CLIP5522_CHUNK_RAW: int = 3072;
+
+fun clip5522_reply(kind: str, id: str, extra: str, payload: str, use_bel: bol): str = {
+    var[mut] meta: str = "type=" + kind;
+    if (.len(id) > 0) { meta = meta + ":id=" + id; } else {};
+    if (.len(extra) > 0) { meta = meta + ":" + extra; } else {};
+    var[mut] out: str = .byte_to_str(27) + "]5522;" + meta;
+    if (.len(payload) > 0) { out = out + ";" + payload; } else {};
+    return out + osc_term(use_bel);
+};
+
+fun[exp] empty_clip5522_read_req(): Clip5522ReadReq = {
+    return { active = false, loc = CLIP_TARGET_CLIPBOARD, id = "", mimes = {}, use_bel = false };
+};
+
+fun[exp] new_clip5522_state(): Clip5522State = {
+    return {
+        write_active = false,
+        write_loc = CLIP_TARGET_CLIPBOARD,
+        write_id = "",
+        write_mimes = {},
+        write_datas = {},
+        write_bytes = 0,
+        commit_ready = false,
+        commit_loc = CLIP_TARGET_CLIPBOARD,
+        commit_mimes = {},
+        commit_datas = {},
+        read_req = empty_clip5522_read_req(),
+        granted_write_pws = {},
+        granted_read_pws = {},
+    };
+};
+
+fun split_ws_tokens(raw: str): vec[str] = {
+    var bs: vec[int] = .str_bytes(raw);
+    var n: int = .len(bs);
+    var[mut] out: vec[str] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        loop (i < n and (bs[i] == 32 or bs[i] == 9 or bs[i] == 10 or bs[i] == 13)) { i = i + 1; };
+        var st: int = i;
+        loop (i < n and bs[i] != 32 and bs[i] != 9 and bs[i] != 10 and bs[i] != 13) { i = i + 1; };
+        if (i > st) { out.push(std::strn::sub(raw, st, i - st)); } else {};
+    };
+    return out;
+};
+
+fun bytes_all_printable_ascii(bs[bor]: vec[int]): bol = {
+    var n: int = .len(bs);
+    if (n == 0) { return false; } else {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (bs[i] < 32 or bs[i] > 126) { return false; } else {};
+        i = i + 1;
+    };
+    return true;
+};
+
+fun find_mime_idx(mimes[bor]: vec[str], target: str): int = {
+    var n: int = .len(mimes);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (mimes[i] == target) { return i; } else {};
+        i = i + 1;
+    };
+    return 0 - 1;
+};
+
+fun clip5522_const_eq(a: str, b: str): bol = {
+    var ab: vec[int] = .str_bytes(a);
+    var bb: vec[int] = .str_bytes(b);
+    var an: int = .len(ab);
+    var bn: int = .len(bb);
+    var n: int = .max(an, bn);
+    var[mut] diff: int = .bit_xor(an, bn);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var[mut] av: int = 0;
+        var[mut] bv: int = 0;
+        if (i < an) { av = ab[i]; } else {};
+        if (i < bn) { bv = bb[i]; } else {};
+        diff = .bit_or(diff, .bit_xor(av, bv));
+        i = i + 1;
+    };
+    return diff == 0;
+};
+
+fun pw_in_list(pws[bor]: vec[str], pw: str): bol = {
+    if (.len(pw) == 0) { return false; } else {};
+    var n: int = .len(pws);
+    var[mut] found: bol = false;
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (clip5522_const_eq(pws[i], pw)) { found = true; } else {};
+        i = i + 1;
+    };
+    return found;
+};
+
+fun append_pw_capped(pws_in: vec[str], pw: str): vec[str] = {
+    var[mut] pws: vec[str] = pws_in;
+    if (.len(pw) == 0 or pw_in_list([bor]pws, pw)) { return pws; } else {};
+    if (.len(pws) >= 16) {
+        var[mut] next: vec[str] = {};
+        var[mut] i: int = 1;
+        loop (i < .len(pws)) { next.push(pws[i]); i = i + 1; };
+        pws = next;
+    } else {};
+    pws.push(pw);
+    return pws;
+};
+
+pro[exp] (Clip5522State[mut, bor])grant_read_pw(pw: str): non = {
+    self.granted_read_pws = append_pw_capped(self.granted_read_pws, pw);
+    return;
+};
+
+pro[exp] (Clip5522State[mut, bor])reset(): non = {
+    self.write_active = false;
+    self.write_id = "";
+    self.write_mimes = {};
+    self.write_datas = {};
+    self.write_bytes = 0;
+    self.commit_ready = false;
+    self.commit_mimes = {};
+    self.commit_datas = {};
+    self.read_req = empty_clip5522_read_req();
+    self.granted_write_pws = {};
+    self.granted_read_pws = {};
+    return;
+};
+
+pro[exp] (Clip5522State[mut, bor])feed_osc5522(
+    body: str,
+    read_allow: bol,
+    write_allow: bol,
+    use_bel: bol,
+): str = {
+    var sep: int = std::strn::find(body, ";");
+    var[mut] meta: str = body;
+    var[mut] payload: str = "";
+    if (sep >= 0) {
+        meta = std::strn::sub(body, 0, sep);
+        payload = std::strn::sub(body, sep + 1, .len(body) - sep - 1);
+    } else {};
+    var kvs: vec[str] = split_by(meta, ":");
+    var[mut] kind: str = "";
+    var[mut] loc: int = CLIP_TARGET_CLIPBOARD;
+    var[mut] id: str = "";
+    var[mut] mime: str = "";
+    var[mut] pw: str = "";
+    var kn: int = .len(kvs);
+    var[mut] ki: int = 0;
+    loop (ki < kn) {
+        var tok: str = kvs[ki];
+        var eq: int = std::strn::find(tok, "=");
+        if (eq > 0) {
+            var k: str = ascii_lower(std::strn::sub(tok, 0, eq));
+            var v: str = std::strn::sub(tok, eq + 1, .len(tok) - eq - 1);
+            if (k == "type") { kind = ascii_lower(v); } else {};
+            if (k == "loc") {
+                if (ascii_lower(v) == "primary") { loc = CLIP_TARGET_PRIMARY; } else { loc = CLIP_TARGET_CLIPBOARD; };
+            } else {};
+            if (k == "id") { id = v; } else {};
+            if (k == "mime") { mime = v; } else {};
+            if (k == "pw") { pw = v; } else {};
+        } else {};
+        ki = ki + 1;
+    };
+
+    if (kind == "write") {
+        var wpws: vec[str] = self.granted_write_pws;
+        if (not write_allow and not pw_in_list([bor]wpws, pw)) {
+            return clip5522_reply("write", id, "status=EPERM", "", use_bel);
+        } else {};
+        if (write_allow and .len(pw) > 0) { self.granted_write_pws = append_pw_capped(self.granted_write_pws, pw); } else {};
+        self.write_active = true;
+        self.write_loc = loc;
+        self.write_id = id;
+        self.write_mimes = {};
+        self.write_datas = {};
+        self.write_bytes = 0;
+        return clip5522_reply("write", id, "status=OK", "", use_bel);
+    } else {};
+
+    if (kind == "wdata") {
+        var[mut] eff_id: str = id;
+        if (.len(eff_id) == 0) { eff_id = self.write_id; } else {};
+        if (not self.write_active) {
+            return clip5522_reply("write", eff_id, "status=EINVAL", "", use_bel);
+        } else {};
+        if (.len(mime) == 0 and .len(payload) == 0) {
+            self.commit_mimes = self.write_mimes;
+            self.commit_datas = self.write_datas;
+            self.commit_loc = self.write_loc;
+            self.commit_ready = true;
+            self.write_active = false;
+            self.write_mimes = {};
+            self.write_datas = {};
+            self.write_bytes = 0;
+            return clip5522_reply("write", eff_id, "status=DONE", "", use_bel);
+        } else {};
+        if (.len(mime) == 0) {
+            self.write_active = false;
+            return clip5522_reply("write", eff_id, "status=EINVAL", "", use_bel);
+        } else {};
+        var[mut] mimes: vec[str] = self.write_mimes;
+        var[mut] datas: vec[vec[int]] = self.write_datas;
+        var[mut] midx: int = find_mime_idx([bor]mimes, mime);
+        if (midx < 0) {
+            if (.len(mimes) >= CLIP5522_MAX_MIMES) {
+                self.write_active = false;
+                return clip5522_reply("write", eff_id, "status=ENOMEM", "", use_bel);
+            } else {};
+            mimes.push(mime);
+            datas.push({});
+            midx = .len(mimes) - 1;
+        } else {};
+        if (.len(payload) > 0) {
+            if (not is_valid_base64(payload)) {
+                self.write_active = false;
+                self.write_mimes = {};
+                self.write_datas = {};
+                self.write_bytes = 0;
+                return clip5522_reply("write", eff_id, "status=EINVAL", "", use_bel);
+            } else {};
+            var dec: vec[int] = base64_decode_bytes(payload);
+            var dlen: int = .len(dec);
+            if (self.write_bytes + dlen > CLIP5522_MAX_TOTAL_BYTES) {
+                self.write_active = false;
+                self.write_mimes = {};
+                self.write_datas = {};
+                self.write_bytes = 0;
+                return clip5522_reply("write", eff_id, "status=ENOMEM", "", use_bel);
+            } else {};
+            var[mut] cur: vec[int] = datas[midx];
+            var[mut] di: int = 0;
+            loop (di < dlen) { cur.push(dec[di]); di = di + 1; };
+            datas[midx] = cur;
+            self.write_bytes = self.write_bytes + dlen;
+        } else {};
+        self.write_mimes = mimes;
+        self.write_datas = datas;
+        return "";
+    } else {};
+
+    if (kind == "alias") {
+        var[mut] eff_id: str = id;
+        if (.len(eff_id) == 0) { eff_id = self.write_id; } else {};
+        if (not self.write_active or .len(mime) == 0) {
+            return clip5522_reply("write", eff_id, "status=EINVAL", "", use_bel);
+        } else {};
+        var[mut] mimes: vec[str] = self.write_mimes;
+        var[mut] datas: vec[vec[int]] = self.write_datas;
+        var src_idx: int = find_mime_idx([bor]mimes, mime);
+        if (src_idx < 0) {
+            return clip5522_reply("write", eff_id, "status=EINVAL", "", use_bel);
+        } else {};
+        var src_bytes: vec[int] = datas[src_idx];
+        var aliases: vec[str] = split_ws_tokens(payload);
+        var an: int = .len(aliases);
+        var[mut] ai: int = 0;
+        loop (ai < an) {
+            var al: str = aliases[ai];
+            if (find_mime_idx([bor]mimes, al) < 0 and .len(mimes) < CLIP5522_MAX_MIMES) {
+                mimes.push(al);
+                datas.push(src_bytes);
+            } else {};
+            ai = ai + 1;
+        };
+        self.write_mimes = mimes;
+        self.write_datas = datas;
+        return "";
+    } else {};
+
+    if (kind == "read") {
+        var rpws: vec[str] = self.granted_read_pws;
+        if (not read_allow and not pw_in_list([bor]rpws, pw)) {
+            return clip5522_reply("read", id, "status=EPERM", "", use_bel);
+        } else {};
+        if (read_allow and .len(pw) > 0) { self.granted_read_pws = append_pw_capped(self.granted_read_pws, pw); } else {};
+        var[mut] req_mimes: vec[str] = {};
+        if (payload == ".") {
+            req_mimes.push(".");
+        } else {
+            if (.len(payload) > 0 and is_valid_base64(payload)) {
+                var dec: vec[int] = base64_decode_bytes(payload);
+                if (bytes_all_printable_ascii([bor]dec)) {
+                    req_mimes = split_ws_tokens(.str_from_bytes(dec));
+                } else {
+                    req_mimes = split_ws_tokens(payload);
+                };
+            } else {
+                req_mimes = split_ws_tokens(payload);
+            };
+        };
+        self.read_req = { active = true, loc = loc, id = id, mimes = req_mimes, use_bel = use_bel };
+        return "";
+    } else {};
+
+    return "";
+};
+
+fun[exp] format_clip5522_read_replies(
+    req: Clip5522ReadReq,
+    backend_ok: bol,
+    avail_mimes[bor]: vec[str],
+    res_mimes[bor]: vec[str],
+    res_datas[bor]: vec[vec[int]],
+): str = {
+    if (not backend_ok) {
+        return clip5522_reply("read", req.id, "status=ENOSYS", "", req.use_bel);
+    } else {};
+    var[mut] out: str = clip5522_reply("read", req.id, "status=OK", "", req.use_bel);
+    var rm: vec[str] = req.mimes;
+    var is_list: bol = (.len(rm) == 1 and rm[0] == ".");
+    if (is_list) {
+        var[mut] joined: str = "";
+        var an: int = .len(avail_mimes);
+        var[mut] ai: int = 0;
+        loop (ai < an) {
+            if (ai > 0) { joined = joined + " "; } else {};
+            joined = joined + avail_mimes[ai];
+            ai = ai + 1;
+        };
+        out = out + clip5522_reply("rdata", req.id, "mime=.", base64_encode(joined), req.use_bel);
+    } else {
+        var rn: int = .len(res_mimes);
+        var[mut] ri: int = 0;
+        loop (ri < rn and ri < .len(res_datas)) {
+            var mname: str = res_mimes[ri];
+            var raw: vec[int] = res_datas[ri];
+            var total: int = .len(raw);
+            if (total == 0) {
+                out = out + clip5522_reply("rdata", req.id, "mime=" + mname, "", req.use_bel);
+            } else {
+                var[mut] off: int = 0;
+                loop (off < total) {
+                    var end: int = .min(total, off + CLIP5522_CHUNK_RAW);
+                    var[mut] slice: vec[int] = {};
+                    var[mut] j: int = off;
+                    loop (j < end) { slice.push(raw[j]); j = j + 1; };
+                    out = out + clip5522_reply("rdata", req.id, "mime=" + mname, base64_encode_bytes([bor]slice), req.use_bel);
+                    off = end;
+                };
+            };
+            ri = ri + 1;
+        };
+    };
+    out = out + clip5522_reply("read", req.id, "status=DONE", "", req.use_bel);
+    return out;
+};

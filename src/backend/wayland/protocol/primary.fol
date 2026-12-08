@@ -57,6 +57,7 @@ pro (Client[mut, bor])handle_primary_event_buf(buf[bor]: vec[int], obj_id: int, 
             } else {};
             self.prim_pending_offer_id = oid;
             self.prim_pending_mime = "";
+            self.prim_pending_mimes = {};
         } else {
             if (opcode == 1 and body_len >= 4) {
                 var new_offer: int = read_u32(buf, body_off);
@@ -66,8 +67,10 @@ pro (Client[mut, bor])handle_primary_event_buf(buf[bor]: vec[int], obj_id: int, 
                 } else {};
                 if (self.prim_pending_offer_id == new_offer and new_offer != 0) {
                     self.prim_offer_mime = self.prim_pending_mime;
+                    self.prim_offer_mimes = self.prim_pending_mimes;
                     self.prim_pending_offer_id = 0;
                     self.prim_pending_mime = "";
+                    self.prim_pending_mimes = {};
                 } else {
                     if (self.prim_pending_offer_id != 0 and self.sock >= 0) {
                         var empty2: vec[int] = {};
@@ -75,7 +78,9 @@ pro (Client[mut, bor])handle_primary_event_buf(buf[bor]: vec[int], obj_id: int, 
                     } else {};
                     self.prim_pending_offer_id = 0;
                     self.prim_pending_mime = "";
+                    self.prim_pending_mimes = {};
                     self.prim_offer_mime = "";
+                    self.prim_offer_mimes = {};
                 };
                 self.prim_offer_id = new_offer;
             } else {};
@@ -88,8 +93,10 @@ pro (Client[mut, bor])handle_primary_event_buf(buf[bor]: vec[int], obj_id: int, 
             var mime: str = read_wl_string(buf, body_off);
             var pnew: int = mime_text_prio(mime);
             if (obj_id == self.prim_pending_offer_id) {
+                self.prim_pending_mimes = append_unique_mime(self.prim_pending_mimes, mime);
                 if (pnew > mime_text_prio(self.prim_pending_mime)) { self.prim_pending_mime = mime; } else {};
             } else {
+                self.prim_offer_mimes = append_unique_mime(self.prim_offer_mimes, mime);
                 if (pnew > mime_text_prio(self.prim_offer_mime)) { self.prim_offer_mime = mime; } else {};
             };
         } else {};
@@ -99,8 +106,10 @@ pro (Client[mut, bor])handle_primary_event_buf(buf[bor]: vec[int], obj_id: int, 
         if (opcode == 0) {
             var pfd: int = self.pop_rx_fd();
             if (pfd >= 0) {
-                var raw: vec[int] = .str_bytes(self.prim_owned);
-                if (.len(raw) > 0) { var w: int = std::unix::write(pfd, raw); } else {};
+                var req_mime: str = read_wl_string(buf, body_off);
+                var fb: str = self.prim_owned;
+                var raw: vec[int] = find_owned_mime_bytes([bor]self.prim_owned_mimes, [bor]self.prim_owned_data, req_mime, fb);
+                if (.len(raw) > 0) { write_all_fd(pfd, [bor]raw); } else {};
                 var cl: int = std::unix::close(pfd);
             } else {};
         } else {
@@ -133,6 +142,8 @@ pro[exp] (Client[mut, bor])dispatch_primary_wire(obj_id: int, opcode: int, paylo
 
 pro[exp] (Client[mut, bor])set_primary(text: str): non = {
     self.prim_owned = text;
+    self.prim_owned_mimes = {};
+    self.prim_owned_data = {};
     if (self.sock < 0 or self.prim_mgr_id == 0 or self.prim_dev_id == 0) { return; } else {};
     if (self.prim_src_id != 0) {
         var empty: vec[int] = {};
@@ -182,6 +193,80 @@ pro[exp] (Client[mut, bor])read_primary(): str = {
         return "";
     } else {};
     var res: str = read_fd_pipe(rfd);
+    var cr2: int = std::unix::close(rfd);
+    return res;
+};
+
+pro[exp] (Client[mut, bor])set_primary_multi(mimes[bor]: vec[str], datas[bor]: vec[vec[int]]): non = {
+    var[mut] pm: vec[str] = {};
+    var[mut] pd: vec[vec[int]] = {};
+    var n: int = .len(mimes);
+    self.prim_owned = "";
+    var[mut] i: int = 0;
+    loop (i < n and i < .len(datas)) {
+        var m: str = mimes[i];
+        pm.push(m);
+        pd.push(datas[i]);
+        if (is_text_mime_alias(m) and .len(self.prim_owned) == 0) {
+            self.prim_owned = .str_from_bytes(datas[i]);
+        } else {};
+        i = i + 1;
+    };
+    self.prim_owned_mimes = pm;
+    self.prim_owned_data = pd;
+    if (self.sock < 0 or self.prim_mgr_id == 0 or self.prim_dev_id == 0) { return; } else {};
+    if (self.prim_src_id != 0) {
+        var empty: vec[int] = {};
+        var d: int = send_msg(self.sock, self.prim_src_id, 1, [bor]empty);
+        self.prim_src_id = 0;
+    } else {};
+    var src_id: int = self.alloc_id();
+    var[mut] cr: WireBuf = wire_buf();
+    cr.u32(src_id);
+    if (send_msg(self.sock, self.prim_mgr_id, 0, [bor]cr.bytes) < 0) { return; } else {};
+    self.prim_src_id = src_id;
+    var[mut] oi: int = 0;
+    loop (oi < .len(pm)) {
+        var[mut] mw: WireBuf = wire_buf();
+        mw.text(pm[oi]);
+        var s: int = send_msg(self.sock, src_id, 0, [bor]mw.bytes);
+        oi = oi + 1;
+    };
+    var[mut] sel: WireBuf = wire_buf();
+    sel.u32(src_id);
+    sel.u32(self.last_serial);
+    var s4: int = send_msg(self.sock, self.prim_dev_id, 0, [bor]sel.bytes);
+    return;
+};
+
+fun[exp] (Client[bor])list_primary_mimes(): vec[str] = {
+    if (self.prim_src_id != 0) {
+        if (.len(self.prim_owned_mimes) > 0) { return self.prim_owned_mimes; } else {};
+        if (.len(self.prim_owned) > 0) { return { "text/plain;charset=utf-8", "UTF8_STRING" }; } else {};
+        return {};
+    } else {};
+    return self.prim_offer_mimes;
+};
+
+pro[exp] (Client[mut, bor])read_primary_mime(mime: str): vec[int] = {
+    if (self.prim_src_id != 0) {
+        var fb: str = self.prim_owned;
+        return find_owned_mime_bytes([bor]self.prim_owned_mimes, [bor]self.prim_owned_data, mime, fb);
+    } else {};
+    if (self.sock < 0 or self.prim_offer_id == 0) { return {}; } else {};
+    var pipe_fds: vec[int] = std::unix::socketpair(std::unix::SOCK_STREAM);
+    if (.len(pipe_fds) < 2 or pipe_fds[0] < 0 or pipe_fds[1] < 0) { return {}; } else {};
+    var rfd: int = pipe_fds[0];
+    var wfd: int = pipe_fds[1];
+    var[mut] req: WireBuf = wire_buf();
+    req.text(mime);
+    var sent: int = send_msg_fd(self.sock, self.prim_offer_id, 0, [bor]req.bytes, wfd);
+    var cw: int = std::unix::close(wfd);
+    if (sent < 0) {
+        var cr: int = std::unix::close(rfd);
+        return {};
+    } else {};
+    var res: vec[int] = read_fd_pipe_bytes(rfd);
     var cr2: int = std::unix::close(rfd);
     return res;
 };

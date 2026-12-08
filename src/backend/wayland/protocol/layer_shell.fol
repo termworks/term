@@ -1,0 +1,210 @@
+// Verified zwlr_layer_shell_v1 & zwlr_layer_surface_v1 quick-terminal and panel protocol.
+
+con[exp] ANCHOR_TOP: int = 1;
+con[exp] ANCHOR_BOTTOM: int = 2;
+con[exp] ANCHOR_LEFT: int = 4;
+con[exp] ANCHOR_RIGHT: int = 8;
+
+fun[exp] clamp_kb_interactivity(kb: int, layer_shell_ver: int): int = {
+    if (kb == app::KB_INTER_ON_DEMAND and layer_shell_ver < 4) {
+        return app::KB_INTER_EXCLUSIVE;
+    } else {};
+    if (kb < 0 or kb > 2) { return app::KB_INTER_EXCLUSIVE; } else {};
+    return kb;
+};
+
+fun[exp] should_send_layer_shell_destroy(ver: int): bol = {
+    return ver >= 3;
+};
+
+fun[exp] compute_layer_geom(cfg: app::Config): vec[int] = {
+    // Returns [anchor, set_w, set_h, excl_zone, m_top, m_right, m_bottom, m_left, layer].
+    var q: app::QuickTermConfig = cfg.quick;
+    var def_w: int = app::clamp_dim(cfg.width, app::DEFAULT_WIDTH);
+    var def_h: int = app::clamp_dim(cfg.height, app::DEFAULT_HEIGHT);
+    var[mut] anchor: int = 0;
+    var[mut] set_w: int = def_w;
+    var[mut] set_h: int = def_h;
+    var[mut] h_eff: int = q.height;
+    if (h_eff <= 0) { h_eff = .min(def_h, 360); } else {};
+    var[mut] w_eff: int = q.width;
+    if (w_eff <= 0) { w_eff = .min(def_w, 480); } else {};
+
+    if (q.edge == app::EDGE_TOP) {
+        if (q.width > 0) {
+            anchor = ANCHOR_TOP;
+            set_w = app::clamp_dim(q.width, def_w);
+            set_h = app::clamp_dim(h_eff, 360);
+        } else {
+            anchor = ANCHOR_TOP + ANCHOR_LEFT + ANCHOR_RIGHT;
+            set_w = 0;
+            set_h = app::clamp_dim(h_eff, 360);
+        };
+    } else {
+        if (q.edge == app::EDGE_BOTTOM) {
+            if (q.width > 0) {
+                anchor = ANCHOR_BOTTOM;
+                set_w = app::clamp_dim(q.width, def_w);
+                set_h = app::clamp_dim(h_eff, 360);
+            } else {
+                anchor = ANCHOR_BOTTOM + ANCHOR_LEFT + ANCHOR_RIGHT;
+                set_w = 0;
+                set_h = app::clamp_dim(h_eff, 360);
+            };
+        } else {
+            if (q.edge == app::EDGE_LEFT) {
+                if (q.height > 0) {
+                    anchor = ANCHOR_LEFT;
+                    set_w = app::clamp_dim(w_eff, 480);
+                    set_h = app::clamp_dim(q.height, def_h);
+                } else {
+                    anchor = ANCHOR_LEFT + ANCHOR_TOP + ANCHOR_BOTTOM;
+                    set_w = app::clamp_dim(w_eff, 480);
+                    set_h = 0;
+                };
+            } else {
+                if (q.edge == app::EDGE_RIGHT) {
+                    if (q.height > 0) {
+                        anchor = ANCHOR_RIGHT;
+                        set_w = app::clamp_dim(w_eff, 480);
+                        set_h = app::clamp_dim(q.height, def_h);
+                    } else {
+                        anchor = ANCHOR_RIGHT + ANCHOR_TOP + ANCHOR_BOTTOM;
+                        set_w = app::clamp_dim(w_eff, 480);
+                        set_h = 0;
+                    };
+                } else {
+                    anchor = 0;
+                    var cw_in: int = q.width;
+                    var ch_in: int = q.height;
+                    if (cw_in > 0) { set_w = app::clamp_dim(cw_in, def_w); } else { set_w = def_w; };
+                    if (ch_in > 0) { set_h = app::clamp_dim(ch_in, def_h); } else { set_h = def_h; };
+                };
+            };
+        };
+    };
+
+    var[mut] excl: int = q.exclusive_zone;
+    if (q.panel and not q.exclusive_zone_set) {
+        if (q.edge == app::EDGE_LEFT or q.edge == app::EDGE_RIGHT) {
+            excl = set_w;
+        } else {
+            excl = set_h;
+        };
+    } else {};
+    return { anchor, set_w, set_h, excl, q.margin_top, q.margin_right, q.margin_bottom, q.margin_left, q.layer };
+};
+
+pro (Client[mut, bor])layer_shell_init(cfg: app::Config): non = {
+    if (self.sock < 0 or self.layer_shell_id == 0 or self.surface_id == 0) { return; } else {};
+    var g: vec[int] = compute_layer_geom(cfg);
+    var anchor: int = g[0];
+    var set_w: int = g[1];
+    var set_h: int = g[2];
+    var excl: int = g[3];
+    var mt: int = g[4];
+    var mr: int = g[5];
+    var mb: int = g[6];
+    var ml: int = g[7];
+    var layer: int = g[8];
+
+    var ls_id: int = self.alloc_id();
+    var[mut] ns: str = cfg.quick.namespace;
+    if (.len(ns) == 0) { ns = "term-quick"; } else {};
+    var[mut] get_req: WireBuf = wire_buf();
+    get_req.u32(ls_id);
+    get_req.u32(self.surface_id);
+    get_req.u32(0);
+    get_req.u32(layer);
+    get_req.text(ns);
+    if (send_msg(self.sock, self.layer_shell_id, 0, [bor]get_req.bytes) < 0) { return; } else {};
+    self.layer_surface_id = ls_id;
+    self.is_layer_shell = true;
+
+    var[mut] sz_req: WireBuf = wire_buf();
+    sz_req.u32(set_w);
+    sz_req.u32(set_h);
+    var s0: int = send_msg(self.sock, ls_id, 0, [bor]sz_req.bytes);
+
+    var[mut] anc_req: WireBuf = wire_buf();
+    anc_req.u32(anchor);
+    var s1: int = send_msg(self.sock, ls_id, 1, [bor]anc_req.bytes);
+
+    var[mut] ez_req: WireBuf = wire_buf();
+    ez_req.i32(excl);
+    var s2: int = send_msg(self.sock, ls_id, 2, [bor]ez_req.bytes);
+
+    var[mut] mg_req: WireBuf = wire_buf();
+    mg_req.i32(mt);
+    mg_req.i32(mr);
+    mg_req.i32(mb);
+    mg_req.i32(ml);
+    var s3: int = send_msg(self.sock, ls_id, 3, [bor]mg_req.bytes);
+
+    var kb_eff: int = clamp_kb_interactivity(cfg.quick.keyboard, self.layer_shell_ver);
+    var[mut] kb_req: WireBuf = wire_buf();
+    kb_req.u32(kb_eff);
+    var s4: int = send_msg(self.sock, ls_id, 4, [bor]kb_req.bytes);
+
+    if (set_w > 0) { self.logical_w = set_w; } else {};
+    if (set_h > 0) { self.logical_h = set_h; } else {};
+    self.recompute_phys_dims();
+    return;
+};
+
+pro (Client[mut, bor])handle_layer_surface_event_buf(
+    buf[bor]: vec[int],
+    obj_id: int,
+    opcode: int,
+    body_off: int,
+    body_len: int,
+): bol = {
+    if (obj_id == 0 or obj_id != self.layer_surface_id) { return false; } else {};
+    if (opcode == 0 and body_len >= 12) {
+        var serial: int = read_u32(buf, body_off);
+        var w: int = read_u32(buf, body_off + 4);
+        var h: int = read_u32(buf, body_off + 8);
+        if (self.sock >= 0) {
+            var[mut] ack: WireBuf = wire_buf();
+            ack.u32(serial);
+            var sa: int = send_msg(self.sock, self.layer_surface_id, 6, [bor]ack.bytes);
+        } else {};
+        if (w > 0) { self.logical_w = app::clamp_dim(w, self.logical_w); } else {};
+        if (h > 0) { self.logical_h = app::clamp_dim(h, self.logical_h); } else {};
+        self.recompute_phys_dims();
+        self.configured = true;
+        self.dirty = true;
+        return true;
+    } else {};
+    if (opcode == 1) {
+        self.close_requested = true;
+        self.closed = true;
+        return true;
+    } else {};
+    return true;
+};
+
+pro (Client[mut, bor])handle_layer_surface_event(obj_id: int, opcode: int, body_off: int, body_len: int): bol = {
+    if (obj_id == 0 or obj_id != self.layer_surface_id) { return false; } else {};
+    var rx_copy: vec[int] = self.rx;
+    return self.handle_layer_surface_event_buf([bor]rx_copy, obj_id, opcode, body_off, body_len);
+};
+
+pro[exp] (Client[mut, bor])dispatch_layer_surface_wire(obj_id: int, opcode: int, payload[bor]: vec[int]): bol = {
+    return self.handle_layer_surface_event_buf(payload, obj_id, opcode, 0, .len(payload));
+};
+
+pro (Client[mut, bor])layer_shell_close(): non = {
+    if (self.sock < 0) { return; } else {};
+    var empty: vec[int] = {};
+    if (self.layer_surface_id != 0) {
+        var s1: int = send_msg(self.sock, self.layer_surface_id, 7, [bor]empty);
+        self.layer_surface_id = 0;
+    } else {};
+    if (self.layer_shell_id != 0 and should_send_layer_shell_destroy(self.layer_shell_ver)) {
+        var s2: int = send_msg(self.sock, self.layer_shell_id, 1, [bor]empty);
+    } else {};
+    self.layer_shell_id = 0;
+    self.is_layer_shell = false;
+    return;
+};

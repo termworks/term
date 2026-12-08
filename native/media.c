@@ -79,6 +79,8 @@ struct term_media {
     struct media_image *images;
     int image_count;
     int image_cap;
+    uint8_t *zlib_out;
+    size_t zlib_out_len;
 };
 
 /* Dynamic loader for libz and libpng. */
@@ -127,16 +129,17 @@ static int png_api_ready(const struct png_api *p) {
            p->read_update_info && p->read_image && p->read_end;
 }
 
-static uint8_t *inflate_zlib(
+static uint8_t *inflate_zlib_capped(
     const struct z_api *z,
     const uint8_t *src,
     size_t src_len,
     size_t known_len,
+    size_t max_bytes,
     size_t *out_len
 ) {
-    if (!z->uncompress || !src || src_len == 0 || src_len > MEDIA_MAX_BYTES) return NULL;
+    if (!z->uncompress || !src || src_len == 0 || src_len > max_bytes) return NULL;
     if (known_len > 0) {
-        if (known_len > MEDIA_MAX_BYTES) return NULL;
+        if (known_len > max_bytes) return NULL;
         uint8_t *dst = (uint8_t *)malloc(known_len);
         if (!dst) return NULL;
         unsigned long dlen = (unsigned long)known_len;
@@ -148,9 +151,10 @@ static uint8_t *inflate_zlib(
         *out_len = (size_t)dlen;
         return dst;
     }
-    size_t cap = (src_len > MEDIA_MAX_BYTES / 4u) ? MEDIA_MAX_BYTES : (src_len * 4u);
+    size_t cap = (src_len > max_bytes / 4u) ? max_bytes : (src_len * 4u);
     if (cap < 65536u) cap = 65536u;
-    while (cap <= MEDIA_MAX_BYTES) {
+    if (cap > max_bytes) cap = max_bytes;
+    while (cap <= max_bytes) {
         uint8_t *dst = (uint8_t *)malloc(cap);
         if (!dst) return NULL;
         unsigned long dlen = (unsigned long)cap;
@@ -161,11 +165,21 @@ static uint8_t *inflate_zlib(
         }
         free(dst);
         if (rc != -5) return NULL;
-        if (cap >= MEDIA_MAX_BYTES) break;
+        if (cap >= max_bytes) break;
         cap *= 2u;
-        if (cap > MEDIA_MAX_BYTES) cap = MEDIA_MAX_BYTES;
+        if (cap > max_bytes) cap = max_bytes;
     }
     return NULL;
+}
+
+static uint8_t *inflate_zlib(
+    const struct z_api *z,
+    const uint8_t *src,
+    size_t src_len,
+    size_t known_len,
+    size_t *out_len
+) {
+    return inflate_zlib_capped(z, src, src_len, known_len, MEDIA_MAX_BYTES, out_len);
 }
 
 struct png_decode_ctx {
@@ -401,11 +415,65 @@ int term_media_open(struct term_media **out_media) {
 
 void term_media_close(struct term_media *media) {
     if (!media) return;
+    free(media->zlib_out);
+    media->zlib_out = NULL;
+    media->zlib_out_len = 0;
     term_media_clear(media);
     free(media->images);
     if (media->png.lib) dlclose(media->png.lib);
     if (media->z.lib) dlclose(media->z.lib);
     free(media);
+}
+
+int term_media_zlib_begin(struct term_media *media, const long *src, unsigned long src_len) {
+    const size_t max_out = 32u * 1024u * 1024u;
+    if (!media || !src || src_len == 0 || (size_t)src_len > max_out) return -1;
+    free(media->zlib_out);
+    media->zlib_out = NULL;
+    media->zlib_out_len = 0;
+    media_ensure_libs(media);
+    uint8_t *raw = (uint8_t *)malloc((size_t)src_len);
+    if (!raw) return -1;
+    for (unsigned long i = 0; i < src_len; i++) {
+        long v = src[i];
+        raw[i] = v < 0 ? 0 : (v > 255 ? 255 : (uint8_t)v);
+    }
+    size_t out_len = 0;
+    uint8_t *out = inflate_zlib_capped(&media->z, raw, (size_t)src_len, 0, max_out, &out_len);
+    free(raw);
+    if (!out || out_len > max_out) {
+        free(out);
+        return -1;
+    }
+    if (out_len == 0) {
+        free(out);
+        return 0;
+    }
+    media->zlib_out = out;
+    media->zlib_out_len = out_len;
+    return (int)out_len;
+}
+
+int term_media_zlib_read(struct term_media *media, int offset, long *dst, unsigned long dst_len) {
+    if (!media || !media->zlib_out || !dst || offset < 0) return -1;
+    size_t off = (size_t)offset;
+    if (off >= media->zlib_out_len) {
+        free(media->zlib_out);
+        media->zlib_out = NULL;
+        media->zlib_out_len = 0;
+        return 0;
+    }
+    size_t rem = media->zlib_out_len - off;
+    size_t n = rem < (size_t)dst_len ? rem : (size_t)dst_len;
+    for (size_t i = 0; i < n; i++) {
+        dst[i] = (long)media->zlib_out[off + i];
+    }
+    if (off + n >= media->zlib_out_len) {
+        free(media->zlib_out);
+        media->zlib_out = NULL;
+        media->zlib_out_len = 0;
+    }
+    return (int)n;
 }
 
 int term_media_get_frame(

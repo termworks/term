@@ -293,7 +293,10 @@ pro[exp] connect_window(cfg: app::Config): Client = {
         mods = 0, last_serial = 0, repeat_rate = 25, repeat_delay = 400,
         pointer_x = 0, pointer_y = 0, pointer_logical_x = 0, pointer_logical_y = 0,
         keymap_fd = 0 - 1, keymap_size = 0,
-        clip_owned = "", rx = {}, rx_fds = {}, events = {},
+        clip_owned = "", clip_owned_mimes = {}, clip_owned_data = {}, prim_owned_mimes = {}, prim_owned_data = {},
+        pending_data_mimes = {}, sel_offer_mimes = {}, prim_pending_mimes = {}, prim_offer_mimes = {},
+        layer_shell_id = 0, layer_shell_ver = 1, layer_surface_id = 0, is_layer_shell = false,
+        rx = {}, rx_fds = {}, events = {},
     };
     var sock: int = open_wayland_socket();
     if (sock < 0) { return c; } else {};
@@ -306,7 +309,11 @@ pro[exp] connect_window(cfg: app::Config): Client = {
     if (send_msg(c.sock, WL_DISPLAY_ID, 1, [bor]reg_req.bytes) < 0) { c.closed = true; return c; } else {};
     if (not c.roundtrip()) { c.closed = true; return c; } else {};
     if (not c.roundtrip()) { c.closed = true; return c; } else {};
-    if (c.compositor_id == 0 or c.shm_id == 0 or c.xdg_wm_base_id == 0) { c.closed = true; return c; } else {};
+    var use_layer: bol = cfg.quick.enabled and c.layer_shell_id != 0;
+    if (cfg.quick.enabled and c.layer_shell_id == 0) {
+        std::io::write_err("term: compositor lacks zwlr_layer_shell_v1; falling back to xdg_toplevel\n");
+    } else {};
+    if (c.compositor_id == 0 or c.shm_id == 0 or (not use_layer and c.xdg_wm_base_id == 0)) { c.closed = true; return c; } else {};
 
     c.surface_id = c.alloc_id();
     var[mut] surf_req: WireBuf = wire_buf();
@@ -332,37 +339,41 @@ pro[exp] connect_window(cfg: app::Config): Client = {
     c.ime_init();
     c.cursor_shape_init();
 
-    c.xdg_surface_id = c.alloc_id();
-    var[mut] xs_req: WireBuf = wire_buf();
-    xs_req.u32(c.xdg_surface_id);
-    xs_req.u32(c.surface_id);
-    var s2: int = send_msg(c.sock, c.xdg_wm_base_id, 2, [bor]xs_req.bytes);
+    if (use_layer) {
+        c.layer_shell_init(cfg);
+    } else {
+        c.xdg_surface_id = c.alloc_id();
+        var[mut] xs_req: WireBuf = wire_buf();
+        xs_req.u32(c.xdg_surface_id);
+        xs_req.u32(c.surface_id);
+        var s2: int = send_msg(c.sock, c.xdg_wm_base_id, 2, [bor]xs_req.bytes);
 
-    c.xdg_toplevel_id = c.alloc_id();
-    var[mut] top_req: WireBuf = wire_buf();
-    top_req.u32(c.xdg_toplevel_id);
-    var s3: int = send_msg(c.sock, c.xdg_surface_id, 1, [bor]top_req.bytes);
+        c.xdg_toplevel_id = c.alloc_id();
+        var[mut] top_req: WireBuf = wire_buf();
+        top_req.u32(c.xdg_toplevel_id);
+        var s3: int = send_msg(c.sock, c.xdg_surface_id, 1, [bor]top_req.bytes);
 
-    var[mut] title_req: WireBuf = wire_buf();
-    title_req.text(cfg.title);
-    var s4: int = send_msg(c.sock, c.xdg_toplevel_id, 2, [bor]title_req.bytes);
+        var[mut] title_req: WireBuf = wire_buf();
+        title_req.text(cfg.title);
+        var s4: int = send_msg(c.sock, c.xdg_toplevel_id, 2, [bor]title_req.bytes);
 
-    var[mut] app_req: WireBuf = wire_buf();
-    var[mut] app_id: str = cfg.app_class;
-    if (.len(app_id) == 0) { app_id = app::DEFAULT_TITLE; } else {};
-    app_req.text(app_id);
-    var s5: int = send_msg(c.sock, c.xdg_toplevel_id, 3, [bor]app_req.bytes);
+        var[mut] app_req: WireBuf = wire_buf();
+        var[mut] app_id: str = cfg.app_class;
+        if (.len(app_id) == 0) { app_id = app::DEFAULT_TITLE; } else {};
+        app_req.text(app_id);
+        var s5: int = send_msg(c.sock, c.xdg_toplevel_id, 3, [bor]app_req.bytes);
 
-    if (c.decor_mgr_id != 0) {
-        c.decor_id = c.alloc_id();
-        var[mut] dec_req: WireBuf = wire_buf();
-        dec_req.u32(c.decor_id);
-        dec_req.u32(c.xdg_toplevel_id);
-        var sd1: int = send_msg(c.sock, c.decor_mgr_id, 1, [bor]dec_req.bytes);
-        var[mut] mode_req: WireBuf = wire_buf();
-        mode_req.u32(XDG_DECOR_SERVER_SIDE);
-        var sd2: int = send_msg(c.sock, c.decor_id, 1, [bor]mode_req.bytes);
-    } else {};
+        if (c.decor_mgr_id != 0) {
+            c.decor_id = c.alloc_id();
+            var[mut] dec_req: WireBuf = wire_buf();
+            dec_req.u32(c.decor_id);
+            dec_req.u32(c.xdg_toplevel_id);
+            var sd1: int = send_msg(c.sock, c.decor_mgr_id, 1, [bor]dec_req.bytes);
+            var[mut] mode_req: WireBuf = wire_buf();
+            mode_req.u32(XDG_DECOR_SERVER_SIDE);
+            var sd2: int = send_msg(c.sock, c.decor_id, 1, [bor]mode_req.bytes);
+        } else {};
+    };
 
     var empty: vec[int] = {};
     var sc: int = send_msg(c.sock, c.surface_id, 6, [bor]empty);
@@ -435,6 +446,7 @@ pro[exp] (Client[mut, bor])close(): non = {
     if (self.decor_id != 0) { var s: int = send_msg(self.sock, self.decor_id, 0, [bor]empty); } else {};
     if (self.xdg_toplevel_id != 0) { var s: int = send_msg(self.sock, self.xdg_toplevel_id, 0, [bor]empty); } else {};
     if (self.xdg_surface_id != 0) { var s: int = send_msg(self.sock, self.xdg_surface_id, 0, [bor]empty); } else {};
+    self.layer_shell_close();
     self.extras_close();
     if (self.surface_id != 0) { var s: int = send_msg(self.sock, self.surface_id, 0, [bor]empty); } else {};
     var cl: int = std::unix::close(self.sock);

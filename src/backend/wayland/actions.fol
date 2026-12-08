@@ -48,12 +48,20 @@ pro (WaylandCtx[mut, bor])handle_banner_key(master: int, cfg: app::Config, evdev
         } else {
             if (bkind == app::BANNER_CLOSE) {
                 self.client.mark_closed();
-            } else {};
+            } else {
+                if (bkind == app::BANNER_FILE_XFER) {
+                    self.screen.approve_file_xfer();
+                } else {};
+            };
         };
         return;
     } else {};
     if (is_no) {
-        self.screen.clear_banner();
+        if (self.screen.banner_kind == app::BANNER_FILE_XFER) {
+            self.screen.deny_file_xfer();
+        } else {
+            self.screen.clear_banner();
+        };
         self.st.set_full_upload(true);
         self.client.mark_dirty();
     } else {};
@@ -308,5 +316,134 @@ pro (WaylandCtx[mut, bor])execute_action(
     if (act == input::ACT_TEXT) { var b: vec[int] = .str_bytes(m.param); write_all_pty(master, [bor]b); return true; } else {};
     if (act == input::ACT_CSI) { var b: vec[int] = .str_bytes(.byte_to_str(27) + "[" + m.param); write_all_pty(master, [bor]b); return true; } else {};
     if (act == input::ACT_ESC) { var b: vec[int] = .str_bytes(.byte_to_str(27) + m.param); write_all_pty(master, [bor]b); return true; } else {};
+    if (act == input::ACT_TOGGLE_INSPECTOR) {
+        self.screen.inspector_toggle();
+        self.st.set_full_upload(true);
+        self.client.mark_dirty();
+        return true;
+    } else {};
+    if (act == input::ACT_TOGGLE_COMMAND_PALETTE) {
+        if (self.screen.palette.active) {
+            self.screen.palette_close();
+        } else {
+            var cat: vec[grid::PaletteEntry] = grid::build_palette_catalog();
+            var hints: vec[str] = input::resolve_palette_hints([bor]self.kb_table, [bor]cat);
+            self.screen.palette_open_with_hints([bor]hints);
+        };
+        self.st.set_full_upload(true);
+        self.client.mark_dirty();
+        return true;
+    } else {};
+    if (act == input::ACT_NEW_TAB) { self.st.set_tab_op(TAB_OP_NEW, 0); return true; } else {};
+    if (act == input::ACT_CLOSE_TAB) { self.st.set_tab_op(TAB_OP_CLOSE, 0); return true; } else {};
+    if (act == input::ACT_NEXT_TAB) { self.st.set_tab_op(TAB_OP_NEXT, 0); return true; } else {};
+    if (act == input::ACT_PREV_TAB) { self.st.set_tab_op(TAB_OP_PREV, 0); return true; } else {};
+    if (act == input::ACT_GOTO_TAB) { self.st.set_tab_op(TAB_OP_GOTO, .max(0, m.param_int - 1)); return true; } else {};
+    if (act == input::ACT_CLOSE_WINDOW) { self.client.mark_closed(); return true; } else {};
+    return false;
+};
+
+pro (WaylandCtx[mut, bor])handle_palette_key(
+    master: int,
+    cfg: app::Config,
+    base_font_size: int,
+    base_opacity: int,
+    allow_zoom_search: bol,
+    evdev: int,
+    mods: int,
+    utf32: int,
+): non = {
+    var ctrl: bol = input::has_ctrl(mods);
+    var shift: bol = input::has_shift(mods);
+    if (evdev == input::KEY_ESC or (ctrl and shift and evdev == input::KEY_P)) {
+        self.screen.palette_close();
+        self.st.set_full_upload(true);
+        self.client.mark_dirty();
+        return;
+    } else {};
+    if (evdev == input::KEY_ENTER) {
+        var entry: grid::PaletteEntry = self.screen.palette_selected_entry();
+        self.screen.palette_close();
+        self.st.set_full_upload(true);
+        self.client.mark_dirty();
+        if (entry.action != 0) {
+            var km: input::KeybindMatch = {
+                kind = input::KB_MATCH_ACTION,
+                action = entry.action,
+                param = entry.param,
+                param_int = entry.param_int,
+                flags = 0,
+            };
+            var ok: bol = self.execute_action(km, master, cfg, base_font_size, base_opacity, allow_zoom_search);
+        } else {};
+        return;
+    } else {};
+    if (evdev == input::KEY_DOWN or (ctrl and evdev == input::KEY_N) or (evdev == input::KEY_TAB and not shift)) {
+        self.screen.palette_move(1);
+        self.st.set_full_upload(true);
+        self.client.mark_dirty();
+        return;
+    } else {};
+    if (evdev == input::KEY_UP or (ctrl and evdev == input::KEY_P) or (evdev == input::KEY_TAB and shift)) {
+        self.screen.palette_move(0 - 1);
+        self.st.set_full_upload(true);
+        self.client.mark_dirty();
+        return;
+    } else {};
+    if (evdev == input::KEY_BACKSPACE) {
+        self.screen.palette_backspace();
+        self.st.set_full_upload(true);
+        self.client.mark_dirty();
+        return;
+    } else {};
+    if (ctrl and evdev == input::KEY_U) {
+        self.screen.palette_set_query("");
+        self.st.set_full_upload(true);
+        self.client.mark_dirty();
+        return;
+    } else {};
+    if (not ctrl and not input::has_alt(mods) and utf32 >= 32 and utf32 < 127) {
+        self.screen.palette_append_char(utf32);
+        self.st.set_full_upload(true);
+        self.client.mark_dirty();
+    } else {};
+    return;
+};
+
+pro (WaylandCtx[mut, bor])handle_inspector_key(evdev: int, mods: int, utf32: int): bol = {
+    var ctrl: bol = input::has_ctrl(mods);
+    var shift: bol = input::has_shift(mods);
+    if (evdev == input::KEY_ESC or (ctrl and shift and evdev == input::KEY_I)) {
+        self.screen.inspector_close();
+        self.st.set_full_upload(true);
+        self.client.mark_dirty();
+        return true;
+    } else {};
+    if (evdev == input::KEY_TAB) {
+        var cur: int = self.screen.inspector.tab;
+        if (shift) { self.screen.inspector_set_tab((cur + 3) % 4); } else { self.screen.inspector_set_tab((cur + 1) % 4); };
+        self.st.set_full_upload(true);
+        self.client.mark_dirty();
+        return true;
+    } else {};
+    if (not ctrl and not input::has_alt(mods)) {
+        if (utf32 == 49) { self.screen.inspector_set_tab(0); self.st.set_full_upload(true); self.client.mark_dirty(); return true; } else {};
+        if (utf32 == 50) { self.screen.inspector_set_tab(1); self.st.set_full_upload(true); self.client.mark_dirty(); return true; } else {};
+        if (utf32 == 51) { self.screen.inspector_set_tab(2); self.st.set_full_upload(true); self.client.mark_dirty(); return true; } else {};
+        if (utf32 == 52) { self.screen.inspector_set_tab(3); self.st.set_full_upload(true); self.client.mark_dirty(); return true; } else {};
+        if (utf32 == 99) { self.screen.inspector_clear_log(); self.st.set_full_upload(true); self.client.mark_dirty(); return true; } else {};
+        if (utf32 == 102) { self.screen.inspector_toggle_follow(); self.st.set_full_upload(true); self.client.mark_dirty(); return true; } else {};
+        if (self.screen.inspector.tab == 1) {
+            if (evdev == input::KEY_LEFT or utf32 == 104) { self.screen.inspector_step_cell(0 - 1, 0); self.st.set_full_upload(true); self.client.mark_dirty(); return true; } else {};
+            if (evdev == input::KEY_RIGHT or utf32 == 108) { self.screen.inspector_step_cell(1, 0); self.st.set_full_upload(true); self.client.mark_dirty(); return true; } else {};
+            if (evdev == input::KEY_UP or utf32 == 107) { self.screen.inspector_step_cell(0, 0 - 1); self.st.set_full_upload(true); self.client.mark_dirty(); return true; } else {};
+            if (evdev == input::KEY_DOWN or utf32 == 106) { self.screen.inspector_step_cell(0, 1); self.st.set_full_upload(true); self.client.mark_dirty(); return true; } else {};
+        } else {
+            if (evdev == input::KEY_DOWN or utf32 == 106) { self.screen.inspector_scroll(1); self.st.set_full_upload(true); self.client.mark_dirty(); return true; } else {};
+            if (evdev == input::KEY_UP or utf32 == 107) { self.screen.inspector_scroll(0 - 1); self.st.set_full_upload(true); self.client.mark_dirty(); return true; } else {};
+            if (evdev == input::KEY_PAGEDOWN) { self.screen.inspector_scroll(5); self.st.set_full_upload(true); self.client.mark_dirty(); return true; } else {};
+            if (evdev == input::KEY_PAGEUP) { self.screen.inspector_scroll(0 - 5); self.st.set_full_upload(true); self.client.mark_dirty(); return true; } else {};
+        };
+    } else {};
     return false;
 };

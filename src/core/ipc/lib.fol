@@ -1,0 +1,174 @@
+// Pure-FOL IPC protocol envelope, constant-time auth policy, address normalization, and PID/UID helpers.
+
+use std: pkg = {"std"};
+use app: loc = {"../app"};
+use grid: loc = {"../screen"};
+
+typ[exp] IpcRequest: rec = {
+    ok: bol,
+    version: int,
+    cmd: str,
+    pw: str,
+    match_expr: str,
+    no_response: bol,
+    args_raw: str,
+    err: str,
+};
+
+fun[exp] const_time_eq(a: str, b: str): bol = {
+    var ab: vec[int] = .str_bytes(a);
+    var bb: vec[int] = .str_bytes(b);
+    var an: int = .len(ab);
+    var bn: int = .len(bb);
+    var n: int = .max(an, bn);
+    var[mut] diff: int = .bit_xor(an, bn);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var[mut] av: int = 0;
+        var[mut] bv: int = 0;
+        if (i < an) { av = ab[i]; } else {};
+        if (i < bn) { bv = bb[i]; } else {};
+        diff = .bit_or(diff, .bit_xor(av, bv));
+        i = i + 1;
+    };
+    return diff == 0;
+};
+
+fun[exp] check_ipc_auth(cfg: app::IpcConfig, from_dcs: bol, pw: str): str = {
+    var mode: int = cfg.allow_remote_control;
+    if (mode == app::RC_NO) {
+        return "remote control is disabled";
+    } else {};
+    if (mode == app::RC_SOCKET_ONLY and from_dcs) {
+        return "in-band DCS remote control disallowed under socket-only";
+    } else {};
+    if (mode == app::RC_PASSWORD) {
+        if (.len(cfg.remote_control_password) == 0) {
+            return "remote control password not configured";
+        } else {};
+        if (not const_time_eq(cfg.remote_control_password, pw)) {
+            return "invalid remote control password";
+        } else {};
+        return "";
+    } else {};
+    if (.len(cfg.remote_control_password) > 0) {
+        if (not const_time_eq(cfg.remote_control_password, pw)) {
+            return "invalid remote control password";
+        } else {};
+    } else {};
+    return "";
+};
+
+fun replace_token(raw: str, pat: str, rep: str): str = {
+    var pos: int = std::strn::find(raw, pat);
+    if (pos < 0) { return raw; } else {};
+    var plen: int = .len(pat);
+    return std::strn::sub(raw, 0, pos) + rep + std::strn::sub(raw, pos + plen, .len(raw) - pos - plen);
+};
+
+fun[exp] resolve_listen_addr(raw: str, runtime_dir: str, pid: int): str = {
+    var s: str = std::strn::trim(raw);
+    if (.len(s) == 0 or s == "none") { return ""; } else {};
+    var pid_s: str = std::fmt::int_to_str(pid);
+    if (s == "auto") {
+        if (.len(runtime_dir) > 0) {
+            return "unix:" + runtime_dir + "/term-" + pid_s + ".sock";
+        } else {};
+        return "unix:@term-ipc-" + pid_s;
+    } else {};
+    var exp: str = replace_token(s, "{term_pid}", pid_s);
+    if (std::strn::starts_with(exp, "unix:")) {
+        return exp;
+    } else {};
+    if (std::strn::starts_with(exp, "@") or std::strn::starts_with(exp, "/")) {
+        return "unix:" + exp;
+    } else {};
+    return "";
+};
+
+fun[exp] strip_unix_prefix(addr: str): str = {
+    if (std::strn::starts_with(addr, "unix:")) {
+        return std::strn::sub(addr, 5, .len(addr) - 5);
+    } else {};
+    return addr;
+};
+
+fun[exp] is_abstract_addr(addr: str): bol = {
+    return std::strn::starts_with(strip_unix_prefix(addr), "@");
+};
+
+fun[exp] single_instance_addr(uid: int, group: str): str = {
+    var base: str = "@term-si-" + std::fmt::int_to_str(uid);
+    var g: str = std::strn::trim(group);
+    if (.len(g) > 0) { return base + "-" + g; } else {};
+    return base;
+};
+
+pro[exp] self_pid(): int = {
+    if (.file_exists("/proc/self/stat")) {
+        var txt: str = .read_file("/proc/self/stat");
+        var sp: int = std::strn::find(txt, " ");
+        if (sp > 0) {
+            var p: int = std::strn::to_int(std::strn::sub(txt, 0, sp), 0);
+            if (p > 0) { return p; } else {};
+        } else {};
+    } else {};
+    return std::os::ppid();
+};
+
+pro[exp] self_uid(): int = {
+    if (.file_exists("/proc/self/status")) {
+        var lines: vec[str] = std::strn::lines(.read_file("/proc/self/status"));
+        var n: int = .len(lines);
+        var[mut] i: int = 0;
+        loop (i < n) {
+            var line: str = lines[i];
+            if (std::strn::starts_with(line, "Uid:")) {
+                var rest: str = std::strn::trim(std::strn::sub(line, 4, .len(line) - 4));
+                var bs: vec[int] = .str_bytes(rest);
+                var[mut] k: int = 0;
+                loop (k < .len(bs) and bs[k] >= 48 and bs[k] <= 57) { k = k + 1; };
+                if (k > 0) {
+                    return std::strn::to_int(std::strn::sub(rest, 0, k), 0);
+                } else {};
+            } else {};
+            i = i + 1;
+        };
+    } else {};
+    return 0;
+};
+
+fun[exp] parse_ipc_request(line: str): IpcRequest = {
+    var empty: IpcRequest = {
+        ok = false, version = 1, cmd = "", pw = "", match_expr = "",
+        no_response = false, args_raw = "{}", err = "invalid json",
+    };
+    var obj: JsonObj = json_parse_obj(line);
+    if (not obj.ok) { return empty; } else {};
+    var cmd: str = json_get_str([bor]obj, "cmd", "");
+    if (.len(cmd) == 0) {
+        var[mut] bad: IpcRequest = empty;
+        bad.err = "missing cmd";
+        return bad;
+    } else {};
+    var[mut] args_raw: str = json_get_raw([bor]obj, "args");
+    if (.len(args_raw) == 0) { args_raw = "{}"; } else {};
+    return {
+        ok = true,
+        version = json_get_int([bor]obj, "v", 1),
+        cmd = cmd,
+        pw = json_get_str([bor]obj, "pw", ""),
+        match_expr = json_get_str([bor]obj, "match", ""),
+        no_response = json_get_bool([bor]obj, "no_response", false),
+        args_raw = args_raw,
+        err = "",
+    };
+};
+
+fun[exp] format_ipc_ok(data_json: str): str = {
+    return "{\"ok\":true,\"data\":" + data_json + "}";
+};
+
+fun[exp] format_ipc_err(err: str): str = {
+    return "{\"ok\":false,\"err\":" + json_str(err) + "}";
+};

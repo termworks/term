@@ -1,0 +1,177 @@
+// VT420 rectangular attribute change/reverse (DECCARA/DECRARA), checksum (DECRQCRA), and CSI rect router.
+
+fun apply_deccara_flags(flags_in: int, ops[bor]: vec[int]): int = {
+    var visual_mask: int = FLAG_BOLD + FLAG_DIM + FLAG_ITALIC + FLAG_UL_MASK + FLAG_INVERSE
+    + FLAG_STRIKE + FLAG_BLINK + FLAG_CONCEAL + FLAG_OVERLINE;
+    var[mut] fl: int = flags_in;
+    var n: int = .len(ops);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var ps: int = ops[i];
+        if (ps == 0) { fl = .bit_and(fl, .bit_not(visual_mask)); } else {};
+        if (ps == 1) { fl = .bit_or(fl, FLAG_BOLD); } else {};
+        if (ps == 4) { fl = .bit_or(.bit_and(fl, .bit_not(FLAG_UL_MASK)), FLAG_UNDERLINE); } else {};
+        if (ps == 5) { fl = .bit_or(fl, FLAG_BLINK); } else {};
+        if (ps == 7) { fl = .bit_or(fl, FLAG_INVERSE); } else {};
+        if (ps == 22) { fl = .bit_and(fl, .bit_not(FLAG_BOLD + FLAG_DIM)); } else {};
+        if (ps == 24) { fl = .bit_and(fl, .bit_not(FLAG_UL_MASK)); } else {};
+        if (ps == 25) { fl = .bit_and(fl, .bit_not(FLAG_BLINK)); } else {};
+        if (ps == 27) { fl = .bit_and(fl, .bit_not(FLAG_INVERSE)); } else {};
+        i = i + 1;
+    };
+    return fl;
+};
+
+fun apply_decrara_flags(flags_in: int, ops[bor]: vec[int]): int = {
+    var[mut] fl: int = flags_in;
+    var n: int = .len(ops);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var ps: int = ops[i];
+        if (ps == 0) {
+            fl = .bit_xor(fl, FLAG_BOLD + FLAG_BLINK + FLAG_INVERSE);
+            if (.bit_and(fl, FLAG_UNDERLINE) != 0) {
+                fl = .bit_and(fl, .bit_not(FLAG_UL_MASK));
+            } else {
+                fl = .bit_or(fl, FLAG_UNDERLINE);
+            };
+        } else {};
+        if (ps == 1) { fl = .bit_xor(fl, FLAG_BOLD); } else {};
+        if (ps == 4) {
+            if (.bit_and(fl, FLAG_UNDERLINE) != 0) {
+                fl = .bit_and(fl, .bit_not(FLAG_UL_MASK));
+            } else {
+                fl = .bit_or(fl, FLAG_UNDERLINE);
+            };
+        } else {};
+        if (ps == 5) { fl = .bit_xor(fl, FLAG_BLINK); } else {};
+        if (ps == 7) { fl = .bit_xor(fl, FLAG_INVERSE); } else {};
+        i = i + 1;
+    };
+    return fl;
+};
+
+pro (Screen[mut, bor])apply_attr_rect_or_stream(params[bor]: vec[int], reverse_mode: bol): non = {
+    var rect: vec[int] = self.resolve_rect(
+        param_raw(params, 0, 0),
+        param_raw(params, 1, 0),
+        param_raw(params, 2, 0),
+        param_raw(params, 3, 0),
+    );
+    if (rect[0] == 0) { return; } else {};
+    var[mut] ops: vec[int] = {};
+    var pn: int = .len(params);
+    if (pn <= 4) {
+        ops.push(0);
+    } else {
+        var[mut] pi: int = 4;
+        loop (pi < pn) { ops.push(params[pi]); pi = pi + 1; };
+    };
+    var top: int = rect[1];
+    var left: int = rect[2];
+    var bot: int = rect[3];
+    var right: int = rect[4];
+    var min_c: int = rect[7];
+    var max_c: int = rect[8];
+    var cols: int = self.cols;
+    var[mut] buf: vec[Cell] = self.cells;
+    var[mut] dirty: vec[int] = self.dirty;
+    var[mut] r: int = top;
+    loop (r <= bot) {
+        var[mut] c0: int = left;
+        var[mut] c1: int = right;
+        if (not self.decsace_rect) {
+            if (r == top) { c0 = left; } else { c0 = min_c; };
+            if (r == bot) { c1 = right; } else { c1 = max_c; };
+        } else {};
+        var base: int = r * cols;
+        var[mut] c: int = c0;
+        loop (c <= c1) {
+            var[mut] cell: Cell = buf[base + c];
+            if (reverse_mode) {
+                cell.flags = apply_decrara_flags(cell.flags, [bor]ops);
+            } else {
+                cell.flags = apply_deccara_flags(cell.flags, [bor]ops);
+            };
+            buf[base + c] = cell;
+            c = c + 1;
+        };
+        dirty[r] = 1;
+        r = r + 1;
+    };
+    self.cells = buf;
+    self.dirty = dirty;
+    return;
+};
+
+pro (Screen[mut, bor])apply_decrqcra(params[bor]: vec[int]): non = {
+    var esc: str = .byte_to_str(27);
+    var st: str = esc + "\\";
+    var pid: int = param_raw(params, 0, 0);
+    var pp: int = param_raw(params, 1, 0);
+    if (pp != 0 and pp != 1) {
+        self.push_reply(esc + "P" + std::fmt::int_to_str(pid) + "!~0000" + st);
+        return;
+    } else {};
+    var rect: vec[int] = self.resolve_rect(
+        param_raw(params, 2, 0),
+        param_raw(params, 3, 0),
+        param_raw(params, 4, 0),
+        param_raw(params, 5, 0),
+    );
+    var[mut] sum: int = 0;
+    if (rect[0] != 0) {
+        var top: int = rect[1];
+        var left: int = rect[2];
+        var bot: int = rect[3];
+        var right: int = rect[4];
+        var cols: int = self.cols;
+        var buf: vec[Cell] = self.cells;
+        var[mut] r: int = top;
+        loop (r <= bot) {
+            var base: int = r * cols;
+            var[mut] c: int = left;
+            loop (c <= right) {
+                var cell: Cell = buf[base + c];
+                if (.bit_and(cell.flags, FLAG_WIDE_TAIL) == 0) {
+                    var[mut] ch: int = cell.cp;
+                    if (ch == 0) { ch = 32; } else {};
+                    var[mut] ab: int = 0;
+                    if (.bit_and(cell.flags, FLAG_BOLD) != 0) { ab = ab + 128; } else {};
+                    if (.bit_and(cell.flags, FLAG_UNDERLINE) != 0) { ab = ab + 64; } else {};
+                    if (.bit_and(cell.flags, FLAG_BLINK) != 0) { ab = ab + 32; } else {};
+                    if (.bit_and(cell.flags, FLAG_INVERSE) != 0) { ab = ab + 16; } else {};
+                    if (.bit_and(cell.flags, FLAG_PROTECTED) != 0) { ab = ab + 8; } else {};
+                    sum = sum + ch + ab;
+                } else {};
+                c = c + 1;
+            };
+            r = r + 1;
+        };
+    } else {};
+    var cs: int = .bit_and(65536 - .bit_and(sum, 65535), 65535);
+    var h0: str = dcs_hex_char(.bit_and(.shr(cs, 12), 15));
+    var h1: str = dcs_hex_char(.bit_and(.shr(cs, 8), 15));
+    var h2: str = dcs_hex_char(.bit_and(.shr(cs, 4), 15));
+    var h3: str = dcs_hex_char(.bit_and(cs, 15));
+    self.push_reply(esc + "P" + std::fmt::int_to_str(pid) + "!~" + h0 + h1 + h2 + h3 + st);
+    return;
+};
+
+pro (Screen[mut, bor])dispatch_csi_rect(final_byte: int, params[bor]: vec[int]): non = {
+    if (self.csi_inter == 34 and final_byte == 113) { self.apply_decsca(param_raw(params, 0, 0)); return; } else {};
+    if (self.csi_inter == 42) {
+        if (final_byte == 120) { self.apply_decsace(param_raw(params, 0, 0)); return; } else {};
+        if (final_byte == 121) { self.apply_decrqcra(params); return; } else {};
+        return;
+    } else {};
+    if (self.csi_inter == 36) {
+        if (final_byte == 114) { self.apply_attr_rect_or_stream(params, false); return; } else {};
+        if (final_byte == 116) { self.apply_attr_rect_or_stream(params, true); return; } else {};
+        if (final_byte == 118) { self.apply_deccra(params); return; } else {};
+        if (final_byte == 120) { self.apply_decfra(params); return; } else {};
+        if (final_byte == 122) { self.apply_decera(params); return; } else {};
+        if (final_byte == 123) { self.apply_decsera(params); return; } else {};
+    } else {};
+    return;
+};

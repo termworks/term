@@ -6,6 +6,7 @@ use grid: loc = {"../../core/screen"};
 use osc: loc = {"../../core/screen/osc"};
 use kitty: loc = {"../../core/screen/kitty"};
 use input: loc = {"../../core/input"};
+use ipc: loc = {"../../core/ipc"};
 use render: loc = {"../../render"};
 use wayland: loc = {"protocol"};
 
@@ -126,10 +127,12 @@ pro wayland_event_loop(
     var master: int = pty_fds[0];
     var slave: int = pty_fds[1];
 
-    var sp: SpawnSpec = build_spawn_spec(cfg);
+    var[mut] ipc_srv: IpcServer = open_ipc_server(cfg);
+    var sp: SpawnSpec = build_spawn_spec_with_ipc(cfg, ipc_srv.listen_addr);
     var child: int = std::term::pty_spawn(slave, sp.prog, sp.args, sp.cwd, sp.env);
     var cl_slave: int = std::unix::close(slave);
     if (child < 0) {
+        ipc_srv.close();
         var cl_m: int = std::unix::close(master);
         client.close();
         std::io::write_err("term: failed to spawn " + sp.prog + "\n");
@@ -162,6 +165,10 @@ pro wayland_event_loop(
         st = new_input_state(init_focused),
         kb_table = input::compile_keybinds([bor]init_kbs),
         mm_table = input::compile_mouse_maps([bor]init_mms),
+        tabs = new_tab_manager(cfg.title, child),
+        ipc_srv = ipc_srv,
+        si_srv = { listen_fd = 0 - 1, addr = "" },
+        watchers = new_watcher_runner(ipc::self_pid(), ipc_srv.listen_addr),
     };
     ctx.sync_screen_config(cfg);
     cfg = ctx.sync_initial_dbus_theme_cfg([bor]dbus, cfg);
@@ -210,7 +217,9 @@ pro wayland_event_loop(
         ctx.tick_ux_timers(cfg);
 
         var pcfg: app::Config = cfg_for_phys(cfg, ctx.client.effective_scale_120());
-        ctx.sync_desktop_io([bor]dbus, master, pcfg);
+        ctx.sync_desktop_io([bor]dbus, media, master, pcfg);
+        ctx.ipc_srv.reap_idle();
+        ctx.drain_dcs_ipc_cmds(master, child, cfg, pcfg, cfg.font_size, base_opacity);
 
         ctx.dispatch_events(xkb, master, pcfg, cfg.font_size, base_opacity, blink_fd, repeat_fd, false);
         if (ctx.st.pending_opacity >= 0) {
@@ -304,6 +313,9 @@ pro wayland_event_loop(
             if (sig_fd >= 0) { handles.push(sig_fd); events.push(std::unix::POLL_IN); } else {};
             if (ino_fd >= 0) { handles.push(ino_fd); events.push(std::unix::POLL_IN); } else {};
             if (dbus_fd >= 0) { handles.push(dbus_fd); events.push(std::unix::POLL_IN); } else {};
+            var ipc_fds: vec[int] = ctx.ipc_srv.poll_fds();
+            var[mut] ifi: int = 0;
+            loop (ifi < .len(ipc_fds)) { handles.push(ipc_fds[ifi]); events.push(std::unix::POLL_IN); ifi = ifi + 1; };
 
             var[mut] poll_ms: int = sync_w.poll_timeout(ctx.screen.sync_output, 0 - 1);
             poll_ms = fold_timeout_ms(poll_ms, ctx.screen.next_kitty_anim_ms(std::time::now_ms()));
@@ -366,7 +378,9 @@ pro wayland_event_loop(
                                     } else {
                                         if (fd == dbus_fd and dbus_fd >= 0) {
                                             cfg = ctx.handle_dbus_poll_cfg([bor]dbus, master, cfg);
-                                        } else {};
+                                        } else {
+                                            var ih: bol = ctx.handle_ipc_fd(fd, master, child, cfg, pcfg, cfg.font_size, base_opacity);
+                                        };
                                     };
                                 };
                             };
@@ -387,6 +401,9 @@ pro wayland_event_loop(
     var cm: int = std::unix::close(master);
     if (std::os::child_running(child)) { var kg: int = std::os::signal_child(child, std::os::SIGHUP); } else {};
     var wr: int = std::os::await_child(child);
+    ctx.ipc_srv.close();
+    ctx.si_srv.close();
+    ctx.tabs.close_all_bg();
     ctx.client.close();
     return code;
 };

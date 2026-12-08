@@ -1,0 +1,109 @@
+// Non-blocking event watcher runner with structured TERM_* env vars and zombie-free reaping.
+
+typ WatcherRunner: rec = {
+    active_pids: vec[int],
+    self_pid: int,
+    listen_addr: str,
+};
+
+fun new_watcher_runner(pid: int, listen_addr: str): WatcherRunner = {
+    return { active_pids = {}, self_pid = pid, listen_addr = listen_addr };
+};
+
+pro (WatcherRunner[mut, bor])set_listen_addr(addr: str): non = {
+    self.listen_addr = addr;
+    return;
+};
+
+pro (WatcherRunner[mut, bor])track_pid(pid: int): non = {
+    if (pid <= 0) { return; } else {};
+    var[mut] pids: vec[int] = self.active_pids;
+    if (.len(pids) < 64) {
+        pids.push(pid);
+        self.active_pids = pids;
+    } else {};
+    return;
+};
+
+pro (WatcherRunner[mut, bor])reap(): non = {
+    var pids: vec[int] = self.active_pids;
+    var n: int = .len(pids);
+    if (n == 0) { return; } else {};
+    var[mut] alive: vec[int] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var pid: int = pids[i];
+        if (std::os::child_running(pid)) {
+            alive.push(pid);
+        } else {
+            var rc: int = std::os::await_child(pid);
+        };
+        i = i + 1;
+    };
+    self.active_pids = alive;
+    return;
+};
+
+pro (WatcherRunner[mut, bor])fire(
+    cfg: app::Config,
+    event_kind: int,
+    tab_id: int,
+    title: str,
+    cwd: str,
+    cols: int,
+    rows: int,
+    focused: bol,
+    cmd_state: str,
+    cmdline: str,
+    exit_code: str,
+    color_scheme: str,
+    uv_k: str,
+    uv_v: str,
+): non = {
+    var rules: vec[app::WatcherRule] = cfg.watchers;
+    var rn: int = .len(rules);
+    if (rn == 0) { return; } else {};
+    var norm_cwd: str = ipc::normalize_match_cwd(cwd);
+    var envs: vec[str] = config::build_watcher_env(
+        event_kind, self.self_pid, tab_id, title, norm_cwd, cols, rows,
+        focused, cmd_state, cmdline, exit_code, color_scheme, uv_k, uv_v, self.listen_addr,
+    );
+    var en: int = .len(envs);
+    var[mut] pids: vec[int] = self.active_pids;
+    var[mut] ri: int = 0;
+    loop (ri < rn) {
+        var rule: app::WatcherRule = rules[ri];
+        if (rule.event_kind == event_kind and .len(rule.command) > 0 and .len(pids) < 32) {
+            var[mut] argv: vec[str] = {};
+            var[mut] ei: int = 0;
+            loop (ei < en) { argv.push(envs[ei]); ei = ei + 1; };
+            argv.push("/bin/sh");
+            argv.push("-c");
+            argv.push(rule.command);
+            var pid: int = std::os::spawn("env", argv);
+            if (pid > 0) { pids.push(pid); } else {};
+        } else {};
+        ri = ri + 1;
+    };
+    self.active_pids = pids;
+    return;
+};
+
+pro (WaylandCtx[mut, bor])drain_screen_watchers(cfg: app::Config, scheme_str: str): non = {
+    if (.len(self.screen.watcher_evs) == 0) { return; } else {};
+    var evs: vec[grid::WatcherTrigger] = self.screen.take_watcher_evs();
+    var tab_id: int = self.tabs.active_id();
+    var n: int = .len(evs);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var ev: grid::WatcherTrigger = evs[i];
+        self.watchers.fire(
+            cfg, ev.event_kind, tab_id, self.screen.title, self.screen.cwd,
+            self.screen.cols, self.screen.rows, self.client.focused,
+            ev.cmd_state, ev.cmdline, ev.exit_code, scheme_str,
+            ev.user_var_key, ev.user_var_val,
+        );
+        i = i + 1;
+    };
+    return;
+};

@@ -1,0 +1,394 @@
+// Live 4-tab VT / Terminal Inspector state, zero-overhead ring buffer, and tab line formatters.
+
+con[exp] VT_LOG_CAP: int = 64;
+
+con[exp] VT_EV_TEXT: int = 1;
+con[exp] VT_EV_ESC: int = 2;
+con[exp] VT_EV_CSI: int = 3;
+con[exp] VT_EV_OSC: int = 4;
+con[exp] VT_EV_DCS: int = 5;
+con[exp] VT_EV_APC: int = 6;
+con[exp] VT_EV_KEY: int = 7;
+con[exp] VT_EV_MOUSE: int = 8;
+
+typ[exp] VtLogEntry: rec = {
+    seq: int,
+    kind: int,
+    tag: str,
+    summary: str,
+    detail: str,
+    ts_ms: int,
+};
+
+typ[exp] InspectorState: rec = {
+    active: bol,
+    tab: int,
+    scroll: int,
+    inspect_col: int,
+    inspect_row: int,
+    follow_cursor: bol,
+    log: vec[VtLogEntry],
+    log_head: int,
+    log_count: int,
+    log_seq: int,
+    text_run_buf: vec[int],
+};
+
+fun[exp] new_inspector_state(): InspectorState = {
+    return {
+        active = false,
+        tab = 0,
+        scroll = 0,
+        inspect_col = 0,
+        inspect_row = 0,
+        follow_cursor = true,
+        log = {},
+        log_head = 0,
+        log_count = 0,
+        log_seq = 0,
+        text_run_buf = {},
+    };
+};
+
+fun insp_hex_byte(b: int): str = {
+    var v: int = .bit_and(b, 255);
+    return dcs_hex_char(.bit_and(.shr(v, 4), 15)) + dcs_hex_char(.bit_and(v, 15));
+};
+
+fun insp_hex_rgb(rgb: int): str = {
+    if (rgb < 0) { return "none"; } else {};
+    var r: int = .bit_and(.shr(rgb, 16), 255);
+    var g: int = .bit_and(.shr(rgb, 8), 255);
+    var b: int = .bit_and(rgb, 255);
+    return "#" + insp_hex_byte(r) + insp_hex_byte(g) + insp_hex_byte(b);
+};
+
+fun insp_trunc(s: str, max_len: int): str = {
+    if (.len(s) <= max_len) { return s; } else {};
+    if (max_len <= 3) { return std::strn::sub(s, 0, max_len); } else {};
+    return std::strn::sub(s, 0, max_len - 3) + "...";
+};
+
+fun insp_bytes_hex(bs[bor]: vec[int], max_bytes: int): str = {
+    var n: int = .min(.len(bs), max_bytes);
+    var[mut] out: str = "";
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (i > 0) { out = out + " "; } else {};
+        out = out + insp_hex_byte(bs[i]);
+        i = i + 1;
+    };
+    if (.len(bs) > max_bytes) { out = out + " .."; } else {};
+    return out;
+};
+
+fun insp_on_off(v: bol): str = {
+    if (v) { return "ON"; } else {};
+    return "off";
+};
+
+fun insp_pad4(n: int): str = {
+    var s: str = std::fmt::int_to_str(n);
+    if (.len(s) == 1) { return "000" + s; } else {};
+    if (.len(s) == 2) { return "00" + s; } else {};
+    if (.len(s) == 3) { return "0" + s; } else {};
+    return s;
+};
+
+pro[exp] (Screen[mut, bor])inspector_toggle(): non = {
+    var[mut] st: InspectorState = self.inspector;
+    st.active = not st.active;
+    st.text_run_buf = {};
+    if (st.active) {
+        st.inspect_col = self.cur_col;
+        st.inspect_row = self.cur_row;
+    } else {};
+    self.inspector = st;
+    self.mark_all_dirty();
+    return;
+};
+
+pro[exp] (Screen[mut, bor])inspector_close(): non = {
+    if (not self.inspector.active) { return; } else {};
+    var[mut] st: InspectorState = self.inspector;
+    st.active = false;
+    st.text_run_buf = {};
+    self.inspector = st;
+    self.mark_all_dirty();
+    return;
+};
+
+pro[exp] (Screen[mut, bor])inspector_set_tab(tab: int): non = {
+    var[mut] st: InspectorState = self.inspector;
+    st.tab = clamp_range(tab, 0, 3);
+    st.scroll = 0;
+    self.inspector = st;
+    self.mark_all_dirty();
+    return;
+};
+
+pro[exp] (Screen[mut, bor])inspector_clear_log(): non = {
+    var[mut] st: InspectorState = self.inspector;
+    st.log = {};
+    st.log_head = 0;
+    st.log_count = 0;
+    st.text_run_buf = {};
+    self.inspector = st;
+    self.mark_all_dirty();
+    return;
+};
+
+pro[exp] (Screen[mut, bor])inspector_scroll(delta: int): non = {
+    var[mut] st: InspectorState = self.inspector;
+    st.scroll = .max(0, st.scroll + delta);
+    self.inspector = st;
+    self.mark_all_dirty();
+    return;
+};
+
+pro[exp] (Screen[mut, bor])inspector_pick_cell(col: int, row: int): non = {
+    var[mut] st: InspectorState = self.inspector;
+    st.inspect_col = clamp_range(col, 0, .max(0, self.cols - 1));
+    st.inspect_row = clamp_range(row, 0, .max(0, self.rows - 1));
+    st.follow_cursor = false;
+    st.tab = 1;
+    self.inspector = st;
+    self.mark_all_dirty();
+    return;
+};
+
+pro[exp] (Screen[mut, bor])inspector_step_cell(dc: int, dr: int): non = {
+    var[mut] st: InspectorState = self.inspector;
+    if (st.follow_cursor) {
+        st.inspect_col = self.cur_col;
+        st.inspect_row = self.cur_row;
+        st.follow_cursor = false;
+    } else {};
+    st.inspect_col = clamp_range(st.inspect_col + dc, 0, .max(0, self.cols - 1));
+    st.inspect_row = clamp_range(st.inspect_row + dr, 0, .max(0, self.rows - 1));
+    self.inspector = st;
+    self.mark_all_dirty();
+    return;
+};
+
+pro[exp] (Screen[mut, bor])inspector_toggle_follow(): non = {
+    var[mut] st: InspectorState = self.inspector;
+    st.follow_cursor = not st.follow_cursor;
+    if (st.follow_cursor) {
+        st.inspect_col = self.cur_col;
+        st.inspect_row = self.cur_row;
+    } else {};
+    self.inspector = st;
+    self.mark_all_dirty();
+    return;
+};
+
+pro (Screen[mut, bor])inspector_push_entry(kind: int, tag: str, summary: str, detail: str): non = {
+    var[mut] st: InspectorState = self.inspector;
+    st.log_seq = st.log_seq + 1;
+    var entry: VtLogEntry = {
+        seq = st.log_seq,
+        kind = kind,
+        tag = tag,
+        summary = insp_trunc(summary, 96),
+        detail = insp_trunc(detail, 48),
+        ts_ms = 0,
+    };
+    var[mut] ring: vec[VtLogEntry] = st.log;
+    if (.len(ring) < VT_LOG_CAP) {
+        ring.push(entry);
+        st.log_count = .len(ring);
+    } else {
+        ring[st.log_head] = entry;
+        st.log_head = (st.log_head + 1) % VT_LOG_CAP;
+        st.log_count = VT_LOG_CAP;
+    };
+    st.log = ring;
+    self.inspector = st;
+    return;
+};
+
+pro[exp] (Screen[mut, bor])inspector_flush_text(): non = {
+    if (not self.inspector.active) { return; } else {};
+    var buf: vec[int] = self.inspector.text_run_buf;
+    var n: int = .len(buf);
+    if (n == 0) { return; } else {};
+    var[mut] st: InspectorState = self.inspector;
+    st.text_run_buf = {};
+    self.inspector = st;
+    var[mut] preview: vec[int] = {};
+    var pn: int = .min(n, 48);
+    var[mut] i: int = 0;
+    loop (i < pn) {
+        var b: int = buf[i];
+        if (b >= 32 and b < 127) { preview.push(b); } else { preview.push(46); };
+        i = i + 1;
+    };
+    var sum: str = "(" + std::fmt::int_to_str(n) + "B) \"" + .str_from_bytes(preview) + "\"";
+    self.inspector_push_entry(VT_EV_TEXT, "TXT", sum, insp_bytes_hex([bor]buf, 12));
+    return;
+};
+
+pro (Screen[mut, bor])inspector_note_text_byte(b: int): non = {
+    if (not self.inspector.active) { return; } else {};
+    var[mut] st: InspectorState = self.inspector;
+    if (.len(st.text_run_buf) < 48) {
+        var[mut] tb: vec[int] = st.text_run_buf;
+        tb.push(b);
+        st.text_run_buf = tb;
+        self.inspector = st;
+    } else {};
+    return;
+};
+
+pro[exp] (Screen[mut, bor])inspector_log_event(kind: int, tag: str, summary: str, detail: str): non = {
+    if (not self.inspector.active) { return; } else {};
+    self.inspector_flush_text();
+    self.inspector_push_entry(kind, tag, summary, detail);
+    return;
+};
+
+pro[exp] (Screen[mut, bor])inspector_log_key(evdev: int, mods: int, out[bor]: vec[int]): non = {
+    if (not self.inspector.active) { return; } else {};
+    var sum: str = "ev=" + std::fmt::int_to_str(evdev) + " mods=" + std::fmt::int_to_str(mods)
+    + " (" + std::fmt::int_to_str(.len(out)) + "B)";
+    self.inspector_log_event(VT_EV_KEY, "KEY", sum, insp_bytes_hex(out, 12));
+    return;
+};
+
+pro[exp] (Screen[mut, bor])inspector_log_mouse(btn: int, col: int, row: int, out[bor]: vec[int]): non = {
+    if (not self.inspector.active) { return; } else {};
+    var sum: str = "btn=" + std::fmt::int_to_str(btn) + " (" + std::fmt::int_to_str(col) + "," + std::fmt::int_to_str(row) + ")";
+    self.inspector_log_event(VT_EV_MOUSE, "MSE", sum, insp_bytes_hex(out, 12));
+    return;
+};
+
+fun[exp] (Screen[bor])inspector_split_row(): int = {
+    if (self.rows < 12) { return .max(1, self.rows / 3); } else {};
+    return .max(1, self.rows / 2);
+};
+
+fun format_flags_list(fl: int): str = {
+    var[mut] out: str = "";
+    if (.bit_and(fl, FLAG_BOLD) != 0) { out = out + "BOLD "; } else {};
+    if (.bit_and(fl, FLAG_DIM) != 0) { out = out + "DIM "; } else {};
+    if (.bit_and(fl, FLAG_ITALIC) != 0) { out = out + "ITALIC "; } else {};
+    if (.bit_and(fl, FLAG_UNDERLINE) != 0) { out = out + "UL "; } else {};
+    if (.bit_and(fl, FLAG_CURLY_UL) != 0) { out = out + "CURLY_UL "; } else {};
+    if (.bit_and(fl, FLAG_BLINK) != 0) { out = out + "BLINK "; } else {};
+    if (.bit_and(fl, FLAG_INVERSE) != 0) { out = out + "INV "; } else {};
+    if (.bit_and(fl, FLAG_STRIKE) != 0) { out = out + "STRIKE "; } else {};
+    if (.bit_and(fl, FLAG_OVERLINE) != 0) { out = out + "OVER "; } else {};
+    if (.bit_and(fl, FLAG_PROTECTED) != 0) { out = out + "PROT "; } else {};
+    if (.bit_and(fl, FLAG_WIDE_LEAD) != 0) { out = out + "WIDE_L "; } else {};
+    if (.bit_and(fl, FLAG_WIDE_TAIL) != 0) { out = out + "WIDE_T "; } else {};
+    if (.bit_and(fl, FLAG_SIZED_TEXT) != 0) { out = out + "SIZED "; } else {};
+    if (.len(out) == 0) { return "(none)"; } else {};
+    return std::strn::trim(out);
+};
+
+fun[exp] (Screen[bor])inspector_tab_lines(): vec[str] = {
+    var st: InspectorState = self.inspector;
+    var[mut] out: vec[str] = {};
+    if (st.tab == 0) {
+        var ring: vec[VtLogEntry] = st.log;
+        var cnt: int = st.log_count;
+        var n: int = .len(ring);
+        if (cnt == 0 or n == 0) {
+            out.push(" (waiting for VT traffic — type or run a command; press 'c' to clear)");
+            return out;
+        } else {};
+        var[mut] i: int = cnt - 1;
+        loop (i >= 0) {
+            var idx: int = (st.log_head + i) % n;
+            var e: VtLogEntry = ring[idx];
+            var[mut] line: str = " #" + insp_pad4(e.seq) + " [" + e.tag + "] " + e.summary;
+            if (.len(e.detail) > 0) { line = line + "   | " + e.detail; } else {};
+            out.push(line);
+            i = i - 1;
+        };
+        return out;
+    } else {};
+
+    if (st.tab == 1) {
+        var[mut] ic: int = st.inspect_col;
+        var[mut] ir: int = st.inspect_row;
+        if (st.follow_cursor) { ic = self.cur_col; ir = self.cur_row; } else {};
+        ic = clamp_range(ic, 0, .max(0, self.cols - 1));
+        ir = clamp_range(ir, 0, .max(0, self.rows - 1));
+        var cell: Cell = self.cells[(ir * self.cols) + ic];
+        var wrapped_s: str = insp_on_off(ir < .len(self.wrapped) and self.wrapped[ir] != 0);
+        out.push(" Pos: col=" + std::fmt::int_to_str(ic) + " row=" + std::fmt::int_to_str(ir)
+            + " (abs=" + std::fmt::int_to_str(self.sb_rows + ir) + ")  wrap=" + wrapped_s
+            + "  follow=" + insp_on_off(st.follow_cursor) + " (f:toggle, arrows:step)");
+        out.push(" Char: " + app::unicode_format_cp(cell.cp) + " '" + app::unicode_encode_utf8(cell.cp)
+            + "'  cluster_id=" + std::fmt::int_to_str(cell.cluster_id)
+            + "  link_id=" + std::fmt::int_to_str(cell.link_id));
+        out.push(" Color: FG=" + insp_hex_rgb(cell.fg) + "  BG=" + insp_hex_rgb(cell.bg)
+            + "  UL=" + insp_hex_rgb(cell.ul_color) + "  meta=" + std::fmt::int_to_str(cell.color_meta));
+        out.push(" Flags: " + format_flags_list(cell.flags));
+        var uri: str = self.link_uri_of(cell.link_id);
+        if (.len(uri) > 0) {
+            out.push(" Link: id=" + std::fmt::int_to_str(cell.link_id) + " uri=" + uri);
+        } else {
+            out.push(" Link: (none)");
+        };
+        var[mut] ov: str = " Overlays:";
+        if (.bit_and(cell.flags, FLAG_MARK1) != 0) { ov = ov + " mark=1"; } else {};
+        if (.bit_and(cell.flags, FLAG_MARK2) != 0) { ov = ov + " mark=2"; } else {};
+        if (.bit_and(cell.flags, FLAG_MARK3) != 0) { ov = ov + " mark=3"; } else {};
+        if (.bit_and(cell.flags, FLAG_SEARCH_MATCH) != 0) { ov = ov + " search_match"; } else {};
+        if (.bit_and(cell.flags, FLAG_SIZED_TEXT) != 0) { ov = ov + " osc66_sized"; } else {};
+        out.push(ov);
+        return out;
+    } else {};
+
+    if (st.tab == 2) {
+        out.push(" Screen: Alt(?1049)=" + insp_on_off(self.in_alt) + " AutoWrap(?7)=" + insp_on_off(self.auto_wrap)
+            + " Origin(?6)=" + insp_on_off(self.origin_mode) + " RevVid(?5)=" + insp_on_off(self.reverse_video)
+            + " IRM=" + insp_on_off(self.insert_mode) + " LNM=" + insp_on_off(self.lnm));
+        out.push(" Margins: Scroll=[" + std::fmt::int_to_str(self.scroll_top) + ".." + std::fmt::int_to_str(self.scroll_bottom)
+            + "] DECLRMM(?69)=" + insp_on_off(self.declrmm) + " [" + std::fmt::int_to_str(self.margin_left)
+            + ".." + std::fmt::int_to_str(self.margin_right) + "] DECSCA=" + insp_on_off(self.char_protected)
+            + " DECSACE=" + insp_on_off(self.decsace_rect));
+        out.push(" Cursor: Vis(?25)=" + insp_on_off(self.cur_visible) + " Shape=" + std::fmt::int_to_str(self.cursor_shape)
+            + " Blink(?12)=" + insp_on_off(self.cursor_blink) + " ExtraCursors=" + std::fmt::int_to_str(.len(self.extra_cursors) / 3));
+        out.push(" Sync(?2026)=" + insp_on_off(self.sync_output) + " Grapheme(?2027)=" + insp_on_off(self.grapheme_mode)
+            + " ColorNotify(?2031)=" + insp_on_off(self.color_scheme_notify) + " Focus(?1004)=" + insp_on_off(self.focus_reporting)
+            + " BrkPaste(?2004)=" + insp_on_off(self.bracketed_paste));
+        out.push(" Input: KittyKbd=" + std::fmt::int_to_str(self.kitty_kbd_flags) + " (stk=" + std::fmt::int_to_str(.len(self.kitty_kbd_stack))
+            + ") ModOther=" + std::fmt::int_to_str(self.modify_other_keys) + " AppCur(?1)=" + insp_on_off(self.app_cursor_keys)
+            + " Mouse=" + std::fmt::int_to_str(self.mouse_mode) + " SGR=" + insp_on_off(self.mouse_sgr));
+        out.push(" Shell: prompt=" + insp_on_off(self.shell.in_prompt) + " running=" + insp_on_off(self.shell.cmd_running)
+            + " exit=" + std::fmt::int_to_str(self.shell.last_exit_code) + " cwd=" + insp_trunc(self.cwd, 48));
+        return out;
+    } else {};
+
+    var km_imgs: int = .len(self.kitty_main.images);
+    var km_pl: int = .len(self.kitty_main.placements);
+    var km_kb: int = self.kitty_main.total_bytes / 1024;
+    var ka_imgs: int = .len(self.kitty_alt.images);
+    var ka_pl: int = .len(self.kitty_alt.placements);
+    var ka_kb: int = self.kitty_alt.total_bytes / 1024;
+    out.push(" Kitty Main: " + std::fmt::int_to_str(km_imgs) + " imgs, " + std::fmt::int_to_str(km_pl)
+        + " placements, " + std::fmt::int_to_str(km_kb) + " KB / 327680 KB");
+    out.push(" Kitty Alt:  " + std::fmt::int_to_str(ka_imgs) + " imgs, " + std::fmt::int_to_str(ka_pl)
+        + " placements, " + std::fmt::int_to_str(ka_kb) + " KB / 327680 KB");
+    out.push(" Scrollback: " + std::fmt::int_to_str(self.sb_rows) + " / " + std::fmt::int_to_str(MAX_SCROLLBACK)
+        + " rows (cols=" + std::fmt::int_to_str(self.cols) + ", off=" + std::fmt::int_to_str(self.view_offset)
+        + ")  Clusters=" + std::fmt::int_to_str(.len(self.cluster_off))
+        + "  Links=" + std::fmt::int_to_str(.len(self.link_uris))
+        + "  CmdBlks=" + std::fmt::int_to_str(.len(self.shell.cmd_blocks)));
+    var imgs: vec[kitty::KittyImage] = self.kitty_main.images;
+    var in_len: int = .min(.len(imgs), 8);
+    var[mut] ii: int = 0;
+    loop (ii < in_len) {
+        var im: kitty::KittyImage = imgs[ii];
+        out.push("   img id=" + std::fmt::int_to_str(im.id) + " num=" + std::fmt::int_to_str(im.number)
+            + " " + std::fmt::int_to_str(im.px_w) + "x" + std::fmt::int_to_str(im.px_h)
+            + " frames=" + std::fmt::int_to_str(.len(im.frames))
+            + " " + std::fmt::int_to_str(im.byte_size / 1024) + " KB");
+        ii = ii + 1;
+    };
+    return out;
+};

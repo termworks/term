@@ -224,6 +224,9 @@ pro (Screen[mut, bor])feed_byte(b: int): non = {
             self.vt_state = STATE_ESC_INTER;
             return;
         } else {};
+        if (self.inspector.active) {
+            self.inspector_log_event(VT_EV_ESC, "ESC", "ESC " + .byte_to_str(b), "");
+        } else {};
         self.vt_state = STATE_GROUND;
         return;
     } else {};
@@ -341,6 +344,7 @@ pro (Screen[mut, bor])feed_byte(b: int): non = {
         return;
     } else {};
     if (b >= 32 and b < 127) {
+        if (self.inspector.active) { self.inspector_note_text_byte(b); } else {};
         self.put_char(self.translate_charset(b));
         return;
     } else {};
@@ -400,12 +404,85 @@ pro (Screen[mut, bor])feed_byte(b: int): non = {
     return;
 };
 
+pro (Screen[mut, bor])feed_ascii_run(bytes[bor]: vec[int], start: int, n: int): int = {
+    if (self.view_offset > 0) {
+        self.view_offset = 0;
+        self.mark_all_dirty();
+    } else {};
+    var cols: int = self.cols;
+    var row: int = self.cur_row;
+    var[mut] col: int = self.cur_col;
+    var rm: int = self.eff_right();
+    var[mut] rlim: int = rm;
+    if (col > rm) { rlim = cols - 1; } else {};
+    var[mut] cell_flags: int = self.cur_flags;
+    if (self.char_protected) { cell_flags = .bit_or(cell_flags, FLAG_PROTECTED); } else {};
+    if (self.cur_fg_idx >= 0 and self.cur_fg_idx <= 7) {
+        cell_flags = .bit_or(cell_flags, FLAG_FG_ANSI8 + .shl(self.cur_fg_idx, FLAG_FG_IDX_SHIFT));
+    } else {};
+    var cmeta: int = pack_color_meta(self.cur_fg_pal, self.cur_bg_pal);
+    var blank: Cell = self.cur_blank_cell();
+    var fg: int = self.cur_fg;
+    var bg: int = self.cur_bg;
+    var ul: int = self.cur_ul_color;
+    var lid: int = self.cur_link_id;
+    var base: int = row * cols;
+    var[mut] buf: vec[Cell] = self.cells;
+    var[mut] i: int = start;
+    var[mut] stamped: int = 0;
+    var[mut] last_col: int = col;
+    var[mut] last_cp: int = self.last_cp;
+    loop (i < n) {
+        var b: int = bytes[i];
+        if (b < 32 or b >= 127) { break; } else {};
+        var idx: int = base + col;
+        var pf: int = buf[idx].flags;
+        if (.bit_and(pf, FLAG_SIZED_TEXT) != 0) { break; } else {};
+        if (.bit_and(pf, FLAG_WIDE_TAIL) != 0 and col > 0) { buf[idx - 1] = blank; } else {};
+        if (.bit_and(pf, FLAG_WIDE_LEAD) != 0 and col + 1 < cols) { buf[idx + 1] = blank; } else {};
+        buf[idx] = { cp = b, fg = fg, bg = bg, flags = cell_flags, ul_color = ul, cluster_id = 0, link_id = lid, color_meta = cmeta };
+        last_col = col;
+        last_cp = b;
+        stamped = stamped + 1;
+        i = i + 1;
+        if (col + 1 > rlim) {
+            if (self.auto_wrap) { self.wrap_next = true; } else {};
+            break;
+        } else {
+            col = col + 1;
+        };
+    };
+    if (stamped > 0) {
+        self.cells = buf;
+        self.cur_col = col;
+        self.last_cp = last_cp;
+        self.last_cell_row = row;
+        self.last_cell_col = last_col;
+        self.dirty[row] = 1;
+    } else {};
+    return i;
+};
+
 pro[exp] (Screen[mut, bor])feed(bytes[bor]: vec[int]): non = {
     var n: int = .len(bytes);
     var[mut] i: int = 0;
     loop (i < n) {
-        self.feed_byte(bytes[i]);
-        i = i + 1;
+        if (self.vt_state == STATE_GROUND and self.utf8_need == 0 and not self.insert_mode
+            and not self.grapheme_mode and not self.wrap_next and not self.inspector.active
+            and self.g0 == 0 and self.g1 == 0 and self.g2 == 0 and self.g3 == 0 and self.charset_single_shift == 0
+            and i + 1 < n and bytes[i] >= 32 and bytes[i] < 127 and bytes[i + 1] >= 32 and bytes[i + 1] < 127) {
+            var next_i: int = self.feed_ascii_run(bytes, i, n);
+            if (next_i > i) {
+                i = next_i;
+            } else {
+                self.feed_byte(bytes[i]);
+                i = i + 1;
+            };
+        } else {
+            self.feed_byte(bytes[i]);
+            i = i + 1;
+        };
     };
+    if (self.inspector.active) { self.inspector_flush_text(); } else {};
     return;
 };

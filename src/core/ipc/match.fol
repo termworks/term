@@ -1,0 +1,216 @@
+// --match boolean expression DSL parser and evaluator powered by grid::regex_compile.
+
+typ[exp] MatchTarget: rec = {
+    id: int,
+    pid: int,
+    title: str,
+    cwd: str,
+    cmdline: str,
+    focused: bol,
+    active: bol,
+    in_alt: bol,
+    cmd_running: bol,
+    in_prompt: bol,
+    user_var_keys: vec[str],
+    user_var_vals: vec[str],
+};
+
+typ[exp] MatchEvalResult: rec = {
+    ok: bol,
+    matched: bol,
+    err: str,
+};
+
+typ MatchStep: rec = {
+    ok: bol,
+    val: bol,
+    pos: int,
+    err: str,
+};
+
+fun[exp] normalize_match_cwd(raw: str): str = {
+    if (std::strn::starts_with(raw, "file://")) {
+        var rest: str = std::strn::sub(raw, 7, .len(raw) - 7);
+        var sl: int = std::strn::find(rest, "/");
+        if (sl >= 0) {
+            return std::strn::sub(rest, sl, .len(rest) - sl);
+        } else {};
+    } else {};
+    return raw;
+};
+
+fun match_tokenize(expr: str): vec[str] = {
+    var bs: vec[int] = .str_bytes(expr);
+    var n: int = .len(bs);
+    var[mut] toks: vec[str] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        loop (i < n and (bs[i] == 32 or bs[i] == 9)) { i = i + 1; };
+        if (i >= n) { break; } else {};
+        var b: int = bs[i];
+        if (b == 40 or b == 41) {
+            toks.push(.byte_to_str(b));
+            i = i + 1;
+        } else {
+            var[mut] cur: vec[int] = {};
+            var[mut] in_q: bol = false;
+            var[mut] qch: int = 0;
+            loop (i < n) {
+                var c: int = bs[i];
+                if (in_q) {
+                    if (c == qch) {
+                        in_q = false;
+                        i = i + 1;
+                    } else {
+                        cur.push(c);
+                        i = i + 1;
+                    };
+                } else {
+                    if (c == 32 or c == 9 or c == 40 or c == 41) { break; } else {};
+                    if (c == 34 or c == 39) {
+                        in_q = true;
+                        qch = c;
+                        i = i + 1;
+                    } else {
+                        cur.push(c);
+                        i = i + 1;
+                    };
+                };
+            };
+            if (.len(cur) > 0) { toks.push(.str_from_bytes(cur)); } else {};
+        };
+    };
+    return toks;
+};
+
+fun match_regex_str(pattern: str, text: str): MatchStep = {
+    var prog: grid::RegexProg = grid::regex_compile(pattern, false);
+    if (not prog.valid) {
+        return { ok = false, val = false, pos = 0, err = "invalid regex: " + pattern };
+    } else {};
+    var tbs: vec[int] = .str_bytes(text);
+    var hit: vec[int] = grid::regex_find_at([bor]prog, [bor]tbs, 0);
+    return { ok = true, val = .len(hit) >= 2, pos = 0, err = "" };
+};
+
+fun eval_match_atom(atom: str, tgt[bor]: MatchTarget): MatchStep = {
+    var col: int = std::strn::find(atom, ":");
+    if (col <= 0) {
+        return { ok = false, val = false, pos = 0, err = "expected field:value, got: " + atom };
+    } else {};
+    var field: str = std::strn::sub(atom, 0, col);
+    var val: str = std::strn::sub(atom, col + 1, .len(atom) - col - 1);
+    if (field == "id") {
+        var n: int = std::strn::to_int(val, 0 - 1);
+        if (n < 0) { return { ok = false, val = false, pos = 0, err = "invalid id: " + val }; } else {};
+        return { ok = true, val = tgt.id == n, pos = 0, err = "" };
+    } else {};
+    if (field == "pid") {
+        var n: int = std::strn::to_int(val, 0 - 1);
+        if (n < 0) { return { ok = false, val = false, pos = 0, err = "invalid pid: " + val }; } else {};
+        return { ok = true, val = tgt.pid == n, pos = 0, err = "" };
+    } else {};
+    if (field == "title") { return match_regex_str(val, tgt.title); } else {};
+    if (field == "cwd") { return match_regex_str(val, normalize_match_cwd(tgt.cwd)); } else {};
+    if (field == "cmdline" or field == "fg") { return match_regex_str(val, tgt.cmdline); } else {};
+    if (field == "state") {
+        if (val == "focused") { return { ok = true, val = tgt.focused, pos = 0, err = "" }; } else {};
+        if (val == "unfocused") { return { ok = true, val = not tgt.focused, pos = 0, err = "" }; } else {};
+        if (val == "active") { return { ok = true, val = tgt.active, pos = 0, err = "" }; } else {};
+        if (val == "inactive") { return { ok = true, val = not tgt.active, pos = 0, err = "" }; } else {};
+        if (val == "alt") { return { ok = true, val = tgt.in_alt, pos = 0, err = "" }; } else {};
+        if (val == "running") { return { ok = true, val = tgt.cmd_running, pos = 0, err = "" }; } else {};
+        if (val == "prompt") { return { ok = true, val = tgt.in_prompt, pos = 0, err = "" }; } else {};
+        return { ok = false, val = false, pos = 0, err = "unknown state: " + val };
+    } else {};
+    if (field == "var") {
+        var eq: int = std::strn::find(val, "=");
+        var ks: vec[str] = tgt.user_var_keys;
+        var vs: vec[str] = tgt.user_var_vals;
+        var kn: int = .len(ks);
+        if (eq < 0) {
+            var[mut] i: int = 0;
+            loop (i < kn) {
+                if (ks[i] == val) { return { ok = true, val = true, pos = 0, err = "" }; } else {};
+                i = i + 1;
+            };
+            return { ok = true, val = false, pos = 0, err = "" };
+        } else {};
+        var vk: str = std::strn::sub(val, 0, eq);
+        var vp: str = std::strn::sub(val, eq + 1, .len(val) - eq - 1);
+        var[mut] i: int = 0;
+        loop (i < kn and i < .len(vs)) {
+            if (ks[i] == vk) { return match_regex_str(vp, vs[i]); } else {};
+            i = i + 1;
+        };
+        return { ok = true, val = false, pos = 0, err = "" };
+    } else {};
+    return { ok = false, val = false, pos = 0, err = "unknown match field: " + field };
+};
+
+fun eval_primary(toks[bor]: vec[str], pos: int, tgt[bor]: MatchTarget): MatchStep = {
+    if (pos >= .len(toks)) {
+        return { ok = false, val = false, pos = pos, err = "unexpected end of match expression" };
+    } else {};
+    var tok: str = toks[pos];
+    if (tok == "(") {
+        var inner: MatchStep = eval_or(toks, pos + 1, tgt);
+        if (not inner.ok) { return inner; } else {};
+        if (inner.pos >= .len(toks) or toks[inner.pos] != ")") {
+            return { ok = false, val = false, pos = inner.pos, err = "missing ')'" };
+        } else {};
+        return { ok = true, val = inner.val, pos = inner.pos + 1, err = "" };
+    } else {};
+    var r: MatchStep = eval_match_atom(tok, tgt);
+    return { ok = r.ok, val = r.val, pos = pos + 1, err = r.err };
+};
+
+fun eval_not(toks[bor]: vec[str], pos: int, tgt[bor]: MatchTarget): MatchStep = {
+    if (pos < .len(toks) and toks[pos] == "not") {
+        var sub: MatchStep = eval_not(toks, pos + 1, tgt);
+        if (not sub.ok) { return sub; } else {};
+        return { ok = true, val = not sub.val, pos = sub.pos, err = "" };
+    } else {};
+    return eval_primary(toks, pos, tgt);
+};
+
+fun eval_and(toks[bor]: vec[str], pos: int, tgt[bor]: MatchTarget): MatchStep = {
+    var[mut] cur: MatchStep = eval_not(toks, pos, tgt);
+    if (not cur.ok) { return cur; } else {};
+    loop (cur.pos < .len(toks) and toks[cur.pos] == "and") {
+        var rhs: MatchStep = eval_not(toks, cur.pos + 1, tgt);
+        if (not rhs.ok) { return rhs; } else {};
+        cur = { ok = true, val = cur.val and rhs.val, pos = rhs.pos, err = "" };
+    };
+    return cur;
+};
+
+fun eval_or(toks[bor]: vec[str], pos: int, tgt[bor]: MatchTarget): MatchStep = {
+    var[mut] cur: MatchStep = eval_and(toks, pos, tgt);
+    if (not cur.ok) { return cur; } else {};
+    loop (cur.pos < .len(toks) and toks[cur.pos] == "or") {
+        var rhs: MatchStep = eval_and(toks, cur.pos + 1, tgt);
+        if (not rhs.ok) { return rhs; } else {};
+        cur = { ok = true, val = cur.val or rhs.val, pos = rhs.pos, err = "" };
+    };
+    return cur;
+};
+
+fun[exp] eval_match_expr(expr: str, tgt[bor]: MatchTarget): MatchEvalResult = {
+    var s: str = std::strn::trim(expr);
+    if (.len(s) == 0) {
+        return { ok = true, matched = tgt.active, err = "" };
+    } else {};
+    var toks: vec[str] = match_tokenize(s);
+    if (.len(toks) == 0) {
+        return { ok = false, matched = false, err = "empty match expression" };
+    } else {};
+    var r: MatchStep = eval_or([bor]toks, 0, tgt);
+    if (not r.ok) {
+        return { ok = false, matched = false, err = r.err };
+    } else {};
+    if (r.pos != .len(toks)) {
+        return { ok = false, matched = false, err = "unexpected token: " + toks[r.pos] };
+    } else {};
+    return { ok = true, matched = r.val, err = "" };
+};

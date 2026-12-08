@@ -1,7 +1,84 @@
 // Native Wayland clipboard over wl_data_device / wl_data_source / wl_data_offer.
 
+fun append_unique_mime(list_in: vec[str], mime: str): vec[str] = {
+    var[mut] list: vec[str] = list_in;
+    if (.len(mime) == 0 or .len(list) >= 64) { return list; } else {};
+    var n: int = .len(list);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (list[i] == mime) { return list; } else {};
+        i = i + 1;
+    };
+    list.push(mime);
+    return list;
+};
+
+fun is_text_mime_alias(m: str): bol = {
+    return m == "text/plain" or m == "text/plain;charset=utf-8" or m == "UTF8_STRING";
+};
+
+fun find_owned_mime_bytes(
+    mimes[bor]: vec[str],
+    datas[bor]: vec[vec[int]],
+    req_mime: str,
+    fallback_text: str,
+): vec[int] = {
+    var n: int = .len(mimes);
+    var[mut] i: int = 0;
+    loop (i < n and i < .len(datas)) {
+        if (mimes[i] == req_mime) { return datas[i]; } else {};
+        i = i + 1;
+    };
+    if (is_text_mime_alias(req_mime)) {
+        var[mut] j: int = 0;
+        loop (j < n and j < .len(datas)) {
+            if (is_text_mime_alias(mimes[j])) { return datas[j]; } else {};
+            j = j + 1;
+        };
+    } else {};
+    if (n == 0 and .len(fallback_text) > 0) {
+        return .str_bytes(fallback_text);
+    } else {};
+    return {};
+};
+
+pro write_all_fd(fd: int, data[bor]: vec[int]): non = {
+    var total: int = .len(data);
+    if (total == 0) { return; } else {};
+    var nb: int = std::unix::set_nonblock(fd, true);
+    var[mut] off: int = 0;
+    var[mut] stalls: int = 0;
+    loop (off < total and stalls < 20) {
+        var ready: vec[int] = std::unix::poll({ fd }, { std::unix::POLL_OUT }, 100);
+        if (.len(ready) < 2) {
+            stalls = stalls + 1;
+        } else {
+            var rev: int = ready[1];
+            if (.bit_and(rev, std::unix::POLL_ERR) != 0 or .bit_and(rev, std::unix::POLL_HUP) != 0) { break; } else {};
+            var end: int = .min(total, off + 8192);
+            var[mut] chunk: vec[int] = {};
+            var[mut] i: int = off;
+            loop (i < end) { chunk.push(data[i]); i = i + 1; };
+            var w: int = std::unix::write(fd, chunk);
+            if (w > 0) {
+                off = off + w;
+                stalls = 0;
+            } else {
+                if (std::os::error_kind() == std::os::ERR_WOULD_BLOCK) {
+                    stalls = stalls + 1;
+                } else {
+                    break;
+                };
+            };
+        };
+    };
+    return;
+};
+
 pro[exp] (Client[mut, bor])set_clipboard(text: str): non = {
     self.clip_owned = text;
+    self.clip_owned_mimes = {};
+    self.clip_owned_data = {};
     if (self.sock < 0 or self.data_mgr_id == 0 or self.data_dev_id == 0) {
         return;
     } else {};
@@ -33,10 +110,10 @@ pro[exp] (Client[mut, bor])set_clipboard(text: str): non = {
     return;
 };
 
-pro read_fd_pipe(rfd: int): str = {
+pro read_fd_pipe_bytes(rfd: int): vec[int] = {
     var[mut] out: vec[int] = {};
     var[mut] tries: int = 0;
-    loop (tries < 32) {
+    loop (tries < 2048 and .len(out) < 16777216) {
         var ready: vec[int] = std::unix::poll({ rfd }, { std::unix::POLL_IN }, 100);
         if (.len(ready) == 0) { break; } else {};
         var chunk: vec[int] = std::unix::read(rfd, 8192);
@@ -49,6 +126,11 @@ pro read_fd_pipe(rfd: int): str = {
         };
         tries = tries + 1;
     };
+    return out;
+};
+
+pro read_fd_pipe(rfd: int): str = {
+    var out: vec[int] = read_fd_pipe_bytes(rfd);
     if (.len(out) == 0) { return ""; } else {};
     return .str_from_bytes(out);
 };
@@ -83,5 +165,95 @@ pro[exp] (Client[mut, bor])read_clipboard(): str = {
     if (.len(res) == 0) {
         return self.clip_owned;
     } else {};
+    return res;
+};
+
+pro[exp] (Client[mut, bor])set_clipboard_multi(mimes[bor]: vec[str], datas[bor]: vec[vec[int]]): non = {
+    var[mut] cm: vec[str] = {};
+    var[mut] cd: vec[vec[int]] = {};
+    var n: int = .len(mimes);
+    var[mut] has_plain: bol = false;
+    var[mut] has_utf8: bol = false;
+    var[mut] has_ustr: bol = false;
+    self.clip_owned = "";
+    var[mut] i: int = 0;
+    loop (i < n and i < .len(datas)) {
+        var m: str = mimes[i];
+        cm.push(m);
+        cd.push(datas[i]);
+        if (m == "text/plain") { has_plain = true; } else {};
+        if (m == "text/plain;charset=utf-8") { has_utf8 = true; } else {};
+        if (m == "UTF8_STRING") { has_ustr = true; } else {};
+        if (is_text_mime_alias(m) and .len(self.clip_owned) == 0) {
+            self.clip_owned = .str_from_bytes(datas[i]);
+        } else {};
+        i = i + 1;
+    };
+    self.clip_owned_mimes = cm;
+    self.clip_owned_data = cd;
+    if (self.sock < 0 or self.data_mgr_id == 0 or self.data_dev_id == 0) { return; } else {};
+    if (self.data_src_id != 0) {
+        var empty: vec[int] = {};
+        var d: int = send_msg(self.sock, self.data_src_id, 1, [bor]empty);
+        self.data_src_id = 0;
+    } else {};
+    var src_id: int = self.alloc_id();
+    var[mut] cr: WireBuf = wire_buf();
+    cr.u32(src_id);
+    if (send_msg(self.sock, self.data_mgr_id, 0, [bor]cr.bytes) < 0) { return; } else {};
+    self.data_src_id = src_id;
+    var[mut] oi: int = 0;
+    loop (oi < .len(cm)) {
+        var[mut] mw: WireBuf = wire_buf();
+        mw.text(cm[oi]);
+        var s: int = send_msg(self.sock, src_id, 0, [bor]mw.bytes);
+        oi = oi + 1;
+    };
+    if (has_plain and not has_utf8) {
+        var[mut] mw: WireBuf = wire_buf();
+        mw.text("text/plain;charset=utf-8");
+        var s: int = send_msg(self.sock, src_id, 0, [bor]mw.bytes);
+    } else {};
+    if ((has_plain or has_utf8) and not has_ustr) {
+        var[mut] mw: WireBuf = wire_buf();
+        mw.text("UTF8_STRING");
+        var s: int = send_msg(self.sock, src_id, 0, [bor]mw.bytes);
+    } else {};
+    var[mut] sel: WireBuf = wire_buf();
+    sel.u32(src_id);
+    sel.u32(self.last_serial);
+    var s3: int = send_msg(self.sock, self.data_dev_id, 1, [bor]sel.bytes);
+    return;
+};
+
+fun[exp] (Client[bor])list_clipboard_mimes(): vec[str] = {
+    if (self.data_src_id != 0) {
+        if (.len(self.clip_owned_mimes) > 0) { return self.clip_owned_mimes; } else {};
+        if (.len(self.clip_owned) > 0) { return { "text/plain;charset=utf-8", "UTF8_STRING" }; } else {};
+        return {};
+    } else {};
+    return self.sel_offer_mimes;
+};
+
+pro[exp] (Client[mut, bor])read_clipboard_mime(mime: str): vec[int] = {
+    if (self.data_src_id != 0) {
+        var fb: str = self.clip_owned;
+        return find_owned_mime_bytes([bor]self.clip_owned_mimes, [bor]self.clip_owned_data, mime, fb);
+    } else {};
+    if (self.sock < 0 or self.sel_offer_id == 0) { return {}; } else {};
+    var pipe_fds: vec[int] = std::unix::socketpair(std::unix::SOCK_STREAM);
+    if (.len(pipe_fds) < 2 or pipe_fds[0] < 0 or pipe_fds[1] < 0) { return {}; } else {};
+    var rfd: int = pipe_fds[0];
+    var wfd: int = pipe_fds[1];
+    var[mut] req: WireBuf = wire_buf();
+    req.text(mime);
+    var sent: int = send_msg_fd(self.sock, self.sel_offer_id, 1, [bor]req.bytes, wfd);
+    var cw: int = std::unix::close(wfd);
+    if (sent < 0) {
+        var cr: int = std::unix::close(rfd);
+        return {};
+    } else {};
+    var res: vec[int] = read_fd_pipe_bytes(rfd);
+    var cr2: int = std::unix::close(rfd);
     return res;
 };

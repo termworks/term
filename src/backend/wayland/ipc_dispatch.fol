@@ -1,0 +1,312 @@
+// IPC remote-control 15-command dispatcher and tab target serializer.
+
+fun make_match_target(
+    id: int,
+    pid: int,
+    title: str,
+    focused: bol,
+    active: bol,
+    scr[bor]: grid::Screen,
+): ipc::MatchTarget = {
+    return {
+        id = id,
+        pid = pid,
+        title = title,
+        cwd = scr.cwd,
+        cmdline = scr.shell.last_cmdline,
+        focused = focused,
+        active = active,
+        in_alt = scr.in_alt,
+        cmd_running = scr.shell.cmd_running,
+        in_prompt = scr.shell.in_prompt,
+        user_var_keys = scr.user_var_keys,
+        user_var_vals = scr.user_var_vals,
+    };
+};
+
+fun format_tab_json(
+    id: int,
+    pid: int,
+    title: str,
+    focused: bol,
+    active: bol,
+    scr[bor]: grid::Screen,
+): str = {
+    var ks: vec[str] = scr.user_var_keys;
+    var vs: vec[str] = scr.user_var_vals;
+    var[mut] uvs: str = "{";
+    var[mut] i: int = 0;
+    loop (i < .len(ks) and i < .len(vs)) {
+        if (i > 0) { uvs = uvs + ","; } else {};
+        uvs = uvs + ipc::json_str(ks[i]) + ":" + ipc::json_str(vs[i]);
+        i = i + 1;
+    };
+    uvs = uvs + "}";
+    return "{\"id\":" + std::fmt::int_to_str(id)
+    + ",\"tab_id\":" + std::fmt::int_to_str(id)
+    + ",\"pid\":" + std::fmt::int_to_str(pid)
+    + ",\"title\":" + ipc::json_str(title)
+    + ",\"cwd\":" + ipc::json_str(ipc::normalize_match_cwd(scr.cwd))
+    + ",\"cols\":" + std::fmt::int_to_str(scr.cols)
+    + ",\"rows\":" + std::fmt::int_to_str(scr.rows)
+    + ",\"focused\":" + ipc::json_bool(focused)
+    + ",\"active\":" + ipc::json_bool(active)
+    + ",\"in_alt\":" + ipc::json_bool(scr.in_alt)
+    + ",\"fg_cmd\":" + ipc::json_str(scr.shell.last_cmdline)
+    + ",\"progress_state\":" + std::fmt::int_to_str(scr.progress_state)
+    + ",\"user_vars\":" + uvs + "}";
+};
+
+pro (WaylandCtx[mut, bor])apply_ipc_colors(cfg: app::Config, reset: bol, colors_raw: str): non = {
+    if (reset) {
+        var pal: vec[int] = cfg.palette;
+        self.screen.apply_full_theme(
+            cfg.fg_rgb, cfg.bg_rgb, cfg.cursor_shape, [bor]pal,
+            cfg.cursor_rgb, cfg.cursor_text_rgb, cfg.sel_bg_rgb, cfg.sel_fg_rgb, false,
+        );
+        return;
+    } else {};
+    var cobj: ipc::JsonObj = ipc::json_parse_obj(colors_raw);
+    if (not cobj.ok) { return; } else {};
+    var ks: vec[str] = cobj.keys;
+    var vs: vec[str] = cobj.vals;
+    var[mut] i: int = 0;
+    loop (i < .len(ks) and i < .len(vs)) {
+        var k: str = ks[i];
+        var rgb: int = config::parse_hex_rgb(vs[i], 0 - 1);
+        if (rgb >= 0) {
+            self.screen.set_color_override(k, rgb);
+        } else {};
+        i = i + 1;
+    };
+    self.screen.rebuild_resolved_palette();
+    self.screen.sync_cur_colors();
+    self.screen.mark_all_dirty();
+    return;
+};
+
+fun parse_ipc_rel_size(spec: str, cur: int, base: int, lo: int, hi: int): int = {
+    var s: str = std::strn::trim(spec);
+    if (s == "0" or s == "default") { return base; } else {};
+    if (std::strn::starts_with(s, "+") and .len(s) > 1) {
+        var d: int = std::strn::to_int(std::strn::sub(s, 1, .len(s) - 1), 0);
+        return .max(lo, .min(hi, cur + d));
+    } else {};
+    if (std::strn::starts_with(s, "-") and .len(s) > 1) {
+        var d: int = std::strn::to_int(std::strn::sub(s, 1, .len(s) - 1), 0);
+        return .max(lo, .min(hi, cur - d));
+    } else {};
+    if (std::strn::find(s, ".") >= 0) {
+        var dot: int = std::strn::find(s, ".");
+        var w: int = std::strn::to_int(std::strn::sub(s, 0, dot), 0);
+        var fp: str = std::strn::sub(s, dot + 1, .len(s) - dot - 1);
+        var[mut] f: int = 0;
+        if (.len(fp) == 1) { f = std::strn::to_int(fp, 0) * 10; } else {};
+        if (.len(fp) >= 2) { f = std::strn::to_int(std::strn::sub(fp, 0, 2), 0); } else {};
+        return .max(lo, .min(hi, (w * 100) + f));
+    } else {};
+    var v: int = std::strn::to_int(s, 0 - 1);
+    if (v < 0) { return 0 - 1; } else {};
+    return .max(lo, .min(hi, v));
+};
+
+pro (WaylandCtx[mut, bor])dispatch_ipc_command(
+    cur_master: int,
+    cur_child: int,
+    cfg: app::Config,
+    pcfg: app::Config,
+    base_font_size: int,
+    base_opacity: int,
+    line: str,
+    from_dcs: bol,
+): str = {
+    var req: ipc::IpcRequest = ipc::parse_ipc_request(line);
+    if (not req.ok) { return ipc::format_ipc_err(req.err); } else {};
+    var auth_err: str = ipc::check_ipc_auth(cfg.ipc, from_dcs, req.pw);
+    if (.len(auth_err) > 0) { return ipc::format_ipc_err(auth_err); } else {};
+    var args: ipc::JsonObj = ipc::json_parse_obj(req.args_raw);
+    var cmd: str = req.cmd;
+    var act_id: int = self.tabs.active_id();
+    var act_title: str = self.screen.title;
+    var act_foc: bol = self.client.focused;
+    var act_tgt: ipc::MatchTarget = make_match_target(act_id, cur_child, act_title, act_foc, true, [bor]self.screen);
+
+    if (cmd == "ls") {
+        var[mut] out: str = "[";
+        var[mut] count: int = 0;
+        var ms: vec[TabMeta] = self.tabs.metas;
+        var bgs: vec[BgTab] = self.tabs.bg_tabs;
+        var[mut] mi: int = 0;
+        loop (mi < .len(ms)) {
+            var m: TabMeta = ms[mi];
+            var is_act: bol = (mi == self.tabs.active_idx);
+            var[mut] ok_m: bol = true;
+            var[mut] item: str = "";
+            if (is_act) {
+                if (.len(req.match_expr) > 0) {
+                    var mr: ipc::MatchEvalResult = ipc::eval_match_expr(req.match_expr, [bor]act_tgt);
+                    if (not mr.ok) { return ipc::format_ipc_err(mr.err); } else {};
+                    ok_m = mr.matched;
+                } else {};
+                if (ok_m) { item = format_tab_json(m.id, cur_child, act_title, act_foc, true, [bor]self.screen); } else {};
+            } else {
+                var bgi: int = self.tabs.find_bg_by_id(m.id);
+                if (bgi >= 0 and bgi < .len(bgs)) {
+                    var bg: BgTab = bgs[bgi];
+                    var bg_child: int = bg.child;
+                    var btgt: ipc::MatchTarget = make_match_target(m.id, bg_child, m.title, act_foc, false, [bor]bg.screen);
+                    if (.len(req.match_expr) > 0) {
+                        var mr: ipc::MatchEvalResult = ipc::eval_match_expr(req.match_expr, [bor]btgt);
+                        if (not mr.ok) { return ipc::format_ipc_err(mr.err); } else {};
+                        ok_m = mr.matched;
+                    } else {};
+                    if (ok_m) { item = format_tab_json(m.id, bg_child, m.title, act_foc, false, [bor]bg.screen); } else {};
+                } else { ok_m = false; };
+            };
+            if (ok_m and .len(item) > 0) {
+                if (count > 0) { out = out + ","; } else {};
+                out = out + item;
+                count = count + 1;
+            } else {};
+            mi = mi + 1;
+        };
+        return ipc::format_ipc_ok(out + "]");
+    } else {};
+
+    if (cmd == "load-config") { self.st.set_pending_reload(true); return ipc::format_ipc_ok("true"); } else {};
+    if (cmd == "set-font-size") {
+        var spec: str = ipc::json_get_str([bor]args, "spec", "0");
+        var next: int = parse_ipc_rel_size(spec, cfg.font_size, base_font_size, 8, 72);
+        if (next < 8) { return ipc::format_ipc_err("invalid font size: " + spec); } else {};
+        self.st.set_zoom(next);
+        return ipc::format_ipc_ok("{\"font_size\":" + std::fmt::int_to_str(next) + "}");
+    } else {};
+    if (cmd == "set-background-opacity") {
+        if (not cfg.dynamic_background_opacity) { return ipc::format_ipc_err("dynamic_background_opacity is disabled"); } else {};
+        var spec: str = ipc::json_get_str([bor]args, "spec", "default");
+        var next: int = parse_ipc_rel_size(spec, cfg.opacity, base_opacity, 0, 100);
+        if (next < 0) { return ipc::format_ipc_err("invalid opacity: " + spec); } else {};
+        self.st.set_pending_opacity(next);
+        return ipc::format_ipc_ok("{\"opacity\":" + std::fmt::int_to_str(next) + "}");
+    } else {};
+    if (cmd == "launch" or cmd == "new-tab") {
+        var ltype: str = ipc::json_get_str([bor]args, "type", "window");
+        var lcwd: str = ipc::json_get_str([bor]args, "cwd", "");
+        var ltitle: str = ipc::json_get_str([bor]args, "title", "");
+        var largv: vec[str] = ipc::json_parse_str_array(ipc::json_get_raw([bor]args, "argv"));
+        if (cmd == "new-tab" or ltype == "tab") {
+            self.st.set_tab_op(TAB_OP_NEW, 0);
+            return ipc::format_ipc_ok("{\"queued\":true}");
+        } else {};
+        var pid: int = spawn_coordinated_window(lcwd, ltitle, cfg.app_class, [bor]largv);
+        self.watchers.track_pid(pid);
+        return ipc::format_ipc_ok("{\"id\":" + std::fmt::int_to_str(pid) + "}");
+    } else {};
+    if (cmd == "focus-tab") {
+        var target: str = ipc::json_get_str([bor]args, "target", "");
+        if (target == "next") { self.st.set_tab_op(TAB_OP_NEXT, 0); return ipc::format_ipc_ok("true"); } else {};
+        if (target == "prev") { self.st.set_tab_op(TAB_OP_PREV, 0); return ipc::format_ipc_ok("true"); } else {};
+        var idx_v: int = ipc::json_get_int([bor]args, "index", 0 - 1);
+        if (idx_v >= 0) { self.st.set_tab_op(TAB_OP_GOTO, idx_v); return ipc::format_ipc_ok("true"); } else {};
+        return ipc::format_ipc_err("focus-tab requires next, prev, or index");
+    } else {};
+
+    var act_mr: ipc::MatchEvalResult = ipc::eval_match_expr(req.match_expr, [bor]act_tgt);
+    if (not act_mr.ok) { return ipc::format_ipc_err(act_mr.err); } else {};
+    var act_hit: bol = act_mr.matched;
+
+    if (cmd == "get-text") {
+        if (not act_hit) { return ipc::format_ipc_err("no matched tab"); } else {};
+        var ext: str = ipc::json_get_str([bor]args, "extent", "screen");
+        var ansi: bol = ipc::json_get_bool([bor]args, "ansi", false);
+        var[mut] txt: str = "";
+        if (ext == "all") { txt = self.screen.dump_scrollback_ansi(ansi, false); } else {
+            if (ext == "selection") { txt = self.screen.selected_text_ext(false); } else {
+                if (ext == "last_cmd_output") { txt = self.screen.dump_scrollback_ansi(ansi, true); } else {
+                    txt = self.screen.dump_viewport_ansi(ansi);
+                };
+            };
+        };
+        return ipc::format_ipc_ok("{\"text\":" + ipc::json_str(txt) + "}");
+    } else {};
+    if (cmd == "send-text") {
+        var text: str = ipc::json_get_str([bor]args, "text", "");
+        var brk: bol = ipc::json_get_bool([bor]args, "bracketed", false);
+        var[mut] sent: int = 0;
+        if (act_hit) {
+            var bs: vec[int] = input::wrap_paste(text, brk and self.screen.bracketed_paste);
+            write_all_pty(cur_master, [bor]bs);
+            sent = sent + 1;
+        } else {};
+        return ipc::format_ipc_ok("{\"sent\":" + std::fmt::int_to_str(sent) + "}");
+    } else {};
+    if (cmd == "send-key") {
+        var keys: vec[str] = ipc::json_parse_str_array(ipc::json_get_raw([bor]args, "keys"));
+        if (act_hit) {
+            var[mut] ki: int = 0;
+            loop (ki < .len(keys)) {
+                var st: input::KeyStroke = input::parse_key_stroke(keys[ki]);
+                if (st.match_kind != 0) {
+                    var[mut] cp: int = 0;
+                    if (st.match_kind == input::KEY_MATCH_CP) { cp = st.key_code; } else {};
+                    var seq: vec[int] = input::encode_key_full(
+                        st.evdev_fallback, cp, cp, cp, cp, 0, st.mods, input::KEY_EV_PRESS,
+                        self.screen.app_cursor_keys, self.screen.app_keypad, self.screen.kitty_kbd_flags,
+                        self.screen.modify_other_keys, self.screen.backarrow_bs, self.screen.lnm,
+                    );
+                    if (.len(seq) > 0) { write_all_pty(cur_master, [bor]seq); } else {};
+                } else {};
+                ki = ki + 1;
+            };
+        } else {};
+        return ipc::format_ipc_ok("true");
+    } else {};
+    if (cmd == "set-colors") {
+        if (act_hit) {
+            self.apply_ipc_colors(cfg, ipc::json_get_bool([bor]args, "reset", false), ipc::json_get_raw([bor]args, "colors"));
+            self.st.set_full_upload(true);
+            self.client.mark_dirty();
+        } else {};
+        return ipc::format_ipc_ok("true");
+    } else {};
+    if (cmd == "set-window-title") {
+        var title: str = ipc::json_get_str([bor]args, "title", "");
+        if (act_hit and .len(title) > 0) {
+            self.screen.set_title(title);
+            self.tabs.sync_active_title(title);
+            self.client.set_title(title);
+            self.client.mark_dirty();
+            self.watchers.fire(cfg, app::WATCH_TITLE, act_id, title, self.screen.cwd, self.screen.cols, self.screen.rows, self.client.focused, "", "", "", "", "", "");
+        } else {};
+        return ipc::format_ipc_ok("true");
+    } else {};
+    if (cmd == "create-marker") {
+        if (act_hit) {
+            var mslot: int = ipc::json_get_int([bor]args, "slot", 1);
+            var mpat: str = ipc::json_get_str([bor]args, "pattern", "");
+            var mic: bol = ipc::json_get_bool([bor]args, "icase", false);
+            self.screen.clear_markers(mslot);
+            if (not self.screen.toggle_marker(mslot, mpat, mic)) {
+                return ipc::format_ipc_err("invalid regex");
+            } else {};
+            self.st.set_full_upload(true);
+            self.client.mark_dirty();
+        } else {};
+        return ipc::format_ipc_ok("true");
+    } else {};
+    if (cmd == "remove-marker") {
+        if (act_hit) {
+            self.screen.clear_markers(ipc::json_get_int([bor]args, "slot", 0));
+            self.st.set_full_upload(true);
+            self.client.mark_dirty();
+        } else {};
+        return ipc::format_ipc_ok("true");
+    } else {};
+    if (cmd == "close-window") {
+        if (act_hit) {
+            if (self.tabs.count() > 1) { self.st.set_tab_op(TAB_OP_CLOSE, 0); } else { self.client.mark_closed(); };
+        } else {};
+        return ipc::format_ipc_ok("true");
+    } else {};
+    return ipc::format_ipc_err("unknown command: " + cmd);
+};

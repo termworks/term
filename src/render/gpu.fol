@@ -96,7 +96,7 @@ pro draw_kitty_tier(
     return;
 };
 
-pro[exp] draw_screen_gpu_ex(
+pro[exp] draw_screen_gpu_tabs(
     gpu[bor]: plat::GpuRenderer,
     media[bor]: plat::MediaStore,
     face[bor]: plat::FontFace,
@@ -112,6 +112,9 @@ pro[exp] draw_screen_gpu_ex(
     sb_hover: bol,
     sb_drag: bol,
     bell_start_ms: int,
+    tab_titles[bor]: vec[str],
+    tab_bells[bor]: vec[int],
+    tab_active_idx: int,
 ): non = {
     var rows: int = screen.rows;
     var cols: int = screen.cols;
@@ -120,12 +123,15 @@ pro[exp] draw_screen_gpu_ex(
     var cw: int = cfg.cell_w;
     var ch: int = cfg.cell_h;
     var pad: int = cfg.padding;
-    var pr: app::PadRect = app::compute_padding(fb_w, fb_h, pad, cw, ch, cols, rows, cfg.window_padding_balance);
+    var row_off: int = app::compute_tab_bar_rows(.len(tab_titles));
+    var gpu_rows: int = rows + row_off;
+    var pr: app::PadRect = app::compute_padding(fb_w, fb_h, pad, cw, ch, cols, gpu_rows, cfg.window_padding_balance);
+    var scr_pr: app::PadRect = { left = pr.left, top = pr.top + (row_off * ch), right = pr.right, bottom = pr.bottom };
 
-    plat::term_gpu_set_grid(gpu, to_i32(cols), to_i32(rows), to_i32(cw), to_i32(ch), to_i32(pad));
+    plat::term_gpu_set_grid(gpu, to_i32(cols), to_i32(gpu_rows), to_i32(cw), to_i32(ch), to_i32(pad));
     apply_gpu_config(gpu, cfg);
     sync_gpu_visuals(gpu, cfg, screen, focused);
-    plat::term_gpu_set_cursor_pos(gpu, to_i32(screen.cur_col), to_i32(screen.cur_row));
+    plat::term_gpu_set_cursor_pos(gpu, to_i32(screen.cur_col), to_i32(screen.cur_row + row_off));
     var[mut] eff_sel_bg: int = cfg.sel_bg_rgb;
     if (screen.sel_bg_override >= 0) { eff_sel_bg = screen.sel_bg_override; } else {};
     var[mut] eff_sel_fg: int = cfg.sel_fg_rgb;
@@ -184,7 +190,9 @@ pro[exp] draw_screen_gpu_ex(
     var[mut] bar_fg: int = 0x0e1015;
     if (banner_kind != app::BANNER_NONE) {
         bar_bytes = .str_bytes(screen.banner_text);
-        if (banner_kind == app::BANNER_CLOSE) { bar_bg = 0xf7768e; } else { bar_bg = 0xe0af68; };
+        if (banner_kind == app::BANNER_CLOSE) { bar_bg = 0xf7768e; } else {
+            if (banner_kind == app::BANNER_FILE_XFER) { bar_bg = 0x7dcfff; } else { bar_bg = 0xe0af68; };
+        };
     } else {
         if (hints_active) {
             bar_bytes = build_hints_bar_bytes([bor]screen.hints);
@@ -326,10 +334,15 @@ pro[exp] draw_screen_gpu_ex(
                 row_buf.push(cluster_tail[ti]);
                 ti = ti + 1;
             };
-            plat::term_gpu_upload_row(gpu, face, to_i32(r), [bor]row_buf);
+            plat::term_gpu_upload_row(gpu, face, to_i32(r + row_off), [bor]row_buf);
         } else {};
         r = r + 1;
     };
+    if (row_off > 0) {
+        upload_tab_bar_gpu(gpu, face, cols, tab_titles, tab_bells, tab_active_idx);
+    } else {};
+    upload_inspector_gpu(gpu, face, cols, rows, row_off, screen);
+    upload_palette_gpu(gpu, face, cols, rows, row_off, cfg, screen);
 
     var[mut] cur_mode: int = 0;
     if (screen.cur_visible and screen.view_offset == 0 and not search_active) {
@@ -358,28 +371,30 @@ pro[exp] draw_screen_gpu_ex(
     var[mut] clear_bg: int = def_bg;
     if (rev_video) { clear_bg = def_fg; } else {};
 
-    var draws: vec[kitty::KittyResolvedDraw] = screen.resolve_kitty_draws(pr.left, pr.top, cw, ch);
+    var draws: vec[kitty::KittyResolvedDraw] = screen.resolve_kitty_draws(scr_pr.left, scr_pr.top, cw, ch);
     var use_two_pass: bol = .len(draws) > 0 or plat::term_gpu_has_bg_image(gpu) != 0 or cfg.cursor_trail > 0;
     plat::term_gpu_begin_frame(gpu, to_i32(slot), to_i32(clear_bg), to_i32(cfg.opacity));
     if (not use_two_pass) {
         plat::term_gpu_draw_cells_pass(
-            gpu, to_i32(screen.cur_col), to_i32(screen.cur_row), to_i32(cur_rgb), to_i32(cur_mode), 2,
+            gpu, to_i32(screen.cur_col), to_i32(screen.cur_row + row_off), to_i32(cur_rgb), to_i32(cur_mode), 2,
         );
     } else {
         draw_kitty_tier(gpu, media, [bor]draws, 0);
         plat::term_gpu_draw_cells_pass(
-            gpu, to_i32(screen.cur_col), to_i32(screen.cur_row), to_i32(cur_rgb), to_i32(cur_mode), 0,
+            gpu, to_i32(screen.cur_col), to_i32(screen.cur_row + row_off), to_i32(cur_rgb), to_i32(cur_mode), 0,
         );
         draw_kitty_tier(gpu, media, [bor]draws, 1);
         plat::term_gpu_draw_cells_pass(
-            gpu, to_i32(screen.cur_col), to_i32(screen.cur_row), to_i32(cur_rgb), to_i32(cur_mode), 1,
+            gpu, to_i32(screen.cur_col), to_i32(screen.cur_row + row_off), to_i32(cur_rgb), to_i32(cur_mode), 1,
         );
         draw_kitty_tier(gpu, media, [bor]draws, 2);
     };
-    draw_sized_spans_gpu(gpu, face, pr, cw, ch, cfg, screen);
+    draw_sized_spans_gpu(gpu, face, scr_pr, cw, ch, cfg, screen);
+    draw_extra_cursors_gpu(gpu, pr, cw, ch, row_off, cfg, screen, focused, blink_on);
+    draw_s8_post_rects_gpu(gpu, pr, fb_w, fb_h, cw, ch, cols, rows, row_off, screen);
     if (toast_row >= 0 and toast_c1 >= toast_c0 and not has_bottom_bar) {
-        var tx: int = pr.left + (toast_c0 * cw);
-        var ty: int = pr.top + (toast_row * ch);
+        var tx: int = scr_pr.left + (toast_c0 * cw);
+        var ty: int = scr_pr.top + (toast_row * ch);
         var tw: int = (toast_c1 - toast_c0 + 1) * cw;
         plat::term_gpu_draw_rect_blend(gpu, to_i32(tx), to_i32(ty), to_i32(tw), 1, to_i32(0x3b4261), 220);
     } else {};
@@ -389,6 +404,32 @@ pro[exp] draw_screen_gpu_ex(
     draw_visual_bell_gpu(gpu, fb_w, fb_h, cfg, screen, bell_start_ms);
 
     var done: i32 = plat::term_gpu_end_frame(gpu, to_i32(slot));
+    return;
+};
+
+pro[exp] draw_screen_gpu_ex(
+    gpu[bor]: plat::GpuRenderer,
+    media[bor]: plat::MediaStore,
+    face[bor]: plat::FontFace,
+    slot: int,
+    fb_w: int,
+    fb_h: int,
+    cfg: app::Config,
+    screen[bor]: grid::Screen,
+    focused: bol,
+    blink_on: bol,
+    full_upload: bol,
+    scale_120: int,
+    sb_hover: bol,
+    sb_drag: bol,
+    bell_start_ms: int,
+): non = {
+    var empty_t: vec[str] = {};
+    var empty_b: vec[int] = {};
+    draw_screen_gpu_tabs(
+        gpu, media, face, slot, fb_w, fb_h, cfg, screen, focused, blink_on,
+        full_upload, scale_120, sb_hover, sb_drag, bell_start_ms, [bor]empty_t, [bor]empty_b, 0,
+    );
     return;
 };
 

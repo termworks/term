@@ -1,0 +1,255 @@
+// Remote control CLI frontend (`term @ <subcmd> [ARGS...]`) over Unix socket JSON IPC.
+
+pro read_stdin_all(): str = {
+    var[mut] out: vec[int] = {};
+    var[mut] tries: int = 0;
+    loop (tries < 256 and .len(out) < 262144) {
+        var chunk: vec[int] = std::unix::read(0, 8192);
+        var n: int = .len(chunk);
+        if (n <= 0) { break; } else {};
+        var[mut] i: int = 0;
+        loop (i < n) { out.push(chunk[i]); i = i + 1; };
+        tries = tries + 1;
+    };
+    return .str_from_bytes(out);
+};
+
+pro send_ipc_request(addr: str, req_json: str): str = {
+    var sock_addr: str = ipc::strip_unix_prefix(addr);
+    var fd: int = std::unix::connect(sock_addr, std::unix::SOCK_STREAM);
+    if (fd < 0) { return ""; } else {};
+    var payload: vec[int] = .str_bytes(req_json + "\n");
+    var w: int = std::unix::write(fd, payload);
+    if (w < 0) {
+        var cl: int = std::unix::close(fd);
+        return "";
+    } else {};
+    var[mut] out: vec[int] = {};
+    var[mut] tries: int = 0;
+    loop (tries < 50) {
+        var ready: vec[int] = std::unix::poll({ fd }, { std::unix::POLL_IN }, 100);
+        if (.len(ready) == 0) {
+            if (.len(out) > 0) { break; } else {};
+            tries = tries + 1;
+        } else {
+            var chunk: vec[int] = std::unix::read(fd, 8192);
+            var n: int = .len(chunk);
+            if (n <= 0) { break; } else {};
+            var[mut] i: int = 0;
+            loop (i < n) { out.push(chunk[i]); i = i + 1; };
+            if (out[.len(out) - 1] == 10) { break; } else {};
+        };
+    };
+    var cl: int = std::unix::close(fd);
+    return std::strn::trim(.str_from_bytes(out));
+};
+
+fun build_remote_args_json(cmd: str, rest[bor]: vec[str], stdin_fallback: str): str = {
+    var n: int = .len(rest);
+    if (cmd == "ls" or cmd == "load-config") { return "{}"; } else {};
+    if (cmd == "get-text") {
+        var[mut] ext: str = "screen";
+        var[mut] ansi: bol = false;
+        var[mut] i: int = 0;
+        loop (i < n) {
+            var a: str = rest[i];
+            if (a == "--ansi") { ansi = true; i = i + 1; } else {
+                if (a == "--extent" and i + 1 < n) { ext = rest[i + 1]; i = i + 2; } else { i = i + 1; };
+            };
+        };
+        return "{\"extent\":" + ipc::json_str(ext) + ",\"ansi\":" + ipc::json_bool(ansi) + "}";
+    } else {};
+    if (cmd == "send-text") {
+        var[mut] brk: bol = false;
+        var[mut] txt: str = "";
+        var[mut] has_pos: bol = false;
+        var[mut] i: int = 0;
+        loop (i < n) {
+            var a: str = rest[i];
+            if (a == "--bracketed") { brk = true; } else {
+                if (a != "-") {
+                    if (has_pos) { txt = txt + " " + a; } else { txt = a; has_pos = true; };
+                } else {};
+            };
+            i = i + 1;
+        };
+        if (not has_pos) { txt = stdin_fallback; } else {};
+        return "{\"text\":" + ipc::json_str(txt) + ",\"bracketed\":" + ipc::json_bool(brk) + "}";
+    } else {};
+    if (cmd == "send-key") {
+        return "{\"keys\":" + ipc::json_str_array(rest) + "}";
+    } else {};
+    if (cmd == "set-colors") {
+        var[mut] reset: bol = false;
+        var[mut] cols_j: str = "{";
+        var[mut] ccnt: int = 0;
+        var[mut] i: int = 0;
+        loop (i < n) {
+            var a: str = rest[i];
+            if (a == "--reset") {
+                reset = true;
+            } else {
+                var eq: int = std::strn::find(a, "=");
+                if (eq > 0) {
+                    var k: str = std::strn::sub(a, 0, eq);
+                    var v: str = std::strn::sub(a, eq + 1, .len(a) - eq - 1);
+                    if (ccnt > 0) { cols_j = cols_j + ","; } else {};
+                    cols_j = cols_j + ipc::json_str(k) + ":" + ipc::json_str(v);
+                    ccnt = ccnt + 1;
+                } else {};
+            };
+            i = i + 1;
+        };
+        return "{\"reset\":" + ipc::json_bool(reset) + ",\"colors\":" + cols_j + "}}";
+    } else {};
+    if (cmd == "set-font-size" or cmd == "set-background-opacity") {
+        var[mut] spec: str = "0";
+        if (n > 0) { spec = rest[0]; } else {};
+        return "{\"spec\":" + ipc::json_str(spec) + "}";
+    } else {};
+    if (cmd == "set-window-title") {
+        var[mut] title: str = "";
+        var[mut] i: int = 0;
+        loop (i < n) {
+            if (i > 0) { title = title + " "; } else {};
+            title = title + rest[i];
+            i = i + 1;
+        };
+        return "{\"title\":" + ipc::json_str(title) + "}";
+    } else {};
+    if (cmd == "create-marker") {
+        var[mut] slot: int = 1;
+        var[mut] pat: str = "";
+        var[mut] icase: bol = false;
+        if (n == 1) {
+            var col: int = std::strn::find(rest[0], ":");
+            if (col > 0) {
+                slot = std::strn::to_int(std::strn::sub(rest[0], 0, col), 1);
+                pat = std::strn::sub(rest[0], col + 1, .len(rest[0]) - col - 1);
+            } else { pat = rest[0]; };
+        } else {
+            if (n >= 3) {
+                if (rest[0] == "iregex" or rest[0] == "itext") { icase = true; } else {};
+                slot = std::strn::to_int(rest[1], 1);
+                pat = rest[2];
+            } else {};
+        };
+        return "{\"slot\":" + std::fmt::int_to_str(slot) + ",\"pattern\":" + ipc::json_str(pat) + ",\"icase\":" + ipc::json_bool(icase) + "}";
+    } else {};
+    if (cmd == "remove-marker") {
+        var[mut] slot: int = 0;
+        if (n > 0) { slot = std::strn::to_int(rest[0], 0); } else {};
+        return "{\"slot\":" + std::fmt::int_to_str(slot) + "}";
+    } else {};
+    if (cmd == "launch" or cmd == "new-tab") {
+        var[mut] ltype: str = "window";
+        if (cmd == "new-tab") { ltype = "tab"; } else {};
+        var[mut] cwd: str = "";
+        var[mut] title: str = "";
+        var[mut] argv: vec[str] = {};
+        var[mut] i: int = 0;
+        loop (i < n) {
+            var a: str = rest[i];
+            if (a == "--type" and i + 1 < n) { ltype = rest[i + 1]; i = i + 2; } else {
+                if (a == "--cwd" and i + 1 < n) { cwd = rest[i + 1]; i = i + 2; } else {
+                    if (a == "--title" and i + 1 < n) { title = rest[i + 1]; i = i + 2; } else {
+                        argv.push(a);
+                        i = i + 1;
+                    };
+                };
+            };
+        };
+        return "{\"type\":" + ipc::json_str(ltype) + ",\"cwd\":" + ipc::json_str(cwd)
+        + ",\"title\":" + ipc::json_str(title) + ",\"argv\":" + ipc::json_str_array([bor]argv) + "}";
+    } else {};
+    if (cmd == "focus-tab") {
+        var[mut] target: str = "";
+        var[mut] idx_v: int = 0 - 1;
+        var[mut] i: int = 0;
+        loop (i < n) {
+            var a: str = rest[i];
+            if (a == "--index" and i + 1 < n) { idx_v = std::strn::to_int(rest[i + 1], 0 - 1); i = i + 2; } else {
+                target = a;
+                i = i + 1;
+            };
+        };
+        return "{\"target\":" + ipc::json_str(target) + ",\"index\":" + std::fmt::int_to_str(idx_v) + "}";
+    } else {};
+    return "{}";
+};
+
+pro cmd_remote(args[bor]: vec[str]): int = {
+    var[mut] to_addr: str = std::os::env("TERM_LISTEN_ON");
+    var[mut] pw: str = std::os::env("TERM_REMOTE_PASSWORD");
+    var[mut] match_expr: str = "";
+    var[mut] cmd: str = "";
+    var[mut] rest: vec[str] = {};
+    var n: int = .len(args);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var a: str = args[i];
+        if ((a == "--to") and i + 1 < n) {
+            to_addr = args[i + 1];
+            i = i + 2;
+        } else {
+            if ((a == "--password") and i + 1 < n) {
+                pw = args[i + 1];
+                i = i + 2;
+            } else {
+                if ((a == "--match" or a == "-m") and i + 1 < n) {
+                    match_expr = args[i + 1];
+                    i = i + 2;
+                } else {
+                    if (.len(cmd) == 0) { cmd = a; } else { rest.push(a); };
+                    i = i + 1;
+                };
+            };
+        };
+    };
+    if (.len(cmd) == 0 or cmd == "--help" or cmd == "-h") {
+        std::io::echo_str("Usage: term @ [--to ADDR] [--password PW] [--match EXPR] <cmd> [ARGS...]\nCommands: ls, get-text, send-text, send-key, set-colors, set-font-size,\n  set-background-opacity, set-window-title, load-config, create-marker,\n  remove-marker, launch, close-window, new-tab, focus-tab");
+        return 0;
+    } else {};
+    if (.len(to_addr) == 0) {
+        std::io::write_err("term @: no target socket (set --to or TERM_LISTEN_ON)\n");
+        return 2;
+    } else {};
+
+    var[mut] stdin_txt: str = "";
+    if (cmd == "send-text" and (.len(rest) == 0 or (.len(rest) == 1 and (rest[0] == "-" or rest[0] == "--bracketed")))) {
+        stdin_txt = read_stdin_all();
+    } else {};
+    var args_j: str = build_remote_args_json(cmd, [bor]rest, stdin_txt);
+    var req_j: str = "{\"v\":1,\"cmd\":" + ipc::json_str(cmd)
+    + ",\"pw\":" + ipc::json_str(pw)
+    + ",\"match\":" + ipc::json_str(match_expr)
+    + ",\"args\":" + args_j + "}";
+
+    var resp_raw: str = send_ipc_request(to_addr, req_j);
+    if (.len(resp_raw) == 0) {
+        std::io::write_err("term @: failed to connect to " + to_addr + "\n");
+        return 1;
+    } else {};
+    var obj: ipc::JsonObj = ipc::json_parse_obj(resp_raw);
+    if (not obj.ok) {
+        std::io::echo_str(resp_raw);
+        return 0;
+    } else {};
+    if (not ipc::json_get_bool([bor]obj, "ok", false)) {
+        std::io::write_err("term @: " + ipc::json_get_str([bor]obj, "err", "error") + "\n");
+        return 1;
+    } else {};
+    var data_raw: str = ipc::json_get_raw([bor]obj, "data");
+    if (cmd == "get-text") {
+        var dobj: ipc::JsonObj = ipc::json_parse_obj(data_raw);
+        if (dobj.ok) {
+            var txt: str = ipc::json_get_str([bor]dobj, "text", "");
+            var w: int = std::unix::write(1, .str_bytes(txt));
+            return 0;
+        } else {};
+    } else {};
+    if (data_raw != "true" and .len(data_raw) > 0) {
+        std::io::echo_str(data_raw);
+    } else {};
+    return 0;
+};

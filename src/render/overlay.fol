@@ -225,3 +225,153 @@ pro draw_visual_bell_gpu(
     plat::term_gpu_draw_rect_blend(gpu, 0, 0, to_i32(fb_w), to_i32(fb_h), to_i32(rgb), to_i32(alpha));
     return;
 };
+
+fun resolve_mc_shape(raw_shape: int, main_shape: int): int = {
+    if (raw_shape == grid::MC_SHAPE_FOLLOW) {
+        if (main_shape == grid::CURSOR_BAR) { return grid::MC_SHAPE_BEAM; } else {};
+        if (main_shape == grid::CURSOR_UNDERLINE) { return grid::MC_SHAPE_UNDERLINE; } else {};
+        return grid::MC_SHAPE_BLOCK;
+    } else {};
+    return raw_shape;
+};
+
+pro draw_extra_cursors_gpu(
+    gpu[bor]: plat::GpuRenderer,
+    pr: app::PadRect,
+    cw: int,
+    ch: int,
+    row_off: int,
+    cfg: app::Config,
+    screen[bor]: grid::Screen,
+    focused: bol,
+    blink_on: bol,
+): non = {
+    var ec: vec[int] = screen.extra_cursors;
+    var n: int = .len(ec);
+    if (n < 3 or screen.view_offset > 0 or screen.search_active) { return; } else {};
+    var[mut] rgb: int = cfg.cursor_rgb;
+    if (screen.cursor_rgb_override >= 0) { rgb = screen.cursor_rgb_override; } else {};
+    if (screen.extra_cursor_rgb >= 0) { rgb = screen.extra_cursor_rgb; } else {};
+    var alpha: int = .max(32, (cfg.cursor_opacity * 255) / 100);
+    var show: bol = blink_on or not screen.cursor_blink;
+    var[mut] i: int = 0;
+    loop (i + 2 < n) {
+        var r: int = ec[i];
+        var c: int = ec[i + 1];
+        if (r >= 0 and r < screen.rows and c >= 0 and c < screen.cols) {
+            var px: int = pr.left + (c * cw);
+            var py: int = pr.top + ((r + row_off) * ch);
+            var sh: int = resolve_mc_shape(ec[i + 2], screen.cursor_shape);
+            if (not focused) {
+                plat::term_gpu_draw_rect_blend(gpu, to_i32(px), to_i32(py), to_i32(cw), 1, to_i32(rgb), 200);
+                plat::term_gpu_draw_rect_blend(gpu, to_i32(px), to_i32(py + ch - 1), to_i32(cw), 1, to_i32(rgb), 200);
+                plat::term_gpu_draw_rect_blend(gpu, to_i32(px), to_i32(py), 1, to_i32(ch), to_i32(rgb), 200);
+                plat::term_gpu_draw_rect_blend(gpu, to_i32(px + cw - 1), to_i32(py), 1, to_i32(ch), to_i32(rgb), 200);
+            } else {
+                if (show) {
+                    if (sh == grid::MC_SHAPE_BEAM) {
+                        plat::term_gpu_draw_rect_blend(gpu, to_i32(px), to_i32(py), 2, to_i32(ch), to_i32(rgb), to_i32(alpha));
+                    } else {
+                        if (sh == grid::MC_SHAPE_UNDERLINE) {
+                            plat::term_gpu_draw_rect_blend(gpu, to_i32(px), to_i32(py + ch - 2), to_i32(cw), 2, to_i32(rgb), to_i32(alpha));
+                        } else {
+                            plat::term_gpu_draw_rect_blend(gpu, to_i32(px), to_i32(py), to_i32(cw), to_i32(ch), to_i32(rgb), to_i32(.min(alpha, 135)));
+                            plat::term_gpu_draw_rect_blend(gpu, to_i32(px), to_i32(py), to_i32(cw), 1, to_i32(rgb), 230);
+                            plat::term_gpu_draw_rect_blend(gpu, to_i32(px), to_i32(py + ch - 1), to_i32(cw), 1, to_i32(rgb), 230);
+                            plat::term_gpu_draw_rect_blend(gpu, to_i32(px), to_i32(py), 1, to_i32(ch), to_i32(rgb), 230);
+                            plat::term_gpu_draw_rect_blend(gpu, to_i32(px + cw - 1), to_i32(py), 1, to_i32(ch), to_i32(rgb), 230);
+                        };
+                    };
+                } else {};
+            };
+        } else {};
+        i = i + 3;
+    };
+    return;
+};
+
+pro draw_extra_cursors_mmap(
+    map: int,
+    stride: int,
+    pr: app::PadRect,
+    cw: int,
+    ch: int,
+    cfg: app::Config,
+    screen[bor]: grid::Screen,
+    focused: bol,
+    blink_on: bol,
+): non = {
+    var ec: vec[int] = screen.extra_cursors;
+    var n: int = .len(ec);
+    if (n < 3 or screen.view_offset > 0 or screen.search_active) { return; } else {};
+    var[mut] rgb: int = cfg.cursor_rgb;
+    if (screen.cursor_rgb_override >= 0) { rgb = screen.cursor_rgb_override; } else {};
+    if (screen.extra_cursor_rgb >= 0) { rgb = screen.extra_cursor_rgb; } else {};
+    var xrgb: int = app::rgb_to_xrgb(rgb);
+    var show: bol = blink_on or not screen.cursor_blink;
+    var[mut] i: int = 0;
+    loop (i + 2 < n) {
+        var r: int = ec[i];
+        var c: int = ec[i + 1];
+        if (r >= 0 and r < screen.rows and c >= 0 and c < screen.cols) {
+            var px: int = pr.left + (c * cw);
+            var py: int = pr.top + (r * ch);
+            var sh: int = resolve_mc_shape(ec[i + 2], screen.cursor_shape);
+            if (not focused or sh == grid::MC_SHAPE_BLOCK) {
+                if (not focused or show) { stroke_rect_mmap(map, stride, px, py, cw, ch, xrgb); } else {};
+            } else {
+                if (show and sh == grid::MC_SHAPE_BEAM) {
+                    var t1: int = std::unix::mmap_fill_rect_u32(map, stride, px, py, 2, ch, xrgb);
+                } else {
+                    if (show and sh == grid::MC_SHAPE_UNDERLINE) {
+                        var t2: int = std::unix::mmap_fill_rect_u32(map, stride, px, py + ch - 2, cw, 2, xrgb);
+                    } else {};
+                };
+            };
+        } else {};
+        i = i + 3;
+    };
+    return;
+};
+
+pro draw_extra_cursors_kms(
+    kms[bor]: plat::KmsSession,
+    pr: app::PadRect,
+    cw: int,
+    ch: int,
+    cfg: app::Config,
+    screen[bor]: grid::Screen,
+    blink_on: bol,
+): non = {
+    var ec: vec[int] = screen.extra_cursors;
+    var n: int = .len(ec);
+    if (n < 3 or screen.view_offset > 0 or screen.search_active) { return; } else {};
+    if (not blink_on and screen.cursor_blink) { return; } else {};
+    var[mut] rgb: int = cfg.cursor_rgb;
+    if (screen.cursor_rgb_override >= 0) { rgb = screen.cursor_rgb_override; } else {};
+    if (screen.extra_cursor_rgb >= 0) { rgb = screen.extra_cursor_rgb; } else {};
+    var[mut] i: int = 0;
+    loop (i + 2 < n) {
+        var r: int = ec[i];
+        var c: int = ec[i + 1];
+        if (r >= 0 and r < screen.rows and c >= 0 and c < screen.cols) {
+            var px: int = pr.left + (c * cw);
+            var py: int = pr.top + (r * ch);
+            var sh: int = resolve_mc_shape(ec[i + 2], screen.cursor_shape);
+            if (sh == grid::MC_SHAPE_BEAM) {
+                plat::term_kms_fill_rect(kms, to_i32(px), to_i32(py), 2, to_i32(ch), to_i32(rgb));
+            } else {
+                if (sh == grid::MC_SHAPE_UNDERLINE) {
+                    plat::term_kms_fill_rect(kms, to_i32(px), to_i32(py + ch - 2), to_i32(cw), 2, to_i32(rgb));
+                } else {
+                    plat::term_kms_fill_rect(kms, to_i32(px), to_i32(py), to_i32(cw), 1, to_i32(rgb));
+                    plat::term_kms_fill_rect(kms, to_i32(px), to_i32(py + ch - 1), to_i32(cw), 1, to_i32(rgb));
+                    plat::term_kms_fill_rect(kms, to_i32(px), to_i32(py), 1, to_i32(ch), to_i32(rgb));
+                    plat::term_kms_fill_rect(kms, to_i32(px + cw - 1), to_i32(py), 1, to_i32(ch), to_i32(rgb));
+                };
+            };
+        } else {};
+        i = i + 3;
+    };
+    return;
+};

@@ -1,0 +1,134 @@
+// Single-instance coordinator (--single-instance) over Linux abstract Unix socket.
+
+typ SingleInstanceServer: rec = {
+    listen_fd: int,
+    addr: str,
+};
+
+pro resolve_self_exe(): str = {
+    var env_bin: str = std::os::env("TERM_BIN");
+    if (.len(env_bin) > 0) { return env_bin; } else {};
+    if (.file_exists("/proc/self/exe")) { return "/proc/self/exe"; } else {};
+    return "term";
+};
+
+pro[exp] single_instance_try_connect(cfg: app::Config): bol = {
+    var uid: int = ipc::self_uid();
+    var addr: str = ipc::single_instance_addr(uid, cfg.instance.single_instance_group);
+    var fd: int = std::unix::connect(addr, std::unix::SOCK_STREAM);
+    if (fd < 0) { return false; } else {};
+    var tok: str = std::os::env("XDG_ACTIVATION_TOKEN");
+    var[mut] cwd: str = cfg.working_directory;
+    if (.len(cwd) == 0) { cwd = std::os::env("PWD"); } else {};
+    var ea: vec[str] = cfg.exec_args;
+    var req: str = "{\"v\":1,\"cmd\":\"si-launch\",\"cwd\":" + ipc::json_str(cwd)
+    + ",\"title\":" + ipc::json_str(cfg.title)
+    + ",\"class\":" + ipc::json_str(cfg.app_class)
+    + ",\"argv\":" + ipc::json_str_array([bor]ea)
+    + ",\"token\":" + ipc::json_str(tok) + "}\n";
+    var rbs: vec[int] = .str_bytes(req);
+    var w: int = std::unix::write(fd, rbs);
+    var ready: vec[int] = std::unix::poll({ fd }, { std::unix::POLL_IN }, 3000);
+    var[mut] ok: bol = false;
+    if (.len(ready) > 0) {
+        var resp_bs: vec[int] = std::unix::read(fd, 4096);
+        if (.len(resp_bs) > 0) {
+            var obj: ipc::JsonObj = ipc::json_parse_obj(.str_from_bytes(resp_bs));
+            if (obj.ok and ipc::json_get_bool([bor]obj, "ok", false)) { ok = true; } else {};
+        } else {};
+    } else {};
+    var cl: int = std::unix::close(fd);
+    return ok;
+};
+
+pro open_single_instance_server(cfg: app::Config): SingleInstanceServer = {
+    if (not cfg.instance.single_instance) {
+        return { listen_fd = 0 - 1, addr = "" };
+    } else {};
+    var addr: str = ipc::single_instance_addr(ipc::self_uid(), cfg.instance.single_instance_group);
+    var fd: int = std::unix::listen(addr, std::unix::SOCK_STREAM, 16);
+    if (fd >= 0) {
+        var nb: int = std::unix::set_nonblock(fd, true);
+    } else {};
+    return { listen_fd = fd, addr = addr };
+};
+
+pro (SingleInstanceServer[mut, bor])close(): non = {
+    if (self.listen_fd >= 0) {
+        var cl: int = std::unix::close(self.listen_fd);
+        self.listen_fd = 0 - 1;
+    } else {};
+    return;
+};
+
+pro spawn_coordinated_window(cwd: str, title: str, app_class: str, argv[bor]: vec[str]): int = {
+    var bin: str = resolve_self_exe();
+    var[mut] args: vec[str] = { "--no-single-instance" };
+    if (.len(cwd) > 0) { args.push("-d"); args.push(cwd); } else {};
+    if (.len(title) > 0) { args.push("--title"); args.push(title); } else {};
+    if (.len(app_class) > 0) { args.push("--class"); args.push(app_class); } else {};
+    if (.len(argv) > 0) {
+        args.push("-e");
+        var[mut] i: int = 0;
+        loop (i < .len(argv)) { args.push(argv[i]); i = i + 1; };
+    } else {};
+    return std::os::spawn(bin, args);
+};
+
+pro (WaylandCtx[mut, bor])handle_si_accept(
+    cur_master: int,
+    cur_child: int,
+    cfg: app::Config,
+    pcfg: app::Config,
+): TabSwapResult = {
+    var no_swap: TabSwapResult = {
+        changed = false, closed_all = false, master = cur_master, child = cur_child,
+        tab_id = self.tabs.active_id(), bar_rows_changed = false,
+    };
+    if (self.si_srv.listen_fd < 0) { return no_swap; } else {};
+    var cfd: int = std::unix::accept(self.si_srv.listen_fd);
+    if (cfd < 0) { return no_swap; } else {};
+    var nb: int = std::unix::set_nonblock(cfd, true);
+    var ready: vec[int] = std::unix::poll({ cfd }, { std::unix::POLL_IN }, 500);
+    if (.len(ready) == 0) {
+        var cl: int = std::unix::close(cfd);
+        return no_swap;
+    } else {};
+    var raw_bs: vec[int] = std::unix::read(cfd, 16384);
+    var line: str = std::strn::trim(.str_from_bytes(raw_bs));
+    var obj: ipc::JsonObj = ipc::json_parse_obj(line);
+    if (not obj.ok or ipc::json_get_str([bor]obj, "cmd", "") != "si-launch") {
+        var ebs: vec[int] = .str_bytes(ipc::format_ipc_err("bad si-launch") + "\n");
+        ipc_write_all_nb(cfd, [bor]ebs);
+        var cl: int = std::unix::close(cfd);
+        return no_swap;
+    } else {};
+    var cwd: str = ipc::json_get_str([bor]obj, "cwd", "");
+    var title: str = ipc::json_get_str([bor]obj, "title", "");
+    var cls: str = ipc::json_get_str([bor]obj, "class", "");
+    var tok: str = ipc::json_get_str([bor]obj, "token", "");
+    var argv: vec[str] = ipc::json_parse_str_array(ipc::json_get_raw([bor]obj, "argv"));
+
+    if (cfg.instance.single_instance_mode == app::SI_MODE_WINDOW) {
+        var pid: int = spawn_coordinated_window(cwd, title, cls, [bor]argv);
+        self.watchers.track_pid(pid);
+        var resp: str = ipc::format_ipc_ok("{\"pid\":" + std::fmt::int_to_str(pid) + "}") + "\n";
+        var rbs: vec[int] = .str_bytes(resp);
+        ipc_write_all_nb(cfd, [bor]rbs);
+        var cl: int = std::unix::close(cfd);
+        return no_swap;
+    } else {};
+
+    var res: TabSwapResult = self.open_new_tab(cur_master, cur_child, cfg, pcfg, cwd, title, [bor]argv);
+    if (.len(tok) > 0) { self.client.activate_with_token(tok); } else { self.client.request_activation(); };
+    if (res.changed) {
+        var resp: str = ipc::format_ipc_ok("{\"tab_id\":" + std::fmt::int_to_str(res.tab_id) + "}") + "\n";
+        var rbs: vec[int] = .str_bytes(resp);
+        ipc_write_all_nb(cfd, [bor]rbs);
+    } else {
+        var ebs: vec[int] = .str_bytes(ipc::format_ipc_err("failed to open tab") + "\n");
+        ipc_write_all_nb(cfd, [bor]ebs);
+    };
+    var cl: int = std::unix::close(cfd);
+    return res;
+};

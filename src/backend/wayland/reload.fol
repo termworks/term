@@ -58,10 +58,27 @@ fun shell_basename(prog: str): str = {
     return prog;
 };
 
-pro build_spawn_spec(cfg: app::Config): SpawnSpec = {
+pro find_systemd_run(): str = {
+    if (.file_exists("/usr/bin/systemd-run")) { return "/usr/bin/systemd-run"; } else {};
+    if (.file_exists("/bin/systemd-run")) { return "/bin/systemd-run"; } else {};
+    if (.file_exists("/run/current-system/sw/bin/systemd-run")) { return "/run/current-system/sw/bin/systemd-run"; } else {};
+    return "";
+};
+
+pro has_user_dbus_session(): bol = {
+    if (.len(std::os::env("DBUS_SESSION_BUS_ADDRESS")) > 0) { return true; } else {};
+    var rd: str = std::os::env("XDG_RUNTIME_DIR");
+    if (.len(rd) > 0 and .file_exists(rd + "/bus")) { return true; } else {};
+    return false;
+};
+
+pro build_spawn_spec_with_ipc(cfg: app::Config, listen_addr: str): SpawnSpec = {
     var[mut] prog: str = resolve_shell(cfg);
     var[mut] args: vec[str] = {};
     var[mut] extra_env: vec[str] = {};
+    if (.len(listen_addr) > 0) {
+        extra_env.push("TERM_LISTEN_ON=" + listen_addr);
+    } else {};
     var res_dir: str = discover_resources_dir();
     var ti_dir: str = discover_terminfo_dir(res_dir);
     var has_ti: bol = .len(ti_dir) > 0;
@@ -127,7 +144,24 @@ pro build_spawn_spec(cfg: app::Config): SpawnSpec = {
     } else {
         if (has_ti) { tname = "xterm-term"; } else {};
     };
+    if (cfg.instance.systemd_scope and not cfg.login_mode) {
+        var sd_bin: str = find_systemd_run();
+        var has_bus: bol = has_user_dbus_session();
+        var unit: str = "term-surface-" + std::fmt::int_to_str(ipc::self_pid()) + "-" + std::fmt::int_to_str(std::time::now_ms() % 100000);
+        var wrapped: vec[str] = app::wrap_systemd_scope_spec(cfg, prog, [bor]args, sd_bin, unit, has_bus);
+        if (.len(wrapped) >= 1) {
+            prog = wrapped[0];
+            var[mut] wargs: vec[str] = {};
+            var[mut] wi: int = 1;
+            loop (wi < .len(wrapped)) { wargs.push(wrapped[wi]); wi = wi + 1; };
+            args = wargs;
+        } else {};
+    } else {};
     return { prog = prog, args = args, cwd = cfg.working_directory, env = env, term_name = tname };
+};
+
+pro build_spawn_spec(cfg: app::Config): SpawnSpec = {
+    return build_spawn_spec_with_ipc(cfg, "");
 };
 
 pro open_config_watcher_dirs(dirs[bor]: vec[str]): int = {
@@ -196,5 +230,7 @@ pro (WaylandCtx[mut, bor])apply_screen_cfg_theme(cfg: app::Config, emit_notify: 
     self.screen.set_link_patterns([bor]lps);
     self.screen.set_clipboard_policy(cfg.clipboard_read, cfg.clipboard_write);
     self.screen.set_notify_cmd_threshold(cfg.notify_on_command_finish);
+    self.screen.set_file_xfer_policy(cfg.file_transfer_allow);
+    self.screen.set_watchers_enabled(.len(cfg.watchers) > 0);
     return;
 };
