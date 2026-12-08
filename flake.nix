@@ -90,6 +90,7 @@
             pkgs.git-cliff
             pkgs.clang
             pkgs.mold
+            pkgs.patchelf
             pkgs.pkg-config
 
             nixGLAlias

@@ -253,6 +253,12 @@ make.recipe{
   end,
 }
 
+local function make_portable(path)
+  local has_pe = oslo.run{ "sh", "-c", "command -v patchelf", capture = true }
+  if not has_pe.ok then return end
+  oslo.run{ "patchelf", "--set-interpreter", "/lib64/ld-linux-x86-64.so.2", "--remove-rpath", path }
+end
+
 make.recipe{
   name = "build",
   desc = "the binary",
@@ -260,6 +266,7 @@ make.recipe{
     ensure_native()
     ensure_terminfo()
     sh.fol("code", "--profile", PROFILE, "build")
+    make_portable(".fol/install/bin/" .. NAME)
     report(".fol/install/bin/" .. NAME)
   end,
 }
