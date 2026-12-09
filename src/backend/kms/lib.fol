@@ -3,11 +3,17 @@ use pfont: loc = {"../../platform/font"};
 use pkms: loc = {"../../platform/kms"};
 use pgpu: loc = {"../../platform/gpu"};
 use app: loc = {"../../core/app"};
+use layout: loc = {"../../core/app/layout"};
+use lui: loc = {"../../core/app/ui"};
 use config: loc = {"../../core/config"};
 use grid: loc = {"../../core/screen"};
+use shooks: loc = {"../../core/screen/hooks"};
 use kitty: loc = {"../../core/screen/kitty"};
 use media: loc = {"../../core/media"};
 use input: loc = {"../../core/input"};
+use ipc: loc = {"../../core/ipc"};
+use ltx: loc = {"../../core/lua/tx"};
+use lrt: loc = {"../../core/lua/runtime"};
 use render: loc = {"../../render"};
 use xkb_mod: loc = {"../../platform/xkb"};
 
@@ -166,6 +172,7 @@ pro kms_event_loop(
     cfg_path: str,
     cli_overrides[bor]: vec[str],
     initial_watched_dirs[bor]: vec[str],
+    initial_lua_rt: config::LuaRuntime,
 ): int = {
     var[mut] cfg: app::Config = initial_cfg;
     var[mut] atlas: render::FontAtlas = initial_atlas;
@@ -220,6 +227,14 @@ pro kms_event_loop(
     var[mut] running: bol = true;
     var[mut] dirty: bol = true;
     var[mut] want_reload: bol = false;
+    var[mut] lua_rt: config::LuaRuntime = [mov]initial_lua_rt;
+    var[mut] lua_live: lrt::LuaLiveEngine = lrt::init_live_engine([mut, bor]lua_rt, cfg, ipc::self_pid(), true);
+    lua_live.sync_screen_mask([mut, bor]ctx.screen);
+    var init_ltx: ltx::HostTx = lua_live.fire_immediate_vm([mut, bor]lua_rt, std::time::now_ms());
+    if (.len(init_ltx.ops) > 0) {
+        var init_leff: lrt::BridgeEffects = lua_live.apply_tx([bor]init_ltx, [mut, bor]cfg, [mut, bor]ctx.screen, std::time::now_ms());
+        var _d0: bol = kms_apply_lua_effects(init_leff, [mut, bor]ctx, master, fb_w, fb_h, cfg, lua_live.layout_adj);
+    } else {};
     var[mut] store: media::MediaStore = media::new_media_store();
     var[mut] sync_w: KmsSyncWatch = { start_ms = 0, last_seq = 0 };
 
@@ -263,6 +278,7 @@ pro kms_event_loop(
             } else {
                 render::draw_screen_kms(kms, [bor]store, cfg, [bor]ctx.screen, [bor]atlas, blink_on);
             };
+            render::draw_lua_ui_kms(kms, fb_w, fb_h, cfg.padding, cfg.padding, cfg.cell_w, cfg.cell_h, [bor]lua_live.ui_st);
             var fl: int = pkms::present(kms);
             ctx.screen.clear_dirty();
             dirty = false;
@@ -276,6 +292,9 @@ pro kms_event_loop(
             if (blink_fd >= 0) { handles.push(blink_fd); events.push(std::unix::POLL_IN); } else {};
             if (sig_fd >= 0) { handles.push(sig_fd); events.push(std::unix::POLL_IN); } else {};
             if (ino_fd >= 0) { handles.push(ino_fd); events.push(std::unix::POLL_IN); } else {};
+            var lua_fds: vec[int] = lua_live.poll_fds();
+            var[mut] lfi: int = 0;
+            loop (lfi < .len(lua_fds)) { handles.push(lua_fds[lfi]); events.push(std::unix::POLL_IN); lfi = lfi + 1; };
 
             poll_ms = sync_w.poll_timeout(ctx.screen.sync_output, poll_ms);
             poll_ms = kms_fold_timeout(poll_ms, ctx.screen.next_kitty_anim_ms(std::time::now_ms()));
@@ -390,6 +409,7 @@ pro kms_event_loop(
         } else {};
     };
 
+    lua_live.close();
     if (ino_fd >= 0) { var ci: int = std::unix::close(ino_fd); } else {};
     if (sig_fd >= 0) { var cs: int = std::unix::close(sig_fd); } else {};
     if (blink_fd >= 0) { var cb: int = std::unix::close(blink_fd); } else {};
@@ -407,13 +427,14 @@ pro try_kms_gpu(
     cfg_path: str,
     cli_overrides[bor]: vec[str],
     watched_dirs[bor]: vec[str],
+    initial_lua_rt: config::LuaRuntime,
 ): int = {
     var[mut] gpu: pgpu::GpuRenderer = pgpu::open_kms(kms);
     if (not gpu.ok) {
         var atlas: render::FontAtlas = render::build_atlas_ft(face);
-        return kms_event_loop(kms, xkb, face, true, atlas, cfg, cfg_path, cli_overrides, watched_dirs);
+        return kms_event_loop(kms, xkb, face, true, atlas, cfg, cfg_path, cli_overrides, watched_dirs, [mov]initial_lua_rt);
     } else {};
-    var rc: int = kms_gpu_loop([mut, bor]gpu, kms, xkb, face, cfg, cfg_path, cli_overrides, watched_dirs);
+    var rc: int = kms_gpu_loop([mut, bor]gpu, kms, xkb, face, cfg, cfg_path, cli_overrides, watched_dirs, [mov]initial_lua_rt);
     pgpu::close([mut, bor]gpu);
     return rc;
 };
@@ -425,6 +446,7 @@ pro run_with_font(
     cfg_path: str,
     cli_overrides[bor]: vec[str],
     watched_dirs[bor]: vec[str],
+    initial_lua_rt: config::LuaRuntime,
 ): int = {
     var scaled_px: int = kms_scaled_px(kms, cfg.font_size);
     var[mut] face: pfont::FontFace = pfont::open(cfg.font_family, scaled_px);
@@ -432,7 +454,7 @@ pro run_with_font(
         return kms_loop_no_face(kms, xkb, cfg, cfg_path);
     } else {};
     render::apply_font_config([mut, bor]face, cfg);
-    var rc: int = try_kms_gpu(kms, xkb, [mut, bor]face, cfg, cfg_path, cli_overrides, watched_dirs);
+    var rc: int = try_kms_gpu(kms, xkb, [mut, bor]face, cfg, cfg_path, cli_overrides, watched_dirs, [mov]initial_lua_rt);
     pfont::close([mut, bor]face);
     return rc;
 };
@@ -443,11 +465,26 @@ pro run_with_xkb(
     cfg_path: str,
     cli_overrides[bor]: vec[str],
     watched_dirs[bor]: vec[str],
+    initial_lua_rt: config::LuaRuntime,
 ): int = {
     var[mut] xkb: xkb_mod::XkbMap = xkb_mod::xkb_open();
     if (not xkb.ok) { return 2; } else {};
-    var rc: int = run_with_font(kms, [mut, bor]xkb, cfg, cfg_path, cli_overrides, watched_dirs);
+    var rc: int = run_with_font(kms, [mut, bor]xkb, cfg, cfg_path, cli_overrides, watched_dirs, [mov]initial_lua_rt);
     xkb.close();
+    return rc;
+};
+
+pro[exp] run_kms_live(
+    cfg: app::Config,
+    cfg_path: str,
+    cli_overrides[bor]: vec[str],
+    watched_dirs[bor]: vec[str],
+    initial_lua_rt: config::LuaRuntime,
+): int = {
+    var[mut] kms: pkms::KmsSession = pkms::open(cfg.vt_num);
+    if (not kms.ok) { return 3; } else {};
+    var rc: int = run_with_xkb([mut, bor]kms, cfg, cfg_path, cli_overrides, watched_dirs, [mov]initial_lua_rt);
+    pkms::close([mut, bor]kms);
     return rc;
 };
 
@@ -457,11 +494,7 @@ pro[exp] run_kms_ex(
     cli_overrides[bor]: vec[str],
     watched_dirs[bor]: vec[str],
 ): int = {
-    var[mut] kms: pkms::KmsSession = pkms::open(cfg.vt_num);
-    if (not kms.ok) { return 3; } else {};
-    var rc: int = run_with_xkb([mut, bor]kms, cfg, cfg_path, cli_overrides, watched_dirs);
-    pkms::close([mut, bor]kms);
-    return rc;
+    return run_kms_live(cfg, cfg_path, cli_overrides, watched_dirs, config::empty_lua_runtime());
 };
 
 pro[exp] run_kms(cfg: app::Config, cfg_path: str): int = {

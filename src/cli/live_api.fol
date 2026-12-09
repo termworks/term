@@ -1,0 +1,146 @@
+// CLI commands `term lua-api` (plain-Lua client stub) and `term api <verb> [args...]` (cross-process RPC).
+
+pro discover_live_sock(): str = {
+    var env_s: str = std::os::env("TERM_LIVE_SOCK");
+    if (.len(env_s) > 0 and .file_exists(env_s)) { return env_s; } else {};
+    var xdg: str = std::os::env("XDG_RUNTIME_DIR");
+    var[mut] base: str = "/tmp";
+    if (.len(xdg) > 0) { base = xdg; } else {};
+    var dir: str = std::path::join(base, "term");
+    if (not .is_dir(dir)) { return ""; } else {};
+    var entries: vec[str] = std::strn::lines(std::fs::dir_list(dir));
+    var[mut] i: int = 0;
+    loop (i < .len(entries)) {
+        var name: str = std::strn::trim(entries[i]);
+        if (std::strn::ends_with(name, ".sock")) {
+            var full: str = std::path::join(dir, name);
+            var probe: int = std::unix::connect(full, std::unix::SOCK_STREAM);
+            if (probe >= 0) {
+                var _cl: int = std::unix::close(probe);
+                return full;
+            } else {};
+        } else {};
+        i = i + 1;
+    };
+    return "";
+};
+
+fun cli_arg_to_json(raw: str): str = {
+    var s: str = std::strn::trim(raw);
+    if (.len(s) == 0) { return "\"\""; } else {};
+    if (s == "true" or s == "false" or s == "null") { return s; } else {};
+    if (std::strn::starts_with(s, "{") or std::strn::starts_with(s, "[") or std::strn::starts_with(s, "\"")) {
+        return s;
+    } else {};
+    var bs: vec[u8] = .str_bytes(s);
+    var[mut] all_num: bol = true;
+    var[mut] i: int = 0;
+    loop (i < .len(bs)) {
+        var c: int = .widen(bs[i]);
+        var ok: bol = (c >= 48 and c <= 57) or (c == 45 and i == 0) or c == 46;
+        if (not ok) { all_num = false; break; } else {};
+        i = i + 1;
+    };
+    if (all_num and s != "-" and s != ".") { return s; } else {};
+    return "\"" + std::json::escape(raw) + "\"";
+};
+
+pro cmd_lua_api(): int = {
+    std::io::echo_str(lrpc::term_client_stub_lua());
+    return 0;
+};
+
+pro cmd_live_api(args[bor]: vec[str]): int = {
+    if (.len(args) == 0) {
+        std::io::echo_str(lrpc::wire_err("usage: term api <verb> [args...]"));
+        return 0;
+    } else {};
+    var[mut] sock_override: str = "";
+    var[mut] verb: str = "";
+    var[mut] vargs: vec[str] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(args)) {
+        var a: str = args[i];
+        if ((a == "--to" or a == "--sock") and i + 1 < .len(args)) {
+            sock_override = args[i + 1];
+            i = i + 2;
+        } else {
+            if (.len(verb) == 0) { verb = a; } else { vargs.push(a); };
+            i = i + 1;
+        };
+    };
+    if (.len(verb) == 0) {
+        std::io::echo_str(lrpc::wire_err("missing verb"));
+        return 0;
+    } else {};
+
+    // Verbs that can be answered directly even when no running instance exists.
+    if (verb == "client") {
+        std::io::echo_str(lrpc::wire_ok_single("\"" + std::json::escape(lrpc::term_client_stub_lua()) + "\""));
+        return 0;
+    } else {};
+    if (verb == "version") {
+        std::io::echo_str(lrpc::wire_ok_single("\"" + std::json::escape(app::VERSION) + "\""));
+        return 0;
+    } else {};
+
+    var[mut] spath: str = sock_override;
+    if (.len(spath) == 0) { spath = discover_live_sock(); } else {};
+    if (.len(spath) == 0) {
+        std::io::echo_str(lrpc::wire_err("no running term live socket found"));
+        return 0;
+    } else {};
+
+    var fd: int = std::unix::connect(spath, std::unix::SOCK_STREAM);
+    if (fd < 0) {
+        std::io::echo_str(lrpc::wire_err("failed to connect to " + spath));
+        return 0;
+    } else {};
+
+    var[mut] req_j: str = "{\"call\":\"" + std::json::escape(verb) + "\",\"args\":[";
+    var[mut] ai: int = 0;
+    loop (ai < .len(vargs)) {
+        if (ai > 0) { req_j = req_j + ","; } else {};
+        req_j = req_j + cli_arg_to_json(vargs[ai]);
+        ai = ai + 1;
+    };
+    req_j = req_j + "]}";
+
+    var frame: vec[u8] = lrpc::encode_frame(req_j);
+    var wn: int = std::unix::write(fd, frame);
+    if (wn <= 0) {
+        var _c1: int = std::unix::close(fd);
+        std::io::echo_str(lrpc::wire_err("failed to send RPC request"));
+        return 0;
+    } else {};
+
+    var[mut] acc: vec[u8] = {};
+    var[mut] reads: int = 0;
+    var[mut] reply: str = "";
+    loop (reads < 32) {
+        var ready: vec[int] = std::unix::poll({ fd }, { std::unix::POLL_IN }, 1500);
+        if (.len(ready) == 0) { break; } else {};
+        var chunk: vec[u8] = std::unix::read(fd, 16384);
+        if (.len(chunk) == 0) { break; } else {};
+        var[mut] ci: int = 0;
+        loop (ci < .len(chunk)) { acc.push(chunk[ci]); ci = ci + 1; };
+        if (.len(acc) >= 4) {
+            var flen: int = lrpc::decode_frame_len([bor]acc);
+            if (flen >= 0 and .len(acc) >= 4 + flen) {
+                var[mut] body: vec[u8] = {};
+                var[mut] k: int = 0;
+                loop (k < flen) { body.push(acc[4 + k]); k = k + 1; };
+                reply = .str_from_bytes(body);
+                break;
+            } else {};
+        } else {};
+        reads = reads + 1;
+    };
+    var _c2: int = std::unix::close(fd);
+    if (.len(reply) == 0) {
+        std::io::echo_str(lrpc::wire_err("timed out waiting for term live RPC reply"));
+        return 0;
+    } else {};
+    std::io::echo_str(reply);
+    return 0;
+};

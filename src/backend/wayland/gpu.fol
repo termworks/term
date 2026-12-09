@@ -109,6 +109,13 @@ pro wayland_gpu_loop(
     };
     ctx.sync_screen_config(cfg);
     cfg = ctx.sync_initial_dbus_theme_cfg([bor]db, cfg);
+    var[mut] lua_live: lrt::LuaLiveEngine = lrt::init_live_engine([mut, bor]ctx.watchers.lua_rt, cfg, ipc::self_pid(), true);
+    lua_live.sync_screen_mask([mut, bor]ctx.screen);
+    var init_ltx: ltx::HostTx = lua_live.fire_immediate_vm([mut, bor]ctx.watchers.lua_rt, std::time::now_ms());
+    if (.len(init_ltx.ops) > 0) {
+        var init_leff: lrt::BridgeEffects = lua_live.apply_tx([bor]init_ltx, [mut, bor]cfg, [mut, bor]ctx.screen, std::time::now_ms());
+        ctx.apply_lua_effects(init_leff, [mut, bor]db, master, [mut, bor]cfg, lua_live.layout_adj, base_font_size, base_opacity, true, true);
+    } else {};
     var[mut] store: media::MediaStore = media::new_media_store();
     var[mut] sync_w: SyncWatch = { start_ms = 0, last_seq = 0 };
     var[mut] code: int = 0;
@@ -163,7 +170,7 @@ pro wayland_gpu_loop(
             } else {};
             if (bound) {
                 var r_pcfg: app::Config = cfg_for_phys(cfg, ctx.client.effective_scale_120());
-                var ng: app::Grid = app::compute_grid_sized(ctx.client.width, ctx.client.height, r_pcfg.padding, cfg.cell_w, cfg.cell_h);
+                var ng: layout::AdjustedGrid = ctx.compute_adjusted_grid(r_pcfg, lua_live.layout_adj);
                 var eff_rows: int = .max(1, ng.rows - ctx.tabs.bar_rows());
                 ctx.screen.resize(ng.cols, eff_rows);
                 ctx.screen.set_pixel_size(ng.cols * cfg.cell_w, eff_rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
@@ -205,7 +212,8 @@ pro wayland_gpu_loop(
         ctx.ipc_srv.reap_idle();
         ctx.drain_dcs_ipc_cmds(master, child, cfg, pcfg, base_font_size, base_opacity);
 
-        ctx.dispatch_events(xkb, master, pcfg, base_font_size, base_opacity, blink_fd, repeat_fd, true);
+        ctx.dispatch_events(xkb, master, pcfg, base_font_size, base_opacity, blink_fd, repeat_fd, true, [mut, bor]lua_live);
+        ctx.pump_lua_live([mut, bor]lua_live, [mut, bor]db, master, child, [mut, bor]cfg, base_font_size, base_opacity, true, true, std::time::now_ms());
         if (ctx.st.pending_tab_op != TAB_OP_NONE) {
             var sw: TabSwapResult = ctx.apply_pending_tab_op(master, child, cfg, pcfg);
             if (sw.closed_all) {
@@ -229,6 +237,12 @@ pro wayland_gpu_loop(
             if (rb.ok) {
                 cfg = rb.cfg;
                 ctx.watchers.set_lua_runtime([mov]rb.lua_rt);
+                var rel_ltx: ltx::HostTx = lua_live.reload_vm_only([mut, bor]ctx.watchers.lua_rt, cfg, std::time::now_ms());
+                lua_live.sync_screen_mask([mut, bor]ctx.screen);
+                if (.len(rel_ltx.ops) > 0) {
+                    var rel_leff: lrt::BridgeEffects = lua_live.apply_tx([bor]rel_ltx, [mut, bor]cfg, [mut, bor]ctx.screen, std::time::now_ms());
+                    ctx.apply_lua_effects(rel_leff, [mut, bor]db, master, [mut, bor]cfg, lua_live.layout_adj, base_font_size, base_opacity, true, true);
+                } else {};
                 if (not same_dir_list([bor]watched_dirs, [bor]rb.watched_dirs)) {
                     if (ino_fd >= 0) { var ci_old: int = std::unix::close(ino_fd); } else {};
                     watched_dirs = rb.watched_dirs;
@@ -321,7 +335,7 @@ pro wayland_gpu_loop(
             var t_titles: vec[str] = ctx.tabs.tab_titles();
             var t_bells: vec[int] = ctx.tabs.tab_bells();
             var act_tab: int = ctx.tabs.active_idx;
-            render::draw_screen_gpu_tabs(gpu, [bor]store, face, slot, dw, dh, pcfg, [bor]ctx.screen, dfoc, dblk, dfup, des, sbh, sbd, bms, [bor]t_titles, [bor]t_bells, act_tab);
+            render::draw_screen_gpu_tabs_ui(gpu, [bor]store, face, slot, dw, dh, pcfg, [bor]ctx.screen, dfoc, dblk, dfup, des, sbh, sbd, bms, [bor]t_titles, [bor]t_bells, act_tab, [bor]lua_live.ui_st);
             ctx.st.set_full_upload(false);
             if (not ctx.client.present_dmabuf(slot)) {
                 code = 1;
@@ -346,6 +360,9 @@ pro wayland_gpu_loop(
             var bg_fds: vec[int] = ctx.tabs.bg_poll_fds();
             var[mut] bfi: int = 0;
             loop (bfi < .len(bg_fds)) { handles.push(bg_fds[bfi]); events.push(std::unix::POLL_IN); bfi = bfi + 1; };
+            var lua_fds: vec[int] = lua_live.poll_fds();
+            var[mut] lfi: int = 0;
+            loop (lfi < .len(lua_fds)) { handles.push(lua_fds[lfi]); events.push(std::unix::POLL_IN); lfi = lfi + 1; };
 
             var[mut] poll_ms: int = sync_w.poll_timeout(ctx.screen.sync_output, 0 - 1);
             poll_ms = fold_timeout_ms(poll_ms, ctx.screen.next_kitty_anim_ms(std::time::now_ms()));
@@ -442,6 +459,16 @@ pro wayland_gpu_loop(
                                             } else {
                                                 if (not ctx.handle_ipc_fd(fd, master, child, cfg, pcfg, base_font_size, base_opacity)) {
                                                     var bg_h: bol = ctx.handle_bg_tab_fd(master, child, fd, rev, cfg, pcfg);
+                                                    if (not bg_h) {
+                                                        var lsnap: ltx::HostSnapshot = ctx.build_lua_snapshot(cfg, [bor]lua_live);
+                                                        var lnow: int = std::time::now_ms();
+                                                        var fd_tx: ltx::HostTx = lua_live.handle_fd_vm(fd, [mut, bor]ctx.watchers.lua_rt, lsnap, lnow);
+                                                        if (.len(fd_tx.ops) > 0) {
+                                                            lua_live.sync_screen_mask([mut, bor]ctx.screen);
+                                                            var fd_eff: lrt::BridgeEffects = lua_live.apply_tx([bor]fd_tx, [mut, bor]cfg, [mut, bor]ctx.screen, lnow);
+                                                            ctx.apply_lua_effects(fd_eff, [mut, bor]db, master, [mut, bor]cfg, lua_live.layout_adj, base_font_size, base_opacity, true, true);
+                                                        } else {};
+                                                    } else {};
                                                 } else {};
                                             };
                                         };
@@ -457,6 +484,7 @@ pro wayland_gpu_loop(
     };
 
     ctx.watchers.fire(cfg, app::WATCH_CLOSE, ctx.tabs.active_id(), ctx.screen.title, ctx.screen.cwd, ctx.screen.cols, ctx.screen.rows, ctx.client.focused, "", "", "", "", "", "");
+    lua_live.close();
     ctx.ipc_srv.close();
     ctx.si_srv.close();
     ctx.tabs.close_all_bg();

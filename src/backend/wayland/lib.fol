@@ -2,14 +2,22 @@ use std: pkg = {"std"};
 use pfont: loc = {"../../platform/font"};
 use pgpu: loc = {"../../platform/gpu"};
 use app: loc = {"../../core/app"};
+use layout: loc = {"../../core/app/layout"};
+use lui: loc = {"../../core/app/ui"};
 use config: loc = {"../../core/config"};
 use grid: loc = {"../../core/screen"};
+use shooks: loc = {"../../core/screen/hooks"};
 use osc: loc = {"../../core/screen/osc"};
 use kitty: loc = {"../../core/screen/kitty"};
 use media: loc = {"../../core/media"};
 use input: loc = {"../../core/input"};
 use ipc: loc = {"../../core/ipc"};
 use dbus: loc = {"../../core/dbus"};
+use ltx: loc = {"../../core/lua/tx"};
+use lapi: loc = {"../../core/lua/api"};
+use lrt: loc = {"../../core/lua/runtime"};
+use lheap: pkg = {"luna/heap"};
+use lval: pkg = {"luna/value"};
 use render: loc = {"../../render"};
 use xkb_mod: loc = {"../../platform/xkb"};
 use wayland: loc = {"protocol"};
@@ -93,6 +101,7 @@ pro wayland_event_loop(
     clean: bol,
 ): int = {
     var[mut] cfg: app::Config = initial_cfg;
+    var base_font_size: int = cfg.font_size;
     var base_opacity: int = cfg.opacity;
     var[mut] atlas: render::FontAtlas = initial_atlas;
     var[mut] live_face: bol = has_face;
@@ -184,6 +193,13 @@ pro wayland_event_loop(
     };
     ctx.sync_screen_config(cfg);
     cfg = ctx.sync_initial_dbus_theme_cfg([bor]db, cfg);
+    var[mut] lua_live: lrt::LuaLiveEngine = lrt::init_live_engine([mut, bor]ctx.watchers.lua_rt, cfg, ipc::self_pid(), true);
+    lua_live.sync_screen_mask([mut, bor]ctx.screen);
+    var init_ltx: ltx::HostTx = lua_live.fire_immediate_vm([mut, bor]ctx.watchers.lua_rt, std::time::now_ms());
+    if (.len(init_ltx.ops) > 0) {
+        var init_leff: lrt::BridgeEffects = lua_live.apply_tx([bor]init_ltx, [mut, bor]cfg, [mut, bor]ctx.screen, std::time::now_ms());
+        ctx.apply_lua_effects(init_leff, [mut, bor]db, master, [mut, bor]cfg, lua_live.layout_adj, base_font_size, base_opacity, false, false);
+    } else {};
     var[mut] store: media::MediaStore = media::new_media_store();
     var[mut] sync_w: SyncWatch = { start_ms = 0, last_seq = 0 };
     var[mut] code: int = 0;
@@ -234,7 +250,8 @@ pro wayland_event_loop(
         ctx.ipc_srv.reap_idle();
         ctx.drain_dcs_ipc_cmds(master, child, cfg, pcfg, cfg.font_size, base_opacity);
 
-        ctx.dispatch_events(xkb, master, pcfg, cfg.font_size, base_opacity, blink_fd, repeat_fd, false);
+        ctx.dispatch_events(xkb, master, pcfg, cfg.font_size, base_opacity, blink_fd, repeat_fd, false, [mut, bor]lua_live);
+        ctx.pump_lua_live([mut, bor]lua_live, [mut, bor]db, master, child, [mut, bor]cfg, base_font_size, base_opacity, false, false, std::time::now_ms());
         if (ctx.st.pending_opacity >= 0) {
             cfg.opacity = ctx.st.pending_opacity;
             ctx.st.set_pending_opacity(0 - 1);
@@ -249,6 +266,12 @@ pro wayland_event_loop(
             if (rb.ok) {
                 cfg = rb.cfg;
                 ctx.watchers.set_lua_runtime([mov]rb.lua_rt);
+                var rel_ltx: ltx::HostTx = lua_live.reload_vm_only([mut, bor]ctx.watchers.lua_rt, cfg, std::time::now_ms());
+                lua_live.sync_screen_mask([mut, bor]ctx.screen);
+                if (.len(rel_ltx.ops) > 0) {
+                    var rel_leff: lrt::BridgeEffects = lua_live.apply_tx([bor]rel_ltx, [mut, bor]cfg, [mut, bor]ctx.screen, std::time::now_ms());
+                    ctx.apply_lua_effects(rel_leff, [mut, bor]db, master, [mut, bor]cfg, lua_live.layout_adj, base_font_size, base_opacity, false, false);
+                } else {};
                 if (not same_dir_list([bor]watched_dirs, [bor]rb.watched_dirs)) {
                     if (ino_fd >= 0) { var ci_old: int = std::unix::close(ino_fd); } else {};
                     watched_dirs = rb.watched_dirs;
@@ -312,6 +335,7 @@ pro wayland_event_loop(
                 } else {
                     render::draw_screen_mmap(map, dw, dw, dh, pcfg, [bor]ctx.screen, [bor]atlas, dfoc, dblk);
                 };
+                render::draw_lua_ui_mmap(map, dw, dw, dh, pcfg.padding, pcfg.padding, cfg.cell_w, cfg.cell_h, [bor]lua_live.ui_st);
                 if (not ctx.client.present()) {
                     code = 1;
                     ctx.client.mark_closed();
@@ -332,6 +356,9 @@ pro wayland_event_loop(
             var ipc_fds: vec[int] = ctx.ipc_srv.poll_fds();
             var[mut] ifi: int = 0;
             loop (ifi < .len(ipc_fds)) { handles.push(ipc_fds[ifi]); events.push(std::unix::POLL_IN); ifi = ifi + 1; };
+            var lua_fds: vec[int] = lua_live.poll_fds();
+            var[mut] lfi: int = 0;
+            loop (lfi < .len(lua_fds)) { handles.push(lua_fds[lfi]); events.push(std::unix::POLL_IN); lfi = lfi + 1; };
 
             var[mut] poll_ms: int = sync_w.poll_timeout(ctx.screen.sync_output, 0 - 1);
             poll_ms = fold_timeout_ms(poll_ms, ctx.screen.next_kitty_anim_ms(std::time::now_ms()));
@@ -397,6 +424,16 @@ pro wayland_event_loop(
                                             cfg = ctx.handle_dbus_poll_cfg([mut, bor]db, master, cfg);
                                         } else {
                                             var ih: bol = ctx.handle_ipc_fd(fd, master, child, cfg, pcfg, cfg.font_size, base_opacity);
+                                            if (not ih) {
+                                                var lsnap: ltx::HostSnapshot = ctx.build_lua_snapshot(cfg, [bor]lua_live);
+                                                var lnow: int = std::time::now_ms();
+                                                var fd_tx: ltx::HostTx = lua_live.handle_fd_vm(fd, [mut, bor]ctx.watchers.lua_rt, lsnap, lnow);
+                                                if (.len(fd_tx.ops) > 0) {
+                                                    lua_live.sync_screen_mask([mut, bor]ctx.screen);
+                                                    var fd_eff: lrt::BridgeEffects = lua_live.apply_tx([bor]fd_tx, [mut, bor]cfg, [mut, bor]ctx.screen, lnow);
+                                                    ctx.apply_lua_effects(fd_eff, [mut, bor]db, master, [mut, bor]cfg, lua_live.layout_adj, base_font_size, base_opacity, false, false);
+                                                } else {};
+                                            } else {};
                                         };
                                     };
                                 };
@@ -409,6 +446,7 @@ pro wayland_event_loop(
         } else {};
     };
 
+    lua_live.close();
     if (ino_fd >= 0) { var c1: int = std::unix::close(ino_fd); } else {};
     db.close();
     if (sig_fd >= 0) { var c2: int = std::unix::close(sig_fd); } else {};

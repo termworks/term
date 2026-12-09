@@ -1,0 +1,262 @@
+// Unified live Lua runtime engine managing watchers, timers, context rules, spatial hooks, UI, and term.live RPC.
+
+use std: pkg = {"std"};
+use lheap: pkg = {"luna/heap"};
+use lval: pkg = {"luna/value"};
+use app: loc = {"../../app"};
+use layout: loc = {"../../app/layout"};
+use lui: loc = {"../../app/ui"};
+use proc: loc = {"../../proc"};
+use input: loc = {"../../input"};
+use grid: loc = {"../../screen"};
+use shooks: loc = {"../../screen/hooks"};
+use config: loc = {"../../config"};
+use tx: loc = {"../tx"};
+use ldata: loc = {"../data"};
+use lwatch: loc = {"../watch"};
+use lrules: loc = {"../rules"};
+use lhooks: loc = {"../hooks"};
+use lapi: loc = {"../api"};
+use lrpc: loc = {"../rpc"};
+
+typ[exp] BridgeEffects: rec = {
+    cfg_changed: bol,
+    colors_changed: bol,
+    font_changed: bol,
+    grid_changed: bol,
+    keys_changed: bol,
+    mouse_changed: bol,
+    shaders_changed: bol,
+    redraw: bol,
+    reload_req: bol,
+    close_req: bol,
+    pty_writes: vec[str],
+    has_win_title: bol,
+    win_title: str,
+    win_fullscreen: int,
+    win_maximized: int,
+    win_minimize: bol,
+    win_opacity: int,
+    win_blur: int,
+    win_tag: str,
+    win_grab_kbd: int,
+    win_inhibit_idle: int,
+    win_attention: bol,
+    clip_set: bol,
+    clip_text: str,
+    clip_primary: bol,
+    clip_clear: bol,
+    notify_send: bol,
+    notify_title: str,
+    notify_body: str,
+    notify_urgency: int,
+    spawn_progs: vec[str],
+    spawn_args: vec[vec[str]],
+    run_actions: vec[str],
+    run_action_args: vec[str],
+    screenshot_path: str,
+};
+
+typ[exp] LuaLiveEngine: rec = {
+    wreg: lwatch::WatchRegistry,
+    treg: lwatch::TimerRegistry,
+    reng: lrules::RuleEngine,
+    hreg: lhooks::ProtoHookRegistry,
+    ui_st: lui::LuaUiState,
+    layout_adj: layout::LayoutAdjust,
+    rpc_srv: lrpc::LiveRpcServer,
+    last_proc: proc::ProcSnapshot,
+    base_cfg: app::Config,
+    timer_fd: int,
+    last_proc_ms: int,
+    pid: int,
+    active: bol,
+};
+
+fun[exp] empty_bridge_effects(): BridgeEffects = {
+    return {
+        cfg_changed = false,
+        colors_changed = false,
+        font_changed = false,
+        grid_changed = false,
+        keys_changed = false,
+        mouse_changed = false,
+        shaders_changed = false,
+        redraw = false,
+        reload_req = false,
+        close_req = false,
+        pty_writes = {},
+        has_win_title = false,
+        win_title = "",
+        win_fullscreen = -1,
+        win_maximized = -1,
+        win_minimize = false,
+        win_opacity = -1,
+        win_blur = -1,
+        win_tag = "",
+        win_grab_kbd = -1,
+        win_inhibit_idle = -1,
+        win_attention = false,
+        clip_set = false,
+        clip_text = "",
+        clip_primary = false,
+        clip_clear = false,
+        notify_send = false,
+        notify_title = "",
+        notify_body = "",
+        notify_urgency = 1,
+        spawn_progs = {},
+        spawn_args = {},
+        run_actions = {},
+        run_action_args = {},
+        screenshot_path = "",
+    };
+};
+
+pro[exp] (BridgeEffects[mut, bor])merge(other: BridgeEffects): non = {
+    if (other.cfg_changed) { self.cfg_changed = true; } else {};
+    if (other.colors_changed) { self.colors_changed = true; } else {};
+    if (other.font_changed) { self.font_changed = true; } else {};
+    if (other.grid_changed) { self.grid_changed = true; } else {};
+    if (other.keys_changed) { self.keys_changed = true; } else {};
+    if (other.mouse_changed) { self.mouse_changed = true; } else {};
+    if (other.shaders_changed) { self.shaders_changed = true; } else {};
+    if (other.redraw) { self.redraw = true; } else {};
+    if (other.reload_req) { self.reload_req = true; } else {};
+    if (other.close_req) { self.close_req = true; } else {};
+    var[mut] i: int = 0;
+    loop (i < .len(other.pty_writes)) { self.pty_writes.push(other.pty_writes[i]); i = i + 1; };
+    if (other.has_win_title) { self.has_win_title = true; self.win_title = other.win_title; } else {};
+    if (other.win_fullscreen >= 0) { self.win_fullscreen = other.win_fullscreen; } else {};
+    if (other.win_maximized >= 0) { self.win_maximized = other.win_maximized; } else {};
+    if (other.win_minimize) { self.win_minimize = true; } else {};
+    if (other.win_opacity >= 0) { self.win_opacity = other.win_opacity; } else {};
+    if (other.win_blur >= 0) { self.win_blur = other.win_blur; } else {};
+    if (.len(other.win_tag) > 0) { self.win_tag = other.win_tag; } else {};
+    if (other.win_grab_kbd >= 0) { self.win_grab_kbd = other.win_grab_kbd; } else {};
+    if (other.win_inhibit_idle >= 0) { self.win_inhibit_idle = other.win_inhibit_idle; } else {};
+    if (other.win_attention) { self.win_attention = true; } else {};
+    if (other.clip_set) {
+        self.clip_set = true;
+        self.clip_text = other.clip_text;
+        self.clip_primary = other.clip_primary;
+        self.clip_clear = other.clip_clear;
+    } else {};
+    if (other.notify_send) {
+        self.notify_send = true;
+        self.notify_title = other.notify_title;
+        self.notify_body = other.notify_body;
+        self.notify_urgency = other.notify_urgency;
+    } else {};
+    i = 0;
+    loop (i < .len(other.spawn_progs)) {
+        self.spawn_progs.push(other.spawn_progs[i]);
+        self.spawn_args.push(other.spawn_args[i]);
+        i = i + 1;
+    };
+    i = 0;
+    loop (i < .len(other.run_actions)) {
+        self.run_actions.push(other.run_actions[i]);
+        self.run_action_args.push(other.run_action_args[i]);
+        i = i + 1;
+    };
+    if (.len(other.screenshot_path) > 0) { self.screenshot_path = other.screenshot_path; } else {};
+    return;
+};
+
+pro[exp] init_live_engine(
+    rt[mut, bor]: config::LuaRuntime,
+    base_cfg: app::Config,
+    pid: int,
+    open_rpc: bol,
+): LuaLiveEngine = {
+    var now_ms: int = std::time::now_ms();
+    var[mut] wreg: lwatch::WatchRegistry = lwatch::new_watch_registry();
+    var[mut] treg: lwatch::TimerRegistry = lwatch::new_timer_registry();
+    var[mut] reng: lrules::RuleEngine = lrules::new_rule_engine();
+    var[mut] hreg: lhooks::ProtoHookRegistry = lhooks::new_proto_hook_registry();
+    var[mut] ladj: layout::LayoutAdjust = layout::default_layout_adjust();
+    var[mut] rpc_srv: lrpc::LiveRpcServer = lrpc::empty_live_rpc_server();
+
+    if (open_rpc and pid > 0) {
+        var spath: str = lrpc::default_live_sock_path(pid);
+        rpc_srv = lrpc::open_live_rpc_server(spath);
+        var exe_p: str = std::fs::resolve("/proc/self/exe");
+        if (.len(exe_p) > 0) { lrpc::write_tool_descriptor(exe_p); } else {};
+    } else {};
+
+    if (rt.active) {
+        ladj = lapi::extract_layout_from_vm([bor]rt.vm);
+        lapi::sync_watches_from_vm([mut, bor]rt.vm, [mut, bor]wreg);
+        lapi::sync_timers_from_vm([mut, bor]rt.vm, [mut, bor]treg, now_ms);
+        lapi::sync_proto_hooks_from_vm([bor]rt.vm, [mut, bor]hreg);
+        lapi::sync_rules_from_vm([bor]rt.vm, [mut, bor]reng);
+    } else {};
+
+    var tfd: int = std::unix::timerfd_open(true);
+    var[mut] eng: LuaLiveEngine = {
+        wreg = [mov]wreg,
+        treg = [mov]treg,
+        reng = [mov]reng,
+        hreg = [mov]hreg,
+        ui_st = lui::new_lua_ui_state(),
+        layout_adj = ladj,
+        rpc_srv = [mov]rpc_srv,
+        last_proc = proc::empty_proc_snapshot(),
+        base_cfg = base_cfg,
+        timer_fd = tfd,
+        last_proc_ms = 0,
+        pid = pid,
+        active = rt.active,
+    };
+    eng.arm_next_timer(now_ms);
+    return eng;
+};
+
+pro[exp] (LuaLiveEngine[mut, bor])close(): non = {
+    self.wreg.close();
+    self.rpc_srv.close();
+    if (self.timer_fd >= 0) {
+        var _cl: int = std::unix::close(self.timer_fd);
+        self.timer_fd = -1;
+    } else {};
+    return;
+};
+
+pro[exp] (LuaLiveEngine[mut, bor])sync_from_vm(
+    rt[mut, bor]: config::LuaRuntime,
+    screen[mut, bor]: grid::Screen,
+    now_ms: int,
+): non = {
+    if (not rt.active) { return; } else {};
+    lapi::sync_watches_from_vm([mut, bor]rt.vm, [mut, bor]self.wreg);
+    lapi::sync_timers_from_vm([mut, bor]rt.vm, [mut, bor]self.treg, now_ms);
+    lapi::sync_proto_hooks_from_vm([bor]rt.vm, [mut, bor]self.hreg);
+    lapi::sync_rules_from_vm([bor]rt.vm, [mut, bor]self.reng);
+    self.hreg.sync_screen_hooks([mut, bor]screen.hooks);
+    self.arm_next_timer(now_ms);
+    return;
+};
+
+pro[exp] (LuaLiveEngine[mut, bor])reload_from_vm(
+    rt[mut, bor]: config::LuaRuntime,
+    screen[mut, bor]: grid::Screen,
+    new_base: app::Config,
+    cfg[mut, bor]: app::Config,
+    now_ms: int,
+): BridgeEffects = {
+    self.wreg.close();
+    self.wreg = lwatch::new_watch_registry();
+    self.treg = lwatch::new_timer_registry();
+    self.reng = lrules::new_rule_engine();
+    self.hreg = lhooks::new_proto_hook_registry();
+    self.ui_st = lui::new_lua_ui_state();
+    self.base_cfg = new_base;
+    self.active = rt.active;
+    if (rt.active) {
+        self.layout_adj = lapi::extract_layout_from_vm([bor]rt.vm);
+        self.sync_from_vm(rt, screen, now_ms);
+        return self.fire_immediate_watches(rt, screen, cfg, now_ms);
+    } else {};
+    return empty_bridge_effects();
+};

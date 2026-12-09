@@ -1,0 +1,460 @@
+// Event-loop integration: poll fds, watch/timer firing, process/rule evaluation, spatial hooks, modal keys, and RPC.
+
+fun[exp] (LuaLiveEngine[bor])poll_fds(): vec[int] = {
+    var[mut] out: vec[int] = {};
+    if (self.wreg.ino_fd >= 0) { out.push(self.wreg.ino_fd); } else {};
+    if (self.timer_fd >= 0) { out.push(self.timer_fd); } else {};
+    if (self.rpc_srv.listen_fd >= 0) { out.push(self.rpc_srv.listen_fd); } else {};
+    var[mut] i: int = 0;
+    loop (i < .len(self.rpc_srv.clients)) {
+        if (self.rpc_srv.clients[i].fd >= 0) { out.push(self.rpc_srv.clients[i].fd); } else {};
+        i = i + 1;
+    };
+    return out;
+};
+
+pro[exp] (LuaLiveEngine[mut, bor])arm_next_timer(now_ms: int): non = {
+    if (self.timer_fd < 0) { return; } else {};
+    var[mut] next_ms: int = -1;
+    var w_ms: int = self.wreg.nearest_debounce_ms(now_ms);
+    if (w_ms >= 0 and (next_ms < 0 or w_ms < next_ms)) { next_ms = w_ms; } else {};
+    var t_ms: int = self.treg.nearest_ms(now_ms);
+    if (t_ms >= 0 and (next_ms < 0 or t_ms < next_ms)) { next_ms = t_ms; } else {};
+    if (self.ui_st.toast.active) {
+        var rem: int = .max(1, self.ui_st.toast.expires_ms - now_ms);
+        if (next_ms < 0 or rem < next_ms) { next_ms = rem; } else {};
+    } else {};
+    if (next_ms >= 0) {
+        var arm_v: int = .max(1, next_ms);
+        var _a: int = std::unix::timerfd_arm(self.timer_fd, arm_v, 0);
+    } else {
+        var _d: int = std::unix::timerfd_arm(self.timer_fd, 0, 0);
+    };
+    return;
+};
+
+pro[exp] (LuaLiveEngine[mut, bor])drain_and_apply_vm(
+    rt[mut, bor]: config::LuaRuntime,
+    screen[mut, bor]: grid::Screen,
+    cfg[mut, bor]: app::Config,
+    now_ms: int,
+): BridgeEffects = {
+    if (not rt.active) { return empty_bridge_effects(); } else {};
+    self.sync_from_vm(rt, screen, now_ms);
+    var htx: tx::HostTx = lapi::drain_tx_from_vm([mut, bor]rt.vm);
+    if (.len(htx.ops) == 0) { return empty_bridge_effects(); } else {};
+    return self.apply_tx([bor]htx, cfg, screen, now_ms);
+};
+
+pro[exp] (LuaLiveEngine[mut, bor])fire_immediate_watches(
+    rt[mut, bor]: config::LuaRuntime,
+    screen[mut, bor]: grid::Screen,
+    cfg[mut, bor]: app::Config,
+    now_ms: int,
+): BridgeEffects = {
+    var[mut] eff: BridgeEffects = empty_bridge_effects();
+    if (not rt.active) { return eff; } else {};
+    var fires: vec[lwatch::WatchFire] = self.wreg.collect_immediate();
+    var[mut] i: int = 0;
+    loop (i < .len(fires)) {
+        lapi::dispatch_watch_fire([mut, bor]rt.vm, fires[i]);
+        i = i + 1;
+    };
+    eff.merge(self.drain_and_apply_vm(rt, screen, cfg, now_ms));
+    return eff;
+};
+
+// Handle a ready fd from the backend poll() loop (inotify watches, timers, or live RPC).
+pro[exp] (LuaLiveEngine[mut, bor])handle_fd(
+    fd: int,
+    rt[mut, bor]: config::LuaRuntime,
+    screen[mut, bor]: grid::Screen,
+    cfg[mut, bor]: app::Config,
+    snap: tx::HostSnapshot,
+    now_ms: int,
+): BridgeEffects = {
+    var[mut] eff: BridgeEffects = empty_bridge_effects();
+    if (fd < 0) { return eff; } else {};
+
+    if (fd == self.wreg.ino_fd) {
+        self.wreg.drain_inotify(now_ms);
+        var ready_w: vec[lwatch::WatchFire] = self.wreg.collect_ready(now_ms);
+        var[mut] wi: int = 0;
+        loop (wi < .len(ready_w)) {
+            if (rt.active) { lapi::dispatch_watch_fire([mut, bor]rt.vm, ready_w[wi]); } else {};
+            wi = wi + 1;
+        };
+        eff.merge(self.drain_and_apply_vm(rt, screen, cfg, now_ms));
+        self.arm_next_timer(now_ms);
+        return eff;
+    } else {};
+
+    if (fd == self.timer_fd) {
+        var _ticks: int = std::unix::timerfd_read(self.timer_fd);
+        var ready_w: vec[lwatch::WatchFire] = self.wreg.collect_ready(now_ms);
+        var[mut] wi: int = 0;
+        loop (wi < .len(ready_w)) {
+            if (rt.active) { lapi::dispatch_watch_fire([mut, bor]rt.vm, ready_w[wi]); } else {};
+            wi = wi + 1;
+        };
+        var due_t: vec[int] = self.treg.collect_due(now_ms);
+        var empty_args: vec[lval::Value] = {};
+        var[mut] ti: int = 0;
+        loop (ti < .len(due_t)) {
+            if (rt.active) { var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, due_t[ti], [bor]empty_args); } else {};
+            ti = ti + 1;
+        };
+        if (self.ui_st.tick_toast(now_ms)) { eff.redraw = true; } else {};
+        eff.merge(self.drain_and_apply_vm(rt, screen, cfg, now_ms));
+        self.arm_next_timer(now_ms);
+        return eff;
+    } else {};
+
+    if (self.rpc_srv.listen_fd >= 0 and fd == self.rpc_srv.listen_fd) {
+        self.rpc_srv.accept_pending(now_ms);
+        return eff;
+    } else {};
+
+    // Check connected live RPC clients (handles multiple 4-byte BE framed calls per connection).
+    var[mut] cls: vec[lrpc::LiveRpcClient] = self.rpc_srv.clients;
+    var[mut] kept: vec[lrpc::LiveRpcClient] = {};
+    var[mut] ci: int = 0;
+    loop (ci < .len(cls)) {
+        var[mut] cl: lrpc::LiveRpcClient = cls[ci];
+        if (cl.fd == fd) {
+            var chunk: vec[u8] = std::unix::read(cl.fd, 16384);
+            if (.len(chunk) == 0 and std::os::error_kind() != std::os::ERR_WOULD_BLOCK) {
+                var _c: int = std::unix::close(cl.fd);
+            } else {
+                var[mut] bi: int = 0;
+                loop (bi < .len(chunk)) { cl.buf.push(chunk[bi]); bi = bi + 1; };
+                cl.last_active_ms = now_ms;
+                var[mut] alive: bol = true;
+                loop (alive and .len(cl.buf) >= 4) {
+                    var flen: int = lrpc::decode_frame_len([bor]cl.buf);
+                    if (flen < 0 or flen > lrpc::RPC_MAX_FRAME_BYTES) {
+                        alive = false;
+                        break;
+                    } else {};
+                    if (.len(cl.buf) < 4 + flen) { break; } else {};
+                    var[mut] body_b: vec[u8] = {};
+                    var[mut] k: int = 0;
+                    loop (k < flen) { body_b.push(cl.buf[4 + k]); k = k + 1; };
+                    var[mut] rest_b: vec[u8] = {};
+                    var[mut] rk: int = 4 + flen;
+                    loop (rk < .len(cl.buf)) { rest_b.push(cl.buf[rk]); rk = rk + 1; };
+                    cl.buf = rest_b;
+
+                    var req: lrpc::RpcRequest = lrpc::parse_rpc_request(.str_from_bytes(body_b));
+                    var disp: lrpc::LiveRpcDispatchOut = lrpc::dispatch_live_verb(req, snap, app::VERSION);
+                    var frame: vec[u8] = lrpc::encode_frame(disp.reply_json);
+                    var _wn: int = std::unix::write(cl.fd, frame);
+                    if (.len(disp.tx_out.ops) > 0) {
+                        eff.merge(self.apply_tx([bor]disp.tx_out, cfg, screen, now_ms));
+                    } else {};
+                };
+                if (alive) {
+                    kept.push(cl);
+                } else {
+                    var _c2: int = std::unix::close(cl.fd);
+                };
+            };
+        } else {
+            kept.push(cl);
+        };
+        ci = ci + 1;
+    };
+    self.rpc_srv.clients = kept;
+    return eff;
+};
+
+// Drain spatial VT hooks (OSC/DCS/APC/CSI/output) and screen lifecycle flags after PTY reads.
+pro[exp] (LuaLiveEngine[mut, bor])drain_screen_hooks(
+    rt[mut, bor]: config::LuaRuntime,
+    screen[mut, bor]: grid::Screen,
+    cfg[mut, bor]: app::Config,
+    now_ms: int,
+): BridgeEffects = {
+    var[mut] eff: BridgeEffects = empty_bridge_effects();
+    if (not rt.active) {
+        var _ign: vec[shooks::ProtoHookEvent] = screen.hooks.take_events();
+        screen.hooks.clear_output_lines();
+        screen.hooks.alt_changed = false;
+        screen.hooks.cwd_changed = false;
+        screen.hooks.reset_occurred = false;
+        screen.hooks.reset_hard = false;
+        return eff;
+    } else {};
+
+    var fg_name: str = self.last_proc.fg_name;
+    var pevs: vec[shooks::ProtoHookEvent] = screen.hooks.take_events();
+    var[mut] pi: int = 0;
+    loop (pi < .len(pevs)) {
+        var pev: shooks::ProtoHookEvent = pevs[pi];
+        var out: shooks::ProtoHookOutcome = lapi::dispatch_proto_hook([mut, bor]rt.vm, [mut, bor]self.hreg, pev, fg_name, now_ms);
+        if (.len(out.reply) > 0) { eff.pty_writes.push(out.reply); } else {};
+        if (out.decision == shooks::OUTCOME_REWRITE and pev.kind == shooks::HOOK_OSC and .len(out.new_body) > 0) {
+            var nraw: str = std::fmt::int_to_str(pev.code) + ";" + out.new_body;
+            screen.dispatch_osc_raw(nraw);
+        } else {};
+        pi = pi + 1;
+    };
+
+    var olines: vec[str] = screen.hooks.output_lines;
+    var orows: vec[int] = screen.hooks.output_rows;
+    var oabs: vec[int] = screen.hooks.output_abs_rows;
+    screen.hooks.clear_output_lines();
+    var[mut] oi: int = 0;
+    loop (oi < .len(olines)) {
+        var oev: shooks::ProtoHookEvent = {
+            kind = shooks::HOOK_OUTPUT,
+            code = -1,
+            prefix = "",
+            final_byte = -1,
+            raw = olines[oi],
+            body = olines[oi],
+            terminator = "",
+            col = 0,
+            row = orows[oi],
+            abs_row = oabs[oi],
+            in_alt_screen = screen.in_alt,
+            cell_cp = 32,
+            cell_fg = screen.default_fg,
+            cell_bg = screen.default_bg,
+            cell_flags = 0,
+            line_text = olines[oi],
+            cwd = screen.cwd,
+            title = screen.title,
+        };
+        var oout: shooks::ProtoHookOutcome = lapi::dispatch_proto_hook([mut, bor]rt.vm, [mut, bor]self.hreg, oev, fg_name, now_ms);
+        if (.len(oout.reply) > 0) { eff.pty_writes.push(oout.reply); } else {};
+        oi = oi + 1;
+    };
+
+    if (screen.hooks.cwd_changed) {
+        screen.hooks.cwd_changed = false;
+        var ev_t: int = lheap::table_new([mut, bor]rt.vm, 0, 4);
+        var sid: int = lheap::intern_str([mut, bor]rt.vm, screen.cwd);
+        lheap::set_field_str([mut, bor]rt.vm, ev_t, "cwd", lval::Value::Str(sid));
+        var _o: shooks::ProtoHookOutcome = lapi::invoke_extra_hooks([mut, bor]rt.vm, "cwd", ev_t, false);
+    } else {};
+    if (screen.hooks.alt_changed) {
+        screen.hooks.alt_changed = false;
+        var ev_t: int = lheap::table_new([mut, bor]rt.vm, 0, 4);
+        lheap::set_field_str([mut, bor]rt.vm, ev_t, "alt_screen", lval::Value::Bool(screen.in_alt));
+        var _o: shooks::ProtoHookOutcome = lapi::invoke_extra_hooks([mut, bor]rt.vm, "alt_screen", ev_t, false);
+    } else {};
+    if (screen.hooks.reset_occurred) {
+        var hard: bol = screen.hooks.reset_hard;
+        screen.hooks.reset_occurred = false;
+        screen.hooks.reset_hard = false;
+        var ev_t: int = lheap::table_new([mut, bor]rt.vm, 0, 4);
+        lheap::set_field_str([mut, bor]rt.vm, ev_t, "hard", lval::Value::Bool(hard));
+        var _o: shooks::ProtoHookOutcome = lapi::invoke_extra_hooks([mut, bor]rt.vm, "reset", ev_t, false);
+    } else {};
+
+    eff.merge(self.drain_and_apply_vm(rt, screen, cfg, now_ms));
+    return eff;
+};
+
+// Poll /proc foreground process tree and evaluate reversible context rules (`term.rules`).
+pro[exp] (LuaLiveEngine[mut, bor])tick_process_and_rules(
+    rt[mut, bor]: config::LuaRuntime,
+    screen[mut, bor]: grid::Screen,
+    cfg[mut, bor]: app::Config,
+    pty_master: int,
+    shell_pid: int,
+    focused: bol,
+    force: bol,
+    now_ms: int,
+): BridgeEffects = {
+    var[mut] eff: BridgeEffects = empty_bridge_effects();
+    if (not rt.active) { return eff; } else {};
+    if (not force and self.last_proc_ms > 0 and (now_ms - self.last_proc_ms) < 250) { return eff; } else {};
+    self.last_proc_ms = now_ms;
+
+    var cur_p: proc::ProcSnapshot = proc::snapshot(pty_master, shell_pid, screen.cwd);
+    var proc_changed: bol = (cur_p.fg_pid != self.last_proc.fg_pid)
+    or (cur_p.fg_name != self.last_proc.fg_name)
+    or (cur_p.in_mux != self.last_proc.in_mux)
+    or (cur_p.in_ssh != self.last_proc.in_ssh);
+    self.last_proc = cur_p;
+
+    lapi::sync_proc_to_vm([mut, bor]rt.vm, cur_p);
+    if (proc_changed) {
+        var ev_t: int = lheap::table_new([mut, bor]rt.vm, 0, 8);
+        var s_fg: int = lheap::intern_str([mut, bor]rt.vm, cur_p.fg_name);
+        var s_sh: int = lheap::intern_str([mut, bor]rt.vm, cur_p.shell_name);
+        var s_mx: int = lheap::intern_str([mut, bor]rt.vm, cur_p.mux_name);
+        lheap::set_field_str([mut, bor]rt.vm, ev_t, "fg_pid", lval::Value::Int(cur_p.fg_pid));
+        lheap::set_field_str([mut, bor]rt.vm, ev_t, "fg_name", lval::Value::Str(s_fg));
+        lheap::set_field_str([mut, bor]rt.vm, ev_t, "shell", lval::Value::Str(s_sh));
+        lheap::set_field_str([mut, bor]rt.vm, ev_t, "in_mux", lval::Value::Bool(cur_p.in_mux));
+        lheap::set_field_str([mut, bor]rt.vm, ev_t, "mux_name", lval::Value::Str(s_mx));
+        lheap::set_field_str([mut, bor]rt.vm, ev_t, "in_ssh", lval::Value::Bool(cur_p.in_ssh));
+        var _o: shooks::ProtoHookOutcome = lapi::invoke_extra_hooks([mut, bor]rt.vm, "process", ev_t, false);
+    } else {};
+
+    if (.len(self.reng.rules) > 0) {
+        var[mut] cmd_joined: str = "";
+        var[mut] ci: int = 0;
+        loop (ci < .len(cur_p.fg_cmdline)) {
+            if (ci > 0) { cmd_joined = cmd_joined + " "; } else {};
+            cmd_joined = cmd_joined + cur_p.fg_cmdline[ci];
+            ci = ci + 1;
+        };
+        var rctx: tx::RuleContext = {
+            shell_name = cur_p.shell_name,
+            fg_name = cur_p.fg_name,
+            fg_cmdline = cmd_joined,
+            cwd = screen.cwd,
+            title = screen.title,
+            in_mux = cur_p.in_mux,
+            mux_name = cur_p.mux_name,
+            in_ssh = cur_p.in_ssh,
+            in_alt_screen = screen.in_alt,
+            at_prompt = screen.shell.in_prompt and not screen.shell.cmd_running,
+            focused = focused,
+            color_scheme = screen.portal_color_scheme,
+            cols = screen.cols,
+            rows = screen.rows,
+        };
+        var res: lrules::RuleEvalResult = lapi::eval_rule_engine([mut, bor]rt.vm, [mut, bor]self.reng, rctx);
+        if (res.changed) {
+            // Re-baseline reversible overrides before applying the currently active folded rules.
+            cfg.opacity = self.base_cfg.opacity;
+            cfg.padding = self.base_cfg.padding;
+            cfg.bg_rgb = self.base_cfg.bg_rgb;
+            cfg.fg_rgb = self.base_cfg.fg_rgb;
+            cfg.cursor_rgb = self.base_cfg.cursor_rgb;
+            cfg.cursor_shape = self.base_cfg.cursor_shape;
+            self.layout_adj = lapi::extract_layout_from_vm([bor]rt.vm);
+            eff.cfg_changed = true;
+            eff.colors_changed = true;
+            eff.grid_changed = true;
+            eff.redraw = true;
+            var empty_a: vec[lval::Value] = {};
+            var[mut] li: int = 0;
+            loop (li < .len(res.leave_cbs)) {
+                var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, res.leave_cbs[li], [bor]empty_a);
+                li = li + 1;
+            };
+            if (res.has_layout) {
+                self.layout_adj = res.effective_layout;
+                eff.grid_changed = true;
+                eff.redraw = true;
+            } else {};
+            var[mut] ki: int = 0;
+            loop (ki < .len(res.apply_keys) and ki < .len(res.apply_vals)) {
+                apply_live_kv(res.apply_keys[ki], res.apply_vals[ki], cfg, [mut, bor]eff);
+                ki = ki + 1;
+            };
+            var[mut] ei: int = 0;
+            loop (ei < .len(res.enter_cbs)) {
+                var _r2: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, res.enter_cbs[ei], [bor]empty_a);
+                ei = ei + 1;
+            };
+        } else {};
+    } else {};
+
+    eff.merge(self.drain_and_apply_vm(rt, screen, cfg, now_ms));
+    return eff;
+};
+
+// Handle keyboard input while a Lua UI modal (confirm / choose / input) is open.
+pro[exp] (LuaLiveEngine[mut, bor])handle_modal_key(
+    rt[mut, bor]: config::LuaRuntime,
+    screen[mut, bor]: grid::Screen,
+    cfg[mut, bor]: app::Config,
+    evdev: int,
+    utf32: int,
+    now_ms: int,
+): BridgeEffects = {
+    var[mut] eff: BridgeEffects = empty_bridge_effects();
+    var m: lui::LuaModal = self.ui_st.modal;
+    if (m.kind == lui::MODAL_NONE) { return eff; } else {};
+    eff.redraw = true;
+
+    if (m.kind == lui::MODAL_CONFIRM) {
+        if (evdev == input::KEY_ENTER or utf32 == 121 or utf32 == 89) {
+            var cb: int = m.callback_id;
+            self.ui_st.close_modal();
+            var args: vec[lval::Value] = { lval::Value::Bool(true) };
+            var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, cb, [bor]args);
+            eff.merge(self.drain_and_apply_vm(rt, screen, cfg, now_ms));
+            return eff;
+        } else {};
+        if (evdev == input::KEY_ESC or utf32 == 110 or utf32 == 78) {
+            var cb: int = m.callback_id;
+            self.ui_st.close_modal();
+            var args: vec[lval::Value] = { lval::Value::Bool(false) };
+            var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, cb, [bor]args);
+            eff.merge(self.drain_and_apply_vm(rt, screen, cfg, now_ms));
+            return eff;
+        } else {};
+        return eff;
+    } else {};
+
+    if (evdev == input::KEY_ESC) {
+        var cb: int = m.callback_id;
+        self.ui_st.close_modal();
+        var args: vec[lval::Value] = { lval::Value::Nil };
+        var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, cb, [bor]args);
+        eff.merge(self.drain_and_apply_vm(rt, screen, cfg, now_ms));
+        return eff;
+    } else {};
+
+    if (evdev == input::KEY_ENTER) {
+        var cb: int = m.callback_id;
+        if (m.kind == lui::MODAL_INPUT) {
+            var txt: str = m.input_text;
+            self.ui_st.close_modal();
+            var sid: int = lheap::intern_str([mut, bor]rt.vm, txt);
+            var args: vec[lval::Value] = { lval::Value::Str(sid) };
+            var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, cb, [bor]args);
+            eff.merge(self.drain_and_apply_vm(rt, screen, cfg, now_ms));
+            return eff;
+        } else {
+            var[mut] chosen: lval::Value = lval::Value::Nil;
+            if (m.selected >= 0 and m.selected < .len(m.filtered)) {
+                var it: lui::ChooseItem = m.items[m.filtered[m.selected]];
+                var it_t: int = lheap::table_new([mut, bor]rt.vm, 0, 4);
+                var sl: int = lheap::intern_str([mut, bor]rt.vm, it.label);
+                var sd: int = lheap::intern_str([mut, bor]rt.vm, it.desc);
+                var sv: int = lheap::intern_str([mut, bor]rt.vm, it.value);
+                lheap::set_field_str([mut, bor]rt.vm, it_t, "label", lval::Value::Str(sl));
+                lheap::set_field_str([mut, bor]rt.vm, it_t, "desc", lval::Value::Str(sd));
+                lheap::set_field_str([mut, bor]rt.vm, it_t, "value", lval::Value::Str(sv));
+                chosen = lval::Value::Table(it_t);
+            } else {};
+            self.ui_st.close_modal();
+            var args: vec[lval::Value] = { chosen };
+            var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, cb, [bor]args);
+            eff.merge(self.drain_and_apply_vm(rt, screen, cfg, now_ms));
+            return eff;
+        };
+    } else {};
+
+    if (m.kind == lui::MODAL_CHOOSE) {
+        if (evdev == input::KEY_DOWN and .len(m.filtered) > 0) {
+            self.ui_st.modal.selected = (m.selected + 1) % .len(m.filtered);
+            return eff;
+        } else {};
+        if (evdev == input::KEY_UP and .len(m.filtered) > 0) {
+            self.ui_st.modal.selected = (m.selected + .len(m.filtered) - 1) % .len(m.filtered);
+            return eff;
+        } else {};
+    } else {};
+
+    if (evdev == input::KEY_BACKSPACE and .len(m.input_text) > 0) {
+        self.ui_st.modal.input_text = std::strn::sub(m.input_text, 0, .len(m.input_text) - 1);
+        if (m.kind == lui::MODAL_CHOOSE) { self.ui_st.refilter_choose(); } else {};
+        return eff;
+    } else {};
+
+    if (utf32 >= 32 and utf32 < 127) {
+        self.ui_st.modal.input_text = m.input_text + .byte_to_str(utf32);
+        if (m.kind == lui::MODAL_CHOOSE) { self.ui_st.refilter_choose(); } else {};
+    } else {};
+    return eff;
+};

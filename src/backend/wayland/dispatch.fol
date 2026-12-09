@@ -35,6 +35,7 @@ typ InputState: rec = {
     pending_tab_arg: int,
     wheel_accum_120: int,
     pinch_scale_acc: int,
+    pending_lua_tx: bol,
     kb_state: input::KeybindState,
 };
 
@@ -74,6 +75,7 @@ fun new_input_state(focused: bol): InputState = {
         pending_tab_arg = 0,
         wheel_accum_120 = 0,
         pinch_scale_acc = 256,
+        pending_lua_tx = false,
         kb_state = input::new_keybind_state(),
     };
 };
@@ -139,6 +141,7 @@ pro (InputState[mut, bor])set_tab_bar_rows(r: int): non = { self.tab_bar_rows = 
 pro (InputState[mut, bor])set_tab_op(op: int, arg: int): non = { self.pending_tab_op = op; self.pending_tab_arg = arg; return; };
 pro (InputState[mut, bor])set_wheel_accum_120(v: int): non = { self.wheel_accum_120 = v; return; };
 pro (InputState[mut, bor])set_pinch_scale(v: int): non = { self.pinch_scale_acc = v; return; };
+pro (InputState[mut, bor])set_pending_lua_tx(v: bol): non = { self.pending_lua_tx = v; return; };
 pro (InputState[mut, bor])activate_kb_table(name: str, once: bol): non = { self.kb_state.activate_table(name, once); return; };
 pro (InputState[mut, bor])deactivate_kb_table(): non = { self.kb_state.deactivate_table(); return; };
 pro (InputState[mut, bor])deactivate_all_kb_tables(): non = { self.kb_state.deactivate_all_tables(); return; };
@@ -218,6 +221,7 @@ pro (WaylandCtx[mut, bor])dispatch_events(
     blink_fd: int,
     repeat_fd: int,
     allow_zoom_search: bol,
+    lua_live[mut, bor]: lrt::LuaLiveEngine,
 ): non = {
     if (self.client.mods_group != self.st.prev_group) {
         var g: int = self.client.mods_group;
@@ -236,79 +240,87 @@ pro (WaylandCtx[mut, bor])dispatch_events(
         var b: int = evs[ei + 2];
 
         if (kind == wayland::EV_KEY_PRESS) {
-            if (self.screen.banner_kind != app::BANNER_NONE) {
-                var bu32: int = xkb.key_utf32(a, b);
-                self.handle_banner_key(master, cfg, a, b, bu32);
+            if (lua_live.ui_st.modal.kind != lui::MODAL_NONE) {
+                var mu32: int = xkb.key_utf32(a, b);
+                var mnow: int = std::time::now_ms();
+                var _mh: bol = lua_live.handle_modal_key_queue([mut, bor]self.watchers.lua_rt, a, mu32, mnow);
+                self.st.set_pending_lua_tx(true);
+                self.client.mark_dirty();
             } else {
-                if (self.screen.palette.active) {
-                    var pu32: int = xkb.key_utf32(a, b);
-                    self.handle_palette_key(master, cfg, base_font_size, base_opacity, allow_zoom_search, a, b, pu32);
+                if (self.screen.banner_kind != app::BANNER_NONE) {
+                    var bu32: int = xkb.key_utf32(a, b);
+                    self.handle_banner_key(master, cfg, a, b, bu32);
                 } else {
-                    var[mut] insp_used: bol = false;
-                    if (self.screen.inspector.active) {
-                        var iu32: int = xkb.key_utf32(a, b);
-                        insp_used = self.handle_inspector_key(a, b, iu32);
-                    } else {};
-                    if (not insp_used) {
-                        if (self.screen.hints.active) {
-                            var hu32: int = xkb.key_utf32(a, b);
-                            self.handle_hints_key(master, cfg, a, hu32);
-                        } else {
-                            if (allow_zoom_search and self.screen.search_active) {
-                                var su32: int = xkb.key_utf32(a, b);
-                                self.screen.search_handle_key(a, b, su32);
-                                self.st.set_full_upload(true);
-                                self.client.mark_dirty();
+                    if (self.screen.palette.active) {
+                        var pu32: int = xkb.key_utf32(a, b);
+                        self.handle_palette_key(master, cfg, base_font_size, base_opacity, allow_zoom_search, a, b, pu32);
+                    } else {
+                        var[mut] insp_used: bol = false;
+                        if (self.screen.inspector.active) {
+                            var iu32: int = xkb.key_utf32(a, b);
+                            insp_used = self.handle_inspector_key(a, b, iu32);
+                        } else {};
+                        if (not insp_used) {
+                            if (self.screen.hints.active) {
+                                var hu32: int = xkb.key_utf32(a, b);
+                                self.handle_hints_key(master, cfg, a, hu32);
                             } else {
-                                var unsh: int = xkb.key_level(a, 0);
-                                var now_ms: int = std::time::now_ms();
-                                var kbm: input::KeybindMatch = self.st.kb_state.match_key(
-                                    [bor]self.kb_table, a, unsh, b, now_ms, cfg.chord_timeout_ms,
-                                );
-                                var[mut] consumed: bol = false;
-                                if (kbm.kind == input::KB_MATCH_PENDING) {
-                                    consumed = true;
+                                if (allow_zoom_search and self.screen.search_active) {
+                                    var su32: int = xkb.key_utf32(a, b);
+                                    self.screen.search_handle_key(a, b, su32);
+                                    self.st.set_full_upload(true);
+                                    self.client.mark_dirty();
                                 } else {
-                                    if (kbm.kind == input::KB_MATCH_ACTION) {
-                                        var performed: bol = self.execute_action(
-                                            kbm, master, cfg, base_font_size, base_opacity, allow_zoom_search,
-                                        );
-                                        var uncons: bol = .bit_and(kbm.flags, input::KB_FLAG_UNCONSUMED) != 0;
-                                        var perf_only: bol = .bit_and(kbm.flags, input::KB_FLAG_PERFORMABLE) != 0;
-                                        if (not uncons and (not perf_only or performed)) {
-                                            consumed = true;
+                                    var unsh: int = xkb.key_level(a, 0);
+                                    var now_ms: int = std::time::now_ms();
+                                    var kbm: input::KeybindMatch = self.st.kb_state.match_key(
+                                        [bor]self.kb_table, a, unsh, b, now_ms, cfg.chord_timeout_ms,
+                                    );
+                                    var[mut] consumed: bol = false;
+                                    if (kbm.kind == input::KB_MATCH_PENDING) {
+                                        consumed = true;
+                                    } else {
+                                        if (kbm.kind == input::KB_MATCH_ACTION) {
+                                            var performed: bol = self.execute_action(
+                                                kbm, master, cfg, base_font_size, base_opacity, allow_zoom_search,
+                                            );
+                                            var uncons: bol = .bit_and(kbm.flags, input::KB_FLAG_UNCONSUMED) != 0;
+                                            var perf_only: bol = .bit_and(kbm.flags, input::KB_FLAG_PERFORMABLE) != 0;
+                                            if (not uncons and (not perf_only or performed)) {
+                                                consumed = true;
+                                            } else {};
+                                        } else {};
+                                    };
+                                    if (not consumed) {
+                                        var encoded: vec[int] = encode_xkb_key(xkb, [bor]self.screen, a, b, input::KEY_EV_PRESS);
+                                        if (.len(encoded) > 0) {
+                                            if (self.screen.inspector.active) {
+                                                self.screen.inspector_log_key(a, b, [bor]encoded);
+                                            } else {};
+                                            if (cfg.selection_clear_on_typing and self.screen.sel_active) {
+                                                self.screen.clear_selection();
+                                            } else {};
+                                            if (cfg.mouse_hide_while_typing) {
+                                                self.st.set_pointer_hidden_typing(true);
+                                            } else {};
+                                            self.st.set_last_typing_ms(now_ms);
+                                            write_all_pty(master, [bor]encoded);
+                                            self.st.set_repeat(a, b);
+                                            if (repeat_fd >= 0 and self.client.repeat_rate > 0) {
+                                                var interval: int = .max(1, 1000 / self.client.repeat_rate);
+                                                var arm_r: int = std::unix::timerfd_arm(repeat_fd, self.client.repeat_delay, interval);
+                                            } else {};
+                                            self.st.set_blink(true);
+                                            if (blink_fd >= 0) {
+                                                var arm_b: int = std::unix::timerfd_arm(blink_fd, app::CURSOR_BLINK_MS, app::CURSOR_BLINK_MS);
+                                            } else {};
+                                            self.client.mark_dirty();
                                         } else {};
                                     } else {};
                                 };
-                                if (not consumed) {
-                                    var encoded: vec[int] = encode_xkb_key(xkb, [bor]self.screen, a, b, input::KEY_EV_PRESS);
-                                    if (.len(encoded) > 0) {
-                                        if (self.screen.inspector.active) {
-                                            self.screen.inspector_log_key(a, b, [bor]encoded);
-                                        } else {};
-                                        if (cfg.selection_clear_on_typing and self.screen.sel_active) {
-                                            self.screen.clear_selection();
-                                        } else {};
-                                        if (cfg.mouse_hide_while_typing) {
-                                            self.st.set_pointer_hidden_typing(true);
-                                        } else {};
-                                        self.st.set_last_typing_ms(now_ms);
-                                        write_all_pty(master, [bor]encoded);
-                                        self.st.set_repeat(a, b);
-                                        if (repeat_fd >= 0 and self.client.repeat_rate > 0) {
-                                            var interval: int = .max(1, 1000 / self.client.repeat_rate);
-                                            var arm_r: int = std::unix::timerfd_arm(repeat_fd, self.client.repeat_delay, interval);
-                                        } else {};
-                                        self.st.set_blink(true);
-                                        if (blink_fd >= 0) {
-                                            var arm_b: int = std::unix::timerfd_arm(blink_fd, app::CURSOR_BLINK_MS, app::CURSOR_BLINK_MS);
-                                        } else {};
-                                        self.client.mark_dirty();
-                                    } else {};
-                                } else {};
                             };
-                        };
-                    } else {};
+                        } else {};
+                    };
                 };
             };
         } else {

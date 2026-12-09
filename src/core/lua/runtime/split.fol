@@ -1,0 +1,572 @@
+// Split-borrow VM-turn helpers returning HostTx so callers never borrow LuaRuntime and Screen simultaneously.
+
+typ[exp] RuleTickOut: rec = {
+    changed: bol,
+    revert_base: bol,
+    has_layout: bol,
+    folded_layout: layout::LayoutAdjust,
+    kv_keys: vec[str],
+    kv_vals: vec[str],
+    tx_out: tx::HostTx,
+};
+
+typ[exp] HookTurnOut: rec = {
+    tx_out: tx::HostTx,
+    pty_replies: vec[str],
+    rewritten_oscs: vec[str],
+};
+
+pro[exp] (LuaLiveEngine[mut, bor])sync_screen_mask(screen[mut, bor]: grid::Screen): non = {
+    self.hreg.sync_screen_hooks([mut, bor]screen.hooks);
+    return;
+};
+
+pro[exp] (LuaLiveEngine[mut, bor])sync_vm_only(rt[mut, bor]: config::LuaRuntime, now_ms: int): non = {
+    if (not rt.active) { return; } else {};
+    lapi::sync_watches_from_vm([mut, bor]rt.vm, [mut, bor]self.wreg);
+    lapi::sync_timers_from_vm([mut, bor]rt.vm, [mut, bor]self.treg, now_ms);
+    lapi::sync_proto_hooks_from_vm([bor]rt.vm, [mut, bor]self.hreg);
+    lapi::sync_rules_from_vm([bor]rt.vm, [mut, bor]self.reng);
+    self.arm_next_timer(now_ms);
+    return;
+};
+
+pro[exp] (LuaLiveEngine[mut, bor])fire_immediate_vm(rt[mut, bor]: config::LuaRuntime, now_ms: int): tx::HostTx = {
+    if (not rt.active) { return tx::new_host_tx(); } else {};
+    var fires: vec[lwatch::WatchFire] = self.wreg.collect_immediate();
+    var[mut] i: int = 0;
+    loop (i < .len(fires)) {
+        lapi::dispatch_watch_fire([mut, bor]rt.vm, fires[i]);
+        i = i + 1;
+    };
+    self.sync_vm_only(rt, now_ms);
+    return lapi::drain_tx_from_vm([mut, bor]rt.vm);
+};
+
+pro[exp] (LuaLiveEngine[mut, bor])reload_vm_only(rt[mut, bor]: config::LuaRuntime, new_base: app::Config, now_ms: int): tx::HostTx = {
+    self.wreg.close();
+    self.wreg = lwatch::new_watch_registry();
+    self.treg = lwatch::new_timer_registry();
+    self.reng = lrules::new_rule_engine();
+    self.hreg = lhooks::new_proto_hook_registry();
+    self.ui_st = lui::new_lua_ui_state();
+    self.base_cfg = new_base;
+    self.active = rt.active;
+    if (rt.active) {
+        self.layout_adj = lapi::extract_layout_from_vm([bor]rt.vm);
+        self.sync_vm_only(rt, now_ms);
+        return self.fire_immediate_vm(rt, now_ms);
+    } else {};
+    return tx::new_host_tx();
+};
+
+pro[exp] (LuaLiveEngine[mut, bor])handle_fd_vm(
+    fd: int,
+    rt[mut, bor]: config::LuaRuntime,
+    snap: tx::HostSnapshot,
+    now_ms: int,
+): tx::HostTx = {
+    var[mut] out: tx::HostTx = tx::new_host_tx();
+    if (fd < 0) { return out; } else {};
+
+    if (fd == self.wreg.ino_fd) {
+        self.wreg.drain_inotify(now_ms);
+        var ready_w: vec[lwatch::WatchFire] = self.wreg.collect_ready(now_ms);
+        var[mut] wi: int = 0;
+        loop (wi < .len(ready_w)) {
+            if (rt.active) { lapi::dispatch_watch_fire([mut, bor]rt.vm, ready_w[wi]); } else {};
+            wi = wi + 1;
+        };
+        if (rt.active) {
+            self.sync_vm_only(rt, now_ms);
+            out = lapi::drain_tx_from_vm([mut, bor]rt.vm);
+        } else {};
+        self.arm_next_timer(now_ms);
+        return out;
+    } else {};
+
+    if (fd == self.timer_fd) {
+        var _ticks: int = std::unix::timerfd_read(self.timer_fd);
+        var ready_w: vec[lwatch::WatchFire] = self.wreg.collect_ready(now_ms);
+        var[mut] wi: int = 0;
+        loop (wi < .len(ready_w)) {
+            if (rt.active) { lapi::dispatch_watch_fire([mut, bor]rt.vm, ready_w[wi]); } else {};
+            wi = wi + 1;
+        };
+        var due_t: vec[int] = self.treg.collect_due(now_ms);
+        var empty_args: vec[lval::Value] = {};
+        var[mut] ti: int = 0;
+        loop (ti < .len(due_t)) {
+            if (rt.active) { var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, due_t[ti], [bor]empty_args); } else {};
+            ti = ti + 1;
+        };
+        var _tt: bol = self.ui_st.tick_toast(now_ms);
+        if (rt.active) {
+            self.sync_vm_only(rt, now_ms);
+            out = lapi::drain_tx_from_vm([mut, bor]rt.vm);
+        } else {};
+        self.arm_next_timer(now_ms);
+        return out;
+    } else {};
+
+    if (self.rpc_srv.listen_fd >= 0 and fd == self.rpc_srv.listen_fd) {
+        self.rpc_srv.accept_pending(now_ms);
+        return out;
+    } else {};
+
+    var[mut] cls: vec[lrpc::LiveRpcClient] = self.rpc_srv.clients;
+    var[mut] kept: vec[lrpc::LiveRpcClient] = {};
+    var[mut] ci: int = 0;
+    loop (ci < .len(cls)) {
+        var[mut] cl: lrpc::LiveRpcClient = cls[ci];
+        if (cl.fd == fd) {
+            var chunk: vec[u8] = std::unix::read(cl.fd, 16384);
+            if (.len(chunk) == 0 and std::os::error_kind() != std::os::ERR_WOULD_BLOCK) {
+                var _c: int = std::unix::close(cl.fd);
+            } else {
+                var[mut] bi: int = 0;
+                loop (bi < .len(chunk)) { cl.buf.push(chunk[bi]); bi = bi + 1; };
+                cl.last_active_ms = now_ms;
+                var[mut] alive: bol = true;
+                loop (alive and .len(cl.buf) >= 4) {
+                    var flen: int = lrpc::decode_frame_len([bor]cl.buf);
+                    if (flen < 0 or flen > lrpc::RPC_MAX_FRAME_BYTES) { alive = false; break; } else {};
+                    if (.len(cl.buf) < 4 + flen) { break; } else {};
+                    var[mut] body_b: vec[u8] = {};
+                    var[mut] k: int = 0;
+                    loop (k < flen) { body_b.push(cl.buf[4 + k]); k = k + 1; };
+                    var[mut] rest_b: vec[u8] = {};
+                    var[mut] rk: int = 4 + flen;
+                    loop (rk < .len(cl.buf)) { rest_b.push(cl.buf[rk]); rk = rk + 1; };
+                    cl.buf = rest_b;
+
+                    var req: lrpc::RpcRequest = lrpc::parse_rpc_request(.str_from_bytes(body_b));
+                    var disp: lrpc::LiveRpcDispatchOut = lrpc::dispatch_live_verb(req, snap, app::VERSION);
+                    var frame: vec[u8] = lrpc::encode_frame(disp.reply_json);
+                    var _wn: int = std::unix::write(cl.fd, frame);
+                    var[mut] oi: int = 0;
+                    loop (oi < .len(disp.tx_out.ops)) {
+                        out.push(disp.tx_out.ops[oi], disp.tx_out.dirty);
+                        oi = oi + 1;
+                    };
+                };
+                if (alive) { kept.push(cl); } else { var _c2: int = std::unix::close(cl.fd); };
+            };
+        } else {
+            kept.push(cl);
+        };
+        ci = ci + 1;
+    };
+    self.rpc_srv.clients = kept;
+    return out;
+};
+
+pro[exp] (LuaLiveEngine[mut, bor])process_screen_hooks_vm(
+    rt[mut, bor]: config::LuaRuntime,
+    pevs[bor]: vec[shooks::ProtoHookEvent],
+    olines[bor]: vec[str],
+    orows[bor]: vec[int],
+    oabs[bor]: vec[int],
+    in_alt: bol,
+    def_fg: int,
+    def_bg: int,
+    cwd: str,
+    title: str,
+    cwd_ch: bol,
+    alt_ch: bol,
+    rst: bol,
+    rst_hard: bol,
+    now_ms: int,
+): HookTurnOut = {
+    var[mut] replies: vec[str] = {};
+    var[mut] rewrites: vec[str] = {};
+    if (not rt.active) {
+        return { tx_out = tx::new_host_tx(), pty_replies = replies, rewritten_oscs = rewrites };
+    } else {};
+    var fg_name: str = self.last_proc.fg_name;
+    var[mut] pi: int = 0;
+    loop (pi < .len(pevs)) {
+        var pev: shooks::ProtoHookEvent = pevs[pi];
+        var out: shooks::ProtoHookOutcome = lapi::dispatch_proto_hook([mut, bor]rt.vm, [mut, bor]self.hreg, pev, fg_name, now_ms);
+        if (.len(out.reply) > 0) { replies.push(out.reply); } else {};
+        if (out.decision == shooks::OUTCOME_REWRITE and pev.kind == shooks::HOOK_OSC and .len(out.new_body) > 0) {
+            rewrites.push(std::fmt::int_to_str(pev.code) + ";" + out.new_body);
+        } else {};
+        pi = pi + 1;
+    };
+    var[mut] oi: int = 0;
+    loop (oi < .len(olines)) {
+        var oev: shooks::ProtoHookEvent = {
+            kind = shooks::HOOK_OUTPUT,
+            code = -1,
+            prefix = "",
+            final_byte = -1,
+            raw = olines[oi],
+            body = olines[oi],
+            terminator = "",
+            col = 0,
+            row = orows[oi],
+            abs_row = oabs[oi],
+            in_alt_screen = in_alt,
+            cell_cp = 32,
+            cell_fg = def_fg,
+            cell_bg = def_bg,
+            cell_flags = 0,
+            line_text = olines[oi],
+            cwd = cwd,
+            title = title,
+        };
+        var oout: shooks::ProtoHookOutcome = lapi::dispatch_proto_hook([mut, bor]rt.vm, [mut, bor]self.hreg, oev, fg_name, now_ms);
+        if (.len(oout.reply) > 0) { replies.push(oout.reply); } else {};
+        oi = oi + 1;
+    };
+    if (cwd_ch) {
+        var ev_t: int = lheap::table_new([mut, bor]rt.vm, 0, 4);
+        var sid: int = lheap::intern_str([mut, bor]rt.vm, cwd);
+        lheap::set_field_str([mut, bor]rt.vm, ev_t, "cwd", lval::Value::Str(sid));
+        var _o: shooks::ProtoHookOutcome = lapi::invoke_extra_hooks([mut, bor]rt.vm, "cwd", ev_t, false);
+    } else {};
+    if (alt_ch) {
+        var ev_t: int = lheap::table_new([mut, bor]rt.vm, 0, 4);
+        lheap::set_field_str([mut, bor]rt.vm, ev_t, "alt_screen", lval::Value::Bool(in_alt));
+        var _o: shooks::ProtoHookOutcome = lapi::invoke_extra_hooks([mut, bor]rt.vm, "alt_screen", ev_t, false);
+    } else {};
+    if (rst) {
+        var ev_t: int = lheap::table_new([mut, bor]rt.vm, 0, 4);
+        lheap::set_field_str([mut, bor]rt.vm, ev_t, "hard", lval::Value::Bool(rst_hard));
+        var _o: shooks::ProtoHookOutcome = lapi::invoke_extra_hooks([mut, bor]rt.vm, "reset", ev_t, false);
+    } else {};
+    self.sync_vm_only(rt, now_ms);
+    var txo: tx::HostTx = lapi::drain_tx_from_vm([mut, bor]rt.vm);
+    return { tx_out = txo, pty_replies = replies, rewritten_oscs = rewrites };
+};
+
+pro[exp] (LuaLiveEngine[mut, bor])tick_rules_vm(
+    rt[mut, bor]: config::LuaRuntime,
+    pty_master: int,
+    shell_pid: int,
+    cwd: str,
+    title: str,
+    in_alt: bol,
+    at_prompt: bol,
+    focused: bol,
+    cols: int,
+    rows: int,
+    force: bol,
+    now_ms: int,
+): RuleTickOut = {
+    var empty_out: RuleTickOut = {
+        changed = false,
+        revert_base = false,
+        has_layout = false,
+        folded_layout = self.layout_adj,
+        kv_keys = {},
+        kv_vals = {},
+        tx_out = tx::new_host_tx(),
+    };
+    if (not rt.active) { return empty_out; } else {};
+    if (not force and self.last_proc_ms > 0 and (now_ms - self.last_proc_ms) < 250) { return empty_out; } else {};
+    self.last_proc_ms = now_ms;
+
+    var cur_p: proc::ProcSnapshot = proc::snapshot(pty_master, shell_pid, cwd);
+    var proc_changed: bol = (cur_p.fg_pid != self.last_proc.fg_pid)
+    or (cur_p.fg_name != self.last_proc.fg_name)
+    or (cur_p.in_mux != self.last_proc.in_mux)
+    or (cur_p.in_ssh != self.last_proc.in_ssh);
+    self.last_proc = cur_p;
+    lapi::sync_proc_to_vm([mut, bor]rt.vm, cur_p);
+
+    if (proc_changed) {
+        var ev_t: int = lheap::table_new([mut, bor]rt.vm, 0, 8);
+        var s_fg: int = lheap::intern_str([mut, bor]rt.vm, cur_p.fg_name);
+        var s_sh: int = lheap::intern_str([mut, bor]rt.vm, cur_p.shell_name);
+        var s_mx: int = lheap::intern_str([mut, bor]rt.vm, cur_p.mux_name);
+        lheap::set_field_str([mut, bor]rt.vm, ev_t, "fg_pid", lval::Value::Int(cur_p.fg_pid));
+        lheap::set_field_str([mut, bor]rt.vm, ev_t, "fg_name", lval::Value::Str(s_fg));
+        lheap::set_field_str([mut, bor]rt.vm, ev_t, "shell", lval::Value::Str(s_sh));
+        lheap::set_field_str([mut, bor]rt.vm, ev_t, "in_mux", lval::Value::Bool(cur_p.in_mux));
+        lheap::set_field_str([mut, bor]rt.vm, ev_t, "mux_name", lval::Value::Str(s_mx));
+        lheap::set_field_str([mut, bor]rt.vm, ev_t, "in_ssh", lval::Value::Bool(cur_p.in_ssh));
+        var _o: shooks::ProtoHookOutcome = lapi::invoke_extra_hooks([mut, bor]rt.vm, "process", ev_t, false);
+    } else {};
+
+    var[mut] out: RuleTickOut = empty_out;
+    if (.len(self.reng.rules) > 0) {
+        var[mut] cmd_joined: str = "";
+        var[mut] ci: int = 0;
+        loop (ci < .len(cur_p.fg_cmdline)) {
+            if (ci > 0) { cmd_joined = cmd_joined + " "; } else {};
+            cmd_joined = cmd_joined + cur_p.fg_cmdline[ci];
+            ci = ci + 1;
+        };
+        var rctx: tx::RuleContext = {
+            shell_name = cur_p.shell_name,
+            fg_name = cur_p.fg_name,
+            fg_cmdline = cmd_joined,
+            cwd = cwd,
+            title = title,
+            in_mux = cur_p.in_mux,
+            mux_name = cur_p.mux_name,
+            in_ssh = cur_p.in_ssh,
+            in_alt_screen = in_alt,
+            at_prompt = at_prompt,
+            focused = focused,
+            color_scheme = 0,
+            cols = cols,
+            rows = rows,
+        };
+        var res: lrules::RuleEvalResult = lapi::eval_rule_engine([mut, bor]rt.vm, [mut, bor]self.reng, rctx);
+        if (res.changed) {
+            out.changed = true;
+            out.revert_base = true;
+            out.has_layout = res.has_layout;
+            out.folded_layout = res.effective_layout;
+            out.kv_keys = res.apply_keys;
+            out.kv_vals = res.apply_vals;
+            self.layout_adj = lapi::extract_layout_from_vm([bor]rt.vm);
+            if (res.has_layout) {
+                self.layout_adj = res.effective_layout;
+            } else {};
+            var empty_a: vec[lval::Value] = {};
+            var[mut] li: int = 0;
+            loop (li < .len(res.leave_cbs)) {
+                var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, res.leave_cbs[li], [bor]empty_a);
+                li = li + 1;
+            };
+            var[mut] ei: int = 0;
+            loop (ei < .len(res.enter_cbs)) {
+                var _r2: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, res.enter_cbs[ei], [bor]empty_a);
+                ei = ei + 1;
+            };
+        } else {};
+    } else {};
+    self.sync_vm_only(rt, now_ms);
+    out.tx_out = lapi::drain_tx_from_vm([mut, bor]rt.vm);
+    return out;
+};
+
+pro[exp] (LuaLiveEngine[mut, bor])apply_rule_tick(
+    rt_out[bor]: RuleTickOut,
+    cfg[mut, bor]: app::Config,
+    screen[mut, bor]: grid::Screen,
+    now_ms: int,
+): BridgeEffects = {
+    var[mut] eff: BridgeEffects = empty_bridge_effects();
+    if (rt_out.changed) {
+        if (rt_out.revert_base) {
+            cfg.opacity = self.base_cfg.opacity;
+            cfg.padding = self.base_cfg.padding;
+            cfg.bg_rgb = self.base_cfg.bg_rgb;
+            cfg.fg_rgb = self.base_cfg.fg_rgb;
+            cfg.cursor_rgb = self.base_cfg.cursor_rgb;
+            cfg.cursor_shape = self.base_cfg.cursor_shape;
+            eff.cfg_changed = true;
+            eff.colors_changed = true;
+            eff.grid_changed = true;
+            eff.redraw = true;
+        } else {};
+        if (rt_out.has_layout) {
+            eff.grid_changed = true;
+            eff.redraw = true;
+        } else {};
+        var[mut] ki: int = 0;
+        loop (ki < .len(rt_out.kv_keys) and ki < .len(rt_out.kv_vals)) {
+            apply_live_kv(rt_out.kv_keys[ki], rt_out.kv_vals[ki], cfg, [mut, bor]eff);
+            ki = ki + 1;
+        };
+    } else {};
+    if (.len(rt_out.tx_out.ops) > 0) {
+        eff.merge(self.apply_tx([bor]rt_out.tx_out, cfg, screen, now_ms));
+    } else {};
+    if (eff.colors_changed) {
+        var pal_v: vec[int] = cfg.palette;
+        screen.apply_full_theme(
+            cfg.fg_rgb, cfg.bg_rgb, cfg.cursor_shape, [bor]pal_v,
+            cfg.cursor_rgb, cfg.cursor_text_rgb, cfg.sel_bg_rgb, cfg.sel_fg_rgb, true,
+        );
+        screen.mark_all_dirty();
+    } else {};
+    return eff;
+};
+
+pro[exp] (LuaLiveEngine[mut, bor])handle_modal_key_vm(
+    rt[mut, bor]: config::LuaRuntime,
+    evdev: int,
+    utf32: int,
+    now_ms: int,
+): tx::HostTx = {
+    var m: lui::LuaModal = self.ui_st.modal;
+    if (m.kind == lui::MODAL_NONE) { return tx::new_host_tx(); } else {};
+
+    if (m.kind == lui::MODAL_CONFIRM) {
+        if (evdev == input::KEY_ENTER or utf32 == 121 or utf32 == 89) {
+            var cb: int = m.callback_id;
+            self.ui_st.close_modal();
+            var args: vec[lval::Value] = { lval::Value::Bool(true) };
+            var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, cb, [bor]args);
+            self.sync_vm_only(rt, now_ms);
+            return lapi::drain_tx_from_vm([mut, bor]rt.vm);
+        } else {};
+        if (evdev == input::KEY_ESC or utf32 == 110 or utf32 == 78) {
+            var cb: int = m.callback_id;
+            self.ui_st.close_modal();
+            var args: vec[lval::Value] = { lval::Value::Bool(false) };
+            var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, cb, [bor]args);
+            self.sync_vm_only(rt, now_ms);
+            return lapi::drain_tx_from_vm([mut, bor]rt.vm);
+        } else {};
+        return tx::new_host_tx();
+    } else {};
+
+    if (evdev == input::KEY_ESC) {
+        var cb: int = m.callback_id;
+        self.ui_st.close_modal();
+        var args: vec[lval::Value] = { lval::Value::Nil };
+        var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, cb, [bor]args);
+        self.sync_vm_only(rt, now_ms);
+        return lapi::drain_tx_from_vm([mut, bor]rt.vm);
+    } else {};
+
+    if (evdev == input::KEY_ENTER) {
+        var cb: int = m.callback_id;
+        if (m.kind == lui::MODAL_INPUT) {
+            var txt: str = m.input_text;
+            self.ui_st.close_modal();
+            var sid: int = lheap::intern_str([mut, bor]rt.vm, txt);
+            var args: vec[lval::Value] = { lval::Value::Str(sid) };
+            var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, cb, [bor]args);
+            self.sync_vm_only(rt, now_ms);
+            return lapi::drain_tx_from_vm([mut, bor]rt.vm);
+        } else {
+            var[mut] chosen: lval::Value = lval::Value::Nil;
+            if (m.selected >= 0 and m.selected < .len(m.filtered)) {
+                var it: lui::ChooseItem = m.items[m.filtered[m.selected]];
+                var it_t: int = lheap::table_new([mut, bor]rt.vm, 0, 4);
+                var sl: int = lheap::intern_str([mut, bor]rt.vm, it.label);
+                var sd: int = lheap::intern_str([mut, bor]rt.vm, it.desc);
+                var sv: int = lheap::intern_str([mut, bor]rt.vm, it.value);
+                lheap::set_field_str([mut, bor]rt.vm, it_t, "label", lval::Value::Str(sl));
+                lheap::set_field_str([mut, bor]rt.vm, it_t, "desc", lval::Value::Str(sd));
+                lheap::set_field_str([mut, bor]rt.vm, it_t, "value", lval::Value::Str(sv));
+                chosen = lval::Value::Table(it_t);
+            } else {};
+            self.ui_st.close_modal();
+            var args: vec[lval::Value] = { chosen };
+            var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, cb, [bor]args);
+            self.sync_vm_only(rt, now_ms);
+            return lapi::drain_tx_from_vm([mut, bor]rt.vm);
+        };
+    } else {};
+
+    if (m.kind == lui::MODAL_CHOOSE) {
+        if (evdev == input::KEY_DOWN and .len(m.filtered) > 0) {
+            self.ui_st.modal.selected = (m.selected + 1) % .len(m.filtered);
+            return tx::new_host_tx();
+        } else {};
+        if (evdev == input::KEY_UP and .len(m.filtered) > 0) {
+            self.ui_st.modal.selected = (m.selected + .len(m.filtered) - 1) % .len(m.filtered);
+            return tx::new_host_tx();
+        } else {};
+    } else {};
+
+    if (evdev == input::KEY_BACKSPACE and .len(m.input_text) > 0) {
+        self.ui_st.modal.input_text = std::strn::sub(m.input_text, 0, .len(m.input_text) - 1);
+        if (m.kind == lui::MODAL_CHOOSE) { self.ui_st.refilter_choose(); } else {};
+        return tx::new_host_tx();
+    } else {};
+
+    if (utf32 >= 32 and utf32 < 127) {
+        self.ui_st.modal.input_text = m.input_text + .byte_to_str(utf32);
+        if (m.kind == lui::MODAL_CHOOSE) { self.ui_st.refilter_choose(); } else {};
+    } else {};
+    return tx::new_host_tx();
+};
+
+// Handle modal key and leave any emitted Lua ops in _TERM_TX_QUEUE for the host pump.
+pro[exp] (LuaLiveEngine[mut, bor])handle_modal_key_queue(
+    rt[mut, bor]: config::LuaRuntime,
+    evdev: int,
+    utf32: int,
+    now_ms: int,
+): bol = {
+    var m: lui::LuaModal = self.ui_st.modal;
+    if (m.kind == lui::MODAL_NONE) { return false; } else {};
+
+    if (m.kind == lui::MODAL_CONFIRM) {
+        if (evdev == input::KEY_ENTER or utf32 == 121 or utf32 == 89) {
+            var cb: int = m.callback_id;
+            self.ui_st.close_modal();
+            var args: vec[lval::Value] = { lval::Value::Bool(true) };
+            var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, cb, [bor]args);
+            return true;
+        } else {};
+        if (evdev == input::KEY_ESC or utf32 == 110 or utf32 == 78) {
+            var cb: int = m.callback_id;
+            self.ui_st.close_modal();
+            var args: vec[lval::Value] = { lval::Value::Bool(false) };
+            var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, cb, [bor]args);
+            return true;
+        } else {};
+        return true;
+    } else {};
+
+    if (evdev == input::KEY_ESC) {
+        var cb: int = m.callback_id;
+        self.ui_st.close_modal();
+        var args: vec[lval::Value] = { lval::Value::Nil };
+        var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, cb, [bor]args);
+        return true;
+    } else {};
+
+    if (evdev == input::KEY_ENTER) {
+        var cb: int = m.callback_id;
+        if (m.kind == lui::MODAL_INPUT) {
+            var txt: str = m.input_text;
+            self.ui_st.close_modal();
+            var sid: int = lheap::intern_str([mut, bor]rt.vm, txt);
+            var args: vec[lval::Value] = { lval::Value::Str(sid) };
+            var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, cb, [bor]args);
+            return true;
+        } else {
+            var[mut] chosen: lval::Value = lval::Value::Nil;
+            if (m.selected >= 0 and m.selected < .len(m.filtered)) {
+                var it: lui::ChooseItem = m.items[m.filtered[m.selected]];
+                var it_t: int = lheap::table_new([mut, bor]rt.vm, 0, 4);
+                var sl: int = lheap::intern_str([mut, bor]rt.vm, it.label);
+                var sd: int = lheap::intern_str([mut, bor]rt.vm, it.desc);
+                var sv: int = lheap::intern_str([mut, bor]rt.vm, it.value);
+                lheap::set_field_str([mut, bor]rt.vm, it_t, "label", lval::Value::Str(sl));
+                lheap::set_field_str([mut, bor]rt.vm, it_t, "desc", lval::Value::Str(sd));
+                lheap::set_field_str([mut, bor]rt.vm, it_t, "value", lval::Value::Str(sv));
+                chosen = lval::Value::Table(it_t);
+            } else {};
+            self.ui_st.close_modal();
+            var args: vec[lval::Value] = { chosen };
+            var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, cb, [bor]args);
+            return true;
+        };
+    } else {};
+
+    if (m.kind == lui::MODAL_CHOOSE) {
+        if (evdev == input::KEY_DOWN and .len(m.filtered) > 0) {
+            self.ui_st.modal.selected = (m.selected + 1) % .len(m.filtered);
+            return true;
+        } else {};
+        if (evdev == input::KEY_UP and .len(m.filtered) > 0) {
+            self.ui_st.modal.selected = (m.selected + .len(m.filtered) - 1) % .len(m.filtered);
+            return true;
+        } else {};
+    } else {};
+
+    if (evdev == input::KEY_BACKSPACE and .len(m.input_text) > 0) {
+        self.ui_st.modal.input_text = std::strn::sub(m.input_text, 0, .len(m.input_text) - 1);
+        if (m.kind == lui::MODAL_CHOOSE) { self.ui_st.refilter_choose(); } else {};
+        return true;
+    } else {};
+
+    if (utf32 >= 32 and utf32 < 127) {
+        self.ui_st.modal.input_text = m.input_text + .byte_to_str(utf32);
+        if (m.kind == lui::MODAL_CHOOSE) { self.ui_st.refilter_choose(); } else {};
+    } else {};
+    return true;
+};

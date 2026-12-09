@@ -9,6 +9,7 @@ pro kms_gpu_loop(
     cfg_path: str,
     cli_overrides[bor]: vec[str],
     initial_watched_dirs[bor]: vec[str],
+    initial_lua_rt: config::LuaRuntime,
 ): int = {
     var[mut] cfg: app::Config = initial_cfg;
     var base_font_size: int = cfg.font_size;
@@ -67,6 +68,14 @@ pro kms_gpu_loop(
     var[mut] want_reload: bol = false;
     var[mut] prev_cur_col: int = 0;
     var[mut] prev_cur_row: int = 0;
+    var[mut] lua_rt: config::LuaRuntime = [mov]initial_lua_rt;
+    var[mut] lua_live: lrt::LuaLiveEngine = lrt::init_live_engine([mut, bor]lua_rt, cfg, ipc::self_pid(), true);
+    lua_live.sync_screen_mask([mut, bor]ctx.screen);
+    var init_ltx: ltx::HostTx = lua_live.fire_immediate_vm([mut, bor]lua_rt, std::time::now_ms());
+    if (.len(init_ltx.ops) > 0) {
+        var init_leff: lrt::BridgeEffects = lua_live.apply_tx([bor]init_ltx, [mut, bor]cfg, [mut, bor]ctx.screen, std::time::now_ms());
+        var _d0: bol = kms_apply_lua_effects(init_leff, [mut, bor]ctx, master, fb_w, fb_h, cfg, lua_live.layout_adj);
+    } else {};
     var[mut] store: media::MediaStore = media::new_media_store();
     var[mut] sync_w: KmsSyncWatch = { start_ms = 0, last_seq = 0 };
 
@@ -112,9 +121,12 @@ pro kms_gpu_loop(
         var anim_active: bol = pgpu::needs_anim(gpu) != 0;
         var active: bol = pkms::active(kms) != 0;
         if (running and active and (dirty or ctx.screen.has_dirty() or anim_active) and not ctx.screen.sync_output) {
-            render::draw_screen_gpu_ex(
+            var empty_tt: vec[str] = {};
+            var empty_tb: vec[int] = {};
+            render::draw_screen_gpu_tabs_ui(
                 gpu, [bor]store, face, 0, fb_w, fb_h, cfg, [bor]ctx.screen,
                 true, blink_on, full_upload, 120, false, false, 0,
+                [bor]empty_tt, [bor]empty_tb, 0, [bor]lua_live.ui_st,
             );
             full_upload = false;
             var fl: int = pgpu::present_kms(gpu, kms);
@@ -130,6 +142,9 @@ pro kms_gpu_loop(
             if (blink_fd >= 0) { handles.push(blink_fd); events.push(std::unix::POLL_IN); } else {};
             if (sig_fd >= 0) { handles.push(sig_fd); events.push(std::unix::POLL_IN); } else {};
             if (ino_fd >= 0) { handles.push(ino_fd); events.push(std::unix::POLL_IN); } else {};
+            var lua_fds: vec[int] = lua_live.poll_fds();
+            var[mut] lfi: int = 0;
+            loop (lfi < .len(lua_fds)) { handles.push(lua_fds[lfi]); events.push(std::unix::POLL_IN); lfi = lfi + 1; };
 
             poll_ms = sync_w.poll_timeout(ctx.screen.sync_output, poll_ms);
             poll_ms = kms_fold_timeout(poll_ms, ctx.screen.next_kitty_anim_ms(std::time::now_ms()));
@@ -179,7 +194,19 @@ pro kms_gpu_loop(
                                 if (fd == ino_fd) {
                                     var changed: vec[str] = std::fs::inotify_read(ino_fd);
                                     if (.len(changed) > 0) { want_reload = true; } else {};
-                                } else {};
+                                } else {
+                                    var ksnap: ltx::HostSnapshot = kms_build_lua_snapshot([bor]ctx.screen, cfg, fb_w, fb_h, [bor]lua_live);
+                                    var know: int = std::time::now_ms();
+                                    var fd_tx: ltx::HostTx = lua_live.handle_fd_vm(fd, [mut, bor]lua_rt, ksnap, know);
+                                    if (.len(fd_tx.ops) > 0) {
+                                        lua_live.sync_screen_mask([mut, bor]ctx.screen);
+                                        var fd_eff: lrt::BridgeEffects = lua_live.apply_tx([bor]fd_tx, [mut, bor]cfg, [mut, bor]ctx.screen, know);
+                                        if (kms_apply_lua_effects(fd_eff, [mut, bor]ctx, master, fb_w, fb_h, cfg, lua_live.layout_adj)) {
+                                            full_upload = true;
+                                            dirty = true;
+                                        } else {};
+                                    } else {};
+                                };
                             };
                         };
                     };
@@ -278,6 +305,7 @@ pro kms_gpu_loop(
         } else {};
     };
 
+    lua_live.close();
     if (ino_fd >= 0) { var ci: int = std::unix::close(ino_fd); } else {};
     if (sig_fd >= 0) { var cs: int = std::unix::close(sig_fd); } else {};
     if (blink_fd >= 0) { var cb: int = std::unix::close(blink_fd); } else {};

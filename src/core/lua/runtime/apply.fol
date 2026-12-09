@@ -1,0 +1,383 @@
+// Atomic HostTx applier translating coalesced Lua mutations into Config, Screen, Layout, and BridgeEffects.
+
+fun parse_pct_str(raw: str, fallback: int): int = {
+    var s: str = std::strn::trim(raw);
+    if (.len(s) == 0) { return fallback; } else {};
+    if (std::strn::contains(s, ".")) {
+        var f: flt = std::strn::to_flt(s, -1.0);
+        if (f >= 0.0 and f <= 1.0) { return .flt_to_int((f * 100.0) + 0.5); } else {};
+        if (f > 1.0 and f <= 100.0) { return .flt_to_int(f + 0.5); } else {};
+        return fallback;
+    } else {};
+    var n: int = std::strn::to_int(s, -1);
+    if (n >= 0 and n <= 100) { return n; } else {};
+    return fallback;
+};
+
+fun parse_bool_str(raw: str, fallback: bol): bol = {
+    var s: str = std::strn::to_lower(std::strn::trim(raw));
+    if (s == "true" or s == "yes" or s == "1" or s == "on") { return true; } else {};
+    if (s == "false" or s == "no" or s == "0" or s == "off") { return false; } else {};
+    return fallback;
+};
+
+fun parse_color_or(s: str, fb: int): int = {
+    var c: int = ldata::parse_color_rgb(s);
+    if (c < 0) { return fb; } else {};
+    return c;
+};
+
+// Apply one dotted Lua key=val mutation directly onto Config and update BridgeEffects dirty flags.
+pro apply_live_kv(
+    key: str,
+    val: str,
+    cfg[mut, bor]: app::Config,
+    eff[mut, bor]: BridgeEffects,
+): non = {
+    var k: str = std::strn::to_lower(std::strn::trim(key));
+    if (k == "colors.bg" or k == "bg" or k == "background") {
+        var rgb: int = ldata::parse_color_rgb(val);
+        if (rgb >= 0) { cfg.bg_rgb = rgb; eff.colors_changed = true; eff.cfg_changed = true; eff.redraw = true; } else {};
+        return;
+    } else {};
+    if (k == "colors.fg" or k == "fg" or k == "foreground") {
+        var rgb: int = ldata::parse_color_rgb(val);
+        if (rgb >= 0) { cfg.fg_rgb = rgb; eff.colors_changed = true; eff.cfg_changed = true; eff.redraw = true; } else {};
+        return;
+    } else {};
+    if (k == "colors.cursor" or k == "cursor") {
+        var rgb: int = ldata::parse_color_rgb(val);
+        if (rgb >= 0) { cfg.cursor_rgb = rgb; eff.colors_changed = true; eff.cfg_changed = true; eff.redraw = true; } else {};
+        return;
+    } else {};
+    if (k == "colors.cursor_text" or k == "cursor_text") {
+        var rgb: int = ldata::parse_color_rgb(val);
+        if (rgb >= 0) { cfg.cursor_text_rgb = rgb; eff.colors_changed = true; eff.cfg_changed = true; eff.redraw = true; } else {};
+        return;
+    } else {};
+    if (k == "colors.selection_bg" or k == "selection_bg" or k == "selection_background") {
+        var rgb: int = ldata::parse_color_rgb(val);
+        if (rgb >= 0) { cfg.sel_bg_rgb = rgb; eff.colors_changed = true; eff.cfg_changed = true; eff.redraw = true; } else {};
+        return;
+    } else {};
+    if (k == "colors.selection_fg" or k == "selection_fg" or k == "selection_foreground") {
+        var rgb: int = ldata::parse_color_rgb(val);
+        if (rgb >= 0) { cfg.sel_fg_rgb = rgb; eff.colors_changed = true; eff.cfg_changed = true; eff.redraw = true; } else {};
+        return;
+    } else {};
+    if (std::strn::starts_with(k, "colors.palette.")) {
+        var idx: int = std::strn::to_int(std::strn::sub(k, 15, .len(k) - 15), -1);
+        var rgb: int = ldata::parse_color_rgb(val);
+        if (idx >= 0 and idx < 256 and rgb >= 0) {
+            var[mut] pal: vec[int] = cfg.palette;
+            loop (.len(pal) <= idx) { pal.push(-1); };
+            pal[idx] = rgb;
+            cfg.palette = pal;
+            eff.colors_changed = true;
+            eff.cfg_changed = true;
+            eff.redraw = true;
+        } else {};
+        return;
+    } else {};
+    if (k == "opacity" or k == "window.opacity" or k == "background_opacity") {
+        var op: int = parse_pct_str(val, -1);
+        if (op >= 0) {
+            cfg.opacity = op;
+            eff.win_opacity = op;
+            eff.cfg_changed = true;
+            eff.redraw = true;
+        } else {};
+        return;
+    } else {};
+    if (k == "padding" or k == "window.padding") {
+        var pd: int = std::strn::to_int(val, -1);
+        if (pd >= 0 and pd <= 128) {
+            cfg.padding = pd;
+            eff.grid_changed = true;
+            eff.cfg_changed = true;
+            eff.redraw = true;
+        } else {};
+        return;
+    } else {};
+    if (k == "window.background_blur" or k == "background_blur") {
+        var b: bol = parse_bool_str(val, cfg.background_blur);
+        cfg.background_blur = b;
+        if (b) { eff.win_blur = 1; } else { eff.win_blur = 0; };
+        eff.cfg_changed = true;
+        eff.redraw = true;
+        return;
+    } else {};
+    if (k == "window.background_image" or k == "background_image") {
+        if (val == "false" or val == "none") { cfg.background_image = ""; } else { cfg.background_image = ldata::expand_user_path(val); };
+        eff.shaders_changed = true;
+        eff.cfg_changed = true;
+        eff.redraw = true;
+        return;
+    } else {};
+    if (k == "font.family" or k == "font_family") {
+        if (.len(val) > 0) { cfg.font_family = val; eff.font_changed = true; eff.grid_changed = true; eff.cfg_changed = true; eff.redraw = true; } else {};
+        return;
+    } else {};
+    if (k == "font.size" or k == "font_size") {
+        var sz: int = std::strn::to_int(val, 0);
+        if (sz >= 6 and sz <= 128) { cfg.font_size = sz; eff.font_changed = true; eff.grid_changed = true; eff.cfg_changed = true; eff.redraw = true; } else {};
+        return;
+    } else {};
+    if (k == "cursor.shape" or k == "cursor_shape") {
+        var cs: str = std::strn::to_lower(val);
+        if (cs == "block") { cfg.cursor_shape = 0; } else {};
+        if (cs == "underline") { cfg.cursor_shape = 1; } else {};
+        if (cs == "bar" or cs == "beam") { cfg.cursor_shape = 2; } else {};
+        eff.cfg_changed = true;
+        eff.redraw = true;
+        return;
+    } else {};
+    if (k == "cursor.trail" or k == "cursor_trail") {
+        cfg.cursor_trail = .max(0, std::strn::to_int(val, cfg.cursor_trail));
+        eff.cfg_changed = true;
+        eff.redraw = true;
+        return;
+    } else {};
+    if (k == "title") {
+        cfg.title = val;
+        eff.has_win_title = true;
+        eff.win_title = val;
+        eff.cfg_changed = true;
+        return;
+    } else {};
+    if (k == "theme") {
+        var td: config::ThemeDef = config::resolve_theme_for_cfg(cfg, val);
+        if (td.found) {
+            cfg = config::apply_theme_def(cfg, td);
+            eff.colors_changed = true;
+            eff.cfg_changed = true;
+            eff.redraw = true;
+        } else {};
+        return;
+    } else {};
+    // Fall back to the full Kitty KV override parser for any remaining options.
+    var home: str = std::os::env("HOME");
+    var ov: vec[str] = { k + "=" + val };
+    cfg = config::replay_cli_overrides(cfg, [bor]ov, home);
+    eff.cfg_changed = true;
+    eff.redraw = true;
+    return;
+};
+
+fun str_to_ints_rt(s: str): vec[int] = {
+    var bs: vec[u8] = .str_bytes(s);
+    var[mut] out: vec[int] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(bs)) {
+        var b: int = .widen(bs[i]);
+        out.push(b);
+        i = i + 1;
+    };
+    return out;
+};
+
+// Apply all queued HostOps in a single atomic transaction onto engine, Config, and Screen.
+pro[exp] (LuaLiveEngine[mut, bor])apply_tx(
+    tx_in[bor]: tx::HostTx,
+    cfg[mut, bor]: app::Config,
+    screen[mut, bor]: grid::Screen,
+    now_ms: int,
+): BridgeEffects = {
+    var[mut] eff: BridgeEffects = empty_bridge_effects();
+    var ops: vec[tx::HostOp] = tx_in.ops;
+    var[mut] i: int = 0;
+    loop (i < .len(ops)) {
+        var op: tx::HostOp = ops[i];
+        var k: int = op.kind;
+        if (k == tx::OP_SET_KV) {
+            apply_live_kv(op.key, op.val, cfg, [mut, bor]eff);
+        } else {};
+        if (k == tx::OP_SET_PALETTE) {
+            var rgb: int = ldata::parse_color_rgb(op.val);
+            if (op.int1 >= 0 and op.int1 < 256 and rgb >= 0) {
+                var[mut] pal: vec[int] = cfg.palette;
+                loop (.len(pal) <= op.int1) { pal.push(-1); };
+                pal[op.int1] = rgb;
+                cfg.palette = pal;
+                eff.colors_changed = true;
+                eff.cfg_changed = true;
+                eff.redraw = true;
+            } else {};
+        } else {};
+        if (k == tx::OP_SET_LAYOUT) {
+            if (op.key == "reset") {
+                self.layout_adj = layout::default_layout_adjust();
+            } else {};
+            if (op.key == "inset_cells") {
+                self.layout_adj.inset_cell_top = .max(0, op.int1);
+                self.layout_adj.inset_cell_right = .max(0, op.int2);
+                self.layout_adj.inset_cell_bottom = .max(0, op.int3);
+                self.layout_adj.inset_cell_left = .max(0, op.int4);
+            } else {};
+            if (op.key == "inset_px") {
+                self.layout_adj.inset_px_top = .max(0, op.int1);
+                self.layout_adj.inset_px_right = .max(0, op.int2);
+                self.layout_adj.inset_px_bottom = .max(0, op.int3);
+                self.layout_adj.inset_px_left = .max(0, op.int4);
+            } else {};
+            if (op.key == "col_delta") { self.layout_adj.col_delta = op.int1; } else {};
+            if (op.key == "row_delta") { self.layout_adj.row_delta = op.int1; } else {};
+            if (op.key == "min_cols") { self.layout_adj.min_cols = .max(2, op.int1); } else {};
+            if (op.key == "max_cols") { self.layout_adj.max_cols = .max(0, op.int1); } else {};
+            if (op.key == "min_rows") { self.layout_adj.min_rows = .max(1, op.int1); } else {};
+            if (op.key == "max_rows") { self.layout_adj.max_rows = .max(0, op.int1); } else {};
+            if (op.key == "cell_w_offset") { self.layout_adj.cell_w_offset = op.int1; } else {};
+            if (op.key == "cell_h_offset") { self.layout_adj.cell_h_offset = op.int1; } else {};
+            eff.grid_changed = true;
+            eff.redraw = true;
+        } else {};
+        if (k == tx::OP_WIN_CMD) {
+            if (op.key == "title") { eff.has_win_title = true; eff.win_title = op.val; } else {};
+            if (op.key == "fullscreen") { if (op.flag) { eff.win_fullscreen = 1; } else { eff.win_fullscreen = 0; }; } else {};
+            if (op.key == "maximized") { if (op.flag) { eff.win_maximized = 1; } else { eff.win_maximized = 0; }; } else {};
+            if (op.key == "minimize") { eff.win_minimize = true; } else {};
+            if (op.key == "opacity") { eff.win_opacity = .max(0, .min(100, op.int1)); cfg.opacity = eff.win_opacity; eff.redraw = true; } else {};
+            if (op.key == "blur") { if (op.flag) { eff.win_blur = 1; } else { eff.win_blur = 0; }; cfg.background_blur = op.flag; eff.redraw = true; } else {};
+            if (op.key == "close") { eff.close_req = true; } else {};
+            if (op.key == "attention") { eff.win_attention = true; } else {};
+            if (op.key == "tag") { eff.win_tag = op.val; } else {};
+            if (op.key == "grab_keyboard") { if (op.flag) { eff.win_grab_kbd = 1; } else { eff.win_grab_kbd = 0; }; } else {};
+            if (op.key == "inhibit_idle") { if (op.flag) { eff.win_inhibit_idle = 1; } else { eff.win_inhibit_idle = 0; }; } else {};
+        } else {};
+        if (k == tx::OP_WRITE_PTY) {
+            if (.len(op.val) > 0) { eff.pty_writes.push(op.val); } else {};
+        } else {};
+        if (k == tx::OP_INJECT_VT) {
+            if (.len(op.val) > 0) {
+                var bs: vec[int] = str_to_ints_rt(op.val);
+                screen.feed([bor]bs);
+                eff.redraw = true;
+            } else {};
+        } else {};
+        if (k == tx::OP_CLIP_SET) {
+            eff.clip_set = true;
+            eff.clip_text = op.val;
+            eff.clip_primary = (op.key == "primary");
+            eff.clip_clear = op.flag;
+        } else {};
+        if (k == tx::OP_NOTIFY_SEND) {
+            eff.notify_send = true;
+            eff.notify_title = op.key;
+            eff.notify_body = op.val;
+            eff.notify_urgency = op.int1;
+        } else {};
+        if (k == tx::OP_UI_TOAST) {
+            self.ui_st.show_toast(op.val, op.int1, op.int2, now_ms, op.int3);
+            eff.redraw = true;
+        } else {};
+        if (k == tx::OP_UI_OVERLAY) {
+            var ov: lui::LuaOverlay = {
+                id = op.key,
+                kind = op.int1,
+                anchor = op.int2,
+                col = op.int3,
+                row = op.int4,
+                offset_x = 0,
+                offset_y = 0,
+                text = op.val,
+                fg_rgb = parse_color_or(op.val2, 0xc0caf5),
+                bg_rgb = parse_color_or(op.val3, 0x1a1b26),
+                border_rgb = 0x7aa2f7,
+                radius_px = 6,
+                opacity_pct = 92,
+                visible = op.flag,
+            };
+            self.ui_st.upsert_overlay(ov);
+            eff.redraw = true;
+        } else {};
+        if (k == tx::OP_UI_OVERLAY_DEL) {
+            self.ui_st.remove_overlay(op.key);
+            eff.redraw = true;
+        } else {};
+        if (k == tx::OP_UI_MODAL) {
+            if (op.int1 == lui::MODAL_CONFIRM) {
+                self.ui_st.open_confirm(op.int2, op.val);
+            } else {};
+            if (op.int1 == lui::MODAL_INPUT) {
+                self.ui_st.open_input(op.int2, op.val, op.val2, op.val3, op.flag);
+            } else {};
+            if (op.int1 == lui::MODAL_CHOOSE) {
+                var[mut] citems: vec[lui::ChooseItem] = {};
+                var[mut] ci: int = 0;
+                loop (ci < .len(op.str_list)) {
+                    var raw_it: str = op.str_list[ci];
+                    var parts: vec[str] = std::strn::split(raw_it, "\t");
+                    var lbl: str = parts[0];
+                    var[mut] dsc: str = "";
+                    var[mut] vv: str = lbl;
+                    if (.len(parts) >= 2) { dsc = parts[1]; } else {};
+                    if (.len(parts) >= 3) { vv = parts[2]; } else {};
+                    citems.push({ label = lbl, desc = dsc, value = vv });
+                    ci = ci + 1;
+                };
+                self.ui_st.open_choose(op.int2, op.val, citems);
+            } else {};
+            eff.redraw = true;
+        } else {};
+        if (k == tx::OP_SCREEN_CMD) {
+            if (op.key == "scroll") { screen.scroll_view(op.int1); eff.redraw = true; } else {};
+            if (op.key == "scroll_to_top") { screen.scroll_view(screen.sb_rows); eff.redraw = true; } else {};
+            if (op.key == "scroll_to_bottom") { screen.scroll_view(0 - screen.view_offset); eff.redraw = true; } else {};
+            if (op.key == "reset") { screen.full_reset(); eff.redraw = true; } else {};
+            if (op.key == "clear") {
+                var clr: vec[int] = str_to_ints_rt(.byte_to_str(27) + "[3J" + .byte_to_str(27) + "[2J" + .byte_to_str(27) + "[H");
+                screen.feed([bor]clr);
+                eff.redraw = true;
+            } else {};
+            if (op.key == "mark") { var _mk: bol = screen.toggle_marker(op.int1, op.val, true); eff.redraw = true; } else {};
+            if (op.key == "clear_marks") { screen.clear_markers(op.int1); eff.redraw = true; } else {};
+            if (op.key == "selection_clear") { screen.clear_selection(); eff.redraw = true; } else {};
+            if (op.key == "user_var") {
+                var uv_raw: str = "1337;SetUserVar=" + op.val + "=" + op.val2;
+                screen.dispatch_osc_raw(uv_raw);
+            } else {};
+        } else {};
+        if (k == tx::OP_SPAWN_ASYNC) {
+            if (.len(op.str_list) >= 1) {
+                eff.spawn_progs.push(op.str_list[0]);
+                var[mut] sargs: vec[str] = {};
+                var[mut] si: int = 1;
+                loop (si < .len(op.str_list)) { sargs.push(op.str_list[si]); si = si + 1; };
+                eff.spawn_args.push(sargs);
+            } else {};
+        } else {};
+        if (k == tx::OP_APPLY_THEME) {
+            apply_live_kv("theme", op.val, cfg, [mut, bor]eff);
+        } else {};
+        if (k == tx::OP_GPU_UNIFORM) { eff.shaders_changed = true; eff.redraw = true; } else {};
+        if (k == tx::OP_GPU_SCREENSHOT) { eff.screenshot_path = op.val; } else {};
+        if (k == tx::OP_KEY_SET) {
+            var[mut] ks: vec[str] = cfg.keybind_specs;
+            ks.push(op.key + "=" + op.val);
+            cfg.keybind_specs = ks;
+            eff.keys_changed = true;
+        } else {};
+        if (k == tx::OP_MOUSE_SET) {
+            var[mut] ms: vec[str] = cfg.mouse_map_specs;
+            ms.push(op.key + " " + op.val);
+            cfg.mouse_map_specs = ms;
+            eff.mouse_changed = true;
+        } else {};
+        if (k == tx::OP_RUN_ACTION) {
+            eff.run_actions.push(op.key);
+            eff.run_action_args.push(op.val);
+        } else {};
+        if (k == tx::OP_RELOAD_CFG) { eff.reload_req = true; } else {};
+        i = i + 1;
+    };
+
+    if (eff.colors_changed) {
+        var pal_v: vec[int] = cfg.palette;
+        screen.apply_full_theme(
+            cfg.fg_rgb, cfg.bg_rgb, cfg.cursor_shape, [bor]pal_v,
+            cfg.cursor_rgb, cfg.cursor_text_rgb, cfg.sel_bg_rgb, cfg.sel_fg_rgb, true,
+        );
+        screen.mark_all_dirty();
+    } else {};
+    return eff;
+};
