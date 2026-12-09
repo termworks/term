@@ -4,6 +4,7 @@ use std: pkg = {"std"};
 
 con[exp] DBUS_EV_COLOR_SCHEME: int = 1;
 con[exp] DBUS_EV_ACTIVATED: int = 2;
+con[exp] DBUS_EV_NOTIFY_CB: int = 4;
 
 con DBUS_NOTIFY_CAP: int = 64;
 
@@ -13,6 +14,13 @@ typ[exp] NotifySlot: rec = {
     used: bol,
 };
 
+typ[exp] NotifyCbEvent: rec = {
+    closed: bol,
+    id_str: str,
+    btn_idx: int,
+    activation_token: str,
+};
+
 typ[exp] DbusClient: rec = {
     fd: int,
     next_serial: int,
@@ -20,6 +28,9 @@ typ[exp] DbusClient: rec = {
     color_scheme: int,
     color_scheme_changed: bol,
     activated: bol,
+    supports_body_markup: bol,
+    last_activation_token: str,
+    pending_cbs: vec[NotifyCbEvent],
     slots: vec[NotifySlot],
 };
 
@@ -87,8 +98,34 @@ fun inert_dbus_client(): DbusClient = {
     return {
         fd = 0 - 1, next_serial = 1, rx = {},
         color_scheme = 0, color_scheme_changed = false, activated = false,
-        slots = {},
+        supports_body_markup = false, last_activation_token = "",
+        pending_cbs = {}, slots = {},
     };
+};
+
+fun escape_body_markup(s: str): str = {
+    var bs: vec[u8] = .str_bytes(s);
+    var n: int = .len(bs);
+    var[mut] out: vec[u8] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var b: int = dbus_u8_i(bs[i]);
+        if (b == 38) {
+            var rep: vec[u8] = .str_bytes("&amp;");
+            var[mut] k: int = 0;
+            loop (k < .len(rep)) { out.push(rep[k]); k = k + 1; };
+        } else {
+            if (b == 60) {
+                var rep: vec[u8] = .str_bytes("&lt;");
+                var[mut] k: int = 0;
+                loop (k < .len(rep)) { out.push(rep[k]); k = k + 1; };
+            } else {
+                out.push(bs[i]);
+            };
+        };
+        i = i + 1;
+    };
+    return .str_from_bytes(out);
 };
 
 pro (DbusClient[mut, bor])compact_rx(consumed: int): non = {
@@ -168,6 +205,15 @@ pro (DbusClient[mut, bor])handle_signal(msg: DbusMsg): non = {
         } else {};
         return;
     } else {};
+    if (msg.iface == "org.freedesktop.Notifications" and msg.member == "ActivationToken") {
+        var[mut] r: DbusReader = dbus_reader(msg.body);
+        var nid: int = r.read_u32();
+        var tok: str = r.read_string();
+        if (nid > 0 and .len(tok) > 0) {
+            self.last_activation_token = tok;
+        } else {};
+        return;
+    } else {};
     if (msg.iface == "org.freedesktop.Notifications" and msg.member == "ActionInvoked") {
         var[mut] r: DbusReader = dbus_reader(msg.body);
         var nid: int = r.read_u32();
@@ -175,7 +221,16 @@ pro (DbusClient[mut, bor])handle_signal(msg: DbusMsg): non = {
         if (nid > 0) {
             var[mut] i: int = 0;
             loop (i < .len(self.slots)) {
-                if (self.slots[i].used and self.slots[i].dbus_id == nid) { self.activated = true; break; } else {};
+                if (self.slots[i].used and self.slots[i].dbus_id == nid) {
+                    self.activated = true;
+                    var[mut] bidx: int = 0 - 1;
+                    if (act != "default") { bidx = std::strn::to_int(act, 0 - 1); } else {};
+                    self.pending_cbs.push({
+                        closed = false, id_str = self.slots[i].id_str,
+                        btn_idx = bidx, activation_token = self.last_activation_token,
+                    });
+                    break;
+                } else {};
                 i = i + 1;
             };
         } else {};
@@ -189,7 +244,11 @@ pro (DbusClient[mut, bor])handle_signal(msg: DbusMsg): non = {
             var[mut] i: int = 0;
             loop (i < .len(ss)) {
                 if (ss[i].used and ss[i].dbus_id == nid) {
+                    var cid: str = ss[i].id_str;
                     ss[i] = { id_str = "", dbus_id = 0, used = false };
+                    if (.len(cid) > 0) {
+                        self.pending_cbs.push({ closed = true, id_str = cid, btn_idx = 0 - 1, activation_token = "" });
+                    } else {};
                     break;
                 } else {};
                 i = i + 1;
@@ -282,9 +341,25 @@ pro[exp] dbus_open(): DbusClient = {
         if (v >= 0 and v <= 2) { c.color_scheme = v; } else {};
     } else {};
 
+    var cap_s: int = c.send_call("org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "GetCapabilities", "", [bor]empty_body);
+    var cap_rep: DbusMsg = c.wait_reply(cap_s, 300);
+    if (cap_rep.ok and cap_rep.msg_type == DBUS_MSG_METHOD_RETURN) {
+        var[mut] cr: DbusReader = dbus_reader(cap_rep.body);
+        var arr_len: int = cr.read_u32();
+        if (arr_len > 0) {
+            var arr_end: int = cr.pos + arr_len;
+            loop (cr.pos < arr_end and cr.pos < .len(cr.data)) {
+                var cap: str = cr.read_string();
+                if (cap == "body-markup") { c.supports_body_markup = true; } else {};
+                if (.len(cap) == 0) { break; } else {};
+            };
+        } else {};
+    } else {};
+
     c.add_match("type='signal',interface='org.freedesktop.portal.Settings',member='SettingChanged',path='/org/freedesktop/portal/desktop'");
     c.add_match("type='signal',interface='org.freedesktop.Notifications',member='ActionInvoked',path='/org/freedesktop/Notifications'");
     c.add_match("type='signal',interface='org.freedesktop.Notifications',member='NotificationClosed',path='/org/freedesktop/Notifications'");
+    c.add_match("type='signal',interface='org.freedesktop.Notifications',member='ActivationToken',path='/org/freedesktop/Notifications'");
     return c;
 };
 
@@ -331,7 +406,14 @@ pro[exp] (DbusClient[mut, bor])poll_events(): int = {
     var[mut] mask: int = 0;
     if (self.color_scheme_changed) { self.color_scheme_changed = false; mask = .bit_or(mask, DBUS_EV_COLOR_SCHEME); } else {};
     if (self.activated) { self.activated = false; mask = .bit_or(mask, DBUS_EV_ACTIVATED); } else {};
+    if (.len(self.pending_cbs) > 0) { mask = .bit_or(mask, DBUS_EV_NOTIFY_CB); } else {};
     return mask;
+};
+
+pro[exp] (DbusClient[mut, bor])take_notify_cbs(): vec[NotifyCbEvent] = {
+    var out: vec[NotifyCbEvent] = self.pending_cbs;
+    self.pending_cbs = {};
+    return out;
 };
 
 fun (DbusClient[bor])find_notify_id(id_str: str): int = {
@@ -366,25 +448,41 @@ pro (DbusClient[mut, bor])save_notify_slot(id_str: str, dbus_id: int): non = {
     return;
 };
 
-pro[exp] (DbusClient[mut, bor])notify(
-    id_str: str, title: str, body: str, urgency: int, icon_name: str, timeout_ms: int,
+pro[exp] (DbusClient[mut, bor])notify_full(
+    id_str: str,
+    app_name: str,
+    title: str,
+    body: str,
+    urgency: int,
+    icon_name: str,
+    icon_path: str,
+    category: str,
+    sound: str,
+    buttons[bor]: vec[str],
+    timeout_ms: int,
 ): int = {
     if (self.fd < 0) { return 0; } else {};
     var replaces_id: int = self.find_notify_id(id_str);
+    var[mut] aname: str = app_name;
+    if (.len(aname) == 0) { aname = "term"; } else {};
     var[mut] app_icon: str = icon_name;
     if (.len(app_icon) == 0) { app_icon = "utilities-terminal"; } else {};
     var[mut] summary: str = title;
-    if (.len(summary) == 0) { summary = "term"; } else {};
+    if (.len(summary) == 0) { summary = aname; } else {};
+    var[mut] body_out: str = body;
+    if (self.supports_body_markup and .len(body_out) > 0) {
+        body_out = escape_body_markup(body_out);
+    } else {};
     var[mut] urg: int = urgency;
     if (urg < 0) { urg = 0; } else {};
     if (urg > 2) { urg = 2; } else {};
 
     var[mut] b: DbusBuf = dbus_buf();
-    b.string_val("term");
+    b.string_val(aname);
     b.u32_le(replaces_id);
     b.string_val(app_icon);
     b.string_val(summary);
-    b.string_val(body);
+    b.string_val(body_out);
 
     b.align(4);
     var act_len_pos: int = .len(b.data);
@@ -392,6 +490,13 @@ pro[exp] (DbusClient[mut, bor])notify(
     var act_start: int = .len(b.data);
     b.string_val("default");
     b.string_val("Focus");
+    var bn: int = .len(buttons);
+    var[mut] bi: int = 0;
+    loop (bi < bn and bi < 8) {
+        b.string_val(std::fmt::int_to_str(bi));
+        b.string_val(buttons[bi]);
+        bi = bi + 1;
+    };
     b.patch_u32_le(act_len_pos, .len(b.data) - act_start);
 
     b.align(4);
@@ -410,6 +515,34 @@ pro[exp] (DbusClient[mut, bor])notify(
     b.signature("s");
     b.string_val("term");
 
+    if (.len(category) > 0) {
+        b.align(8);
+        b.string_val("category");
+        b.signature("s");
+        b.string_val(category);
+    } else {};
+
+    if (.len(icon_path) > 0) {
+        b.align(8);
+        b.string_val("image-path");
+        b.signature("s");
+        b.string_val(icon_path);
+    } else {};
+
+    if (sound == "silent") {
+        b.align(8);
+        b.string_val("suppress-sound");
+        b.signature("b");
+        b.u32_le(1);
+    } else {
+        if (.len(sound) > 0 and sound != "system") {
+            b.align(8);
+            b.string_val("sound-name");
+            b.signature("s");
+            b.string_val(sound);
+        } else {};
+    };
+
     b.patch_u32_le(hints_len_pos, .len(b.data) - hints_start);
     b.i32_le(timeout_ms);
 
@@ -421,6 +554,13 @@ pro[exp] (DbusClient[mut, bor])notify(
         if (nid > 0) { self.save_notify_slot(id_str, nid); return nid; } else {};
     } else {};
     return 0;
+};
+
+pro[exp] (DbusClient[mut, bor])notify(
+    id_str: str, title: str, body: str, urgency: int, icon_name: str, timeout_ms: int,
+): int = {
+    var empty_btns: vec[str] = {};
+    return self.notify_full(id_str, "term", title, body, urgency, icon_name, "", "", "", [bor]empty_btns, timeout_ms);
 };
 
 pro[exp] (DbusClient[mut, bor])close_notify(id_str: str): int = {

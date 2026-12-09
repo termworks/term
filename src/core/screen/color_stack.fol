@@ -20,6 +20,15 @@ typ[exp] ColorSnapshot: rec = {
     sel_fg: int,
     visual_bell_rgb: int,
     trans_bg: vec[int],
+    trans_bg_op: vec[int],
+};
+
+fun is_known_osc21_key(k: str, idx: int, tb_slot: int): bol = {
+    if (idx >= 0 and idx < 256) { return true; } else {};
+    if (tb_slot >= 0 and tb_slot < 7) { return true; } else {};
+    if (k == "foreground" or k == "background" or k == "cursor" or k == "cursor_text") { return true; } else {};
+    if (k == "selection_foreground" or k == "selection_background" or k == "visual_bell") { return true; } else {};
+    return false;
 };
 
 pro (Screen[mut, bor])apply_osc21(body: str): non = {
@@ -27,91 +36,121 @@ pro (Screen[mut, bor])apply_osc21(body: str): non = {
     var n: int = .len(parts);
     var[mut] pal: vec[int] = self.palette_overrides;
     var[mut] tbg: vec[int] = self.trans_bg_colors;
+    var[mut] tbo: vec[int] = self.trans_bg_opacities;
     var[mut] replies: vec[str] = {};
     var[mut] changed: bol = false;
     var[mut] i: int = 0;
     loop (i < n) {
-        var tok: str = parts[i];
-        var eq: int = std::strn::find(tok, "=");
-        if (eq > 0) {
-            var k: str = std::strn::trim(std::strn::sub(tok, 0, eq));
-            var v: str = std::strn::trim(std::strn::sub(tok, eq + 1, .len(tok) - eq - 1));
+        var tok: str = std::strn::trim(parts[i]);
+        if (.len(tok) > 0) {
+            var eq: int = std::strn::find(tok, "=");
+            var[mut] k: str = tok;
+            var[mut] v: str = "";
+            var has_eq: bol = eq > 0;
+            if (has_eq) {
+                k = std::strn::trim(std::strn::sub(tok, 0, eq));
+                v = std::strn::trim(std::strn::sub(tok, eq + 1, .len(tok) - eq - 1));
+            } else {};
             var idx: int = std::strn::to_int(k, 0 - 1);
             var tb_slot: int = parse_trans_bg_slot(k);
-            if (v == "?") {
-                if (idx >= 0 and idx < 256) {
-                    replies.push(k + "=" + osc::format_rgb_spec(resolve_palette_in([bor]pal, idx)));
-                } else {
-                    if (k == "foreground") { replies.push(k + "=" + osc::format_rgb_spec(self.default_fg)); } else {};
-                    if (k == "background") { replies.push(k + "=" + osc::format_rgb_spec(self.default_bg)); } else {};
-                    if (k == "cursor") {
-                        var[mut] cr: int = self.default_fg;
-                        if (self.cursor_rgb_override >= 0) { cr = self.cursor_rgb_override; } else {};
-                        replies.push(k + "=" + osc::format_rgb_spec(cr));
-                    } else {};
-                    if (k == "cursor_text") {
-                        if (self.cursor_text_rgb >= 0) { replies.push(k + "=" + osc::format_rgb_spec(self.cursor_text_rgb)); } else { replies.push(k + "="); };
-                    } else {};
-                    if (k == "selection_foreground") {
-                        if (self.sel_fg_override >= 0) { replies.push(k + "=" + osc::format_rgb_spec(self.sel_fg_override)); } else { replies.push(k + "="); };
-                    } else {};
-                    if (k == "selection_background") {
-                        var[mut] sb: int = app::DEFAULT_SEL_BG_RGB;
-                        if (self.sel_bg_override >= 0) { sb = self.sel_bg_override; } else {};
-                        replies.push(k + "=" + osc::format_rgb_spec(sb));
-                    } else {};
-                    if (k == "visual_bell") {
-                        if (self.visual_bell_rgb >= 0) { replies.push(k + "=" + osc::format_rgb_spec(self.visual_bell_rgb)); } else { replies.push(k + "="); };
-                    } else {};
-                    if (tb_slot >= 0 and tb_slot < .len(tbg)) {
-                        var tv: int = tbg[tb_slot];
-                        if (tv >= 0) { replies.push(k + "=" + osc::format_rgb_spec(tv)); } else { replies.push(k + "="); };
-                    } else {};
-                };
+            if (not is_known_osc21_key(k, idx, tb_slot)) {
+                replies.push("unknown=" + osc::base64_encode_unpadded(k));
             } else {
-                var[mut] rgb: int = 0 - 1;
-                var is_reset: bol = .len(v) == 0;
-                if (not is_reset) { rgb = osc::parse_hex_color(v); } else {};
-                if (is_reset or rgb >= 0) {
+                if (has_eq and v == "?") {
                     if (idx >= 0 and idx < 256) {
-                        if (is_reset) { pal[idx] = 0 - 1; } else { pal[idx] = rgb; };
-                        changed = true;
+                        replies.push(k + "=" + osc::format_rgb_spec(resolve_palette_in([bor]pal, idx)));
                     } else {
-                        if (k == "foreground") {
-                            if (is_reset) { self.default_fg = self.theme_fg; } else { self.default_fg = rgb; };
-                            changed = true;
-                        } else {};
-                        if (k == "background") {
-                            var was_dark: bol = self.is_dark_theme();
-                            if (is_reset) { self.default_bg = self.theme_bg; } else { self.default_bg = rgb; };
-                            self.maybe_notify_dark_flip(was_dark);
-                            changed = true;
-                        } else {};
+                        if (k == "foreground") { replies.push(k + "=" + osc::format_rgb_spec(self.default_fg)); } else {};
+                        if (k == "background") { replies.push(k + "=" + osc::format_rgb_spec(self.default_bg)); } else {};
                         if (k == "cursor") {
-                            if (is_reset) { self.cursor_rgb_override = 0 - 1; } else { self.cursor_rgb_override = rgb; };
-                            changed = true;
+                            var[mut] cr: int = self.default_fg;
+                            if (self.cursor_rgb_override >= 0) { cr = self.cursor_rgb_override; } else {};
+                            replies.push(k + "=" + osc::format_rgb_spec(cr));
                         } else {};
                         if (k == "cursor_text") {
-                            if (is_reset) { self.cursor_text_rgb = 0 - 1; } else { self.cursor_text_rgb = rgb; };
-                            changed = true;
+                            if (self.cursor_text_rgb >= 0) { replies.push(k + "=" + osc::format_rgb_spec(self.cursor_text_rgb)); } else { replies.push(k + "="); };
                         } else {};
                         if (k == "selection_foreground") {
-                            if (is_reset) { self.sel_fg_override = 0 - 1; } else { self.sel_fg_override = rgb; };
-                            changed = true;
+                            if (self.sel_fg_override >= 0) { replies.push(k + "=" + osc::format_rgb_spec(self.sel_fg_override)); } else { replies.push(k + "="); };
                         } else {};
                         if (k == "selection_background") {
-                            if (is_reset) { self.sel_bg_override = 0 - 1; } else { self.sel_bg_override = rgb; };
-                            changed = true;
+                            var[mut] sb: int = app::DEFAULT_SEL_BG_RGB;
+                            if (self.sel_bg_override >= 0) { sb = self.sel_bg_override; } else {};
+                            replies.push(k + "=" + osc::format_rgb_spec(sb));
                         } else {};
                         if (k == "visual_bell") {
-                            if (is_reset) { self.visual_bell_rgb = 0 - 1; } else { self.visual_bell_rgb = rgb; };
+                            if (self.visual_bell_rgb >= 0) { replies.push(k + "=" + osc::format_rgb_spec(self.visual_bell_rgb)); } else { replies.push(k + "="); };
                         } else {};
                         if (tb_slot >= 0 and tb_slot < .len(tbg)) {
-                            if (is_reset) { tbg[tb_slot] = 0 - 1; } else { tbg[tb_slot] = rgb; };
-                            changed = true;
+                            var tv: int = tbg[tb_slot];
+                            if (tv >= 0) { replies.push(k + "=" + osc::format_rgb_spec(tv)); } else { replies.push(k + "="); };
                         } else {};
                     };
-                } else {};
+                } else {
+                    var[mut] rgb: int = 0 - 1;
+                    var[mut] op_val: int = 0 - 1;
+                    var is_bare_reset: bol = not has_eq;
+                    var is_dyn_reset: bol = has_eq and .len(v) == 0;
+                    var is_reset: bol = is_bare_reset or is_dyn_reset;
+                    if (not is_reset) {
+                        rgb = osc::parse_hex_color(v);
+                        op_val = osc::parse_color_opacity(v);
+                    } else {};
+                    if (is_reset or rgb >= 0) {
+                        if (idx >= 0 and idx < 256) {
+                            if (is_reset) { pal[idx] = 0 - 1; } else { pal[idx] = rgb; };
+                            changed = true;
+                        } else {
+                            if (k == "foreground") {
+                                if (is_reset) { self.default_fg = self.theme_fg; } else { self.default_fg = rgb; };
+                                changed = true;
+                            } else {};
+                            if (k == "background") {
+                                var was_dark: bol = self.is_dark_theme();
+                                if (is_reset) { self.default_bg = self.theme_bg; } else { self.default_bg = rgb; };
+                                self.maybe_notify_dark_flip(was_dark);
+                                changed = true;
+                            } else {};
+                            if (k == "cursor") {
+                                if (is_bare_reset) { self.cursor_rgb_override = self.theme_cursor_rgb; } else {
+                                    if (is_dyn_reset) { self.cursor_rgb_override = 0 - 1; } else { self.cursor_rgb_override = rgb; };
+                                };
+                                changed = true;
+                            } else {};
+                            if (k == "cursor_text") {
+                                if (is_bare_reset) { self.cursor_text_rgb = self.theme_cursor_text_rgb; } else {
+                                    if (is_dyn_reset) { self.cursor_text_rgb = 0 - 1; } else { self.cursor_text_rgb = rgb; };
+                                };
+                                changed = true;
+                            } else {};
+                            if (k == "selection_foreground") {
+                                if (is_bare_reset) { self.sel_fg_override = self.theme_sel_fg; } else {
+                                    if (is_dyn_reset) { self.sel_fg_override = 0 - 1; } else { self.sel_fg_override = rgb; };
+                                };
+                                changed = true;
+                            } else {};
+                            if (k == "selection_background") {
+                                if (is_bare_reset) { self.sel_bg_override = self.theme_sel_bg; } else {
+                                    if (is_dyn_reset) { self.sel_bg_override = 0 - 1; } else { self.sel_bg_override = rgb; };
+                                };
+                                changed = true;
+                            } else {};
+                            if (k == "visual_bell") {
+                                if (is_reset) { self.visual_bell_rgb = 0 - 1; } else { self.visual_bell_rgb = rgb; };
+                            } else {};
+                            if (tb_slot >= 0 and tb_slot < .len(tbg)) {
+                                if (is_reset) {
+                                    tbg[tb_slot] = 0 - 1;
+                                    if (tb_slot < .len(tbo)) { tbo[tb_slot] = 0 - 1; } else {};
+                                } else {
+                                    tbg[tb_slot] = rgb;
+                                    if (tb_slot < .len(tbo)) { tbo[tb_slot] = op_val; } else {};
+                                };
+                                changed = true;
+                            } else {};
+                        };
+                    } else {};
+                };
             };
         } else {};
         i = i + 1;
@@ -119,6 +158,7 @@ pro (Screen[mut, bor])apply_osc21(body: str): non = {
     if (changed) {
         self.palette_overrides = pal;
         self.trans_bg_colors = tbg;
+        self.trans_bg_opacities = tbo;
         self.rebuild_resolved_palette();
         self.sync_cur_colors();
         self.mark_all_dirty();
@@ -140,6 +180,7 @@ fun (Screen[bor])snapshot_colors(): ColorSnapshot = {
         sel_fg = self.sel_fg_override,
         visual_bell_rgb = self.visual_bell_rgb,
         trans_bg = self.trans_bg_colors,
+        trans_bg_op = self.trans_bg_opacities,
     };
 };
 
@@ -154,6 +195,7 @@ pro (Screen[mut, bor])restore_colors(snap: ColorSnapshot): non = {
     self.sel_fg_override = snap.sel_fg;
     self.visual_bell_rgb = snap.visual_bell_rgb;
     self.trans_bg_colors = snap.trans_bg;
+    self.trans_bg_opacities = snap.trans_bg_op;
     self.rebuild_resolved_palette();
     self.sync_cur_colors();
     self.mark_all_dirty();

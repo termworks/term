@@ -203,6 +203,75 @@ pro[exp] (NotifyState[mut, bor])on_closed(id: str): str = {
     return reply;
 };
 
+fun split_u2028(raw: str): vec[str] = {
+    var bs: vec[u8] = .str_bytes(raw);
+    var n: int = .len(bs);
+    var[mut] out: vec[str] = {};
+    var[mut] seg_start: int = 0;
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var[mut] is_sep: bol = false;
+        if (i + 2 < n) {
+            var b0: int = .widen(bs[i]);
+            var b1: int = .widen(bs[i + 1]);
+            var b2: int = .widen(bs[i + 2]);
+            if (b0 == 0xE2 and b1 == 0x80 and b2 == 0xA8) { is_sep = true; } else {};
+        } else {};
+        if (is_sep) {
+            var part: str = std::strn::sub(raw, seg_start, i - seg_start);
+            if (.len(part) > 0) { out.push(part); } else {};
+            i = i + 3;
+            seg_start = i;
+        } else {
+            i = i + 1;
+        };
+    };
+    if (seg_start < n) {
+        var tail: str = std::strn::sub(raw, seg_start, n - seg_start);
+        if (.len(tail) > 0) { out.push(tail); } else {};
+    } else {};
+    return out;
+};
+
+fun notify_rule_matches_one(ev: NotifyEvent, rule: str): bol = {
+    var r: str = std::strn::trim(rule);
+    if (.len(r) == 0) { return false; } else {};
+    if (ascii_lower(r) == "all") { return true; } else {};
+    var parts: vec[str] = split_by(r, " and ");
+    var pn: int = .len(parts);
+    var[mut] pi: int = 0;
+    loop (pi < pn) {
+        var tok: str = std::strn::trim(parts[pi]);
+        var col: int = std::strn::find(tok, ":");
+        if (col <= 0) { return false; } else {};
+        var field: str = ascii_lower(std::strn::trim(std::strn::sub(tok, 0, col)));
+        var pat: str = ascii_lower(std::strn::trim(std::strn::sub(tok, col + 1, .len(tok) - col - 1)));
+        var[mut] target: str = "";
+        if (field == "title") { target = ascii_lower(ev.title); } else {
+            if (field == "body") { target = ascii_lower(ev.body); } else {
+                if (field == "app") { target = ascii_lower(ev.app_name); } else {
+                    if (field == "type" or field == "category") { target = ascii_lower(ev.category); } else {
+                        if (field == "urgency") { target = std::fmt::int_to_str(ev.urgency); } else { return false; };
+                    };
+                };
+            };
+        };
+        if (not std::strn::contains(target, pat)) { return false; } else {};
+        pi = pi + 1;
+    };
+    return pn > 0;
+};
+
+fun[exp] notify_is_filtered(ev: NotifyEvent, rules[bor]: vec[str]): bol = {
+    var rn: int = .len(rules);
+    var[mut] i: int = 0;
+    loop (i < rn) {
+        if (notify_rule_matches_one(ev, rules[i])) { return true; } else {};
+        i = i + 1;
+    };
+    return false;
+};
+
 pro[exp] (NotifyState[mut, bor])feed_osc99(body: str, use_bel: bol): str = {
     var sep: int = std::strn::find(body, ";");
     var[mut] meta_s: str = body;
@@ -275,10 +344,10 @@ pro[exp] (NotifyState[mut, bor])feed_osc99(body: str, use_bel: bol): str = {
                 } else {};
                 if (k == "c") { has_c = true; close_rep = (v == "1"); } else {};
                 if (k == "g") { cache_id = v; } else {};
-                if (k == "n") { icon_name = map_kitty_icon_name(v); } else {};
-                if (k == "f") { app_name = v; } else {};
-                if (k == "t") { cat = v; } else {};
-                if (k == "s") { snd = v; } else {};
+                if (k == "n") { icon_name = map_kitty_icon_name(decode_b64_meta(v)); } else {};
+                if (k == "f") { app_name = decode_b64_meta(v); } else {};
+                if (k == "t") { cat = decode_b64_meta(v); } else {};
+                if (k == "s") { snd = decode_b64_meta(v); } else {};
                 if (k == "w") { has_w = true; timeout_ms = std::strn::to_int(v, 0 - 1); } else {};
             } else {};
             i = i + 1;
@@ -288,7 +357,7 @@ pro[exp] (NotifyState[mut, bor])feed_osc99(body: str, use_bel: bol): str = {
     var[mut] iprefix: str = "";
     if (.len(id) > 0) { iprefix = "i=" + id + ":"; } else {};
     if (ptype == "?") {
-        return .byte_to_str(27) + "]99;" + iprefix + "p=?;a=focus,report:o=always,unfocused,invisible:u=0,1,2:p=title,body,icon,buttons,close,alive,?:c=1:w=1:e=0,1:f=1:g=1:n=1" + osc_term(use_bel);
+        return .byte_to_str(27) + "]99;" + iprefix + "p=?;a=focus,report:o=always,unfocused,invisible:u=0,1,2:p=title,body,icon,buttons,close,alive,?:c=1:w=1:e=0,1:f=1:g=1:n=1:s=system,silent,error,warn,question,info" + osc_term(use_bel);
     } else {};
     if (ptype == "alive") {
         return .byte_to_str(27) + "]99;" + iprefix + "p=alive;" + self.format_alive_list() + osc_term(use_bel);
@@ -319,7 +388,15 @@ pro[exp] (NotifyState[mut, bor])feed_osc99(body: str, use_bel: bol): str = {
     } else {};
     if (ptype == "title") { ev.title = ev.title + decoded_str; } else {};
     if (ptype == "body") { ev.body = ev.body + decoded_str; } else {};
-    if (ptype == "buttons" and .len(decoded_str) > 0) { ev.buttons.push(decoded_str); } else {};
+    if (ptype == "buttons" and .len(decoded_str) > 0) {
+        var btns: vec[str] = split_u2028(decoded_str);
+        var bn: int = .len(btns);
+        var[mut] bi: int = 0;
+        loop (bi < bn and .len(ev.buttons) < 8) {
+            ev.buttons.push(btns[bi]);
+            bi = bi + 1;
+        };
+    } else {};
     if (ptype == "icon" and .len(payload) > 0) {
         var chunk: vec[int] = base64_decode_bytes(payload);
         var cn: int = .len(chunk);

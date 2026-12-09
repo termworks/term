@@ -211,8 +211,26 @@ pro (WaylandCtx[mut, bor])sync_osc5522_and_5113(cfg: app::Config): non = {
                             };
                         };
                     } else {
-                        if (op.op_kind == osc::XFER_OP_SYMLINK) {
-                            self.screen.reply_file_xfer_status(op.id, op.fid, "EPERM", op.use_bel);
+                        if (op.op_kind == osc::XFER_OP_SYMLINK or op.op_kind == osc::XFER_OP_HARDLINK) {
+                            var pdir: str = std::path::parent(full);
+                            var[mut] mk_ok: bol = true;
+                            if (.len(pdir) > 0) { mk_ok = ensure_dir_p(pdir) == 0; } else {};
+                            if (not mk_ok or .len(op.link_target) == 0) {
+                                self.screen.reply_file_xfer_status(op.id, op.fid, "EINVAL", op.use_bel);
+                            } else {
+                                var tgt_full: str = std::path::join(base_dir, op.link_target);
+                                var[mut] lh: int = 0 - 1;
+                                if (op.op_kind == osc::XFER_OP_SYMLINK) {
+                                    lh = std::os::spawn("ln", { "-sf", tgt_full, full });
+                                } else {
+                                    lh = std::os::spawn("ln", { "-f", tgt_full, full });
+                                };
+                                var[mut] lrc: int = 0 - 1;
+                                if (lh >= 0) { lrc = std::os::await_child(lh); } else {};
+                                if (lrc == 0) { self.screen.reply_file_xfer_status(op.id, op.fid, "OK", op.use_bel); } else {
+                                    self.screen.reply_file_xfer_status(op.id, op.fid, "EIO", op.use_bel);
+                                };
+                            };
                         } else {};
                     };
                 };
@@ -276,11 +294,19 @@ pro (WaylandCtx[mut, bor])sync_desktop_io(db[mut, bor]: dbus::DbusClient, master
         } else {
             var skip: bol = (ev.occasion == osc::NOTIFY_OCC_UNFOCUSED or ev.occasion == osc::NOTIFY_OCC_INVISIBLE) and self.client.focused;
             if (not skip) {
-                var nid: str = ev.id;
-                var ntitle: str = ev.title;
-                var nbody: str = ev.body;
-                var nicon: str = ev.icon_name;
-                var rc: int = db.notify(nid, ntitle, nbody, ev.urgency, nicon, ev.timeout_ms);
+                var[mut] ipath: str = "";
+                if (.len(ev.icon_bytes) > 0) {
+                    var rdir: str = std::os::env("XDG_RUNTIME_DIR");
+                    var[mut] base_t: str = "/tmp";
+                    if (.len(rdir) > 0 and .is_dir(rdir)) { base_t = rdir; } else {};
+                    var tmp_p: str = std::path::join(base_t, "term-notify-icon.png");
+                    if (write_file_bytes(tmp_p, ev.icon_bytes) > 0) { ipath = tmp_p; } else {};
+                } else {};
+                var btns: vec[str] = ev.buttons;
+                var rc: int = db.notify_full(
+                    ev.id, ev.app_name, ev.title, ev.body, ev.urgency,
+                    ev.icon_name, ipath, ev.category, ev.sound, [bor]btns, ev.timeout_ms,
+                );
             } else {};
         };
         ni = ni + 1;
@@ -311,6 +337,21 @@ pro (WaylandCtx[mut, bor])handle_dbus_poll_cfg(db[mut, bor]: dbus::DbusClient, m
     } else {};
     if (.bit_and(mask, dbus::DBUS_EV_ACTIVATED) != 0) {
         self.client.request_activation();
+    } else {};
+    if (.bit_and(mask, dbus::DBUS_EV_NOTIFY_CB) != 0) {
+        var cbs: vec[dbus::NotifyCbEvent] = db.take_notify_cbs();
+        var[mut] ci: int = 0;
+        loop (ci < .len(cbs)) {
+            var cb: dbus::NotifyCbEvent = cbs[ci];
+            if (cb.closed) {
+                self.screen.on_notification_closed(cb.id_str);
+            } else {
+                self.screen.on_notification_activated(cb.id_str, cb.btn_idx);
+            };
+            ci = ci + 1;
+        };
+        var reps: vec[int] = self.screen.take_replies();
+        if (.len(reps) > 0) { write_all_pty(master, [bor]reps); } else {};
     } else {};
     return out_cfg;
 };
