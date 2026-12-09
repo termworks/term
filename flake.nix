@@ -5,7 +5,7 @@
     nixpkgs.url = "github:NixOS/nixpkgs?rev=4c1018dae018162ec878d42fec712642d214fdfa";
     flake-utils.url = "github:numtide/flake-utils";
     nixgl.url = "github:nix-community/nixGL";
-    fol.url = "github:fol-lang/fol?rev=b953877b0bd59b6a2abda45bc332716034ee5b30";
+    fol.url = "github:fol-lang/fol?rev=248cf4532882080166322de1fc1a8d146a46e42b";
   };
 
   outputs =
