@@ -1,0 +1,207 @@
+// Unit tests covering Kitty 0.49.1 parity across Domains 1, 2, and 3.
+
+pro[] run_kitty_parity_tests(): int = {
+    var[mut] bad: int = 0;
+    var esc: str = .byte_to_str(27);
+
+    // 1. Domain 1A: OSC 72 drag-and-drop protocol state machine and formatters.
+    var[mut] dnd: osc::DndState = osc::new_dnd_state();
+    var r_q: str = dnd.feed_osc72("t=q", false);
+    var r_a: str = dnd.feed_osc72("t=a;text/uri-list text/plain", false);
+    var r_o: str = dnd.feed_osc72("t=o:o=3;text/plain", false);
+    var mimes: vec[str] = { "text/uri-list", "text/plain" };
+    var mv_wire: str = osc::format_dnd_move(4, 2, 40, 32, [bor]mimes, false, false);
+    var chunk_raw: vec[int] = { 104, 105 };
+    var ch_wire: str = osc::format_dnd_data_chunks(1, [bor]chunk_raw, false);
+    bad = bad + expect_true(
+        "Domain 1A: OSC 72 DnD query, register, drag-offer, and chunk formatting work",
+        std::strn::contains(r_q, "t=q") and dnd.drop_enabled and .len(dnd.drop_mimes) == 2
+        and dnd.drag_active and dnd.drag_ops == 3
+        and std::strn::contains(mv_wire, "]72;") and std::strn::contains(ch_wire, "]72;") and .len(r_a) == 0 and std::strn::contains(r_o, "t=o")
+    );
+
+    // 2. Domain 1A: OSC 5522 paste events (?5522) and OSC 99 buttons/filtering.
+    var[mut] ps: grid::Screen = grid::new_screen(40, 6, 0xd8dee9, 0x0e1015);
+    var pseq: vec[int] = sbytes(esc + "[?5522h");
+    ps.feed([bor]pseq);
+    var p5522_on: bol = ps.paste_events_5522;
+    var pseq2: vec[int] = sbytes(esc + "[?5522l");
+    ps.feed([bor]pseq2);
+    var[mut] ns: osc::NotifyState = osc::new_notify_state();
+    var _n1: str = ns.feed_osc99("i=b1:d=0:p=title;Build Done", false);
+    var _n2: str = ns.feed_osc99("i=b1:d=0:p=buttons;Open", false);
+    var _n3: str = ns.feed_osc99("i=b1:d=1:p=body;All green", false);
+    var nevs: vec[osc::NotifyEvent] = ns.take_pending();
+    var rules: vec[str] = { "title:Build" };
+    var filt_ok: bol = .len(nevs) == 1 and .len(nevs[0].buttons) == 1 and nevs[0].buttons[0] == "Open" and osc::notify_is_filtered(nevs[0], [bor]rules);
+    bad = bad + expect_true(
+        "Domain 1A: DECSET ?5522 paste events and OSC 99 buttons + filter rules work",
+        p5522_on and (not ps.paste_events_5522) and filt_ok
+    );
+
+    // 3. Domain 1A: OSC 21 CSS Color 4 (oklch/oklab/display-p3) & SGR 221/222 + DECST8C.
+    var[mut] cs: grid::Screen = grid::new_screen(40, 4, 0xd8dee9, 0x0e1015);
+    var cseq: vec[int] = sbytes(
+        esc + "]21;foreground=color(display-p3 1 0 0);background=oklch(0.5 0.1 200)" + esc + "\\"
+        + esc + "[21;221mA" + esc + "[222mB" + esc + "[?5W"
+    );
+    cs.feed([bor]cseq);
+    var ca: grid::Cell = cs.cell_at(0, 0);
+    var cb: grid::Cell = cs.cell_at(1, 0);
+    bad = bad + expect_true(
+        "Domain 1A: OSC 21 CSS Color 4, SGR 221/222, and DECST8C execute cleanly",
+        cs.default_fg == 0xff0000 and cs.default_bg != 0x0e1015 and ca.cp == 65 and cb.cp == 66
+    );
+
+    // 4. Domain 1B: Wayland extension state defaults and gesture/wheel120 event constants.
+    var wext: wayland::WaylandExtState = wayland::new_wayland_ext_state();
+    bad = bad + expect_true(
+        "Domain 1B: WaylandExtState initializes 13 protocol slots and gesture/wheel120 constants",
+        wext.bg_effect_mgr_id == 0 and wext.idle_inhibit_mgr_id == 0 and wext.kbd_inhibit_mgr_id == 0
+        and wayland::EV_MOUSE_WHEEL_120 == 7 and wayland::EV_MOUSE_WHEEL_STOP == 8
+        and wayland::EV_GESTURE_PINCH == 9 and wayland::EV_GESTURE_SWIPE == 10
+    );
+
+    // 5. Domain 2A: CSS easing curves, 4-edge padding + 9-anchor placement, logo rect, styled scrollbar, semantic palette.
+    var e_cb: app::EasingSpec = app::parse_easing("cubic-bezier(0.25, 0.1, 0.25, 1.0)");
+    var e_st: app::EasingSpec = app::parse_easing("steps(4, jump-end)");
+    var y_cb: flt = app::eval_easing(e_cb, 0.5);
+    var y_st: flt = app::eval_easing(e_st, 0.3);
+    var[mut] vis: app::VisualExtConfig = app::default_visual_ext();
+    vis.pad_edges_set = true;
+    vis.pad_top = 4;
+    vis.pad_right = 8;
+    vis.pad_bottom = 12;
+    vis.pad_left = 16;
+    vis.placement_strategy = app::PLACE_BOTTOM_RIGHT;
+    var pr: app::PadRect = app::compute_padding_ex(200, 100, 0, 10, 20, 10, 3, false, vis);
+    var lr: vec[int] = app::compute_logo_rect(800, 600, 100, 100, app::PLACE_BOTTOM_RIGHT, 25, 0, 10);
+    var sb_st: app::ScrollbarStyle = app::default_scrollbar_style();
+    var sb_g: app::ScrollbarGeom = app::compute_scrollbar_styled(800, 600, 10, 20, 200, 30, 50, 120, app::SCROLLBAR_SCROLLED, true, false, sb_st);
+    var sb_off: app::ScrollbarGeom = app::compute_scrollbar_styled(800, 600, 10, 20, 200, 30, 0, 120, app::SCROLLBAR_SCROLLED, false, false, sb_st);
+    var pal16: vec[int] = app::default_config().palette;
+    var pal_sem: vec[int] = app::generate_palette_256(app::PALETTE_GEN_SEMANTIC, [bor]pal16, 0x101418, 0xe8eef4);
+    var pal_fix: vec[int] = app::generate_palette_256(app::PALETTE_GEN_FIXED, [bor]pal16, 0x101418, 0xe8eef4);
+    bad = bad + expect_true(
+        "Domain 2A: easing, 4-edge padding, placement, logo rect, styled scrollbar, and semantic palette work",
+        e_cb.kind == app::EASE_CUBIC and y_cb > 0.5 and y_cb < 0.95
+        and e_st.kind == app::EASE_STEPS and y_st >= 0.24 and y_st <= 0.26
+        and pr.left == 92 and pr.top == 28 and pr.right == 8 and pr.bottom == 12
+        and lr[2] == 150 and lr[3] == 150 and lr[0] == 640 and lr[1] == 440
+        and sb_g.visible and (not sb_off.visible)
+        and .len(pal_sem) == 256 and .len(pal_fix) == 256 and pal_sem[232] != pal_fix[232]
+    );
+
+    // 6. Domain 2B: Procedural sprites (Geometric Shapes, Legacy Computing, Supplement) and scaled box drawing.
+    var sp_geo: bol = sprites::sprite_has(0x25C9);
+    var sp_leg: bol = sprites::sprite_has(0x1FB70);
+    var sp_sup: bol = sprites::sprite_has(0x1CC1B);
+    var sp_bmp: vec[u8] = sprites::sprite_rasterize_u8_scaled(0x2500, 12, 24, 5, 15, 25);
+    var[mut] nonzero: int = 0;
+    var[mut] bi: int = 0;
+    loop (bi < .len(sp_bmp)) {
+        var pv: int = .widen(sp_bmp[bi]);
+        if (pv > 0) { nonzero = nonzero + 1; } else {};
+        bi = bi + 1;
+    };
+    bad = bad + expect_true(
+        "Domain 2B: extended Geometric/Legacy/Supplement sprites and scaled box drawing rasterize",
+        sp_geo and sp_leg and sp_sup and .len(sp_bmp) == 288 and nonzero >= 12
+    );
+
+    // 7. Domain 3: Dynamic scrollback_lines capacity (expand >1000 and disable at 0).
+    var[mut] sbs: grid::Screen = grid::new_screen(10, 2, 0xd8dee9, 0x0e1015);
+    sbs.set_scrollback_cap(1500);
+    var[mut] li: int = 0;
+    var nl_bytes: vec[int] = sbytes("line\r\n");
+    loop (li < 1200) {
+        sbs.feed([bor]nl_bytes);
+        li = li + 1;
+    };
+    var sb_big: int = sbs.sb_rows;
+    sbs.set_scrollback_cap(0);
+    var sb_zero: int = sbs.sb_rows;
+    bad = bad + expect_true(
+        "Domain 3: dynamic scrollback_lines retains >1000 rows and clears cleanly at 0",
+        sb_big > 1050 and sb_zero == 0
+    );
+
+    // 8. Domain 3: Extended CLI flags (-v, -c NONE, -T, -o, -d, -1, --start-as, --grab-keyboard, bare positional cmd).
+    var pre_args: vec[str] = { "-v", "-c", "NONE" };
+    var pre: config::CliPreScan = config::prescan_cli_args([bor]pre_args, "/tmp/default.lua");
+    var cli_args: vec[str] = {
+        "-T", "LockedTitle",
+        "-o", "scrollback_lines=4000",
+        "-o", "undercurl_style=thick-dense",
+        "-d", "~/work",
+        "-1",
+        "--start-as", "fullscreen",
+        "--grab-keyboard",
+        "--detach",
+        "--hold",
+        "--debug-rendering",
+        "nvim", "README.md",
+    };
+    var cli_r: config::CliApplyResult = config::apply_cli_args(app::default_config(), [bor]cli_args, "/home/u");
+    bad = bad + expect_true(
+        "Domain 3: Kitty CLI flags (-v, -c NONE, -T, -o, -d, -1, --start-as, --grab-keyboard, positional cmd) parse",
+        pre.want_version and pre.clean and pre.noplugin
+        and cli_r.ok and cli_r.cfg.title == "LockedTitle" and cli_r.cfg.beh.title_locked
+        and cli_r.cfg.beh.scrollback_lines == 4000 and cli_r.cfg.vis.undercurl_style == app::UNDERCURL_THICK_DENSE
+        and cli_r.cfg.working_directory == "/home/u/work" and cli_r.cfg.instance.single_instance
+        and cli_r.cfg.beh.start_as == app::START_AS_FULLSCREEN and cli_r.cfg.beh.grab_keyboard
+        and cli_r.cfg.beh.detach and cli_r.cfg.beh.hold and cli_r.cfg.beh.debug_rendering
+        and .len(cli_r.cfg.exec_args) == 2 and cli_r.cfg.exec_args[0] == "nvim" and cli_r.cfg.exec_args[1] == "README.md"
+    );
+
+    // 9. Domain 3: Lua config tables (scrollbar, logo, performance, advanced, shortcuts, env, clear_mouse_maps).
+    var lua_src: str =
+    "local term = require('term')\n" +
+    "term.clear_mouse_maps()\n" +
+    "term.font.bold = 'auto'\n" +
+    "term.font.force_ltr = true\n" +
+    "term.font.undercurl_style = 'thick-sparse'\n" +
+    "term.colors.palette_generate = 'semantic'\n" +
+    "term.colors.mark1_fg = '#112233'\n" +
+    "term.cursor.shape_unfocused = 'beam'\n" +
+    "term.cursor.trail_color = '#ff00aa'\n" +
+    "term.window.placement_strategy = 'bottom-right'\n" +
+    "term.window.start_as = 'maximized'\n" +
+    "term.window.grab_keyboard = true\n" +
+    "term.scrollback.lines = 5000\n" +
+    "term.scrollback.pixel_scroll = true\n" +
+    "term.scrollbar.mode = 'hovered'\n" +
+    "term.scrollbar.width = 0.8\n" +
+    "term.scrollbar.radius = 0.5\n" +
+    "term.logo.path = '/tmp/logo.png'\n" +
+    "term.logo.position = 'top-right'\n" +
+    "term.logo.alpha = 0.4\n" +
+    "term.performance.repaint_delay = 8\n" +
+    "term.performance.input_delay = 2\n" +
+    "term.performance.sync_to_monitor = false\n" +
+    "term.advanced.editor = 'nvim'\n" +
+    "term.advanced.clipboard_max_size = 128\n" +
+    "term.advanced.filter_notifications = { 'title:^noise' }\n" +
+    "term.shortcuts.kitty_mod = 'ctrl+alt'\n" +
+    "term.env.FOO = 'bar'\n" +
+    "term.env.REMOVE_ME = false\n";
+    var lres: config::LoadResult = config::apply_lua_validated(app::default_config(), lua_src, "kitty_parity.lua", "/home/u", true);
+    bad = bad + expect_true(
+        "Domain 3: Lua subsystem tables and extended Kitty options validate and apply cleanly",
+        (not lres.had_errors)
+        and lres.cfg.vis.force_ltr and lres.cfg.vis.undercurl_style == app::UNDERCURL_THICK_SPARSE
+        and lres.cfg.vis.palette_generate == app::PALETTE_GEN_SEMANTIC and lres.cfg.vis.mark1_fg == 0x112233
+        and lres.cfg.vis.cursor_shape_unfocused == app::CUR_UNFOCUSED_BEAM and lres.cfg.vis.cursor_trail_color == 0xff00aa
+        and lres.cfg.vis.placement_strategy == app::PLACE_BOTTOM_RIGHT
+        and lres.cfg.beh.start_as == app::START_AS_MAXIMIZED and lres.cfg.beh.grab_keyboard
+        and lres.cfg.beh.scrollback_lines == 5000 and lres.cfg.vis.pixel_scroll
+        and lres.cfg.scrollbar_mode == app::SCROLLBAR_HOVERED and lres.cfg.vis.sb.width_x10 == 8
+        and lres.cfg.vis.window_logo_path == "/tmp/logo.png" and lres.cfg.vis.window_logo_pos == app::PLACE_TOP_RIGHT and lres.cfg.vis.window_logo_alpha == 40
+        and lres.cfg.beh.repaint_delay_ms == 8 and lres.cfg.beh.input_delay_ms == 2 and (not lres.cfg.beh.sync_to_monitor)
+        and lres.cfg.beh.editor == "nvim" and lres.cfg.beh.clipboard_max_size_mb == 128
+        and .len(lres.cfg.beh.filter_notifications) == 1 and lres.cfg.beh.kitty_mod == "ctrl+alt"
+        and .len(lres.cfg.beh.env_overrides) == 2
+    );
+
+    return bad;
+};

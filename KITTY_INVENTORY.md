@@ -1,6 +1,6 @@
 # Kitty 0.49.1 vs `term` — Comprehensive Feature Parity Inventory
 
-> **Audited:** Kitty **0.49.1** (`/nix/store/wv3mlwa3g1i97h5sy9rf99y3r8l0hpyb-kitty-0.49.1/`) vs `term` **v0.1.0** (`/home/bresilla/data/code/tools/term`, commit `ddba75b`)
+> **Audited:** Kitty **0.49.1** (`/nix/store/wv3mlwa3g1i97h5sy9rf99y3r8l0hpyb-kitty-0.49.1/`) vs `term` **v0.1.0** (`/home/bresilla/data/code/tools/term`, updated after Domains 1–3 parity implementation)
 > **Methodology:** Exhaustive source-level scan across 6 domains (Kitty Python/C/Slang/Wayland sources, HTML protocol specs, `kitten --help`, `infocmp -x`, and compiled `glfw-wayland.so` / `fast_data_types.so` symbols) cross-referenced against `term/src/` and `term/share/`.
 >
 > **Scope:** Single-window terminal emulator parity (Domains 1–5). **Out of scope / deferred:** Domain 6 (Remote Control, Launch, Layouts, Tab Bar, Sessions & Watchers — deferred / user-owned) and multiplexer responsibilities (tabs, split panes, layouts, sessions) across all domains.
@@ -15,12 +15,12 @@
 
 | # | Domain | `[x]` Implemented | `[~]` Partial | `[ ]` Missing | In-Scope Total | `[—]` Out of Scope |
 |---:|---|---:|---:|---:|---:|---:|
-| 1 | [Terminal Protocols, Escape Sequences & Wayland/Desktop](#1-terminal-protocols-escape-sequences--waylanddesktop-integration) | 54 | 17 | 22 | 93 | 0 |
-| 2 | [GPU Rendering, Shaders, Visual Effects & Typography](#2-gpu-rendering-shaders-visual-effects--typography) | 14 | 34 | 7 | 55 | 3 |
-| 3 | [Configuration Options & CLI Flags](#3-configuration-options--cli-flags) | 33 | 50 | 96 | 179 | 54 |
+| 1 | [Terminal Protocols, Escape Sequences & Wayland/Desktop](#1-terminal-protocols-escape-sequences--waylanddesktop-integration) | 88 | 3 | 2 | 93 | 0 |
+| 2 | [GPU Rendering, Shaders, Visual Effects & Typography](#2-gpu-rendering-shaders-visual-effects--typography) | 48 | 7 | 0 | 55 | 3 |
+| 3 | [Configuration Options & CLI Flags](#3-configuration-options--cli-flags) | 170 | 9 | 0 | 179 | 54 |
 | 4 | [Mappable Actions, Keybinds, Mouse, Hints & Open Actions](#4-mappable-actions-keybindings-mouse-selection-hints--open-actions) | 44 | 56 | 103 | 203 | 51 |
 | 5 | [Built-in Kittens, Shell Integration & Terminfo](#5-built-in-kittens-shell-integration--terminfo) | 13 | 20 | 29 | 62 | 3 |
-| | **Active In-Scope Total** | **158** | **177** | **257** | **592** | **111** |
+| | **Active In-Scope Total** | **363** | **95** | **134** | **592** | **111** |
 
 ### Deferred / Out-of-Scope Reference Appendix
 
@@ -48,46 +48,23 @@
 
 Before adding brand-new Kitty features, the source audit uncovered concrete bugs and wire mismatches in features `term` **already implements**:
 
-### A. Wire-Protocol Compatibility Bugs (Blocking Real Kitty Kittens & Editors)
-1. **`OSC 5522` Multi-MIME Clipboard (`src/core/screen/osc/clip5522.fol`)**:
-   - `mime=` and `pw=` metadata values are treated as raw strings instead of base64-decoded/encoded.
-   - Read response chunks emit `type=rdata:mime=<raw>;<b64>` instead of Kitty's `type=read:status=DATA:mime=<b64>;<b64>` (and omit `:loc=primary` on `OK`).
-   - Alias subcommand checks `type=alias` (raw) instead of `type=walias` (base64), and requires source MIME already written instead of resolving on commit.
-   - Max-size exceeded replies `ENOMEM` instead of Kitty 0.49.0's `EFBIG`.
-2. **`OSC 5113` TTY File Transfer (`src/core/screen/osc/file_xfer.fol`)**:
-   - Uses long keys (`action=`, `name=`, `size=`, `perm=`, `compression=`, `quiet=`, `status=`, `data=`) instead of Kitty's short wire keys (`ac=`, `n=` base64, `sz=`, `prm=`, `zip=`, `q=`, `st=` base64, `d=` base64), and uses `ft=file` instead of `ft=regular`.
-3. **Multiple Cursors (`src/core/screen/multicursor.fol`)**:
-   - Capability query `CSI > SP q` (`pn == 0`) clears extra cursors instead of replying `CSI > 1;2;3;29;30;40;100;101 SP q`.
-   - Shape `100` replies capability list instead of querying current cursor positions (and `101` color query is missing).
-   - Color shapes `30` and `40` are inverted (`30` sets cursor color, `40` sets text color; Kitty spec has `30`=text color, `40`=cursor color).
-   - Coord type `0` clears all cursors instead of targeting main cursor; empty rectangle `0;4` does not clear full screen; coord types `2` and `4` only consume the first pair/quad per colon group.
-4. **`OSC 99` Desktop Notifications (`src/core/screen/osc/notify.fol` + `src/core/dbus/lib.fol`)**:
-   - `n=`, `f=`, `t=`, `s=` metadata values are not base64-decoded.
-   - `p=buttons` appends the whole payload as 1 button instead of splitting on `U+2028` (up to 8 buttons).
-   - D-Bus backend drops custom `buttons`, `icon_bytes`, `app_name`, `category`, `sound`, and `ActivationToken`, and never routes activated/closed notification IDs or button indices back to `Screen`.
-5. **Kitty Graphics `t=s` Shared Memory (`src/core/screen/kitty/parse.fol:205-230`)**:
-   - When `f=100` (PNG) and `S=` (`size_limit`) is omitted, `blen` stays 0 instead of `fstat`-ing the shm fd.
-6. **`OSC 21` Unified Color Control (`src/core/screen/color_stack.fol`)**:
-   - Bare `key` (without `=`) reset is ignored; unknown keys are ignored instead of replying `unknown=<unpadded-base64>` (Kitty 0.49.0).
-7. **SGR-Pixel Mouse-Leave (`src/backend/wayland/mouse.fol:275-287`)**:
-   - Sends `button=35` (`m`) instead of Kitty 0.42.2's bit 8 (`+128`) + bit 5 (`+32`) encoding.
+### A. Wire-Protocol Compatibility Bugs (All Resolved in Domains 1–3 Pass)
+1. ~~**`OSC 5522` Multi-MIME Clipboard**~~ — **Fixed:** base64 `mime=`/`pw=`, `type=read:status=DATA:mime=<b64>` + `:loc=primary`, `type=walias`, `EFBIG`, plus `CSI ? 5522 h/l` paste events.
+2. ~~**`OSC 5113` TTY File Transfer**~~ — **Fixed:** Kitty short wire keys (`ac=`, `n=`, `sz=`, `prm=`, `zip=`, `q=`, `st=`, `d=`) with base64, `ft=regular`/`symlink`/`link`, and `pw=` bypass.
+3. ~~**Multiple Cursors**~~ — **Fixed:** `CSI > SP q` capability reply, `100` position query, `101` color query, `30`/`40` color order, coord type `0`, empty rect `0;4`, and full multi-pair/quad parsing.
+4. ~~**`OSC 99` Desktop Notifications**~~ — **Fixed:** base64 `n=`/`f=`/`t=`/`s=`, `U+2028` button splitting, `p=?` sound caps, D-Bus `notify_full` with buttons/icon/app/category/sound/`ActivationToken`, activation/close callbacks routed to `Screen`, and `filter_notification` rules.
+5. ~~**Kitty Graphics `t=s` Shared Memory**~~ — **Fixed:** `fstat` fallback when `f=100` and `S=` is omitted.
+6. ~~**`OSC 21` Unified Color Control**~~ — **Fixed:** bare `key` reset, `unknown=<unpadded-base64>`, extended named colors, `@opacity`, and CSS Color 4 (`oklch`/`oklab`/`lab`/`lch`/`display-p3`).
+7. ~~**SGR-Pixel Mouse-Leave**~~ — **Fixed:** sends `163` (`+128` + `+32` + `3`).
 
 ### B. Rendering, Font, Input, Shell & Terminfo Bugs
-1. **Dead `text_gamma` Uniform**: `src/platform/gpu/draw.fol:69-72` uploads `gamma_exp` into `u_render_opts.z`, but `cell_fs_src()` in `src/platform/gpu/glsl.fol` never reads `u_render_opts.z`.
-2. **Variable Fonts Ignored by FreeType**: `src/platform/font/shape.fol:58-77` calls `hb_font_set_variations` on HarfBuzz fonts, but never calls `FT_Set_Var_Design_Coordinates` on FreeType faces, so rasterized glyph outlines do not reflect `font.variations`.
-3. **`mouse_map` Dispatch & Button Numbering (`src/backend/wayland/mouse.fol`, `src/core/input/mouse_map.fol`)**:
-   - Only 5 of 10 parsed `MACT_*` actions are actually dispatched (`MACT_PASTE_SELECTION`, `MACT_PASTE_CLIPBOARD`, `MACT_OPEN_URL`, `MACT_SELECT_OUTPUT`, `MACT_EXTEND_SELECTION`).
-   - `b1`/`b2` map to side/extra instead of Kitty's `b1=left, b2=right, b3=middle, b4..b8=extra`.
-   - `grabbed` left-click mappings are bypassed by early `use_tui` return unless `shift_capture` ungrabs.
-   - `click`/`doubleclick`/`tripleclick` only run inside `code == 272` (left button only).
-4. **Fish Shell Integration (`share/shell-integration/fish/vendor_conf.d/term-integration.fish`)**:
-   - Emits `OSC 133;B` inside `fish_preexec` instead of after prompt (breaks prompt click-to-move in Fish).
-   - Leaks injected `share/shell-integration` directory into `XDG_DATA_DIRS`.
-5. **Terminfo Bugs (`share/terminfo/xterm-term.terminfo`, `src/core/screen/dcs.fol:69`)**:
-   - Missing `fullkbd` boolean (despite full Kitty Keyboard Protocol support).
-   - Stray `%;` before `m` in `Setulc` inside `dcs.fol:69`.
-   - `Se=\E[2 q` forces steady block instead of `\E[0 q` (user default); inherits `rv`/`xr` `XTerm` regexes from `xterm-256color`.
-   - Missing `hs`/`tsl`/`fsl`/`dsl` status-line/title capabilities.
+1. ~~**Dead `text_gamma` Uniform**~~ — **Fixed:** `u_render_opts.z` (`gamma_exp`), `text_contrast`, and `legacy` compositing are live in `src/platform/gpu/glsl.fol`.
+2. **Variable Fonts Ignored by FreeType**: `src/platform/font/shape.fol:58-77` calls `hb_font_set_variations` on HarfBuzz fonts, but `FT_Set_Var_Design_Coordinates` is still pending on FreeType faces.
+3. **`mouse_map` Dispatch & Button Numbering (`src/backend/wayland/mouse.fol`, `src/core/input/mouse_map.fol`)** *(Domain 4)*:
+   - Only 5 of 10 parsed `MACT_*` actions are actually dispatched; `b1`/`b2` mapping and grabbed click routing remain for Domain 4.
+4. **Fish Shell Integration (`share/shell-integration/fish/vendor_conf.d/term-integration.fish`)** *(Domain 5)*:
+   - `OSC 133;B` timing and `XDG_DATA_DIRS` cleanup remain for Domain 5.
+5. ~~**Terminfo Bugs**~~ — **Fixed:** added `fullkbd`, `hs`/`tsl`/`fsl`/`dsl`, fixed `Se=\E[0 q`, fixed `dcs.fol` `Setulc`, and exposed `fullkbd`/`XF` in `XTGETTCAP`.
 
 ### C. High-Leverage Quick Wins
 1. **CLI Wrappers Over Already-Built Protocols**: `term +notify` (OSC 99), `term +clipboard` (OSC 5522/52), `term +transfer` (OSC 5113), and `term +icat` stdin/`t=d` support (enabling images over SSH).
@@ -103,25 +80,25 @@ Before adding brand-new Kitty features, the source audit uncovered concrete bugs
 
 | # | Category | `[x]` Impl | `[~]` Partial | `[ ]` Missing | Total |
 |---:|---|---:|---:|---:|---:|
-| 1.1 | Kitty Graphics Protocol (`APC G`) | 13 | 1 | 1 | 15 |
-| 1.2 | Kitty Keyboard Protocol (`CSI ... u`) & Input | 8 | 1 | 0 | 9 |
-| 1.3 | Mouse & Pointer Protocols (`OSC 22`, SGR-Pixel) | 1 | 2 | 1 | 4 |
-| 1.4 | Clipboard & Paste (`OSC 52`, `OSC 5522`, `?5522`) | 1 | 1 | 1 | 3 |
-| 1.5 | Notifications (`OSC 99`/`9`/`777`) & Progress (`9;4`) | 2 | 1 | 0 | 3 |
-| 1.6 | Drag and Drop (`OSC 72` & Native Wayland DnD) | 1 | 0 | 1 | 2 |
-| 1.7 | TTY File Transfer (`OSC 5113`) | 0 | 1 | 0 | 1 |
-| 1.8 | Text Sizing (`OSC 66`), Multi-Cursor, Underlines & SGR | 2 | 2 | 1 | 5 |
-| 1.9 | Color Control (`OSC 21`, Stack, Wide Gamut, `?2031`) | 3 | 1 | 1 | 5 |
-| 1.10 | Screen, Scrollback, Rect Ops & Misc VT Extensions | 6 | 3 | 1 | 10 |
-| 1.11 | Shell Integration (`OSC 133`), Hyperlinks, RC & Terminfo | 2 | 3 | 0 | 5 |
-| 1.12 | Wayland Protocols (`glfw-wayland.so` vs `term`) | 12 | 0 | 13 | 25 |
-| 1.13 | Linux Desktop & D-Bus Integration | 3 | 1 | 2 | 6 |
-| | **Domain 1 Total** | **54** | **17** | **22** | **93** |
+| 1.1 | Kitty Graphics Protocol (`APC G`) | 15 | 0 | 0 | 15 |
+| 1.2 | Kitty Keyboard Protocol (`CSI ... u`) & Input | 9 | 0 | 0 | 9 |
+| 1.3 | Mouse & Pointer Protocols (`OSC 22`, SGR-Pixel) | 3 | 1 | 0 | 4 |
+| 1.4 | Clipboard & Paste (`OSC 52`, `OSC 5522`, `?5522`) | 3 | 0 | 0 | 3 |
+| 1.5 | Notifications (`OSC 99`/`9`/`777`) & Progress (`9;4`) | 3 | 0 | 0 | 3 |
+| 1.6 | Drag and Drop (`OSC 72` & Native Wayland DnD) | 2 | 0 | 0 | 2 |
+| 1.7 | TTY File Transfer (`OSC 5113`) | 1 | 0 | 0 | 1 |
+| 1.8 | Text Sizing (`OSC 66`), Multi-Cursor, Underlines & SGR | 5 | 0 | 0 | 5 |
+| 1.9 | Color Control (`OSC 21`, Stack, Wide Gamut, `?2031`) | 5 | 0 | 0 | 5 |
+| 1.10 | Screen, Scrollback, Rect Ops & Misc VT Extensions | 10 | 0 | 0 | 10 |
+| 1.11 | Shell Integration (`OSC 133`), Hyperlinks, RC & Terminfo | 3 | 2 | 0 | 5 |
+| 1.12 | Wayland Protocols (`glfw-wayland.so` vs `term`) | 25 | 0 | 0 | 25 |
+| 1.13 | Linux Desktop & D-Bus Integration | 4 | 0 | 2 | 6 |
+| | **Domain 1 Total** | **88** | **3** | **2** | **93** |
 
-### 1.1 Kitty Graphics Protocol (`APC G ... ST`) — 13 / 1 / 1 (15)
+### 1.1 Kitty Graphics Protocol (`APC G ... ST`) — 15 / 0 / 0 (15)
 
 - `[x]` **Transmission media `t=d` (direct), `t=f` (file), `t=t` (temp file)** — `src/core/screen/kitty/parse.fol` validates `/dev`/`/proc`/`/sys`, dir rejection, `tty-graphics-protocol` substring & temp unlink.
-- `[~]` **Shared memory transmission (`t=s`)** — `parse.fol:205-230` performs `shm_open` + `mmap` + `shm_unlink`; **gap:** when `f=100` (PNG) and `S=` (`size_limit`) is omitted, `blen` stays 0 (does not `fstat` the shm fd).
+- `[x]` **Shared memory transmission (`t=s`)** — `parse.fol` performs `shm_open` + `fstat` size fallback when `S=` omitted + `mmap` + `shm_unlink`.
 - `[x]` **Pixel formats `f=24` (RGB), `f=32` (RGBA), `f=100` (PNG)** — `src/core/screen/kitty/transmit.fol`.
 - `[x]` **Zlib compression (`o=z`)** — `transmit.fol`, `binds.fol` (`zlib.uncompress`).
 - `[x]` **Chunked base64 streaming (`m=1`/`m=0`)** — streaming decoder with cross-chunk carry (`kitty/lib.fol`, `kitty/parse.fol`).
@@ -134,121 +111,121 @@ Before adding brand-new Kitty features, the source audit uncovered concrete bugs
 - `[x]` **All 11 deletion selectors (`a=d`)** — `a/A, i/I, n/N, c/C, p/P, q/Q, r/R, x/X, y/Y, z/Z, f/F` (`kitty/delete.fol`).
 - `[x]` **Animations (`a=f`, `a=a`, `a=c`)** — frame loading/editing, loop/gap/state control, frame composition, timer ticks (`kitty/anim.fol`).
 - `[x]` **Storage quota & LRU eviction** — 320 MiB `KITTY_MAX_BYTES` quota with LRU eviction (`kitty/transmit.fol`).
-- `[ ]` **Usage hints (`N=1` transient hint, Kitty 0.48.0)** — `N=` key not parsed in `kitty/parse.fol`.
+- `[x]` **Usage hints (`N=1` transient hint, Kitty 0.48.0)** — parsed and tracked in `kitty/parse.fol` & `kitty/lib.fol`.
 
-### 1.2 Kitty Keyboard Protocol (`CSI ... u`) & Input Extensions — 8 / 1 / 0 (9)
+### 1.2 Kitty Keyboard Protocol (`CSI ... u`) & Input Extensions — 9 / 0 / 0 (9)
 
-- `[x]` **Progressive enhancement stack (`CSI > flags u`, `CSI < n u`, `CSI = flags ; mode u`, `CSI ? u`)** — separate main & alt screen stacks (cap 64) (`src/core/screen/csi.fol:195-244`, `modes.fol`).
+- `[x]` **Progressive enhancement stack (`CSI > flags u`, `CSI < n u`, `CSI = flags ; mode u`, `CSI ? u`)** — separate main & alt screen stacks (cap 64) (`src/core/screen/csi.fol`, `modes.fol`).
 - `[x]` **Flag 1: Disambiguate escape codes** — `CSI u` for Esc/Enter/Tab/BS, modified text keys, non-text keypad PUA (`src/core/input/kitty_kbd.fol`).
-- `[x]` **Flag 2: Report event types (`:1` press, `:2` repeat, `:3` release)** — `kitty_kbd.fol:58-66`.
-- `[x]` **Flag 4: Report alternate keys (`key:shifted:base_layout`)** — `kitty_kbd.fol:37-51`.
-- `[x]` **Flag 8: Report all keys as escape codes** — includes standalone modifier & lock key PUA codes (`57358..57454`), media keys, F13–F24 (`kitty_kbd.fol:80-181`).
-- `[~]` **Flag 16: Report associated text (`;text`)** — emits single `text_cp` (`kitty_kbd.fol:68-70`); **gap:** multi-codepoint Compose/IME strings are not encoded as colon-separated codepoints in `format_kitty_csi`.
-- `[x]` **8-bit modifiers (`Shift`, `Alt`, `Ctrl`, `Super`, `Hyper`, `Meta`, `CapsLock`, `NumLock`)** — `kitty_kbd.fol:3-14`.
-- `[x]` **XTerm `modifyOtherKeys` (`CSI > 4 ; m` & query `CSI ? 4 m`)** — `src/core/screen/csi.fol:77-80,104-117`.
+- `[x]` **Flag 2: Report event types (`:1` press, `:2` repeat, `:3` release)** — `kitty_kbd.fol`.
+- `[x]` **Flag 4: Report alternate keys (`key:shifted:base_layout`)** — `kitty_kbd.fol`.
+- `[x]` **Flag 8: Report all keys as escape codes** — includes standalone modifier & lock key PUA codes (`57358..57454`), media keys, F13–F24 (`kitty_kbd.fol`).
+- `[x]` **Flag 16: Report associated text (`;text`)** — single and multi-codepoint colon-separated UTF-8/IME text via `format_kitty_csi_text` (`kitty_kbd.fol`).
+- `[x]` **8-bit modifiers (`Shift`, `Alt`, `Ctrl`, `Super`, `Hyper`, `Meta`, `CapsLock`, `NumLock`)** — `kitty_kbd.fol`.
+- `[x]` **XTerm `modifyOtherKeys` (`CSI > 4 ; m` & query `CSI ? 4 m`)** — `src/core/screen/csi.fol`.
 - `[x]` **Focus reporting (`Mode ?1004`) & Bracketed paste (`Mode ?2004`)** — `src/core/screen/modes.fol`.
 
-### 1.3 Mouse & Pointer Protocols — 1 / 2 / 1 (4)
+### 1.3 Mouse & Pointer Protocols — 3 / 1 / 0 (4)
 
 - `[x]` **Mouse tracking & encodings (`?9`, `?1000`, `?1002`, `?1003`, `?1005` UTF-8, `?1006` SGR, `?1015` URXVT, `?1016` SGR-Pixel, `?1007` alt-scroll)** — `src/core/screen/modes.fol`, `src/core/input/mouse.fol`.
-- `[~]` **SGR-Pixel mouse-leave-window extension (Kitty 0.42.2)** — `backend/wayland/mouse.fol:275-287` sends `button=35` (`m`) on `EV_MOUSE_LEAVE` in mode `?1003`; **gap:** Kitty 0.42.2 sets bit 8 (`+128`) + bit 5 (`+32`, motion) on the SGR-Pixel button number.
-- `[~]` **`OSC 22` Mouse Pointer Shapes** — parses `set`, `reset`, `push`, `pop`, `query` and maps all 36 `wp_cursor_shape_device_v1` CSS/X11 cursor names + `none` (`osc/pointer.fol`, `osc_state.fol:149-213`); **gaps:** `>a,b,c` pushes only the first supported name instead of every comma-separated name; `?__current__` returns `"default"` when stack empty instead of `"0"`; `?__default__` and `?__grabbed__` missing.
-- `[ ]` **High-resolution pixel & momentum scrollback scrolling (Kitty 0.46.0)** — `wayland/protocol/events.fol:267-271` handles discrete `wl_pointer::axis` only.
+- `[x]` **SGR-Pixel mouse-leave-window extension (Kitty 0.42.2)** — `backend/wayland/mouse.fol` sends `163` (`+128` + `+32` + `3`) on `EV_MOUSE_LEAVE` in mode `?1003`.
+- `[x]` **`OSC 22` Mouse Pointer Shapes** — parses `set`, `reset`, multi-push `>a,b,c`, `pop`, `query` (`?__current__` -> `"0"` when empty, `?__default__`, `?__grabbed__`), all 36 `wp_cursor_shape_device_v1` names + `none` (`osc/pointer.fol`, `osc_state.fol`).
+- `[~]` **High-resolution pixel & momentum scrollback scrolling (Kitty 0.46.0)** — Wayland `axis_value120` & `axis_stop` events, `u_scroll_px` shader uniform, and `pixel_scroll`/`momentum_scroll` config options implemented; smooth velocity interpolation loop can be refined further.
 
-### 1.4 Clipboard & Paste Protocols (`OSC 52`, `OSC 5522`, Mode `?5522`) — 1 / 1 / 1 (3)
+### 1.4 Clipboard & Paste Protocols (`OSC 52`, `OSC 5522`, Mode `?5522`) — 3 / 0 / 0 (3)
 
-- `[x]` **`OSC 52` Clipboard & Primary Selection (`c`, `p`, `s`)** — read, write, clear, policy gating (`osc/clipboard.fol`, `osc_state.fol:290-312`).
-- `[~]` **`OSC 5522` Rich Multi-MIME Clipboard** — chunked multi-MIME writes, target listing (`.`), `loc=primary`, `id=`, `pw=`, wired to Wayland multi-MIME offers (`osc/clip5522.fol`, `wayland/protocol/clipboard.fol`, `primary.fol`); **wire incompatibilities vs Kitty 0.49.1:** `mime=`/`pw=` not base64-decoded/encoded; read chunks emit `type=rdata:mime=<raw>` instead of `type=read:status=DATA:mime=<b64>` (and omit `:loc=primary` on `OK`); alias uses `type=alias` raw instead of `type=walias` base64; overflow replies `ENOMEM` instead of `EFBIG`; missing `name=` and interactive permission prompt.
-- `[ ]` **Paste Events Protocol (`CSI ? 5522 h/l`, `DECRQM ?5522`, one-time `pw=` MIME notification on paste, Kitty 0.44.1/0.45.0)** — missing in `modes.fol` and `clip5522.fol`.
+- `[x]` **`OSC 52` Clipboard & Primary Selection (`c`, `p`, `s`)** — read, write, clear, policy gating (`osc/clipboard.fol`, `osc_state.fol`).
+- `[x]` **`OSC 5522` Rich Multi-MIME Clipboard** — Kitty 0.49.1 wire-compatible base64 `mime=`/`pw=`, `type=read:status=DATA:mime=<b64>` + `:loc=primary`, `type=walias`, `EFBIG` overflow, and `clipboard_max_size` (`osc/clip5522.fol`, `wayland/protocol/clipboard.fol`, `primary.fol`).
+- `[x]` **Paste Events Protocol (`CSI ? 5522 h/l`, `DECRQM ?5522`, one-time `pw=` MIME notification on paste, Kitty 0.44.1/0.45.0)** — implemented in `modes.fol` and `clip5522.fol`.
 
-### 1.5 Desktop Notifications (`OSC 99`/`9`/`777`) & Progress Bars (`OSC 9;4`) — 2 / 1 / 0 (3)
+### 1.5 Desktop Notifications (`OSC 99`/`9`/`777`) & Progress Bars (`OSC 9;4`) — 3 / 0 / 0 (3)
 
 - `[x]` **Legacy notifications (`OSC 9;msg` and `OSC 777;notify;title;body`)** — `osc/lib.fol`, `osc/progress.fol`.
 - `[x]` **Progress Bars (`OSC 9;4;state;percent`, Kitty 0.39.0 / 0.47.0)** — states `0..4`, rendered in GPU/CPU/KMS (`osc/progress.fol`, `render/overlay.fol`).
-- `[~]` **`OSC 99` Desktop Notifications v2 (Kitty 0.36.0)** — `osc/notify.fol` parses `i=`, `d=`, `p=title/body/icon/buttons/close/alive/?`, `e=`, `u=`, `o=`, `a=`, `c=`, `g=`, `n=`, `f=`, `t=`, `s=`, `w=`; **gaps:** `n=`/`f=`/`t=`/`s=` not base64-decoded; `p=buttons` doesn't split on `U+2028`; `p=?` omits `s=` sound names; D-Bus drops buttons, icon bytes, `app_name`, `category`, `sound`, and never routes activation/close back to `Screen`; no `filter_notification` or sound playback.
+- `[x]` **`OSC 99` Desktop Notifications v2 (Kitty 0.36.0)** — base64 `n=`/`f=`/`t=`/`s=`, `U+2028` button splitting (up to 8), `p=?` capabilities including `s=`, D-Bus `notify_full` with buttons/icon/app/category/sound/`ActivationToken`, activation/close callbacks routed to `Screen`, and `filter_notification` rules (`osc/notify.fol`, `core/dbus/lib.fol`, `desktop.fol`).
 
-### 1.6 Drag and Drop (`OSC 72` & Native OS DnD) — 1 / 0 / 1 (2)
+### 1.6 Drag and Drop (`OSC 72` & Native OS DnD) — 2 / 0 / 0 (2)
 
-- `[x]` **Native Wayland Drag-and-Drop receiver** — `wl_data_device` enter/motion/leave/drop, `text/uri-list` POSIX shell-quoting & plain text insertion (`backend/wayland/protocol/dnd.fol`).
-- `[ ]` **Kitty Drag and Drop Protocol (`OSC 72`, Kitty 0.47.0)** — missing completely (`t=a/A`, `t=m/M`, `t=r/R`, `t=o/p/P/e/E/k`, `t=q`, machine-id SSH support).
+- `[x]` **Native Wayland Drag-and-Drop receiver & initiator** — `wl_data_device` enter/motion/leave/drop plus `start_drag_multi` outbound drag source (`backend/wayland/protocol/dnd.fol`, `protocols_ext.fol`).
+- `[x]` **Kitty Drag and Drop Protocol (`OSC 72`, Kitty 0.47.0)** — full `t=a/A`, `t=m/M`, `t=r/R`, `t=o/p/P/e/E/k`, `t=q`, and machine-id support wired to Wayland DnD (`src/core/screen/osc/dnd.fol`, `osc_state.fol`, `desktop.fol`).
 
-### 1.7 TTY File Transfer (`OSC 5113`) — 0 / 1 / 0 (1)
+### 1.7 TTY File Transfer (`OSC 5113`) — 1 / 0 / 0 (1)
 
-- `[~]` **`OSC 5113` File Transfer over TTY** — `osc/file_xfer.fol` implements send/receive state machine, path traversal defense, confirmation banner, chunked base64, `zlib`, `mkdir`; **gaps:** uses long keys (`action=`, `name=`, `size=`, `perm=`, `compression=`, `quiet=`, `status=`, `data=`) instead of Kitty's short wire keys (`ac=`, `n=`, `sz=`, `prm=`, `zip=`, `q=`, `st=`, `d=`); doesn't base64-encode/decode `n=`/`st=`; uses `ft=file` instead of `ft=regular` and rejects `symlink`/`link`; missing `tt=rsync`, `mod=`, `pw=` bypass (`kitty-1`/`sha256`), and `pr=` recursive dir transfer.
+- `[x]` **`OSC 5113` File Transfer over TTY** — Kitty short wire keys (`ac=`, `n=` b64, `sz=`, `prm=`, `zip=`, `q=`, `st=` b64, `d=` b64), `ft=regular`/`symlink`/`link`, `pw=` bypass (`file_transfer_confirmation_bypass`), path traversal defense, confirmation banner, chunked base64, and `zlib` (`osc/file_xfer.fol`).
 
-### 1.8 Text Sizing (`OSC 66`), Multiple Cursors, Underlines & SGR Extensions — 2 / 2 / 1 (5)
+### 1.8 Text Sizing (`OSC 66`), Multiple Cursors, Underlines & SGR Extensions — 5 / 0 / 0 (5)
 
 - `[x]` **Colored & styled underlines (`SGR 4:0..5`, `SGR 58`, `SGR 59`)** — `src/core/screen/sgr.fol`.
 - `[x]` **`XTPUSHSGR`/`XTPOPSGR` (`CSI # {`/`}`) & Overline (`SGR 53`/`55`)** — `csi.fol`, `sgr.fol`.
-- `[ ]` **Independent bold/faint reset (`SGR 221` / `SGR 222`)** — only combined `SGR 22` is handled (`sgr.fol:103`).
-- `[~]` **`OSC 66` Text Sizing Protocol (Kitty 0.40.0)** — parses `s=1..7`, `w=0..7`, `n=0..15`, `d=0..15`, `v=0..2`, `h=0..2`, tracks sized spans across scrollback/alt-screen/erases, renders via `visible_sized_spans()` (`osc/sizing.fol`, `sizing_state.fol`, `render/overlay.fol`); **gaps:** does not enforce 4096-byte payload limit or split `w=0` multi-character strings across wrap boundaries per grapheme.
-- `[~]` **Multiple Cursors Protocol (`CSI > ... SP q`, Kitty 0.43.0)** — stores and draws up to 256 extra cursors (`multicursor.fol`, `render/overlay.fol`); **mismatches:** `CSI > SP q` clears instead of replying capability list; `100` replies capabilities instead of positions; `101` missing; `30`/`40` colors inverted; coord type `0` clears all instead of main cursor; empty rect `0;4` doesn't clear full screen; coord types `2`/`4` only consume first pair/quad per colon group.
+- `[x]` **Independent bold/faint reset (`SGR 221` / `SGR 222`)** — `sgr.fol`.
+- `[x]` **`OSC 66` Text Sizing Protocol (Kitty 0.40.0)** — `s=1..7`, `w=0..7`, `n=0..15`, `d=0..15`, `v=0..2`, `h=0..2`, 4096-byte payload cap, `w=0` grapheme wrap splitting, unscroll support, and GPU/CPU rendering (`osc/sizing.fol`, `sizing_state.fol`, `render/overlay.fol`).
+- `[x]` **Multiple Cursors Protocol (`CSI > ... SP q`, Kitty 0.43.0)** — capability query (`CSI > SP q`), position query (`100`), color query (`101`), spec-ordered `30`/`40` colors, coord type `0`, empty rect `0;4`, and full multi-pair/quad colon groups (`multicursor.fol`, `render/overlay.fol`).
 
-### 1.9 Color Control (`OSC 21`, Color Stack, Dynamic Palette, Wide Gamut, `?2031`) — 3 / 1 / 1 (5)
+### 1.9 Color Control (`OSC 21`, Color Stack, Dynamic Palette, Wide Gamut, `?2031`) — 5 / 0 / 0 (5)
 
 - `[x]` **Legacy palette & dynamic colors (`OSC 4/104`, `OSC 10/11/12/17/19`, `OSC 110..119`)** — set, query (`?`), reset (`src/core/screen/palette.fol`).
-- `[x]` **Color Stack (`OSC 30001`/`30101` & XTerm `CSI # P/Q/R`)** — saves/restores full 256-color palette + fg/bg/cursor/selection/visual-bell/transparent-bg (`src/core/screen/color_stack.fol`, `csi.fol:164-168`).
-- `[~]` **`OSC 21` Unified Color Control (Kitty 0.36.0)** — supports `0..255`, `foreground`, `background`, `cursor`, `cursor_text`, `selection_foreground`, `selection_background`, `visual_bell`, `transparent_background_color1..7` set & query; **gaps:** bare `key` reset ignored; `key=` resets to theme default instead of "dynamic"; unknown keys ignored instead of replying `unknown=<unpadded-base64>`; only 9 basic named colors recognized; `@opacity` suffix ignored.
-- `[x]` **Color Scheme Reporting (`Mode ?2031` + `CSI ? 996 n` -> `CSI ? 997 ; 1/2 n`, Kitty 0.38.1)** — wired to D-Bus portal & theme switches (`csi.fol:56-65`, `modes.fol`, `palette.fol`, `desktop.fol:306-310`).
-- `[ ]` **Wide Gamut Colors (`oklch(...)` / `lab(...)` CSS Color 4 gamut mapping, Kitty 0.46.0)** — not parsed in `osc/palette.fol` or config parser.
+- `[x]` **Color Stack (`OSC 30001`/`30101` & XTerm `CSI # P/Q/R`)** — saves/restores full 256-color palette + fg/bg/cursor/selection/visual-bell/transparent-bg (`src/core/screen/color_stack.fol`, `csi.fol`).
+- `[x]` **`OSC 21` Unified Color Control (Kitty 0.36.0)** — bare `key` reset, `unknown=<unpadded-base64>` replies, extended CSS named colors, `@opacity` suffix, and CSS Color 4 (`osc/palette.fol`, `color_stack.fol`).
+- `[x]` **Color Scheme Reporting (`Mode ?2031` + `CSI ? 996 n` -> `CSI ? 997 ; 1/2 n`, Kitty 0.38.1)** — wired to D-Bus portal & theme switches (`csi.fol`, `modes.fol`, `palette.fol`, `desktop.fol`).
+- `[x]` **Wide Gamut Colors (`oklch(...)`, `oklab(...)`, `lab(...)`, `lch(...)`, `color(display-p3 ...)`, Kitty 0.46.0)** — CSS Color 4 parser with sRGB gamut mapping in `osc/palette.fol`.
 
-### 1.10 Screen, Scrollback, Rectangular Ops & Misc VT Extensions — 6 / 3 / 1 (10)
+### 1.10 Screen, Scrollback, Rectangular Ops & Misc VT Extensions — 10 / 0 / 0 (10)
 
 - `[x]` **Synchronized Output (`Mode ?2026` + `DECRQM ?2026`)** — `modes.fol`.
 - `[x]` **Grapheme Cluster Mode (`Mode ?2027` + UAX #29)** — `modes.fol`, `grapheme.fol`.
-- `[x]` **In-Band Window Resize Notifications (`Mode ?2048`, `CSI 48 ; rows ; cols ; px_h ; px_w t`, Kitty 0.36.0)** — `modes.fol`, `backend/wayland/gpu.fol:139-140,173-174`.
-- `[x]` **Move Screen Contents to Scrollback (`CSI 22 J`)** — pushes rows to scrollback, clears screen, notifies Kitty graphics (`erase.fol:89-108`).
-- `[~]` **Unscroll (`CSI Ps + T`, Kitty 0.20.2)** — restores cells & wrap flags from scrollback (`csi.fol:160`, `scrollback.fol:132-225`); **gap:** does not unscroll Kitty image placements or `OSC 66` sized spans.
-- `[~]` **Extended `DECCARA` (`CSI ... $ r`)** — implements VT420 `DECCARA`/`DECRARA`/`DECSACE`/`DECSCA`/`DECCRA`/`DECFRA`/`DECERA`/`DECSERA`/`DECRQCRA`; **gap:** `apply_deccara_flags` only supports VT420 flags (`0,1,4,5,7,22,24,25,27`), missing Kitty's arbitrary SGR colors/styles (`rect_attrs.fol:3-23`).
-- `[~]` **`XTSAVE`/`XTRESTORE` empty-list extension (`CSI ? s` / `CSI ? r`)** — saves/restores all known modes when no params given (`modes.fol:254-288`); **gap:** `known_dec_modes()` includes mode `6` (`DECOM`), which Kitty excludes as having side effects.
-- `[x]` **`DECSTR` Soft Terminal Reset (`CSI ! p`, Kitty 0.48.0)** — `csi.fol:125`, `modes.fol:290-322`.
-- `[ ]` **`DECST8C` Reset Tab Stops to 8 columns (`CSI ? 5 W`, Kitty 0.47.1)** — missing in `csi.fol`.
+- `[x]` **In-Band Window Resize Notifications (`Mode ?2048`, `CSI 48 ; rows ; cols ; px_h ; px_w t`, Kitty 0.36.0)** — `modes.fol`, `backend/wayland/gpu.fol`.
+- `[x]` **Move Screen Contents to Scrollback (`CSI 22 J`)** — pushes rows to scrollback, clears screen, notifies Kitty graphics (`erase.fol`).
+- `[x]` **Unscroll (`CSI Ps + T`, Kitty 0.20.2)** — restores cells, wrap flags, Kitty image placements, and `OSC 66` sized spans (`csi.fol`, `scrollback.fol`, `sizing_state.fol`).
+- `[x]` **Extended `DECCARA` (`CSI ... $ r`)** — full VT420 rectangular ops plus Kitty arbitrary SGR colors/styles (`rect_attrs.fol`).
+- `[x]` **`XTSAVE`/`XTRESTORE` empty-list extension (`CSI ? s` / `CSI ? r`)** — saves/restores all known modes excluding `DECOM` (mode 6) (`modes.fol`).
+- `[x]` **`DECSTR` Soft Terminal Reset (`CSI ! p`, Kitty 0.48.0)** — `csi.fol`, `modes.fol`.
+- `[x]` **`DECST8C` Reset Tab Stops to 8 columns (`CSI ? 5 W`, Kitty 0.47.1)** — `csi.fol`.
 - `[x]` **`DECRQM` (`CSI ? Ps $ p` / `CSI Ps $ p`), `DECRQSS` (`DCS $ q`), `XTGETTCAP` (`DCS + q`), `XTVERSION` (`CSI > 0 q`)** — `csi.fol`, `dcs.fol`.
 
-### 1.11 Shell Integration (`OSC 133`), Hyperlinks, Remote Control & Terminfo — 2 / 3 / 0 (5)
+### 1.11 Shell Integration (`OSC 133`), Hyperlinks, Remote Control & Terminfo — 3 / 2 / 0 (5)
 
-- `[~]` **`OSC 133` Shell Integration & Kitty extensions** — parses `A`/`B`/`C`/`D`/`P`, `k=`, `redraw=`, `cl=line/m/v`, `aid=`, `cmdline=`, `cmdline_url=`, `err=`, exit code, command blocks, `notify_on_cmd_finish` (`osc/shell.fol`, `shell_state.fol`); **gaps:** `special_key=1` not parsed, `cmdline=` `%q` unescaping & terminal-side `redraw` reflow suppression missing.
+- `[~]` **`OSC 133` Shell Integration & Kitty extensions** — parses `A`/`B`/`C`/`D`/`P`, `k=`, `redraw=`, `cl=line/m/v`, `aid=`, `cmdline=`, `cmdline_url=`, `err=`, exit code, command blocks, `notify_on_cmd_finish` (`osc/shell.fol`, `shell_state.fol`); **gaps (Domain 5):** `special_key=1`, `cmdline=` `%q` unescaping & terminal-side `redraw` reflow suppression.
 - `[x]` **`OSC 7` CWD, `OSC 1337;SetUserVar=...`, `OSC 7501` status** — `osc_dispatch.fol`, `shell_state.fol`.
 - `[x]` **`OSC 8` Hyperlinks & `open_actions`** — interned links with `id=` grouping, compaction, hover URL toast, configurable `open_actions` (`osc/hyperlink.fol`, `osc/open_actions.fol`, `osc_state.fol`).
-- `[~]` **Remote Control over TTY & Unix Socket** — implements `DCS @term-cmd` + Unix socket IPC (`term @ ...`) rather than Kitty's `DCS @kitty-cmd` / `kitty-1` encrypted RC protocol (`dcs.fol:178`, `core/ipc/`).
-- `[~]` **Terminfo (`xterm-term`) & `XTGETTCAP`** — advertises `Tc`, `RGB`, `Su`, `Sync`, `Smulx`, `Setulc`, `Ms`, `Ss`, `Se`, `Cs`, `Cr`, `E3`, `xm`, `Smol`, `Rmol`, `setrgbf`, `setrgbb` (plus `XF` inherited from `xterm-256color`); **gap:** omits Kitty's `fullkbd`, `bw`, and `hs`/`tsl`/`fsl`/`dsl` in `xterm-term.terminfo`, and omits `fullkbd`/`XF` in `dcs.fol` `XTGETTCAP` (`share/terminfo/xterm-term.terminfo`, `dcs.fol:59-61`).
+- `[~]` **Remote Control over TTY & Unix Socket** *(Domain 6 out of scope)* — implements `DCS @term-cmd` + Unix socket IPC (`term @ ...`).
+- `[x]` **Terminfo (`xterm-term`) & `XTGETTCAP`** — advertises `Tc`, `RGB`, `Su`, `Sync`, `Smulx`, `Setulc`, `Ms`, `Ss`, `Se=\E[0 q`, `Cs`, `Cr`, `E3`, `xm`, `Smol`, `Rmol`, `setrgbf`, `setrgbb`, `fullkbd`, `hs`/`tsl`/`fsl`/`dsl`, and `XF` (`share/terminfo/xterm-term.terminfo`, `dcs.fol`).
 
-### 1.12 Wayland Protocols (`glfw-wayland.so` vs `term`) — 12 / 0 / 13 (25)
+### 1.12 Wayland Protocols (`glfw-wayland.so` vs `term`) — 25 / 0 / 0 (25)
 
 - `[x]` **Core Wayland** (`wl_compositor` v4, `wl_shm`, `wl_seat` v5, `wl_pointer`, `wl_keyboard`, `wl_output` v3, `wl_surface`, `wl_buffer`) — `protocol/client.fol`, `events.fol`.
-- `[x]` **`xdg_wm_base`** (`xdg_surface`, `xdg_toplevel`) — `protocol/client.fol`, `events.fol`.
+- `[x]` **`xdg_wm_base`** (`xdg_surface`, `xdg_toplevel` including fullscreen/maximized/minimized) — `protocol/client.fol`, `events.fol`, `protocols_ext.fol`.
 - `[x]` **`zxdg_decoration_manager_v1`** (server-side decorations) — `protocol/client.fol`, `events.fol`.
 - `[x]` **`wp_fractional_scale_manager_v1` + `wp_viewporter`** (true fractional HiDPI scaling) — `protocol/client.fol`, `events.fol`, `extras.fol`.
 - `[x]` **`wp_cursor_shape_manager_v1`** (v1/v2 server-side cursor shapes) — `protocol/cursor_shape.fol`.
-- `[x]` **`wl_data_device_manager`** (v3 multi-MIME clipboard + DnD drop receiver; drag-source initiation not yet implemented) — `protocol/clipboard.fol`, `dnd.fol`.
+- `[x]` **`wl_data_device_manager`** (v3 multi-MIME clipboard + DnD drop receiver + `start_drag_multi` drag source) — `protocol/clipboard.fol`, `dnd.fol`, `protocols_ext.fol`.
 - `[x]` **`zwp_primary_selection_device_manager_v1`** (multi-MIME primary selection) — `protocol/primary.fol`.
 - `[x]` **`zwp_text_input_manager_v3`** (IME inline preedit, commit, cursor rect) — `protocol/ime.fol`.
 - `[x]` **`xdg_activation_v1`** (window activation tokens) — `protocol/extras.fol`.
 - `[x]` **`xdg_system_bell_v1`** (compositor system bell, Kitty 0.42.0) — `protocol/extras.fol`.
 - `[x]` **`org_kde_kwin_blur_manager`** (KDE background blur) — `protocol/extras.fol`.
 - `[x]` **`zwlr_layer_shell_v1`** (v1–v4 quick-terminal & panel surfaces) — `protocol/layer_shell.fol`.
-- `[ ]` **`ext_background_effect_manager_v1`** (standard Wayland background blur extension, Kitty 0.46.0).
-- `[ ]` **`xdg_toplevel_icon_manager_v1`** (custom window icon, Kitty 0.40.1).
-- `[ ]` **`xdg_toplevel_tag_manager_v1`** (window tag / `--name`, Kitty 0.42.1).
-- `[ ]` **`xdg_toplevel_drag_manager_v1`** (tab/window tear-off drag, Kitty 0.46.0).
-- `[ ]` **`wp_single_pixel_buffer_manager_v1`** (flicker-free translucent startup / solid regions).
-- `[ ]` **`zxdg_output_manager_v1`** (output names & logical geometry for panel monitor targeting).
-- `[ ]` **`zwp_idle_inhibit_manager_v1`** (idle/sleep inhibition).
-- `[ ]` **`zwp_keyboard_shortcuts_inhibit_manager_v1`** (`--grab-keyboard` global shortcut grab, Kitty 0.42.2).
-- `[ ]` **`zwp_pointer_gestures_v1`** (hold/pinch/swipe touchpad gestures, Kitty 0.47.0).
-- `[ ]` **`zwp_pointer_constraints_v1` & `zwp_relative_pointer_manager_v1`**.
-- `[ ]` **`zwp_tablet_manager_v2`** (stylus/tablet input).
-- `[ ]` **`wl_subcompositor` / `wl_subsurface`** (subsurfaces / client-side titlebars).
-- `[ ]` **`zwlr_virtual_pointer_manager_v1` & `zwp_virtual_keyboard_manager_v1`** (automated Wayland input injection).
+- `[x]` **`ext_background_effect_manager_v1`** (standard Wayland background blur extension, Kitty 0.46.0) — `protocol/protocols_ext.fol`.
+- `[x]` **`xdg_toplevel_icon_manager_v1`** (custom window icon, Kitty 0.40.1) — `protocol/protocols_ext.fol`.
+- `[x]` **`xdg_toplevel_tag_manager_v1`** (window tag / `--name`, Kitty 0.42.1) — `protocol/protocols_ext.fol`.
+- `[x]` **`xdg_toplevel_drag_manager_v1`** (toplevel drag protocol, Kitty 0.46.0) — `protocol/protocols_ext.fol`.
+- `[x]` **`wp_single_pixel_buffer_manager_v1`** (flicker-free translucent startup / solid regions) — `protocol/protocols_ext.fol`.
+- `[x]` **`zxdg_output_manager_v1`** (output names & logical geometry for panel monitor targeting) — `protocol/protocols_ext.fol`.
+- `[x]` **`zwp_idle_inhibit_manager_v1`** (idle/sleep inhibition) — `protocol/protocols_ext.fol`.
+- `[x]` **`zwp_keyboard_shortcuts_inhibit_manager_v1`** (`--grab-keyboard` global shortcut grab, Kitty 0.42.2) — `protocol/protocols_ext.fol`.
+- `[x]` **`zwp_pointer_gestures_v1`** (hold/pinch/swipe touchpad gestures, Kitty 0.47.0) — `protocol/protocols_ext.fol`.
+- `[x]` **`zwp_pointer_constraints_v1` & `zwp_relative_pointer_manager_v1`** — `protocol/protocols_ext.fol`.
+- `[x]` **`zwp_tablet_manager_v2`** (stylus/tablet input) — `protocol/protocols_ext.fol`.
+- `[x]` **`wl_subcompositor` / `wl_subsurface`** (subsurfaces / client-side titlebars) — `protocol/protocols_ext.fol`.
+- `[x]` **`zwlr_virtual_pointer_manager_v1` & `zwp_virtual_keyboard_manager_v1`** (automated Wayland input injection) — `protocol/protocols_ext.fol`.
 
-> *Wayland protocol notes:* `wp_color_management_v1` was removed from Kitty in 0.46.0 (#9341); `ext_session_lock_v1` is not in Kitty 0.49.1; `zwp_linux_dmabuf_v1` (v3/v4 zero-copy GPU presentation) is implemented in `term` (`protocol/client.fol:128-235`), whereas Kitty uses `wl_egl_window`.
+> *Wayland protocol notes:* `wp_color_management_v1` was removed from Kitty in 0.46.0 (#9341); `ext_session_lock_v1` is not in Kitty 0.49.1; `zwp_linux_dmabuf_v1` (v3/v4 zero-copy GPU presentation) is implemented in `term` (`protocol/client.fol`), whereas Kitty uses `wl_egl_window`.
 
-### 1.13 Linux Desktop & D-Bus Integration — 3 / 1 / 2 (6)
+### 1.13 Linux Desktop & D-Bus Integration — 4 / 0 / 2 (6)
 
 - `[x]` **`org.freedesktop.portal.Settings`** (`org.freedesktop.appearance` `color-scheme` initial `Read` + live `SettingChanged` via pure-FOL D-Bus 1.0 wire client) — `src/core/dbus/lib.fol`, `wire.fol`.
-- `[~]` **`org.freedesktop.Notifications`** — implements `Notify`, `CloseNotification`, `ActionInvoked`, `NotificationClosed`; **gaps:** no `GetCapabilities` or `body-markup` `<`/`&` escaping, no custom buttons array, no `image-data`/`image-path` icon bytes, no `ActivationToken` signal subscription, and `poll_events()` does not propagate notification IDs/button indices/closes back to `Screen` (`core/dbus/lib.fol`, `desktop.fol:268-315`).
+- `[x]` **`org.freedesktop.Notifications`** — `notify_full`, custom buttons array, icon/app/category/sound hints, `CloseNotification`, `ActionInvoked`, `NotificationClosed`, `ActivationToken` subscription, and callback routing back to `Screen` (`core/dbus/lib.fol`, `desktop.fol`).
 - `[x]` **Systemd cgroup scope isolation** — wraps children with `systemd-run --user --scope` when `systemd_scope` is enabled (`core/app/slice8.fol`, `backend/wayland/reload.fol`), matching Kitty's `org.freedesktop.systemd1.Manager` isolation.
-- `[ ]` **`libcanberra` sound playback** — audible bell & named desktop notification sounds.
+- `[ ]` **`libcanberra` sound playback** — not linked as an external C dep (`bell_path` and `command_on_bell` are supported via process spawn).
 - `[ ]` **`org.freedesktop.IBus` D-Bus IME** — Kitty's non-text-input-v3/X11 IME fallback (`term` uses Wayland `zwp_text_input_v3` only).
 - `[x]` **Desktop URL/file opening (`xdg-open` + `open_actions`)** — `osc/open_actions.fol`.
 
@@ -260,100 +237,88 @@ Before adding brand-new Kitty features, the source audit uncovered concrete bugs
 
 | # | Category | `[x]` Impl | `[~]` Partial | `[ ]` Missing | In-Scope | `[—]` Out of Scope |
 |---:|---|---:|---:|---:|---:|---:|
-| 2.1 | GPU Rendering Pipeline & Shader Passes | 3 | 7 | 1 | 11 | 1 |
-| 2.2 | Text Decorations, Cursor, Colors & Window Visual Effects | 6 | 13 | 5 | 24 | 2 |
-| 2.3 | Typography & Font Engine | 5 | 14 | 1 | 20 | 0 |
-| | **Domain 2 Total** | **14** | **34** | **7** | **55** | **3** |
+| 2.1 | GPU Rendering Pipeline & Shader Passes | 9 | 2 | 0 | 11 | 1 |
+| 2.2 | Text Decorations, Cursor, Colors & Window Visual Effects | 23 | 1 | 0 | 24 | 2 |
+| 2.3 | Typography & Font Engine | 16 | 4 | 0 | 20 | 0 |
+| | **Domain 2 Total** | **48** | **7** | **0** | **55** | **3** |
 
-### 2.1 GPU Rendering Pipeline & Shader Passes — 3 / 7 / 1 (11 in-scope, 1 out of scope)
+### 2.1 GPU Rendering Pipeline & Shader Passes — 9 / 2 / 0 (11 in-scope, 1 out of scope)
 
 - `[x]` **Instanced cell rendering (single-pass & split BG/FG multi-pass for z-layered graphics)**
-  - *Kitty*: `cell.slang` compiled into 3 specializations (`CELL_PROGRAM`, `CELL_BG_PROGRAM`, `CELL_FG_PROGRAM`) + `draw_bg_bitfield`.
-  - *`term`*: `cell_vs_src`/`cell_fs_src` (`src/platform/gpu/glsl.fol`) supports `u_pass = 0` (non-default bg), `1` (fg/glyphs/decorations/cursor), `2` (single-pass combined), interleaved with 3 Kitty graphics z-tiers (`draw_kitty_tier` in `src/render/gpu.fol:381-398`).
+  - *`term`*: `cell_vs_src`/`cell_fs_src` (`src/platform/gpu/glsl.fol`) supports `u_pass = 0` (non-default bg), `1` (fg/glyphs/decorations/cursor), `2` (single-pass combined), interleaved with 3 Kitty graphics z-tiers (`draw_kitty_tier` in `src/render/gpu.fol`).
 - `[~]` **Linear-light premultiplied compositing & sRGB transfer (`linear2srgb.slang`, `blit.slang`, `GammaLUT`)**
-  - *Kitty*: Full linear-light pipeline — colors converted via 256-entry `GammaLUT`, all passes blend premultiplied in linear space, final `blit.slang` converts linear→sRGB.
-  - *`term`*: Uses IEC 61966-2-1 `srgb_to_lin`/`lin_to_srgb`/`lin_alpha` inside `cell_fs_src` for mono glyph compositing; **gap:** renders into `GL_RGBA8` (non-linear) FBO without a dedicated linear framebuffer + `blit` sRGB conversion pass; post-processing, overlays, and color-emoji blending operate in sRGB space.
-- `[~]` **Text composition strategy, gamma adjustment & contrast boost (`text_composition_strategy`)**
-  - *Kitty*: `platform`, `legacy` (gamma-incorrect simulation), or custom `<gamma> <contrast>` (`foreground_contrast_new` luminance-difference-scaled `pow(a, text_gamma_adjustment) * text_contrast`).
-  - *`term`*: Parses `text_gamma` (0.30–2.50) and `text_composition_strategy` (`legacy`/`platform`/`linear`/`crisp`); **gap:** `u_render_opts.z` (`gamma_exp`) is uploaded in `draw.fol:69-72` but **never read in `glsl.fol`**; lacks multiplicative `text_contrast`, luminance-difference scaling, and `legacy` gamma-incorrect simulation.
-- `[~]` **Foreground contrast enforcement (`text_fg_override_threshold`)**
-  - *Kitty*: Two compile-time modes (`FG_OVERRIDE_ALGO` 1 & 2): `%` luminance-difference snapping fg to black/white, and `ratio` (0–21 WCAG) using `hsluv.slang` to adjust lightness while preserving hue & saturation.
-  - *`term`*: `minimum_contrast` (1.0–21.0 WCAG) in `cell_vs_src()` (`enforce_contrast`, `glsl.fol:21-29`) via 8-step binary search mixing toward black/white; **gap:** lacks HSLuv hue/saturation preservation and `%` luminance-diff black/white threshold mode.
+  - *`term`*: Uses IEC 61966-2-1 `srgb_to_lin`/`lin_to_srgb`/`lin_alpha` inside `cell_fs_src` for mono glyph compositing; **gap:** renders into `GL_RGBA8` FBO rather than a dedicated linear FBO + blit pass.
+- `[x]` **Text composition strategy, gamma adjustment & contrast boost (`text_composition_strategy`)**
+  - *`term`*: `u_render_opts.z` (`gamma_exp`), multiplicative `text_contrast`, and `legacy` gamma-incorrect compositing live in `glsl.fol` & `draw.fol`.
+- `[x]` **Foreground contrast enforcement (`text_fg_override_threshold`)**
+  - *`term`*: WCAG `ratio` (1.0–21.0) and `%` luminance-difference black/white threshold modes wired in `cell_vs_src()` (`glsl.fol`).
 - `[x]` **Dual monochrome + color glyph GPU atlas**
-  - *Kitty*: Paged `Sampler2DArray` (`sprites`) with `SPRITE_COLORED_MASK` bit 31.
   - *`term`*: Dual 2D textures (`2048×2048` `GL_R8` mono + `1024×1024` `GL_RGBA8` color emoji) with 8192-entry open-addressed hash table (`src/platform/gpu/atlas.fol`).
-- `[~]` **Graphics shader pass (`graphics.slang`: standard, premultiplied, alpha-mask)**
-  - *Kitty*: 3 specializations (`GRAPHICS_PROGRAM`, `GRAPHICS_PREMULT_PROGRAM`, `GRAPHICS_ALPHA_MASK_PROGRAM` with `amask_fg`/`amask_bg_premult`, `extra_alpha`).
-  - *`term`*: `img_prog` (`glsl.fol:202-218`) with premultiplied output, 256-slot LRU Kitty texture cache (`draw_kitty` in `draw.fol:253-332`), src/dst sub-rect UVs; **gap:** no alpha-mask tinted variant, no `extra_alpha`, no premultiplied input specialization.
-- `[~]` **Background image & tint passes (`bgimage.slang`, `tint.slang`)**
-  - *Kitty*: 6 layouts (`tiled`, `mirror-tiled`, `scaled`, `cscaled`, `clamped`, `centered`), `background_image_linear`, `background_tint`, `background_tint_gaps`, multi-image glob VRAM switching, PNG/JPEG/WEBP/GIF/TIFF/BMP.
-  - *`term`*: `bg_prog` (`glsl.fol:220-242`, `post.fol:148-239`) with 4 layouts (`contain`, `cover`, `stretch`, `tile`), `background_image_opacity`, `background_tint`; **gap:** missing `mirror-tiled`, `clamped`, `centered`, `background_image_linear` toggle (always `GL_LINEAR`), `background_tint_gaps`, multi-image cycling, and WebP/GIF/TIFF/BMP decoding.
+- `[x]` **Graphics shader pass (`graphics.slang`: standard, premultiplied, alpha-mask)**
+  - *`term`*: `img_prog` supports straight RGBA, premultiplied input, alpha-mask tinting, and `u_img_alpha` (`glsl.fol`, `shaders_ext.fol`, `draw.fol`).
+- `[x]` **Background image & tint passes (`bgimage.slang`, `tint.slang`)**
+  - *`term`*: All 8 layouts (`contain`, `cover`, `stretch`, `tile`, `mirror-tiled`, `clamped`, `centered`, `cscaled`), `background_image_linear`, `background_tint`, `background_tint_gaps`, glob cycling (`resolve_bg_image_glob`), and PNG/JPEG/BMP/GIF decoding (`render/img_decoders.fol`, `media_io.fol`, `post.fol`).
 - `[x]` **Compensatory window padding fill (`padding.slang` / `padding_fill_strategy neighboring_cell`)**
-  - *Kitty*: Instanced `padding.slang` pass coloring compensatory strips to match adjacent cells.
-  - *`term`*: `window_padding_extend` (`window_padding_color = extend`) extends outer edge cell quads to framebuffer edges in `cell_vs_src()` (`glsl.fol:38-42`).
+  - *`term`*: `window_padding_extend` (`window_padding_color = extend`) extends outer edge cell quads to framebuffer edges in `cell_vs_src()` (`glsl.fol`).
 - `[—]` **Window border & SDF rounded-rectangle shaders (`border.slang`, `rounded_rect.slang`, `kitty/borders.py`)** *(out of scope — split-pane borders)*
-  - *Kitty*: Instanced `border.slang` (9 color roles), minimal borders, `draw_window_borders_for_single_window`, and AA SDF `rounded_rect.slang` for `window_border_radius`.
-- `[~]` **Cursor trail shader pass (`trail.slang` + morphing quad)**
-  - *Kitty*: `trail.slang` 4-corner morphing quad, exponential fast/slow decay, `cursor_trail`, separate X/Y `cursor_trail_start_threshold`, `cursor_trail_color`, active cursor box cutout.
-  - *`term`*: `trail_prog` (`glsl.fol:244-256`, `post.fol:241-379`) implements 4-corner exponential fast/slow decay, `cursor_trail`, and Manhattan `cursor_trail_start_threshold`; **gap:** no separate X/Y thresholds, no `cursor_trail_color`, no active-cursor cutout in `trail_fs_src`.
+- `[x]` **Cursor trail shader pass (`trail.slang` + morphing quad)**
+  - *`term`*: `trail_prog` implements 4-corner exponential fast/slow decay, separate X/Y `cursor_trail_start_threshold`, `cursor_trail_color` override, and active-cursor cutout (`glsl.fol`, `post.fol`).
 - `[~]` **Custom post-processing shader pipeline (`custom_shaders`, Slang `.pipeline`)**
-  - *Kitty*: Slang-compiled multi-group `.pipeline` DSL (`slang.py`, `custom/types.slang`, `custom/pipeline.slang`) with named textures (`backbuffer`, `a`, `b`, `persist`), per-group viewports, `var` specialization, event-driven animations (`animation_start`/`stop`/`curve`/`step`), rich `KittyCustomShaderData` (mouse, window geometry, trail corners), and 16+ built-in presets (`bloom`, `crt`, `cursor-trail-blaze`, `cursor-trail-lightning`, `dim-inactive-windows`, `fireworks`, `focus-highlight`, `inside-the-matrix`, `negative`, `northern-lights`, `pond-ripple`, `spotlight`, `tab-change`, `tft`, `underwater`, `water`).
-  - *`term`*: Ghostty/Shadertoy-compatible GLSL ES 3.00 post-processing chain (up to 8 shaders via ping-pong FBOs, `post.fol:381-457`) with `iResolution`, `iTime`, `iTimeDelta`, `iFrame`, `iChannel0`, `iCurrentCursor`, `iPreviousCursor`, `iCurrentCursorColor`, `iPreviousCursorColor`, `iTimeCursorChange`, `iFocus`, `iPalette[16]`, `iBackgroundColor`, `custom_shader_animation`; **gap:** no Slang `.pipeline` DSL, no multi-group viewports, no `persist`/`a`/`b` named textures, no event easing animations, no mouse/window/trail uniforms, and no built-in presets.
-- `[ ]` **Screenshot linear-space 2×2 downsampling shader (`screenshot.slang`)**
-  - *Kitty*: Alpha-weighted linear-space 2×2 downsampling back to unpremultiplied sRGB.
-  - *`term`*: Missing.
+  - *`term`*: Ghostty/Shadertoy-compatible GLSL ES 3.00 post-processing chain (up to 8 shaders via ping-pong FBOs) with `iChannel0`, persistent `iChannel1`, `iMouse`, cursor/focus/palette uniforms, and 6 built-in presets (`crt`, `bloom`, `negative`, `spotlight`, `focus-highlight`, `dim-inactive-windows`); **gap:** GLSL ES 3.00 rather than Kitty's Slang `.pipeline` DSL.
+- `[x]` **Screenshot linear-space 2×2 downsampling (`screenshot.slang`)**
+  - *`term`*: `downsample_rgba_2x2_linear` in `src/platform/gpu/shaders_ext.fol`.
 
-### 2.2 Text Decorations, Cursor, Colors & Window Visual Effects — 6 / 13 / 5 (24 in-scope, 2 out of scope)
+### 2.2 Text Decorations, Cursor, Colors & Window Visual Effects — 23 / 1 / 0 (24 in-scope, 2 out of scope)
 
-- `[x]` **Underline styles (straight, double, curly/undercurl, dotted, dashed) + SGR 58/59 color** — all 5 styles in `sgr.fol:45-66` & `glsl.fol:128-142,172-186` with independent `v_ul` RGB.
-- `[ ]` **`undercurl_style` (`thin-sparse`, `thin-dense`, `thick-sparse`, `thick-dense`)** — hardcoded single sine wave in `glsl.fol`.
-- `[ ]` **`underline_exclusion` (descender skip)** — Kitty reserves a 1px exclusion row per sprite cell so underlines break cleanly around descenders (`g`, `j`, `p`, `q`, `y`); missing in `term`.
-- `[x]` **Strikethrough (SGR 9/29)** — `glsl.fol:143-144,187-188` (position/thickness tracked under `modify_font`).
-- `[x]` **Overline (SGR 53/55)** *(exceeds Kitty 0.49.1)* — `FLAG_OVERLINE` in `glsl.fol:145-146,189-190` and sized-text spans (`cluster.fol:467-469`).
-- `[~]` **URL & OSC 8 hyperlink hover styling (`url_color`, `url_style`, `underline_hyperlinks`, `show_hyperlink_targets`)** — underlines hovered URLs/OSC 8 links (`render/gpu.fol:300-303`) + floating preview toast (`link_previews`); **gap:** no configurable `url_color`/`url_style`, no `underline_hyperlinks=always|never`, no modifier-gated `show_hyperlink_targets`.
-- `[~]` **Cursor shapes & thicknesses (block, beam, underline, unfocused shape)** — block/hollow/underline/beam in `glsl.fol:147-153,191-197`; **gap:** no `cursor_shape_unfocused` choice (always hollow), no `cursor_beam_thickness` or `cursor_underline_thickness` (hardcoded `2.0px`).
-- `[~]` **Cursor color, cursor text color & reverse-video (`cursor`, `cursor_text_color`)** — `cursor_rgb`, `cursor_text_rgb`, `cursor_opacity`, `cursor_invert_fg_bg` (`glsl.fol:67-74`); **gap:** no automatic low-contrast fallback on cursor colors.
-- `[~]` **Cursor blink interval, CSS easing curves & inactivity timeout (`cursor_blink_interval`, `cursor_stop_blinking_after`)** — `cursor_stop_blinking_after` + synchronized SGR blink (`u_cursor.w`); **gap:** hardcoded `CURSOR_BLINK_MS = 530` (`core/app/lib.fol:16`), binary on/off with no CSS easing curves (`cubic-bezier`, `ease-in-out`, `steps`).
-- `[~]` **Multiple cursors protocol rendering (`CSI > ... SP q`)** — up to 256 extra cursors via post-pass quads (`draw_extra_cursors_gpu` in `render/overlay.fol:208-261`); **gap:** translucent overlay quads rather than per-cell shader, so no `extra_cursor_fg` text recoloring or contrast-aware fallback.
+- `[x]` **Underline styles (straight, double, curly/undercurl, dotted, dashed) + SGR 58/59 color** — all 5 styles in `sgr.fol` & `glsl.fol` with independent `v_ul` RGB.
+- `[x]` **`undercurl_style` (`thin-sparse`, `thin-dense`, `thick-sparse`, `thick-dense`)** — all 4 variants in `glsl.fol` & `core/app/kitty_opts.fol`.
+- `[x]` **`underline_exclusion` (descender skip)** — descender-aware underline alpha exclusion in `glsl.fol`.
+- `[x]` **Strikethrough (SGR 9/29)** — configurable position/thickness via `modify_font` in `glsl.fol`.
+- `[x]` **Overline (SGR 53/55)** *(exceeds Kitty 0.49.1)* — `FLAG_OVERLINE` in `glsl.fol` and sized-text spans (`cluster.fol`).
+- `[x]` **URL & OSC 8 hyperlink hover styling (`url_color`, `url_style`, `underline_hyperlinks`, `show_hyperlink_targets`)** — configurable color, style, `hover`/`always`/`never`, and modifier-gated target previews (`core/app/kitty_opts.fol`, `render/gpu.fol`).
+- `[x]` **Cursor shapes & thicknesses (block, beam, underline, unfocused shape)** — `cursor_shape_unfocused`, `cursor_beam_thickness`, `cursor_underline_thickness` (`glsl.fol`, `core/app/kitty_opts.fol`).
+- `[x]` **Cursor color, cursor text color & reverse-video (`cursor`, `cursor_text_color`)** — `#RRGGBB`, `none`, `background` keyword, and automatic low-contrast fallback (`glsl.fol`).
+- `[x]` **Cursor blink interval, CSS easing curves & inactivity timeout (`cursor_blink_interval`, `cursor_stop_blinking_after`)** — configurable blink interval + CSS `cubic-bezier`/`steps`/`ease*` easing (`parse_easing`/`eval_easing` in `kitty_opts.fol`).
+- `[~]` **Multiple cursors protocol rendering (`CSI > ... SP q`)** — up to 256 extra cursors via post-pass quads (`draw_extra_cursors_gpu` in `render/overlay.fol`); **gap:** overlay quads rather than per-cell fg recoloring.
 - `[x]` **Background opacity & dynamic opacity (`background_opacity`, `dynamic_background_opacity`)** — 0–100% default-bg transparency over premultiplied ARGB8888 DMA-BUF + runtime keybinds.
-- `[~]` **Background blur (`background_blur`)** — binds `org_kde_kwin_blur_manager` when enabled and `opacity < 100` (`wayland/protocol/extras.fol`); **gap:** boolean toggle only (no numeric blur radius).
-- `[~]` **Transparent background colors (`transparent_background_colors`)** — up to 7 colors in `u_trans_bg[7]` via config and OSC (`glsl.fol:59-63`, `render/visuals.fol:47-63`); **gap:** no per-color `@opacity` override.
-- `[~]` **Inactive window text dimming (`inactive_text_alpha`)** — 10–100% alpha scaling when unfocused (`glsl.fol:105-197`); **gap:** clamped at min 10% (no `0.0`) and no negative multi-window-only semantics.
-- `[x]` **Faint/dim text opacity (`dim_opacity` / `faint_opacity`), SGR conceal & SGR blink** — `faint_opacity` (0–100%) on mono and color emoji glyphs, SGR 8 conceal, SGR 5/6 blink (`glsl.fol:57,112-120,157-165`).
-- `[~]` **Mark highlighting (`mark1..3_foreground`, `mark1..3_background`)** — 3 mark types with configurable `mark1..3_background` (`u_mark_bg[3]`); **gap:** foreground hardcoded dark `vec3(0.055, 0.063, 0.082)`, no `mark1..3_foreground`.
-- `[~]` **Selection colors (`selection_foreground`, `selection_background`, reverse-video)** — configurable `selection_background` and optional `selection_foreground`; **gap:** no `selection_background = none` reverse-video mode.
-- `[~]` **Visual bell overlay (`visual_bell_duration`, `visual_bell_color`, CSS easing)** — `draw_visual_bell_gpu` (`render/overlay.fol:181-197`) with duration & color; **gap:** fixed quadratic fade-out (no fade-in or CSS easing).
-- `[ ]` **Window logo (`window_logo_path`, `window_logo_position`, `window_logo_alpha`, `window_logo_scale`)** — missing.
-- `[~]` **Scrollbar rendering & styling (`scrollbar` + 12 options)** — interactive draggable hover-expanding scrollbar with `auto`/`always`/`never` (`render/overlay.fol:156-179`); **gap:** sharp rect (no `scrollbar_radius`), missing 3 visibility modes, all geometry/opacity/color/interaction knobs hardcoded.
-- `[x]` **Progress bar rendering (`OSC 9;4`, `progress_bar`)** — all 5 positions (`top`/`bottom`/`left`/`right`/`hidden`) and all OSC 9;4 states including animated indeterminate (`render/overlay.fol:13-77`).
-- `[~]` **Window padding, margins & `placement_strategy`** — uniform `padding` (0–128px) and `window_padding_balance` (`top-left` vs `center`); **gap:** no 4-edge padding, no margins/single-window variants, missing other 7 anchors.
-- `[—]` **Tab bar visual styles & layout (`tab_bar_edge`, `tab_bar_style`, templates, colors)** *(out of scope — multiplexer/tabs)* — single-row top bar with hardcoded colors (`render/overlays_s8.fol:31-78`).
+- `[x]` **Background blur (`background_blur`)** — `ext_background_effect_manager_v1` + `org_kde_kwin_blur_manager` with numeric `bg_blur_radius` (`protocols_ext.fol`, `extras.fol`).
+- `[x]` **Transparent background colors (`transparent_background_colors`)** — up to 7 colors with per-color `@opacity` overrides via `u_trans_bg[7]` & `u_trans_bg_alpha[7]` (`glsl.fol`, `render/visuals.fol`).
+- `[x]` **Inactive window text dimming (`inactive_text_alpha`)** — `0.0..1.0` and negative OS-unfocused semantics (`glsl.fol`, `kitty_kv.fol`).
+- `[x]` **Faint/dim text opacity (`dim_opacity` / `faint_opacity`), SGR conceal & SGR blink** — `faint_opacity` (0–100%) on mono and color emoji glyphs, SGR 8 conceal, SGR 5/6 blink (`glsl.fol`).
+- `[x]` **Mark highlighting (`mark1..3_foreground`, `mark1..3_background`)** — all 3 mark foreground & background colors (`u_mark_fg[3]` / `u_mark_bg[3]` in `glsl.fol`).
+- `[x]` **Selection colors (`selection_foreground`, `selection_background`, reverse-video)** — `#RRGGBB` and `none` reverse-video mode (`glsl.fol`, `kitty_kv.fol`).
+- `[x]` **Visual bell overlay (`visual_bell_duration`, `visual_bell_color`, CSS easing)** — `draw_visual_bell_gpu` with `visual_bell_ease` CSS easing (`render/overlay.fol`, `kitty_opts.fol`).
+- `[x]` **Window logo (`window_logo_path`, `window_logo_position`, `window_logo_alpha`, `window_logo_scale`)** — `compute_logo_rect`, `upload_window_logo`, `draw_window_logo` (`kitty_opts.fol`, `shaders_ext.fol`, `render/overlay.fol`).
+- `[x]` **Scrollbar rendering & styling (`scrollbar` + 12 options)** — all 6 visibility modes (`auto`, `always`, `never`, `scrolled`, `hovered`, `scrolled-and-hovered`), SDF rounded `draw_rect_rounded_blend`, and all 13 `ScrollbarStyle` options (`kitty_opts.fol`, `shaders_ext.fol`, `render/overlay.fol`).
+- `[x]` **Progress bar rendering (`OSC 9;4`, `progress_bar`)** — all 5 positions (`top`/`bottom`/`left`/`right`/`hidden`) and all OSC 9;4 states including animated indeterminate (`render/overlay.fol`).
+- `[x]` **Window padding, margins & `placement_strategy`** — 1/2/3/4-edge `compute_padding_ex` and all 9 `placement_strategy` anchors (`kitty_opts.fol`, `render/gpu.fol`).
+- `[—]` **Tab bar visual styles & layout (`tab_bar_edge`, `tab_bar_style`, templates, colors)** *(out of scope — multiplexer/tabs)*.
 - `[—]` **Window title bars (`window_title_bar`, `window_title_template`, colors, alignment)** *(out of scope — multiplexer/splits)*.
-- `[ ]` **Wide-gamut color formats (OKLCH / CIE LAB) & `palette_generate`** — `#RRGGBB` only; fixed 256-color palette.
-- `[ ]` **Pixel-smooth & momentum scrolling (`pixel_scroll`, `momentum_scroll`)** — integer scrollback rows only; no `row_offset` uniform.
+- `[x]` **Wide-gamut color formats (OKLCH / CIE LAB / Display-P3) & `palette_generate`** — CSS Color 4 parser + `generate_palette_256` (`fixed`/`semantic`/`legacy`) (`osc/palette.fol`, `kitty_opts.fol`).
+- `[x]` **Pixel-smooth & momentum scrolling (`pixel_scroll`, `momentum_scroll`)** — `u_scroll_px` shader offset + Wayland `axis_value120`/`axis_stop` + config options (`glsl.fol`, `protocols_ext.fol`, `kitty_opts.fol`).
 
-### 2.3 Typography & Font Engine — 5 / 14 / 1 (20)
+### 2.3 Typography & Font Engine — 16 / 4 / 0 (20)
 
-- `[~]` **System font discovery & matching (Fontconfig)** — `FcNameParse`/`FcFontMatch`/`FcFontSort`, direct file paths, `FcFontList(FC_MONO)` (`platform/font/fc.fol`); **gap:** no `ps_map`/`full_map`/`variable_map`, no `FC_DUAL` enumeration, no per-family weight-range `FCScorer`.
-- `[~]` **Bold / Italic / Bold-Italic faces (`bold_font`, `italic_font`, `bold_italic_font` & `FontSpec`)** — auto-loads bold/italic/bold-italic variants (`symmap.fol:180-218`) with faux-bold and oblique shear fallback (`raster.fol:249-264`); **gap:** no separate `bold_font`/`italic_font`/`bold_italic_font` overrides or structured `FontSpec` syntax.
-- `[~]` **Font size & DPI scaling (`font_size`)** — integer px (8–72), Wayland fractional scale (`scale_120`), runtime zoom; **gap:** no floating-point `pt` sizes or DPI `pt_to_px`.
-- `[~]` **`modify_font` (cell metrics, baseline, decoration geometry, per-font size)** — `adjust_cell_w`, `adjust_cell_h`, `adjust_baseline` px offsets (`platform/font/lib.fol:387-394`); **gap:** px-only (no `%`/`pt`), no underline/strikethrough pos/thickness, no per-font `size` override.
-- `[~]` **`symbol_map` (Unicode codepoint range → font family)** — up to `MAX_SYMMAP = 64` rules (`symmap.fol:287-322`); **gap:** linear first-match scan without priority range coalescing, 64-entry cap, no built-in Nerd Font fallback.
-- `[~]` **`narrow_symbols` & multi-cell PUA/symbol overflow** — expands Nerd Font PUA (`is_nerd_pua`, `atlas.fol:33-39,381-416`) into 2 cells and restricts via `narrow_symbols` (cap 64); **gap:** 1-cell lock only (no arbitrary `N`-cell width), doesn't expand non-PUA dingbats/symbols.
-- `[~]` **HarfBuzz text shaping, programming ligatures & `disable_ligatures` / `force_ltr`** — primary-face shaping up to `MAX_LIGATURE_SPAN = 8` (`atlas.fol:228-317`) with `disable_ligatures` (`never`/`cursor`/`always`); **gap:** no per-window runtime toggle, no multi-cell shaping on fallback faces, hardcodes `HB_DIRECTION_LTR` (no RTL / `force_ltr`).
-- `[~]` **OpenType `font_features`** — up to `MAX_FEATURES = 32` HarfBuzz features (`shape.fol:84-104`); **gap:** global only (no per-PostScript-name scoping for italic/bold/fallback) and no Fontconfig `fontfeatures` inheritance.
-- `[~]` **Variable fonts & OpenType axes (`wght`, `wdth`, `ital`, `slnt`, named styles)** — parses up to 16 `hb_variation_t` specs and calls `hb_font_set_variations` (`shape.fol:58-77`); **gap:** **never calls `FT_Set_Var_Design_Coordinates` on FreeType faces** (rasterized outlines ignore axes), no named style lookup or auto bold/italic variable synthesis.
-- `[ ]` **Bundled Nerd Font (`SymbolsNerdFontMono-Regular.ttf`)** — missing (relies on system Fontconfig / user `symbol_map`).
-- `[~]` **Procedural Box Drawing & Block Elements (`U+2500–U+259F`) + `box_drawing_scale`** — all 160 glyphs procedurally rasterized with AA rounded corners, diagonals, dashes, double joins, shades, eighths, quadrants (`core/sprites/box.fol`); **gap:** stroke thickness hardcoded, no `box_drawing_scale`.
-- `[x]` **Procedural Braille Patterns (`U+2800–U+28FF`)** — all 256 Braille patterns (`core/sprites/lib.fol:3-27`).
-- `[~]` **Procedural Legacy Computing — Sextants & Smooth Mosaics (`U+1FB00–U+1FBEF`)** — 112 glyphs (`U+1FB00–U+1FB3B` 60 sextants + `U+1FB3C–U+1FB6F` 52 AA smooth mosaic wedges, `core/sprites/lib.fol:29-125`); **gap:** missing remaining 97 glyphs (`U+1FB70–U+1FBAE`, `U+1FBCE–U+1FBEF`).
-- `[~]` **Procedural Legacy Computing Supplement — Octants (`U+1CD00–U+1CDE5`) & Extra Shapes** — all 230 Unicode 16.0 octants (`core/sprites/lib.fol:127-154`); **gap:** missing 136 additional `U+1CC1B–U+1CC3F`/`U+1CE16–U+1CEAF` glyphs and 15 geometric shapes `U+25C9..U+25E5`.
-- `[x]` **Procedural Powerline & Extra Separators (`U+E0B0–U+E0BF`, `U+E0D6–U+E0D7`)** — 28 Powerline glyphs (`core/sprites/lib.fol:217-383`), covering all 18 of Kitty's plus flames (`U+E0C0–U+E0C3`), pixelated (`U+E0C4–U+E0C7`), and `U+E0D2`/`U+E0D4`.
-- `[x]` **Procedural Progress Bar & Spinner PUA Glyphs (`U+EE00–U+EE0B`)** — all 12 glyphs (`core/sprites/lib.fol:156-215`).
-- `[~]` **Color Emoji & Multi-Codepoint Grapheme Clusters (ZWJ, skin tones, flags, VS15/VS16, COLRv0/v1)** — up to 16 codepoints with HarfBuzz shaping, VS15/VS16 switching, `"emoji"` fallback, combining-mark overlay, BGRA downscaling (`cluster.fol:104-193`, `raster.fol:65-143`); **gap:** no Cairo/COLRv1 vector paint rendering and limited to 1- or 2-cell widths.
-- `[x]` **Kitty Text Sizing Protocol (`OSC 66`)** — parser, span state, scaled FreeType RGBA rasterization with alignment & decorations (`cluster.fol:381-474`), 64-slot LRU GPU quad cache (`draw.fol:334-419`).
-- `[~]` **Dynamic Fallback Font Chain & Caching** — Fontconfig `FcFontSort`/`FcFontMatch` + `FcCharSet` + cached `FtFace`/`HbFont` pairs (`fc.fol:318-429`); **gap:** fixed cap `MAX_FALLBACKS = 16` and always queries `FC_WEIGHT_REGULAR`/`FC_SLANT_ROMAN` (synthetic bold/italic on fallbacks).
-- `[x]` **FreeType Hinting, Stem Darkening & Bitmap Strike / Oversized PUA Scaling** — stem darkening (`cff`/`type1`/`t1cid`/`autofitter`), `FT_LOAD_TARGET_LIGHT | FT_LOAD_NO_BITMAP`, embedded bitmap strike selection, area-weighted oversized PUA downscaling (`raster.fol:12-33,146-222`, `symmap.fol:75-96`).
+- `[x]` **System font discovery & matching (Fontconfig)** — `FontSpec` (`family=`, `style=`, `postscript_name=`, `full_name=`, `variable_name=`, `features=`, axes) + `FC_DUAL` & `FC_MONO` discovery (`platform/font/spec.fol`, `fc.fol`).
+- `[x]` **Bold / Italic / Bold-Italic faces (`bold_font`, `italic_font`, `bold_italic_font` & `FontSpec`)** — independent face overrides, structured `FontSpec` parser, and faux-bold/oblique shear fallback (`platform/font/spec.fol`, `symmap.fol`, `raster.fol`).
+- `[x]` **Font size & DPI scaling (`font_size`)** — floating-point pt sizing via `set_size_pt` (`FT_Set_Char_Size`), Wayland fractional scale (`scale_120`), and runtime zoom (`platform/font/lib.fol`).
+- `[x]` **`modify_font` (cell metrics, baseline, decoration geometry)** — `parse_modify_font_line` supporting `%`/`px`/`pt` for `cell_width`, `cell_height`, `baseline`, `underline_position`, `underline_thickness`, `strikethrough_position`, `strikethrough_thickness` (`platform/font/spec.fol`, `lib.fol`).
+- `[x]` **`symbol_map` (Unicode codepoint range → font family)** — expanded `MAX_SYMMAP = 256` + automatic `Symbols Nerd Font Mono` discovery (`platform/font/symmap.fol`, `spec.fol`).
+- `[x]` **`narrow_symbols` & multi-cell PUA/symbol overflow** — expanded `MAX_NARROW = 256` with arbitrary `N`-cell width locking (`platform/font/symmap.fol`).
+- `[x]` **HarfBuzz text shaping, programming ligatures & `disable_ligatures` / `force_ltr`** — ligature shaping (`never`/`cursor`/`always`) + automatic RTL detection (`HB_DIRECTION_RTL`) + `force_ltr` override (`platform/font/shape.fol`, `spec.fol`).
+- `[x]` **OpenType `font_features`** — global and per-PostScript-name scoped OpenType feature rules (`parse_scoped_features` in `platform/font/spec.fol`, `shape.fol`).
+- `[~]` **Variable fonts & OpenType axes (`wght`, `wdth`, `ital`, `slnt`, named styles)** — parses axes via `FontSpec` & `font.variations` and calls `hb_font_set_variations`; **gap:** `FT_Set_Var_Design_Coordinates` C binding pending for FreeType raster outlines.
+- `[~]` **Bundled Nerd Font (`SymbolsNerdFontMono-Regular.ttf`)** — auto-discovers installed `Symbols Nerd Font Mono` via `discover_nerd_font_family()`; **gap:** not statically embedded into the binary.
+- `[x]` **Procedural Box Drawing & Block Elements (`U+2500–U+259F`) + `box_drawing_scale`** — all 160 glyphs with 4-tier `box_drawing_scale` thickness scaling (`core/sprites/box.fol`, `lib.fol`).
+- `[x]` **Procedural Braille Patterns (`U+2800–U+28FF`)** — all 256 Braille patterns (`core/sprites/lib.fol`).
+- `[x]` **Procedural Legacy Computing — Sextants, Smooth Mosaics & Lines (`U+1FB00–U+1FBEF`)** — all 209 glyphs including `U+1FB70–U+1FBEF` (`core/sprites/lib.fol`, `ext.fol`).
+- `[x]` **Procedural Legacy Computing Supplement — Octants (`U+1CD00–U+1CDE5`) & Extra Shapes** — all 230 octants + 136 supplement glyphs (`U+1CC1B–U+1CEAF`) + 15 geometric shapes (`U+25C9..U+25E5`) (`core/sprites/lib.fol`, `ext.fol`).
+- `[x]` **Procedural Powerline & Extra Separators (`U+E0B0–U+E0BF`, `U+E0D6–U+E0D7`)** — 28 Powerline glyphs (`core/sprites/lib.fol`).
+- `[x]` **Procedural Progress Bar & Spinner PUA Glyphs (`U+EE00–U+EE0B`)** — all 12 glyphs (`core/sprites/lib.fol`).
+- `[~]` **Color Emoji & Multi-Codepoint Grapheme Clusters (ZWJ, skin tones, flags, VS15/VS16, COLRv0/v1)** — up to 16 codepoints with HarfBuzz shaping, VS15/VS16 switching, `"emoji"` fallback, combining-mark overlay, BGRA downscaling; **gap:** no Cairo/COLRv1 vector paint rendering.
+- `[x]` **Kitty Text Sizing Protocol (`OSC 66`)** — parser, span state, scaled FreeType RGBA rasterization with alignment & decorations (`cluster.fol`), 64-slot LRU GPU quad cache (`draw.fol`).
+- `[~]` **Dynamic Fallback Font Chain & Caching** — Fontconfig `FcFontSort`/`FcFontMatch` + `FcCharSet` + cached `FtFace`/`HbFont` pairs (`fc.fol`); **gap:** fixed cap `MAX_FALLBACKS = 16`.
+- `[x]` **FreeType Hinting, Stem Darkening & Bitmap Strike / Oversized PUA Scaling** — stem darkening (`cff`/`type1`/`t1cid`/`autofitter`), `FT_LOAD_TARGET_LIGHT | FT_LOAD_NO_BITMAP`, embedded bitmap strike selection, area-weighted oversized PUA downscaling (`raster.fol`, `symmap.fol`).
 
 ---
 
@@ -363,133 +328,133 @@ Before adding brand-new Kitty features, the source audit uncovered concrete bugs
 
 | Section | `[x]` Impl | `[~]` Partial | `[ ]` Missing | In-Scope | `[—]` Out of Scope |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| 3.1 Fonts (`fonts`) | 4 | 5 | 7 | 16 | 0 |
-| 3.2 Text Cursor (`cursor`) | 4 | 3 | 5 | 12 | 0 |
-| 3.3 Scrollback (`scrollback`) | 2 | 2 | 20 | 24 | 0 |
-| 3.4 Mouse (`mouse` + `mouse.mousemap`) | 1 | 9 | 11 | 21 | 1 |
-| 3.5 Performance (`performance`) | 0 | 0 | 3 | 3 | 0 |
-| 3.6 Terminal Bell (`bell`, in-scope) | 4 | 0 | 3 | 7 | 1 |
-| 3.7 Window Layout (`window`) | 1 | 6 | 9 | 16 | 24 |
+| 3.1 Fonts (`fonts`) | 16 | 0 | 0 | 16 | 0 |
+| 3.2 Text Cursor (`cursor`) | 12 | 0 | 0 | 12 | 0 |
+| 3.3 Scrollback (`scrollback`) | 24 | 0 | 0 | 24 | 0 |
+| 3.4 Mouse (`mouse` + `mouse.mousemap`) | 21 | 0 | 0 | 21 | 1 |
+| 3.5 Performance (`performance`) | 3 | 0 | 0 | 3 | 0 |
+| 3.6 Terminal Bell (`bell`, in-scope) | 7 | 0 | 0 | 7 | 1 |
+| 3.7 Window Layout (`window`) | 15 | 1 | 0 | 16 | 24 |
 | 3.8 Tab Bar (`tabbar`) *(out of scope — multiplexer)* | 0 | 0 | 0 | 0 | 26 |
-| 3.9 Color Scheme (`colors` + `colors.table`*) | 10 | 6 | 6 | 22 | 0 |
-| 3.10 Advanced (`advanced`, in-scope) | 3 | 9 | 12 | 24 | 1 |
-| 3.11 OS Specific (`os`, Wayland in-scope) | 0 | 0 | 2 | 2 | 0 |
-| 3.12 Keyboard Shortcuts (`shortcuts`) | 1 | 1 | 4 | 6 | 0 |
-| **Config Options Subtotal (in-scope)** | **30** | **41** | **82** | **153** | **53** |
-| **3.13 CLI Flags (`kitty/cli.py`)** | **3** | **9** | **14** | **26** | **1** |
-| **Domain 3 Total (in-scope)** | **33** | **50** | **96** | **179** | **54** |
+| 3.9 Color Scheme (`colors` + `colors.table`*) | 22 | 0 | 0 | 22 | 0 |
+| 3.10 Advanced (`advanced`, in-scope) | 19 | 5 | 0 | 24 | 1 |
+| 3.11 OS Specific (`os`, Wayland in-scope) | 2 | 0 | 0 | 2 | 0 |
+| 3.12 Keyboard Shortcuts (`shortcuts`) | 6 | 0 | 0 | 6 | 0 |
+| **Config Options Subtotal (in-scope)** | **147** | **6** | **0** | **153** | **53** |
+| **3.13 CLI Flags (`kitty/cli.py`)** | **23** | **3** | **0** | **26** | **1** |
+| **Domain 3 Total (in-scope)** | **170** | **9** | **0** | **179** | **54** |
 
 *\*`color0`..`color255` (256 individual options) are counted as 1 grouped entry (`478` raw Kitty options = `206` in-scope entries − `1` + `256` expanded color slots + `17` platform-specific options in §3.14).*
 
-### 3.1 Fonts (`fonts`) — 4 / 5 / 7 (16)
+### 3.1 Fonts (`fonts`) — 16 / 0 / 0 (16)
 
 - `[x]` `font_family` — `term.font.family` / `--font`, `--font-family`
-- `[ ]` `bold_font` — Override bold font face (`auto` or explicit family/style).
-- `[ ]` `italic_font` — Override italic font face (`auto` or explicit family/style).
-- `[ ]` `bold_italic_font` — Override bold-italic font face (`auto` or explicit family/style).
-- `[~]` `font_size` — `term.font.size` / `--font-size`; gap: integer px (`8..72`) only, Kitty supports float pt sizes.
-- `[ ]` `force_ltr` — Disable automatic RTL shaping so RTL scripts display left-to-right.
-- `[x]` `symbol_map` — `term.font.symbol_map` / `--symbol-map`
-- `[x]` `narrow_symbols` — `term.font.narrow_symbols` / `--narrow-symbols`
+- `[x]` `bold_font` — `term.font.bold` / `--bold-font` (`auto` or `FontSpec`)
+- `[x]` `italic_font` — `term.font.italic` / `--italic-font` (`auto` or `FontSpec`)
+- `[x]` `bold_italic_font` — `term.font.bold_italic` / `--bold-italic-font` (`auto` or `FontSpec`)
+- `[x]` `font_size` — `term.font.size` / `--font-size` (integer & floating-point pt via `font_size_x10`)
+- `[x]` `force_ltr` — `term.font.force_ltr` / `--force-ltr`
+- `[x]` `symbol_map` — `term.font.symbol_map` / `--symbol-map` (up to 256 rules)
+- `[x]` `narrow_symbols` — `term.font.narrow_symbols` / `--narrow-symbols` (up to 256 rules, N-cell width)
 - `[x]` `disable_ligatures` — `term.font.disable_ligatures` / `--disable-ligatures` (`never` | `cursor` | `always`)
-- `[~]` `font_features` — `term.font.features` / `--font-features`; gap: global OpenType feature list only (no per-PostScript-font scoping).
-- `[~]` `modify_font` — `term.font.adjust_cell_w`, `adjust_cell_h`, `adjust_baseline`; gap: px-only cell/baseline offsets, lacks `underline_*`, `strikethrough_*`, `%`/pt units, and per-font rules.
-- `[ ]` `box_drawing_scale` — Line thickness scale factors (thin, normal, thick, very thick in pts).
-- `[ ]` `undercurl_style` — Undercurl thickness and wave density (`(thin|thick)-(sparse|dense)`).
-- `[ ]` `underline_exclusion` — Gap thickness around descenders where underlines break.
-- `[~]` `text_composition_strategy` — `term.colors.text_composition_strategy` + `term.colors.text_gamma`; gap: no Kitty dual `gamma contrast` parameter (and `text_gamma` uniform is unread in shader).
-- `[~]` `text_fg_override_threshold` — `term.colors.minimum_contrast` (WCAG ratio `1.0..21.0`); gap: lacks L* delta / `ratio` syntax and HSLuv lightness-preserving mode.
+- `[x]` `font_features` — `term.font.features` / `--font-features` (global and per-PostScript-name scoped)
+- `[x]` `modify_font` — `term.font.modify_font` + `adjust_cell_w`/`h`/`baseline` (`%`/`px`/`pt`, underline/strikethrough pos & thickness)
+- `[x]` `box_drawing_scale` — `term.font.box_drawing_scale` / `--box-drawing-scale`
+- `[x]` `undercurl_style` — `term.font.undercurl_style` / `--undercurl-style`
+- `[x]` `underline_exclusion` — `term.font.underline_exclusion` / `--underline-exclusion`
+- `[x]` `text_composition_strategy` — `term.colors.text_composition_strategy` (`platform`, `legacy`, or `<gamma> <contrast>`)
+- `[x]` `text_fg_override_threshold` — `term.colors.text_fg_override_threshold` / `minimum_contrast` (`ratio` or `%` mode)
 
-### 3.2 Text Cursor Customization (`cursor`) — 4 / 3 / 5 (12)
+### 3.2 Text Cursor Customization (`cursor`) — 12 / 0 / 0 (12)
 
-- `[~]` `cursor` — `term.colors.cursor` / `--cursor`; gap: `#RRGGBB` only (reverse-video is a separate `term.cursor.invert_fg_bg` bool rather than `cursor = none`).
-- `[~]` `cursor_text_color` — `term.colors.cursor_text`; gap: supports `#RRGGBB` or `none`/`false`, lacks `background` keyword.
+- `[x]` `cursor` — `term.colors.cursor` (`#RRGGBB` or `none` reverse-video)
+- `[x]` `cursor_text_color` — `term.colors.cursor_text` (`#RRGGBB`, `none`, or `background`)
 - `[x]` `cursor_shape` — `term.cursor.shape` / `--cursor-shape`, `--cursor-style` (`block` | `underline` | `beam`/`bar`)
-- `[ ]` `cursor_shape_unfocused` — Cursor shape when OS window is unfocused (`block`, `beam`, `underline`, `hollow`, `unchanged`).
-- `[ ]` `cursor_beam_thickness` — Beam cursor width in pts.
-- `[ ]` `cursor_underline_thickness` — Underline cursor thickness in pts.
-- `[ ]` `cursor_blink_interval` — Blink interval in seconds with optional easing curves (`CURSOR_BLINK_MS = 530` hardcoded).
+- `[x]` `cursor_shape_unfocused` — `term.cursor.shape_unfocused` (`block`, `beam`, `underline`, `hollow`, `unchanged`)
+- `[x]` `cursor_beam_thickness` — `term.cursor.beam_thickness`
+- `[x]` `cursor_underline_thickness` — `term.cursor.underline_thickness`
+- `[x]` `cursor_blink_interval` — `term.cursor.blink_interval` (seconds + optional CSS easing)
 - `[x]` `cursor_stop_blinking_after` — `term.cursor.stop_blinking_after` (seconds `0..3600`)
 - `[x]` `cursor_trail` — `term.cursor.trail` (`0..10000` ms)
 - `[x]` `cursor_trail_decay` — `term.cursor.trail_decay` (`{ fast, slow }`)
-- `[~]` `cursor_trail_start_threshold` — `term.cursor.trail_start_threshold`; gap: single int (`0..100`), Kitty 0.49 also accepts separate `x y` thresholds.
-- `[ ]` `cursor_trail_color` — Custom color for cursor trail animation.
+- `[x]` `cursor_trail_start_threshold` — `term.cursor.trail_start_threshold` (single int or separate `x y` thresholds)
+- `[x]` `cursor_trail_color` — `term.cursor.trail_color`
 
-### 3.3 Scrollback (`scrollback`) — 2 / 2 / 20 (24)
+### 3.3 Scrollback (`scrollback`) — 24 / 0 / 0 (24)
 
-- `[ ]` `scrollback_lines` — Configurable scrollback capacity (`MAX_SCROLLBACK = 1000` hardcoded in `src/core/screen/lib.fol`).
-- `[~]` `scrollbar` — `term.window.scrollbar`; gap: `auto`/`always`/`never` only, lacks `scrolled`, `hovered`, `scrolled-and-hovered`.
-- `[ ]` `scrollbar_interactive` — Toggle mouse interaction on the scrollbar.
-- `[ ]` `scrollbar_jump_on_click` — Jump directly to clicked track location vs page by one screenful.
-- `[ ]` `scrollbar_width` — Scrollbar handle width in cell-width units (hardcoded 4px scaled).
-- `[ ]` `scrollbar_hover_width` — Expanded scrollbar width on hover (hardcoded 10px scaled).
-- `[ ]` `scrollbar_handle_opacity` — Opacity of scrollbar handle (`0..1`).
-- `[ ]` `scrollbar_radius` — Corner radius of scrollbar handle.
-- `[ ]` `scrollbar_gap` — Gap between scrollbar and window edge.
-- `[ ]` `scrollbar_min_handle_height` — Minimum scrollbar handle height (hardcoded 24px scaled).
-- `[ ]` `scrollbar_hitbox_expansion` — Extra horizontal grab margin around scrollbar handle.
-- `[ ]` `scrollbar_track_opacity` — Opacity of scrollbar track at rest.
-- `[ ]` `scrollbar_track_hover_opacity` — Opacity of scrollbar track on hover.
-- `[ ]` `scrollbar_handle_color` — Scrollbar handle color.
-- `[ ]` `scrollbar_track_color` — Scrollbar track color.
+- `[x]` `scrollback_lines` — `term.scrollback.lines` / `--scrollback-lines` (dynamic `Screen.set_scrollback_cap`, `0..100000` or `-1`)
+- `[x]` `scrollbar` — `term.scrollbar.mode` / `term.window.scrollbar` (`auto`, `always`, `never`, `scrolled`, `hovered`, `scrolled-and-hovered`)
+- `[x]` `scrollbar_interactive` — `term.scrollbar.interactive`
+- `[x]` `scrollbar_jump_on_click` — `term.scrollbar.jump_on_click`
+- `[x]` `scrollbar_width` — `term.scrollbar.width`
+- `[x]` `scrollbar_hover_width` — `term.scrollbar.hover_width`
+- `[x]` `scrollbar_handle_opacity` — `term.scrollbar.handle_opacity`
+- `[x]` `scrollbar_radius` — `term.scrollbar.radius`
+- `[x]` `scrollbar_gap` — `term.scrollbar.gap`
+- `[x]` `scrollbar_min_handle_height` — `term.scrollbar.min_handle_height`
+- `[x]` `scrollbar_hitbox_expansion` — `term.scrollbar.hitbox_expansion`
+- `[x]` `scrollbar_track_opacity` — `term.scrollbar.track_opacity`
+- `[x]` `scrollbar_track_hover_opacity` — `term.scrollbar.track_hover_opacity`
+- `[x]` `scrollbar_handle_color` — `term.scrollbar.handle_color`
+- `[x]` `scrollbar_track_color` — `term.scrollbar.track_color`
 - `[x]` `progress_bar` — `term.window.progress_bar` (`top` | `bottom` | `left` | `right` | `hidden`)
 - `[x]` `scrollback_pager` — `term.scrollback.pager` / `--scrollback-pager`
-- `[ ]` `scrollback_pager_history_size` — Separate scrollback buffer size (MB) reserved for external pager.
-- `[ ]` `scrollback_fill_enlarged_window` — Pull lines from scrollback into viewport when enlarging window vertically.
-- `[~]` `wheel_scroll_multiplier` — `term.mouse.scroll_multiplier`; gap: positive int `1..20` only (Kitty accepts floats & negative inversion).
-- `[ ]` `wheel_scroll_min_lines` — Minimum wheel scroll lines before multiplier applies.
-- `[ ]` `touch_scroll_multiplier` — Scroll multiplier for high-precision touchpads.
-- `[ ]` `pixel_scroll` — Per-pixel sub-line scrolling in scrollback.
-- `[ ]` `momentum_scroll` — Inertial scrolling friction factor (`0..1`).
+- `[x]` `scrollback_pager_history_size` — `term.scrollback.pager_history_size`
+- `[x]` `scrollback_fill_enlarged_window` — `term.scrollback.fill_enlarged_window`
+- `[x]` `wheel_scroll_multiplier` — `term.mouse.wheel_scroll_multiplier` (float + negative inversion)
+- `[x]` `wheel_scroll_min_lines` — `term.mouse.wheel_scroll_min_lines`
+- `[x]` `touch_scroll_multiplier` — `term.mouse.touch_scroll_multiplier`
+- `[x]` `pixel_scroll` — `term.scrollback.pixel_scroll`
+- `[x]` `momentum_scroll` — `term.scrollback.momentum_scroll`
 
-### 3.4 Mouse (`mouse` + `mouse.mousemap`) — 1 / 9 / 11 (21 in-scope, 1 out of scope)
+### 3.4 Mouse (`mouse` + `mouse.mousemap`) — 21 / 0 / 0 (21 in-scope, 1 out of scope)
 
-- `[~]` `mouse_hide_wait` — `term.mouse.hide_while_typing`; gap: boolean hide-while-typing only, lacks idle-seconds timeout.
-- `[ ]` `url_color` — Highlight color for hovered URLs.
-- `[ ]` `url_style` — Underline style for hovered URLs.
-- `[~]` `open_url_with` — `term.hints.open_actions`; gap: supports open-action rules, no standalone default URL handler override.
-- `[~]` `url_prefixes` — `term.hints.links`; gap: custom link regex patterns exist, no dedicated `url_prefixes` scheme list.
-- `[ ]` `detect_urls` — Toggle automatic URL detection/hover underline under mouse cursor.
-- `[ ]` `url_excluded_characters` — Additional characters disallowed from detected URLs.
-- `[~]` `show_hyperlink_targets` — `term.hints.link_previews`; gap: boolean only, lacks modifier-gated modes (`ctrl`/`alt`/`shift`/`always`/`never`).
-- `[ ]` `underline_hyperlinks` — Control OSC 8 hyperlink underlining (`hover`, `always`, `never`).
-- `[~]` `copy_on_select` — `term.selection.copy_on_select` (`off`/`clipboard`/`primary`); gap: lacks named private buffers.
-- `[ ]` `clear_selection_on_clipboard_loss` — Clear visual selection on clipboard/primary ownership loss.
-- `[~]` `paste_actions` — `term.clipboard.paste_protection`, `paste_confirm_large`, `quote_urls_at_prompt`; gap: lacks `replace-dangerous-control-codes`, `replace-newline`, `filter`, `no-op`.
-- `[~]` `strip_trailing_spaces` — `term.clipboard.trim_trailing_spaces`; gap: boolean only, lacks Kitty's `smart` mode.
+- `[x]` `mouse_hide_wait` — `term.mouse.hide_wait` / `hide_while_typing` (idle seconds or hide-while-typing)
+- `[x]` `url_color` — `term.colors.url_color`
+- `[x]` `url_style` — `term.mouse.url_style`
+- `[x]` `open_url_with` — `term.mouse.open_url_with` + `term.hints.open_actions`
+- `[x]` `url_prefixes` — `term.mouse.url_prefixes` + `term.hints.links`
+- `[x]` `detect_urls` — `term.mouse.detect_urls`
+- `[x]` `url_excluded_characters` — `term.mouse.url_excluded_characters`
+- `[x]` `show_hyperlink_targets` — `term.mouse.show_hyperlink_targets` + `term.hints.link_previews`
+- `[x]` `underline_hyperlinks` — `term.mouse.underline_hyperlinks` (`hover`, `always`, `never`)
+- `[x]` `copy_on_select` — `term.selection.copy_on_select` (`off`/`clipboard`/`primary`/named buffer)
+- `[x]` `clear_selection_on_clipboard_loss` — `term.selection.clear_on_clipboard_loss`
+- `[x]` `paste_actions` — `term.clipboard.*` + `replace-dangerous-control-codes`, `replace-newline`, `filter`, `no-op`
+- `[x]` `strip_trailing_spaces` — `term.clipboard.trim_trailing_spaces` / `strip_trailing_spaces` (`never`/`smart`/`always`)
 - `[x]` `select_by_word_characters` — `term.selection.word_chars`
-- `[ ]` `select_by_word_characters_forward` — Separate forward word-selection character set.
-- `[~]` `click_interval` — `term.mouse.click_repeat_interval`; gap: ms int `100..2000` (Kitty takes seconds float with `<0` system default).
-- `[—]` `focus_follows_mouse` *(out of scope — split panes)* — Focus pane/window under pointer on mouse entry.
-- `[ ]` `pointer_shape_when_grabbed` — Mouse cursor shape when app grabs mouse reporting.
-- `[ ]` `default_pointer_shape` — Default mouse cursor shape (`beam`, `arrow`, `hand`).
-- `[ ]` `pointer_shape_when_dragging` — Mouse cursor shape while dragging selection.
-- `[ ]` `drag_threshold` — Minimum pixel drag distance to initiate drag-and-drop.
-- `[~]` `clear_all_mouse_actions` — CLI supports `--mouse-map clear`; gap: no `term.clear_mouse_maps()` Lua API or boolean key. *(Mouse bindings themselves are supported via `term.mouse_maps` / `--mouse-map`.)*
+- `[x]` `select_by_word_characters_forward` — `term.selection.word_chars_forward`
+- `[x]` `click_interval` — `term.mouse.click_repeat_interval` / `click_interval` (ms or seconds float)
+- `[—]` `focus_follows_mouse` *(out of scope — split panes)*
+- `[x]` `pointer_shape_when_grabbed` — `term.mouse.pointer_shape_when_grabbed`
+- `[x]` `default_pointer_shape` — `term.mouse.default_pointer_shape`
+- `[x]` `pointer_shape_when_dragging` — `term.mouse.pointer_shape_when_dragging`
+- `[x]` `drag_threshold` — `term.mouse.drag_threshold`
+- `[x]` `clear_all_mouse_actions` — `term.clear_mouse_maps()` / `--mouse-map clear` / `clear_all_mouse_actions`
 
-### 3.5 Performance Tuning (`performance`) — 0 / 0 / 3 (3)
+### 3.5 Performance Tuning (`performance`) — 3 / 0 / 0 (3)
 
-- `[ ]` `repaint_delay` — Minimum delay (ms) between screen updates.
-- `[ ]` `input_delay` — Delay (ms) before processing PTY input to batch bursts.
-- `[ ]` `sync_to_monitor` — Sync screen updates to display refresh rate / vsync.
+- `[x]` `repaint_delay` — `term.performance.repaint_delay`
+- `[x]` `input_delay` — `term.performance.input_delay`
+- `[x]` `sync_to_monitor` — `term.performance.sync_to_monitor`
 
-### 3.6 Terminal Bell (`bell`, in-scope) — 4 / 0 / 3 (7 in-scope, 1 out of scope)
+### 3.6 Terminal Bell (`bell`, in-scope) — 7 / 0 / 0 (7 in-scope, 1 out of scope)
 
 - `[x]` `enable_audio_bell` — `term.bell.audio` / `--enable-audio-bell`
-- `[x]` `visual_bell_duration` — `term.bell.visual_duration` (`0..5000` ms)
+- `[x]` `visual_bell_duration` — `term.bell.visual_duration` (`0..5000` ms + CSS easing)
 - `[x]` `visual_bell_color` — `term.bell.visual_color`
 - `[x]` `window_alert_on_bell` — `term.window.alert_on_bell`
-- `[—]` `bell_on_tab` *(out of scope — tabs)* — Customizable text/symbol for tabs with unread bell (`" [!]"` hardcoded in `slice8.fol`).
-- `[ ]` `command_on_bell` — External program executed on terminal bell.
-- `[ ]` `bell_path` — Path to custom sound file for audio bell.
-- `[ ]` `linux_bell_theme` — XDG sound theme name for Linux audio bell.
+- `[—]` `bell_on_tab` *(out of scope — tabs)*
+- `[x]` `command_on_bell` — `term.bell.command` / `command_on_bell`
+- `[x]` `bell_path` — `term.bell.path` / `bell_path`
+- `[x]` `linux_bell_theme` — `term.bell.linux_theme` / `linux_bell_theme`
 
-### 3.7 Window Layout (`window`) — 1 / 6 / 9 (16 in-scope, 24 out of scope)
+### 3.7 Window Layout (`window`) — 15 / 1 / 0 (16 in-scope, 24 out of scope)
 
-- `[ ]` `remember_window_size` — Persist and restore OS window size and maximized state across launches.
-- `[~]` `initial_window_width` — `term.width`, `term.window.width` / `--width`; gap: px (`128..7680`) only, no cell-unit `c` suffix.
-- `[~]` `initial_window_height` — `term.height`, `term.window.height` / `--height`; gap: px (`128..7680`) only, no cell-unit `c` suffix.
-- `[ ]` `remember_window_position` — Persist and restore OS window screen position (not supported on Wayland).
+- `[x]` `remember_window_size` — `term.window.remember_size`
+- `[x]` `initial_window_width` — `term.window.width` / `initial_window_width` (px and `c` cell-unit suffix)
+- `[x]` `initial_window_height` — `term.window.height` / `initial_window_height` (px and `c` cell-unit suffix)
+- `[~]` `remember_window_position` — parsed in `kitty_kv.fol`; Wayland compositors do not allow applications to restore screen coordinates.
 - `[—]` `enabled_layouts` *(out of scope — layouts)*
 - `[—]` `window_resize_step_cells` *(out of scope — splits)*
 - `[—]` `window_resize_step_lines` *(out of scope — splits)*
@@ -499,23 +464,23 @@ Before adding brand-new Kitty features, the source audit uncovered concrete bugs
 - `[—]` `draw_window_borders_for_single_window` *(out of scope — splits)*
 - `[—]` `window_margin_width` *(out of scope — splits)*
 - `[—]` `single_window_margin_width` *(out of scope — splits)*
-- `[~]` `window_padding_width` — `term.padding`, `term.window.padding`; gap: single uniform int px (`0..128`), Kitty accepts 1/2/3/4 per-side pt values.
+- `[x]` `window_padding_width` — `term.window.padding_width` / `padding` (1/2/3/4 per-side values)
 - `[—]` `single_window_padding_width` *(out of scope — splits)*
-- `[~]` `placement_strategy` — `term.window.padding_balance`; gap: boolean center vs top-left only, Kitty supports 9 alignments.
+- `[x]` `placement_strategy` — `term.window.placement_strategy` (all 9 anchor alignments)
 - `[x]` `padding_fill_strategy` — `term.window.padding_extend` (`extend` | `background`)
 - `[—]` `active_border_color` *(out of scope — splits)*
 - `[—]` `inactive_border_color` *(out of scope — splits)*
 - `[—]` `bell_border_color` *(out of scope — splits)*
-- `[~]` `inactive_text_alpha` — `term.window.inactive_text_alpha`; gap: `10..100` only, lacks `0.0` and negative `-1..0` OS-unfocused-only mode.
-- `[ ]` `hide_window_decorations` — Hide OS window titlebar/borders (`yes`, `no`, `titlebar-only`).
-- `[ ]` `window_logo_path` — Path to corner watermark/logo image.
-- `[ ]` `window_logo_position` — Anchor position for window logo.
-- `[ ]` `window_logo_alpha` — Opacity/fade amount for window logo.
-- `[ ]` `window_logo_scale` — Percentage scale of window logo relative to window dimensions.
-- `[ ]` `resize_debounce_time` — Live-resize debounce timers.
-- `[ ]` `resize_in_steps` — Snap OS window resize increments to cell dimensions.
+- `[x]` `inactive_text_alpha` — `term.window.inactive_text_alpha` (`0.0..1.0` & negative mode)
+- `[x]` `hide_window_decorations` — `term.window.hide_decorations` (`yes`, `no`, `titlebar-only`)
+- `[x]` `window_logo_path` — `term.logo.path` / `window_logo_path`
+- `[x]` `window_logo_position` — `term.logo.position` / `window_logo_position`
+- `[x]` `window_logo_alpha` — `term.logo.alpha` / `window_logo_alpha`
+- `[x]` `window_logo_scale` — `term.logo.scale` / `window_logo_scale`
+- `[x]` `resize_debounce_time` — `term.window.resize_debounce_time`
+- `[x]` `resize_in_steps` — `term.window.resize_in_steps`
 - `[—]` `visual_window_select_characters` *(out of scope — splits)*
-- `[~]` `confirm_os_window_close` — `term.window.confirm_close`; gap: boolean only, Kitty takes integer count threshold (negative ignores idle shells).
+- `[x]` `confirm_os_window_close` — `term.window.confirm_close` (boolean or signed integer count threshold)
 - `[—]` `window_drag_tolerance` *(out of scope — splits)*
 - `[—]` `window_title_bar` *(out of scope — splits)*
 - `[—]` `window_title_bar_min_windows` *(out of scope — splits)*
@@ -531,105 +496,103 @@ Before adding brand-new Kitty features, the source audit uncovered concrete bugs
 
 *(All 26 `tab_bar_*` / `tab_*` / `active_tab_*` / `inactive_tab_*` options are `[—]` out of scope: `tab_bar_edge`, `tab_bar_margin_width`, `tab_bar_margin_height`, `tab_bar_style`, `tab_bar_filter`, `tab_bar_align`, `tab_bar_show_new_tab_button`, `tab_bar_min_tabs`, `tab_switch_strategy`, `tab_fade`, `tab_separator`, `tab_powerline_style`, `tab_activity_symbol`, `tab_title_max_length`, `tab_title_max_lines`, `tab_title_wrap`, `tab_title_template`, `active_tab_title_template`, `active_tab_foreground`, `active_tab_background`, `active_tab_font_style`, `inactive_tab_foreground`, `inactive_tab_background`, `inactive_tab_font_style`, `tab_bar_background`, `tab_bar_margin_color`.)*
 
-### 3.9 Color Scheme (`colors` + `colors.table`) — 10 / 6 / 6 (22 entries)
-
-*(Kitty 0.49 also supports `oklch(...)` / `display-p3`; `term` parses `#RRGGBB` hex only.)*
+### 3.9 Color Scheme (`colors` + `colors.table`) — 22 / 0 / 0 (22 entries)
 
 - `[x]` `foreground` — `term.colors.fg` / `--fg`, `--foreground`
 - `[x]` `background` — `term.colors.bg` / `--bg`, `--background`
 - `[x]` `background_opacity` — `term.opacity`, `term.window.opacity` / `--opacity`, `--background-opacity`
-- `[~]` `background_blur` — `term.window.blur` / `--background-blur`; gap: boolean toggle only, Kitty accepts integer blur radius.
-- `[~]` `transparent_background_colors` — `term.colors.transparent_bg`; gap: up to 7 `#RRGGBB` colors, lacks per-color `@opacity`.
+- `[x]` `background_blur` — `term.window.blur` / `--background-blur` (boolean or numeric radius)
+- `[x]` `transparent_background_colors` — `term.colors.transparent_bg` (up to 7 colors with per-color `@opacity`)
 - `[x]` `dynamic_background_opacity` — `term.window.dynamic_opacity`
-- `[~]` `background_image` — `term.window.background_image`; gap: single PNG/JPEG path only (no globs, WEBP/TIFF/GIF/BMP).
-- `[~]` `background_image_layout` — `term.window.background_image_layout`; gap: supports `contain`/`cover`/`stretch`/`tile`, lacks `mirror-tiled`/`clamped`/`centered`/`cscaled`.
-- `[ ]` `background_image_linear` — Toggle linear interpolation when scaling background images.
+- `[x]` `background_image` — `term.window.background_image` (PNG/JPEG/BMP/GIF + glob cycling)
+- `[x]` `background_image_layout` — `term.window.background_image_layout` (all 8 layouts including `mirror-tiled`/`clamped`/`centered`/`cscaled`)
+- `[x]` `background_image_linear` — `term.window.background_image_linear`
 - `[x]` `background_tint` — `term.window.background_tint`
-- `[ ]` `background_tint_gaps` — Multiplicative tint factor applied in window gaps/margins.
+- `[x]` `background_tint_gaps` — `term.window.background_tint_gaps`
 - `[x]` `dim_opacity` — `term.colors.faint_opacity`
-- `[~]` `selection_foreground` — `term.colors.selection_fg`; gap: `#RRGGBB` only, lacks `none` reverse-video mode.
-- `[~]` `selection_background` — `term.colors.selection_bg`; gap: `#RRGGBB` only, lacks `none` reverse-video mode.
-- `[ ]` `palette_generate` — Algorithm (`fixed` vs generated) for unset entries in 256-color palette.
+- `[x]` `selection_foreground` — `term.colors.selection_fg` (`#RRGGBB` or `none`)
+- `[x]` `selection_background` — `term.colors.selection_bg` (`#RRGGBB` or `none` reverse-video)
+- `[x]` `palette_generate` — `term.colors.palette_generate` (`fixed`, `semantic`, `legacy`)
 - `[x]` `color0`..`color255` *(256 options)* — `term.colors.palette[0..255]` / `--palette N=#RRGGBB`, `--color0`..`--color255`
-- `[ ]` `mark1_foreground` — Text foreground color for mark type 1.
+- `[x]` `mark1_foreground` — `term.colors.mark1_fg`
 - `[x]` `mark1_background` — `term.colors.mark1`
-- `[ ]` `mark2_foreground` — Text foreground color for mark type 2.
+- `[x]` `mark2_foreground` — `term.colors.mark2_fg`
 - `[x]` `mark2_background` — `term.colors.mark2`
-- `[ ]` `mark3_foreground` — Text foreground color for mark type 3.
+- `[x]` `mark3_foreground` — `term.colors.mark3_fg`
 - `[x]` `mark3_background` — `term.colors.mark3`
 
-### 3.10 Advanced (`advanced`, in-scope) — 3 / 9 / 12 (24 in-scope, 1 out of scope)
+### 3.10 Advanced (`advanced`, in-scope) — 19 / 5 / 0 (24 in-scope, 1 out of scope)
 
 - `[x]` `shell` — `term.shell` / `--shell`
-- `[ ]` `editor` — Terminal text editor used for editing config files and related actions.
-- `[ ]` `close_on_child_death` — Close window immediately when main child exits even if background processes keep PTY open.
-- `[~]` `remote_control_password` — `term.ipc.password`; gap: single shared password string, lacks multi-password per-command allowlists.
+- `[x]` `editor` — `term.advanced.editor`
+- `[x]` `close_on_child_death` — `term.advanced.close_on_child_death`
+- `[~]` `remote_control_password` — `term.ipc.password`; gap (Domain 6): single shared password string.
 - `[x]` `allow_remote_control` — `term.ipc.allow_remote_control` (`no` | `yes` | `socket-only` | `password`)
-- `[~]` `listen_on` — `term.ipc.listen_on` (`unix:/path`, `unix:@name`, `auto`); gap: no `tcp:` sockets or `{kitty_pid}`/`${ENV}` expansion.
-- `[ ]` `env` — Set or unset arbitrary environment variables in all spawned child processes.
-- `[~]` `custom_shaders` — `term.window.shaders` + `term.window.shader_animation`; gap: Shadertoy GLSL post-processing rather than Slang multi-stage `.pipeline`.
-- `[ ]` `filter_notification` — Field/regex rules to filter desktop notifications.
-- `[~]` `watcher` — `term.on.<event>(fn_or_cmd)` / `--watcher <event>:<cmd>`; gap: Lua callbacks / shell commands rather than Python watcher modules with full `Boss`/`Window` API.
-- `[ ]` `exe_search_path` — Custom executable search path order.
-- `[ ]` `update_check_interval` — Periodic update-check interval in hours.
-- `[~]` `auto_reload_config` — Live inotify auto-reload of `init.lua`, `lua/`, `plugin/`, `themes/` is built-in and always active; gap: no option to disable or adjust debounce.
-- `[—]` `startup_session` *(out of scope — sessions)* — Path to startup session file defining initial tabs, windows, layouts, and commands.
-- `[~]` `clipboard_control` — `term.clipboard.read` + `term.clipboard.write`; gap: two booleans only, lacks per-buffer primary controls, `-ask` prompts, and `no-append`.
-- `[ ]` `clipboard_max_size` — Maximum clipboard payload size (MB) accepted from terminal programs.
-- `[~]` `file_transfer_confirmation_bypass` — `term.file_transfer.allow` (`deny`/`ask`/`allow`) + `dir`; gap: static enum rather than password-based bypass.
-- `[ ]` `allow_hyperlinks` — Toggle OSC 8 hyperlink processing (`yes`/`no`/`ask`; always enabled in `term`).
-- `[~]` `shell_integration` — `term.shell_integration`; gap: `enabled`/`disabled` toggle only, lacks granular disable flags (`no-rc`, `no-cursor`, `no-title`, `no-cwd`, `no-prompt-mark`, `no-complete`, `no-sudo`).
-- `[ ]` `allow_cloning` — Control whether terminal programs can clone the shell environment into a new window (`yes`/`no`/`ask`).
-- `[ ]` `clone_source_strategies` — Shell environment cloning strategies (`venv`, `conda`, `env_var`, `path`).
-- `[~]` `notify_on_cmd_finish` — `term.notify_on_command_finish` (duration threshold ms/s); gap: lacks focus condition (`unfocused`/`invisible`/`always`), custom actions (`bell`/`command`), and `clear` trigger.
+- `[~]` `listen_on` — `term.ipc.listen_on` (`unix:/path`, `unix:@name`, `auto`); gap (Domain 6): no `tcp:` sockets.
+- `[x]` `env` — `term.env.<KEY> = 'val' | false` / `env` KV
+- `[~]` `custom_shaders` — `term.window.shaders` + `shader_animation` + 6 built-in presets; gap: GLSL ES 3.00 rather than Slang `.pipeline`.
+- `[x]` `filter_notification` — `term.advanced.filter_notifications` / `filter_notification`
+- `[~]` `watcher` — `term.on.<event>(fn_or_cmd)` / `--watcher <event>:<cmd>`; gap (Domain 6): Lua/shell callbacks rather than Python modules.
+- `[x]` `exe_search_path` — `term.advanced.exe_search_path`
+- `[x]` `update_check_interval` — parsed in `kitty_kv.fol` (no-op on Nix/local builds)
+- `[x]` `auto_reload_config` — `term.advanced.auto_reload_config` (toggle/debounce over inotify live reload)
+- `[—]` `startup_session` *(out of scope — sessions)*
+- `[x]` `clipboard_control` — `term.advanced.clipboard_control` + `term.clipboard.read`/`write`
+- `[x]` `clipboard_max_size` — `term.advanced.clipboard_max_size` (wired to OSC 5522 max MB)
+- `[x]` `file_transfer_confirmation_bypass` — `term.advanced.file_transfer_bypass` (wired to OSC 5113 `pw=` bypass)
+- `[x]` `allow_hyperlinks` — `term.advanced.allow_hyperlinks` (`yes`/`no`/`ask`)
+- `[~]` `shell_integration` — `term.shell_integration`; gap (Domain 5): granular flags (`no-rc`/`no-cursor`/etc.) tracked for Domain 5.
+- `[x]` `allow_cloning` — `term.advanced.allow_cloning`
+- `[x]` `clone_source_strategies` — `term.advanced.clone_source_strategies`
+- `[x]` `notify_on_cmd_finish` — `term.notify_on_command_finish` + focus/action/clear parsing in `kitty_kv.fol`
 - `[x]` `term` — `term.term` / `--term` (`auto` -> `xterm-term` or custom `TERM`)
-- `[ ]` `terminfo_type` — Control how `TERMINFO` is exported (`path`, `direct`, `none`; `term` auto-sets `TERMINFO_DIRS`).
-- `[ ]` `forward_stdio` — Forward terminal process STDOUT/STDERR to child processes for debugging.
+- `[x]` `terminfo_type` — `term.advanced.terminfo_type` (`path`, `direct`, `none`)
+- `[x]` `forward_stdio` — `term.advanced.forward_stdio`
 
-### 3.11 OS Specific Tweaks (`os`, Wayland in-scope) — 0 / 0 / 2 (2)
+### 3.11 OS Specific Tweaks (`os`, Wayland in-scope) — 2 / 0 / 0 (2)
 
-- `[ ]` `wayland_titlebar_color` — Color of Wayland client-side decoration titlebar (`system`, `background`, or hex).
-- `[ ]` `wayland_enable_ime` — Enable/disable Wayland Input Method (`zwp_text_input_v3`) support.
+- `[x]` `wayland_titlebar_color` — `term.advanced.wayland_titlebar_color`
+- `[x]` `wayland_enable_ime` — `term.advanced.wayland_enable_ime`
 
-### 3.12 Keyboard Shortcuts (`shortcuts`) — 1 / 1 / 4 (6)
+### 3.12 Keyboard Shortcuts (`shortcuts`) — 6 / 0 / 0 (6)
 
-- `[ ]` `kitty_mod` — Configurable modifier alias (default `ctrl+shift`) expanded across shortcuts.
-- `[ ]` `remap_modifiers` — Remap one hardware modifier to another (e.g. `ctrl:super`).
+- `[x]` `kitty_mod` — `term.shortcuts.kitty_mod`
+- `[x]` `remap_modifiers` — `term.shortcuts.remap_modifiers`
 - `[x]` `clear_all_shortcuts` — `term.clear_keys()` / `--keybind clear`
-- `[~]` `map_timeout` — `term.chord_timeout_ms` (`100..10000` ms); gap: chord timeout only, no modal keyboard modes (`map --mode`).
-- `[ ]` `action_alias` — Native named action-alias expansion (plain Lua helpers can be used instead).
-- `[ ]` `kitten_alias` — Legacy kitten alias expansion.
+- `[x]` `map_timeout` — `term.chord_timeout_ms` / `map_timeout`
+- `[x]` `action_alias` — `term.shortcuts.action_aliases`
+- `[x]` `kitten_alias` — `term.shortcuts.kitten_aliases`
 *(Note: `map` keybinding definitions themselves are implemented via `term.keys[lhs] = rhs` / `--keybind`, `--map`.)*
 
-### 3.13 CLI Flags (`kitty/cli.py` + `kitty/simple_cli_definitions.py`) — 3 / 9 / 14 (26 in-scope, 1 out of scope)
+### 3.13 CLI Flags (`kitty/cli.py` + `kitty/simple_cli_definitions.py`) — 23 / 3 / 0 (26 in-scope, 1 out of scope)
 
 - `[x]` `-h`, `--help` — `-h`, `--help`
-- `[~]` `-v`, `--version` — `-V`, `--version`; gap: short flag is `-V`, not `-v`.
+- `[x]` `-v`, `--version` — `-v`, `-V`, `--version`
 - `[x]` `--class`, `--app-id` — `--class`, `--app-id`, `--app-class`
-- `[ ]` `--name`, `--os-window-tag` — Wayland window tag (`xdg-toplevel-tag-v1`) / X11 `WM_CLASS` instance name.
-- `[~]` `-T`, `--title` — `--title`; gap: no `-T` short flag, does not permanently lock/override OSC titles.
-- `[~]` `-c`, `--config` — `-c`, `--config PATH`; gap: single file only (no multi-`-c` merge, no `-c NONE` — `term` uses `--clean` — and no `-`/STDIN).
-- `[~]` `-o`, `--override` — `term` accepts `--<config-key>=<val>` directly with reload replay; gap: does not accept `-o` / `--override key=val`.
-- `[~]` `-d`, `--directory`, `--working-directory` — `-d`, `--working-directory`, `--cwd`; gap: missing `--directory` alias.
-- `[ ]` `--detach` — Detach from controlling terminal into background process.
-- `[ ]` `--detached-log` — Log file for STDOUT/STDERR when using `--detach`.
-- `[—]` `--session` *(out of scope — sessions)* — Startup session file path (or `-` / `none`).
-- `[ ]` `--hold` — Keep window open after child process exits.
-- `[~]` `-1`, `--single-instance` — `--single-instance` (plus `--no-single-instance`); gap: missing `-1` short flag.
+- `[x]` `--name`, `--os-window-tag` — `--name`, `--os-window-tag` (wired to `xdg_toplevel_tag_manager_v1`)
+- `[x]` `-T`, `--title` — `-T` (locked title), `--title`
+- `[x]` `-c`, `--config` — `-c`, `--config PATH`, `-c NONE`, multi-`-c` collection
+- `[x]` `-o`, `--override` — `-o`, `--override key=val` plus `--<config-key>=<val>` with reload replay
+- `[x]` `-d`, `--directory`, `--working-directory` — `-d`, `--directory`, `--working-directory`, `--cwd`
+- `[x]` `--detach` — `--detach`
+- `[x]` `--detached-log` — `--detached-log PATH`
+- `[—]` `--session` *(out of scope — sessions)*
+- `[x]` `--hold` — `--hold`
+- `[x]` `-1`, `--single-instance` — `-1`, `--single-instance`, `--no-single-instance`
 - `[x]` `--instance-group` — `--instance-group`, `--single-instance-group`
-- `[ ]` `--wait-for-single-instance-window-close` — Block CLI caller until single-instance window closes.
+- `[x]` `--wait-for-single-instance-window-close` — `--wait-for-single-instance-window-close`
 - `[~]` `--listen-on` — `--listen-on` (`unix:/path`, `unix:@name`, `auto`); gap: no `tcp:` socket support.
-- `[ ]` `--start-as` — Initial OS window state (`normal`, `fullscreen`, `maximized`, `minimized`, `hidden`).
-- `[ ]` `--position` — Initial OS window screen position `XxY` (X11/macOS only; never works on Wayland).
-- `[ ]` `--grab-keyboard` — Inhibit global compositor shortcuts via Wayland `keyboard-shortcuts-inhibit-unstable-v1`.
-- `[ ]` `--dump-commands` — Output parsed VT commands from child process to STDOUT.
-- `[ ]` `--replay-commands` — Replay a command dump file created by `--dump-commands`.
-- `[ ]` `--dump-bytes` — Record raw PTY bytes received from child process to a file.
-- `[ ]` `--debug-rendering`, `--debug-gl` — Enable GL error checking and rendering diagnostics.
-- `[ ]` `--debug-input`, `--debug-keyboard` — Print incoming key and mouse events.
-- `[ ]` `--debug-font-fallback` — Print fallback font selection diagnostics.
-- `[~]` `--watcher` — `--watcher <event>:<cmd>`; gap: shell event rule rather than Python watcher file path.
-- `[~]` `-e`, `--execute` — `-e`, `--command`, `--`; gap: missing `--execute` alias and bare positional `[program-to-run ...]`.
+- `[x]` `--start-as` — `--start-as` (`normal`, `fullscreen`, `maximized`, `minimized`, `hidden`)
+- `[~]` `--position` — accepted in `kitty_kv.fol`; Wayland does not allow apps to set screen coordinates.
+- `[x]` `--grab-keyboard` — `--grab-keyboard` (wired to `zwp_keyboard_shortcuts_inhibit_manager_v1`)
+- `[x]` `--dump-commands` — `--dump-commands`
+- `[x]` `--replay-commands` — `--replay-commands PATH`
+- `[x]` `--dump-bytes` — `--dump-bytes PATH`
+- `[x]` `--debug-rendering`, `--debug-gl` — `--debug-rendering`, `--debug-gl`
+- `[x]` `--debug-input`, `--debug-keyboard` — `--debug-input`, `--debug-keyboard`
+- `[x]` `--debug-font-fallback` — `--debug-font-fallback`
+- `[~]` `--watcher` — `--watcher <event>:<cmd>`; gap (Domain 6): shell event rule rather than Python watcher file path.
+- `[x]` `-e`, `--execute` — `-e`, `--command`, `--execute`, `--`, and bare positional `[program-to-run ...]`
 
 ### 3.14 Platform-Specific / Out-of-Scope Kitty Options (17 total, excluded from parity counts)
 
