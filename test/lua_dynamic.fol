@@ -1,0 +1,312 @@
+// Comprehensive end-to-end test suite for the dynamic Lua engine (all 8 pillars of PLAN.md).
+
+pro[] run_lua_dynamic_tests(): int = {
+    var[mut] bad: int = 0;
+
+    // 1. Live __newindex proxies + HostTx coalescing + read-your-own-writes + LuaLiveEngine apply_tx.
+    var live_src: str =
+    "local term = require('term')\n" +
+    "term.colors.bg = '#101010'\n" +
+    "term.on.resize(function(ev)\n" +
+    "  term.batch(function()\n" +
+    "    term.colors.bg = '#1e1e2e'\n" +
+    "    term.colors.fg = '#cdd6f4'\n" +
+    "    term.colors.palette[1] = '#f38ba8'\n" +
+    "    term.window.opacity = 88\n" +
+    "    term.layout.col_delta = -1\n" +
+    "    term.layout.row_delta = -1\n" +
+    "  end)\n" +
+    "  assert(term.colors.bg == '#1e1e2e')\n" +
+    "  assert(term.window.opacity == 88)\n" +
+    "end)\n";
+    var[mut] sr1: config::SessionLoadResult = config::apply_lua_session(app::default_config(), live_src, "init.lua", "/home/u", true);
+    var[mut] cfg1: app::Config = sr1.load.cfg;
+    var[mut] scr1: grid::Screen = grid::new_screen(80, 24, cfg1.fg_rgb, cfg1.bg_rgb);
+    var[mut] eng1: lrt::LuaLiveEngine = lrt::init_live_engine([mut, bor]sr1.rt, cfg1, 0, false);
+    var _e1: vec[str] = config::fire_lua_event([mut, bor]sr1.rt, app::WATCH_RESIZE, 1, 1, "t", "/", 80, 24, true, "", "", "", "", "", "", "");
+    var tx1: ltx::HostTx = lapi::drain_tx_from_vm([mut, bor]sr1.rt.vm);
+    var eff1: lrt::BridgeEffects = eng1.apply_tx([bor]tx1, [mut, bor]cfg1, [mut, bor]scr1, 1000);
+    eng1.close();
+    bad = bad + expect_true(
+        "Dynamic Lua 1: live __newindex proxies emit coalesced HostTx and mutate Config, Screen, and LayoutAdjust",
+        (not sr1.load.had_errors) and .len(_e1) == 0 and eff1.colors_changed and eff1.grid_changed
+        and cfg1.bg_rgb == 0x1e1e2e and cfg1.fg_rgb == 0xcdd6f4 and cfg1.palette[1] == 0xf38ba8
+        and cfg1.opacity == 88 and eng1.layout_adj.col_delta == -1 and eng1.layout_adj.row_delta == -1
+        and scr1.default_bg == 0x1e1e2e
+    );
+
+    // 2. Data codecs (JSON/TOML/KV), OKLCH color math, and apply_wal on both lule (array) & pywal (map) schemas.
+    var wal_src: str =
+    "local term = require('term')\n" +
+    "term.on.title(function()\n" +
+    "  local lule = term.json.decode('{\"special\":{\"background\":\"#11121a\",\"foreground\":\"#e0e4fc\",\"cursor\":\"#7aa2f7\"},\"colors\":[\"#15161e\",\"#f7768e\",\"#9ece6a\"]}')\n" +
+    "  term.color.apply_wal(lule, { derive_selection = true })\n" +
+    "  local mixed = term.color.mix('#000000', '#ffffff', 0.5, 'oklab')\n" +
+    "  assert(type(mixed) == 'string' and #mixed == 7)\n" +
+    "  local cr = term.color.contrast('#ffffff', '#000000')\n" +
+    "  assert(cr > 20.0)\n" +
+    "  assert(term.color.is_dark('#11121a') == true)\n" +
+    "  local rf = term.color.readable_fg('#11121a', '#000000', '#ffffff')\n" +
+    "  assert(rf == '#ffffff')\n" +
+    "  local td = term.toml.decode('[theme]\\nname = \"tokyonight\"\\nopacity = 90\\n')\n" +
+    "  assert(td.theme.name == 'tokyonight' and td.theme.opacity == 90)\n" +
+    "  local kd = term.kv.decode('FOO=bar\\nNUM=42\\n')\n" +
+    "  assert(kd.FOO == 'bar' and kd.NUM == '42')\n" +
+    "end)\n";
+    var[mut] sr2: config::SessionLoadResult = config::apply_lua_session(app::default_config(), wal_src, "init.lua", "/home/u", true);
+    var[mut] cfg2: app::Config = sr2.load.cfg;
+    var[mut] scr2: grid::Screen = grid::new_screen(80, 24, cfg2.fg_rgb, cfg2.bg_rgb);
+    var[mut] eng2: lrt::LuaLiveEngine = lrt::init_live_engine([mut, bor]sr2.rt, cfg2, 0, false);
+    var e2: vec[str] = config::fire_lua_event([mut, bor]sr2.rt, app::WATCH_TITLE, 1, 1, "t", "/", 80, 24, true, "", "", "", "", "", "", "");
+    var tx2: ltx::HostTx = lapi::drain_tx_from_vm([mut, bor]sr2.rt.vm);
+    var eff2: lrt::BridgeEffects = eng2.apply_tx([bor]tx2, [mut, bor]cfg2, [mut, bor]scr2, 1000);
+    eng2.close();
+    bad = bad + expect_true(
+        "Dynamic Lua 2: JSON/TOML/KV decoders, OKLCH color math, WCAG contrast, and apply_wal work",
+        (not sr2.load.had_errors) and .len(e2) == 0 and eff2.colors_changed
+        and cfg2.bg_rgb == 0x11121a and cfg2.fg_rgb == 0xe0e4fc and cfg2.cursor_rgb == 0x7aa2f7
+        and cfg2.palette[0] == 0x15161e and cfg2.palette[1] == 0xf7768e and cfg2.palette[2] == 0x9ece6a
+        and cfg2.sel_bg_rgb >= 0
+    );
+
+    // 3. Real-time inotify WatchRegistry (atomic temp-file rename + debounce + FNV-64 dedupe + text-only Lua sandbox).
+    var wdir: str = "/tmp/term-test-watch-dyn";
+    var _rmw: int = test_rm_rf(wdir);
+    var _mkw: int = test_mkdir(wdir);
+    var wjson: str = wdir + "/colors.json";
+    var wtmp: str = wdir + "/colors.json.tmp";
+    var _wf1: int = std::fs::write_file(wjson, "{\"special\":{\"background\":\"#112233\",\"foreground\":\"#ddeeff\"},\"colors\":[\"#010203\"]}");
+    var watch_src: str =
+    "local term = require('term')\n" +
+    "term.watch.json('" + wjson + "', { debounce_ms = 10, immediate = true }, function(data, ev)\n" +
+    "  if data then term.color.apply_wal(data) end\n" +
+    "end)\n";
+    var[mut] sr3: config::SessionLoadResult = config::apply_lua_session(app::default_config(), watch_src, "init.lua", "/home/u", true);
+    var[mut] cfg3: app::Config = sr3.load.cfg;
+    var[mut] scr3: grid::Screen = grid::new_screen(80, 24, cfg3.fg_rgb, cfg3.bg_rgb);
+    var[mut] eng3: lrt::LuaLiveEngine = lrt::init_live_engine([mut, bor]sr3.rt, cfg3, 0, false);
+    var itx3: ltx::HostTx = eng3.fire_immediate_vm([mut, bor]sr3.rt, 1000);
+    var _ieff3: lrt::BridgeEffects = eng3.apply_tx([bor]itx3, [mut, bor]cfg3, [mut, bor]scr3, 1000);
+    var bg_after_init: int = cfg3.bg_rgb;
+
+    // Atomic rename with updated color triggers inotify watch on parent dir.
+    var _wf2: int = std::fs::write_file(wtmp, "{\"special\":{\"background\":\"#445566\",\"foreground\":\"#ffffff\"},\"colors\":[\"#040506\"]}");
+    var _mv: int = std::os::shell("mv '" + wtmp + "' '" + wjson + "'");
+    eng3.wreg.drain_inotify(1050);
+    var rfires3: vec[lwatch::WatchFire] = eng3.wreg.collect_ready(1100);
+    var[mut] wfi: int = 0;
+    loop (wfi < .len(rfires3)) { lapi::dispatch_watch_fire([mut, bor]sr3.rt.vm, rfires3[wfi]); wfi = wfi + 1; };
+    var utx3: ltx::HostTx = lapi::drain_tx_from_vm([mut, bor]sr3.rt.vm);
+    var _ueff3: lrt::BridgeEffects = eng3.apply_tx([bor]utx3, [mut, bor]cfg3, [mut, bor]scr3, 1100);
+
+    // Same content hash is deduplicated.
+    var _wf3: int = std::fs::write_file(wtmp, "{\"special\":{\"background\":\"#445566\",\"foreground\":\"#ffffff\"},\"colors\":[\"#040506\"]}");
+    var _mv2: int = std::os::shell("mv '" + wtmp + "' '" + wjson + "'");
+    eng3.wreg.drain_inotify(1200);
+    var dedup_fires: vec[lwatch::WatchFire] = eng3.wreg.collect_ready(1250);
+
+    // Sandboxed Lua data loader refuses binary bytecode chunks.
+    var bin_res: ldata::JsonDecodeResult = ldata::lua_data_decode_to_lval([mut, bor]sr3.rt.vm, .byte_to_str(27) + "LuaQ", "=bin_test");
+    eng3.close();
+    var _rmw2: int = test_rm_rf(wdir);
+    bad = bad + expect_true(
+        "Dynamic Lua 3: inotify WatchRegistry handles immediate load, atomic rename, debounce, FNV-64 dedupe, and bytecode refusal",
+        bg_after_init == 0x112233 and .len(rfires3) == 1 and cfg3.bg_rgb == 0x445566
+        and .len(dedup_fires) == 0 and (not bin_res.ok)
+    );
+
+    // 4. TimerRegistry (after, every, debounce, cancel, collect_due).
+    var[mut] treg: lwatch::TimerRegistry = lwatch::new_timer_registry();
+    var tid_a: str = treg.schedule_after(10, 50, 1000);
+    var tid_e: str = treg.schedule_every(20, 40, 1000);
+    var tid_d: str = treg.schedule_debounce("save", 30, 60, 1000);
+    var _d2: str = treg.schedule_debounce("save", 30, 60, 1030);
+    var due1: vec[int] = treg.collect_due(1045);
+    var due2: vec[int] = treg.collect_due(1085);
+    var _cn: bol = treg.cancel(tid_e);
+    var due3: vec[int] = treg.collect_due(1200);
+    bad = bad + expect_true(
+        "Dynamic Lua 4: TimerRegistry handles after, every, debounce reset, and cancel accurately",
+        .len(tid_a) > 0 and .len(tid_d) > 0 and .len(due1) == 1 and due1[0] == 20
+        and .len(due2) == 2 and .len(due3) == 1 and due3[0] == 30
+    );
+
+    // 5. LayoutAdjust insets + reversible RuleEngine (oslo / multiplexer enter, fold, leave, revert).
+    var ladj_base: layout::LayoutAdjust = layout::default_layout_adjust();
+    var ag_base: layout::AdjustedGrid = layout::compute_grid_adjusted(800, 480, 0, 0, 0, 0, 10, 20, 0, ladj_base);
+    var[mut] ladj_mux: layout::LayoutAdjust = layout::default_layout_adjust();
+    ladj_mux.inset_cell_right = 1;
+    ladj_mux.inset_cell_bottom = 1;
+    var ag_mux: layout::AdjustedGrid = layout::compute_grid_adjusted(800, 480, 0, 0, 0, 0, 10, 20, 0, ladj_mux);
+
+    var rules_src: str =
+    "local term = require('term')\n" +
+    "term.state.events = ''\n" +
+    "term.rules.oslo_sh = { priority = 10, match = { shell = 'oslo' }, apply = { ['cursor.shape'] = 'bar' } }\n" +
+    "term.rules.mux_pad = {\n" +
+    "  priority = 20,\n" +
+    "  match = { in_mux = true },\n" +
+    "  apply = { ['window.opacity'] = 92, layout = { inset_cells = { right = 1, bottom = 1 } } },\n" +
+    "  on_enter = function() term.state.events = term.state.events .. 'E' end,\n" +
+    "  on_leave = function() term.state.events = term.state.events .. 'L' end,\n" +
+    "}\n";
+    var[mut] sr5: config::SessionLoadResult = config::apply_lua_session(app::default_config(), rules_src, "init.lua", "/home/u", true);
+    var[mut] reng5: lrules::RuleEngine = lrules::new_rule_engine();
+    lapi::sync_rules_from_vm([bor]sr5.rt.vm, [mut, bor]reng5);
+    var ctx_in: ltx::RuleContext = {
+        shell_name = "oslo", fg_name = "hexe", fg_cmdline = "hexe", cwd = "/tmp", title = "term",
+        in_mux = true, mux_name = "hexe", in_ssh = false, in_alt_screen = false,
+        at_prompt = true, focused = true, color_scheme = 1, cols = 80, rows = 24,
+    };
+    var res_in: lrules::RuleEvalResult = lapi::eval_rule_engine([mut, bor]sr5.rt.vm, [mut, bor]reng5, ctx_in);
+    var ctx_out: ltx::RuleContext = {
+        shell_name = "oslo", fg_name = "oslo", fg_cmdline = "oslo", cwd = "/tmp", title = "term",
+        in_mux = false, mux_name = "", in_ssh = false, in_alt_screen = false,
+        at_prompt = true, focused = true, color_scheme = 1, cols = 80, rows = 24,
+    };
+    var res_out: lrules::RuleEvalResult = lapi::eval_rule_engine([mut, bor]sr5.rt.vm, [mut, bor]reng5, ctx_out);
+    bad = bad + expect_true(
+        "Dynamic Lua 5: LayoutAdjust shrinks grid by cell insets and RuleEngine folds and reverts rules cleanly",
+        ag_base.cols == 80 and ag_base.rows == 24 and ag_mux.cols == 79 and ag_mux.rows == 23
+        and res_in.changed and .len(res_in.active_names) == 2 and res_in.has_layout
+        and res_in.effective_layout.inset_cell_right == 1 and res_in.effective_layout.inset_cell_bottom == 1
+        and .len(res_in.enter_cbs) == 1
+        and res_out.changed and .len(res_out.active_names) == 1 and (not res_out.has_layout) and .len(res_out.leave_cbs) == 1
+    );
+
+    // 6. Spatial VT protocol hooks (OSC at col/row with line_text + swallow/reply + output line hook).
+    var hook_src: str =
+    "local term = require('term')\n" +
+    "term.on.osc({ id = 'top_osc', code = 7701, row = { 0, 2 }, col = { 5, 20 } }, function(ev)\n" +
+    "  if ev.body == 'ping' and string.find(ev.line_text, 'hello', 1, true) then\n" +
+    "    return { handled = true, reply = 'PONG:' .. ev.col .. ',' .. ev.row }\n" +
+    "  end\n" +
+    "end)\n" +
+    "term.on.output({ id = 'err_watch', pattern = '*FATAL*' }, function(ev)\n" +
+    "  term.ui.toast('Caught: ' .. ev.line_text, { level = 'error' })\n" +
+    "end)\n";
+    var[mut] sr6: config::SessionLoadResult = config::apply_lua_session(app::default_config(), hook_src, "init.lua", "/home/u", true);
+    var[mut] scr6: grid::Screen = grid::new_screen(80, 24, 0xffffff, 0x000000);
+    var[mut] cfg6: app::Config = sr6.load.cfg;
+    var[mut] eng6: lrt::LuaLiveEngine = lrt::init_live_engine([mut, bor]sr6.rt, cfg6, 0, false);
+    eng6.sync_screen_mask([mut, bor]scr6);
+    var esc_s: str = .byte_to_str(27);
+    var bel_s: str = .byte_to_str(7);
+    // Write "hello world" so cursor is at col=11, row=0, then emit OSC 7701;ping BEL, then a FATAL line + newline.
+    var seq6: vec[int] = sbytes("hello world" + esc_s + "]7701;ping" + bel_s + "\r\nFATAL build error\r\n");
+    scr6.feed([bor]seq6);
+    var pevs6: vec[shooks::ProtoHookEvent] = scr6.hooks.take_events();
+    var olines6: vec[str] = scr6.hooks.output_lines;
+    var orows6: vec[int] = scr6.hooks.output_rows;
+    var oabs6: vec[int] = scr6.hooks.output_abs_rows;
+    scr6.hooks.clear_output_lines();
+    var hout6: lrt::HookTurnOut = eng6.process_screen_hooks_vm(
+        [mut, bor]sr6.rt, [bor]pevs6, [bor]olines6, [bor]orows6, [bor]oabs6,
+        false, scr6.default_fg, scr6.default_bg, scr6.cwd, scr6.title, false, false, false, false, 2000,
+    );
+    var _heff6: lrt::BridgeEffects = eng6.apply_tx([bor]hout6.tx_out, [mut, bor]cfg6, [mut, bor]scr6, 2000);
+    eng6.close();
+    bad = bad + expect_true(
+        "Dynamic Lua 6: spatial OSC hook captures col/row/line_text with reply and output hook triggers toast",
+        .len(pevs6) == 1 and pevs6[0].col == 11 and pevs6[0].row == 0
+        and .len(hout6.pty_replies) == 1 and hout6.pty_replies[0] == "PONG:11,0"
+        and eng6.ui_st.toast.active and std::strn::contains(eng6.ui_st.toast.text, "FATAL")
+    );
+
+    // 7. Live Screen queries, key/mouse closures, and LuaUiState modal fuzzy filter + callback.
+    var ui_src: str =
+    "local term = require('term')\n" +
+    "term.keys['ctrl+shift+k'] = function()\n" +
+    "  local hits = term.screen.search('needle')\n" +
+    "  term.ui.choose({ { label = 'alpha', value = 'a' }, { label = 'beta_hit_' .. #hits, value = 'b' } }, { prompt = 'Pick' }, function(choice)\n" +
+    "    if choice then term.win.set_title('picked:' .. choice.label) end\n" +
+    "  end)\n" +
+    "end\n";
+    var[mut] sr7: config::SessionLoadResult = config::apply_lua_session(app::default_config(), ui_src, "init.lua", "/home/u", true);
+    var[mut] cfg7: app::Config = sr7.load.cfg;
+    var[mut] scr7: grid::Screen = grid::new_screen(40, 10, 0xffffff, 0x000000);
+    var f7: vec[int] = sbytes("first line\r\nhere is a needle!\r\n");
+    scr7.feed([bor]f7);
+    var[mut] eng7: lrt::LuaLiveEngine = lrt::init_live_engine([mut, bor]sr7.rt, cfg7, 0, false);
+    lapi::sync_screen_to_vm([mut, bor]sr7.rt.vm, [bor]scr7);
+    var ev7: int = lheap::table_new([mut, bor]sr7.rt.vm, 0, 2);
+    var ok_k7: bol = lapi::invoke_key_closure([mut, bor]sr7.rt.vm, "ctrl+shift+k", ev7);
+    var tx7a: ltx::HostTx = lapi::drain_tx_from_vm([mut, bor]sr7.rt.vm);
+    var _e7a: lrt::BridgeEffects = eng7.apply_tx([bor]tx7a, [mut, bor]cfg7, [mut, bor]scr7, 3000);
+    var modal_opened: bol = eng7.ui_st.modal.kind == lui::MODAL_CHOOSE and .len(eng7.ui_st.modal.filtered) == 2;
+    // Type 'b' to fuzzy-filter to 'beta_hit_1', then press Enter to invoke callback.
+    var _t1: ltx::HostTx = eng7.handle_modal_key_vm([mut, bor]sr7.rt, 48, 98, 3010);
+    var filt_len: int = .len(eng7.ui_st.modal.filtered);
+    var tx7b: ltx::HostTx = eng7.handle_modal_key_vm([mut, bor]sr7.rt, input::KEY_ENTER, 13, 3020);
+    var eff7b: lrt::BridgeEffects = eng7.apply_tx([bor]tx7b, [mut, bor]cfg7, [mut, bor]scr7, 3020);
+    eng7.close();
+    bad = bad + expect_true(
+        "Dynamic Lua 7: key closure queries live term.screen.search and drives interactive choose modal callback",
+        (not sr7.load.had_errors) and ok_k7 and modal_opened and filt_len == 1
+        and eng7.ui_st.modal.kind == lui::MODAL_NONE and eff7b.has_win_title and eff7b.win_title == "picked:beta_hit_1"
+    );
+
+    // 8. Cross-process LiveRpcServer + __stream Unix socket multi-call round-trip.
+    var sock_p: str = "/tmp/term-test-live-rpc.sock";
+    var _rm_s: int = test_rm_rf(sock_p);
+    var[mut] rpc_srv: lrpc::LiveRpcServer = lrpc::open_live_rpc_server(sock_p);
+    var srv_ok: bol = rpc_srv.listen_fd >= 0;
+    var[mut] rpc_ok_all: bol = false;
+    if (srv_ok) {
+        var cfd: int = std::unix::connect(sock_p, std::unix::SOCK_STREAM);
+        rpc_srv.accept_pending(4000);
+        if (cfd >= 0 and .len(rpc_srv.clients) == 1) {
+            var sfd: int = rpc_srv.clients[0].fd;
+            var snap8: ltx::HostSnapshot = {
+                pid = 777, now_ms = 4000, listen_on = "", cols = 100, rows = 30, fb_w = 1000, fb_h = 600,
+                cell_w = 10, cell_h = 20, scale_120 = 120, dpi = 96, focused = true, fullscreen = false,
+                maximized = false, opacity = 95, in_alt_screen = false, at_prompt = true, color_scheme = 1,
+                title = "rpc-term", cwd = "/work", cursor_col = 0, cursor_row = 0, cursor_abs_row = 0,
+                cursor_visible = true, cursor_shape = 0, sb_rows = 0, sb_cap = 1000, view_offset = 0,
+                extra_cursors = 0, clipboard_text = "", primary_text = "", selection_active = false,
+                selection_text = "", mode_bracketed_paste = false, mode_focus_events = false, mode_mouse = 0,
+                mode_kitty_kbd = 0, mode_sync_output = false, mode_paste_5522 = false,
+                proc = proc::empty_proc_snapshot(), layout = layout::default_layout_adjust(),
+            };
+            // Send 3 sequential framed requests on the SAME persistent socket: info, layout update, unknown verb.
+            var f1: vec[u8] = lrpc::encode_frame("{\"call\":\"info\",\"args\":[]}");
+            var f2: vec[u8] = lrpc::encode_frame("{\"call\":\"layout\",\"args\":[{\"col_delta\":-2}]}");
+            var f3: vec[u8] = lrpc::encode_frame("{\"call\":\"bogus_verb\",\"args\":[]}");
+            var _w1: int = std::unix::write(cfd, f1);
+            var _w2: int = std::unix::write(cfd, f2);
+            var _w3: int = std::unix::write(cfd, f3);
+
+            var raw_srv: vec[u8] = std::unix::read(sfd, 8192);
+            var[mut] replies8: vec[str] = {};
+            var[mut] tx_ops_cnt: int = 0;
+            var[mut] off: int = 0;
+            loop (off + 4 <= .len(raw_srv)) {
+                var[mut] hdr: vec[u8] = { raw_srv[off], raw_srv[off + 1], raw_srv[off + 2], raw_srv[off + 3] };
+                var fl: int = lrpc::decode_frame_len([bor]hdr);
+                if (fl < 0 or off + 4 + fl > .len(raw_srv)) { break; } else {};
+                var[mut] bb: vec[u8] = {};
+                var[mut] bi: int = 0;
+                loop (bi < fl) { bb.push(raw_srv[off + 4 + bi]); bi = bi + 1; };
+                off = off + 4 + fl;
+                var rq: lrpc::RpcRequest = lrpc::parse_rpc_request(.str_from_bytes(bb));
+                var dp: lrpc::LiveRpcDispatchOut = lrpc::dispatch_live_verb(rq, snap8, app::VERSION);
+                replies8.push(dp.reply_json);
+                tx_ops_cnt = tx_ops_cnt + .len(dp.tx_out.ops);
+            };
+            rpc_ok_all = .len(replies8) == 3
+            and std::strn::contains(replies8[0], "\"ok\":true") and std::strn::contains(replies8[0], "\"title\":\"rpc-term\"")
+            and std::strn::contains(replies8[1], "\"ok\":true") and tx_ops_cnt == 1
+            and std::strn::contains(replies8[2], "\"ok\":false") and std::strn::contains(replies8[2], "no such call");
+            var _cl_c: int = std::unix::close(cfd);
+        } else {};
+    } else {};
+    rpc_srv.close();
+    var _rm_s2: int = test_rm_rf(sock_p);
+    var stub_src: str = lrpc::term_client_stub_lua();
+    bad = bad + expect_true(
+        "Dynamic Lua 8: LiveRpcServer + Unix socket framing handle multi-call persistent session and plain-Lua client stub",
+        srv_ok and rpc_ok_all and std::strn::contains(stub_src, "connect") and std::strn::contains(stub_src, "verbs")
+    );
+
+    return bad;
+};

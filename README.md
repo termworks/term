@@ -1,6 +1,6 @@
 # term
 
-A minimal, low-level terminal emulator written in **FOL 0.3.5** that runs as a single binary in two modes:
+A minimal, low-level terminal emulator written in **FOL 0.3.14** that runs as a single binary in two modes:
 
 1. **Desktop Wayland window** (default when `WAYLAND_DISPLAY` is set) using a pure-FOL Wayland wire protocol client.
 2. **Linux Boot VT & Login Console** (`--kms --login`) directly on DRM/KMS + `libseat` + `evdev`, replacing kernel `fbcon` + `getty@tty1.service` at the `systemd` handoff.
@@ -13,7 +13,7 @@ A minimal, low-level terminal emulator written in **FOL 0.3.5** that runs as a s
 - **Keyboard, IME & Mouse**: `libxkbcommon` with dead keys & Compose sequences, full Kitty Keyboard Protocol flags `1..31` + per-screen stacks + `modifyOtherKeys`, Wayland `zwp_text_input_v3` IME with inline preedit, and complete mouse reporting (`?9`/`?1000`/`?1002`/`?1003`/`?1005`/`?1006`/`?1015`/`?1016` SGR-pixels + `Shift` bypass).
 - **Pure-FOL Wayland & D-Bus Integration**: True fractional HiDPI (`wp_fractional_scale_v1` + `wp_viewport`), server-side cursor shapes (`wp_cursor_shape_v1` + `OSC 22`), primary selection (`zwp_primary_selection_v1`), Drag-and-Drop (`wl_data_device`), `xdg_activation_v1`, `xdg_system_bell_v1`, `org_kde_kwin_blur_manager`, `zwlr_layer_shell_v1` quick-terminal/panel (`--quick-terminal`), and zero-header `dlopen` `sd-bus` for `org.freedesktop.Notifications` + `org.freedesktop.appearance.color-scheme` (`Mode ?2031`).
 - **Complete OSC Ecosystem**: `OSC 0/2` title, `OSC 4/104/10-19/21/110-119/30001/30101` dynamic palette & color stack, `OSC 7` cwd, `OSC 8` interned hyperlinks + URL preview toast, `OSC 9;4` GPU progress bar, `OSC 9`/`777`/`99` desktop notifications, `OSC 22` pointer shapes, `OSC 52` & `OSC 5522` rich multi-MIME clipboard, `OSC 66` text sizing, `OSC 133`/`1337`/`7501` shell integration, and `OSC 5113` TTY file transfer.
-- **Daily-Driver UX, Lua Config, Plugins & IPC**: Full embedded Lua 5.4 (`luna`) configuration (`~/.config/term/init.lua`) with Neovim-style runtimepath plugin discovery (`lua/`, `plugin/**/*.lua`, `pack/*/start/*`, `after/plugin/`, `--noplugin`, `--clean`), live Lua event hooks (`term.on.*`), 15 built-in dark/light themes + Lua themes + automatic OS dark/light theme sync, `inotify`/`SIGUSR1` hot-reload, configurable keybind & modal key-table engine, rectangular selection, Thompson NFA regex search & markers, keyboard hints (`Ctrl+Shift+O`), paste safety & safe-close overlays, live 4-tab VT Inspector (`Ctrl+Shift+I`), fuzzy Command Palette (`Ctrl+Shift+P`), lightweight native tabs (`Ctrl+Shift+T`), Unix socket & `DCS @term-cmd` Remote Control (`term @ ...`), `--single-instance`, `xterm-term` terminfo, and zero-config `bash`/`zsh`/`fish`/`oslo` shell integration.
+- **Daily-Driver UX, Dynamic Lua Engine, Plugins & Cross-Process RPC**: Full embedded Lua 5.4 (`luna`) configuration (`~/.config/term/init.lua`) with live reactive `__newindex` proxies + atomic `HostTx` flush, real-time `inotify` watchers (`term.watch.{file,json,lua,toml,kv,lines,dir,source}`) + OKLCH `term.color.apply_wal(...)` (supporting `lule` & `pywal`), `/proc` process/multiplexer/SSH detection with reversible `term.rules` and dynamic `term.layout` cell/px insets, zero-cost spatial VT hooks (`term.on.{osc,dcs,apc,csi,output}` with `col`/`row`/`line_text` + swallow/rewrite/reply), live `term.screen.*`/`term.win.*`/`term.proc.*`/`term.ui.{toast,confirm,choose,input,overlays}` kittens + closure key/mouse maps, Neovim-style runtimepath plugin discovery (`lua/`, `plugin/**/*.lua`, `pack/*/start/*`, `after/plugin/`, `--noplugin`, `--clean`), cross-process `term.live` 14-verb Unix RPC (`term api`, `term lua-api`), 15 built-in dark/light themes + automatic OS theme sync, `inotify`/`SIGUSR1` hot-reload, modal key tables, Thompson NFA regex search & markers, keyboard hints (`Ctrl+Shift+O`), live 4-tab VT Inspector (`Ctrl+Shift+I`), fuzzy Command Palette (`Ctrl+Shift+P`), lightweight native tabs (`Ctrl+Shift+T`), Unix socket & `DCS @term-cmd` Remote Control (`term @ ...`), `--single-instance`, `xterm-term` terminfo, and zero-config `bash`/`zsh`/`fish`/`oslo` shell integration.
 - **Bare-Metal Linux Boot VT (`--kms --login --vt N`)**: `libseat` VT switching (`Ctrl+Alt+F1..F12`), `libudev`/`evdev` live hotplug, EDID physical DPI, and PAM auth (`nix/term-vt.nix`).
 
 ## Build & Run
@@ -30,6 +30,8 @@ Desktop, Quick-Terminal, IPC & CLI Utilities:
 .fol/install/bin/term --theme tokyonight --font "IosevkaTerm Nerd Font Mono" --font-size 16
 .fol/install/bin/term --quick-terminal --edge top
 .fol/install/bin/term @ ls                          # remote control IPC
+.fol/install/bin/term api info                      # live cross-process JSON RPC
+.fol/install/bin/term lua-api                       # plain-Lua sibling client stub
 .fol/install/bin/term +show-config                  # resolved active Lua config
 .fol/install/bin/term +validate-config              # validate init.lua, modules & plugins
 .fol/install/bin/term +list-themes                  # list themes with color swatches
@@ -54,10 +56,25 @@ term.window.height = 640
 term.window.padding = 12
 term.cursor.shape = "block"
 term.keys["ctrl+shift+r"] = "reload_config"
-term.on.title(function(ev)
-    -- handle title changes in Lua
-end)
+
+-- Live pywal / lule palette watcher (real-time inotify + atomic rename safe):
+-- term.watch.json("~/.cache/lule/colors.json", function(data)
+--     if data then term.color.apply_wal(data, { derive_selection = true }) end
+-- end)
+
+-- Dynamic reversible context rules (shell, fg process, multiplexer, SSH):
+-- term.rules.mux = {
+--     match = { in_mux = true },
+--     apply = { layout = { inset_cells = { right = 1, bottom = 1 } } },
+-- }
+
+-- Spatial VT protocol hooks (col/row/line_text + swallow/reply):
+-- term.on.osc({ code = 7701, row = { 0, 2 } }, function(ev)
+--     return { handled = true, reply = "\27]7701;ack\7" }
+-- end)
 ```
+
+See ready-to-use showcase plugins in [`config/plugins/`](config/plugins/) (`lule_wal.lua`, `mux_layout.lua`, `osc_triggers.lua`, `cmd_picker.lua`).
 
 ## Linux Boot VT & NixOS Rollout
 

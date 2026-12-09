@@ -25,10 +25,17 @@ term.clipboard.paste_protection = true
 term.clipboard.quote_urls_at_prompt = true
 term.selection.copy_on_select = "clipboard"
 
--- Keybindings (keyed map: last write wins, false or "unbind" removes a default).
+-- Keybindings (keyed map: accepts action strings, Lua closures, or false to unbind).
 term.keys["ctrl+shift+r"] = "reload_config"
 
--- Event hooks (repeatable: accepts a Lua function or a shell command string).
--- term.on.title(function(ev)
---     -- ev = { event, pid, tab_id, title, cwd, cols, rows, focused, ... }
--- end)
+-- Dynamic live watchers, context rules, spatial OSC hooks, and kittens live in config/plugins/:
+--   term.watch.json("~/.cache/lule/colors.json", function(ev)
+--     if ev.data then term.color.apply_wal(ev.data, { derive_selection = true }) end
+--   end)
+--   term.rules.mux = {
+--     match = { in_mux = true },
+--     apply = { layout = { inset_cells = { right = 1, bottom = 1 } } },
+--   }
+--   term.on.osc({ code = 7701, row = { 0, 2 } }, function(ev)
+--     return { handled = true, reply = "\27]7701;ack\7" }
+--   end)
