@@ -70,6 +70,50 @@ fun (WaylandCtx[bor])compute_adjusted_grid(pcfg: app::Config, ladj: layout::Layo
     );
 };
 
+pro (WaylandCtx[mut, bor])compute_adjusted_grid_lua(pcfg: app::Config, ladj: layout::LayoutAdjust): layout::AdjustedGrid = {
+    var[mut] ag: layout::AdjustedGrid = self.compute_adjusted_grid(pcfg, ladj);
+    if (self.watchers.lua_rt.active) {
+        var fw: int = self.client.width;
+        var fh: int = self.client.height;
+        var ov: lapi::GridLayoutOverride = lapi::intercept_grid_layout(
+            [mut, bor]self.watchers.lua_rt.vm, fw, fh, pcfg.cell_w, pcfg.cell_h,
+            ag.cols, ag.rows, ag.pad_left, ag.pad_top, ag.pad_right, ag.pad_bottom,
+        );
+        if (ov.overridden) {
+            ag.cols = ov.cols;
+            ag.rows = ov.rows;
+            ag.pad_left = ov.pad_left;
+            ag.pad_top = ov.pad_top;
+            ag.pad_right = ov.pad_right;
+            ag.pad_bottom = ov.pad_bottom;
+        } else {};
+    } else {};
+    return ag;
+};
+
+// Synchronize current HostSnapshot and visible Screen cells/lines/prompts into the Lua VM.
+pro (WaylandCtx[mut, bor])sync_lua_state(cfg: app::Config, live[bor]: lrt::LuaLiveEngine): non = {
+    if (not self.watchers.lua_rt.active) { return; } else {};
+    var snap: ltx::HostSnapshot = self.build_lua_snapshot(cfg, live);
+    var sb: lapi::ScreenSyncBundle = lapi::capture_screen_bundle([bor]self.screen);
+    lapi::sync_snapshot_to_vm([mut, bor]self.watchers.lua_rt.vm, snap);
+    lapi::sync_screen_bundle_to_vm([mut, bor]self.watchers.lua_rt.vm, [bor]sb);
+    return;
+};
+
+// Register any Lua term.watch.dbus match filters on the live D-Bus connection.
+pro sync_dbus_watches(db[mut, bor]: dbus::DbusClient, live[bor]: lrt::LuaLiveEngine): non = {
+    var[mut] i: int = 0;
+    loop (i < .len(live.wreg.entries)) {
+        var e: lwatch::WatchSpec = live.wreg.entries[i];
+        if (e.active and e.kind == lwatch::WATCH_DBUS and .len(e.dbus_iface) > 0) {
+            db.add_signal_match(e.dbus_iface, e.dbus_member);
+        } else {};
+        i = i + 1;
+    };
+    return;
+};
+
 pro (WaylandCtx[mut, bor])apply_lua_grid_resize(
     master: int,
     cfg: app::Config,
@@ -77,7 +121,7 @@ pro (WaylandCtx[mut, bor])apply_lua_grid_resize(
     ladj: layout::LayoutAdjust,
     with_tabs: bol,
 ): non = {
-    var ag: layout::AdjustedGrid = self.compute_adjusted_grid(pcfg, ladj);
+    var ag: layout::AdjustedGrid = self.compute_adjusted_grid_lua(pcfg, ladj);
     var[mut] eff_rows: int = ag.rows;
     if (with_tabs) { eff_rows = .max(1, ag.rows - self.tabs.bar_rows()); } else {};
     if (ag.cols == self.screen.cols and eff_rows == self.screen.rows) { return; } else {};
@@ -97,12 +141,60 @@ pro (WaylandCtx[mut, bor])apply_lua_grid_resize(
     return;
 };
 
-pro (WaylandCtx[mut, bor])apply_lua_effects(
+pro (WaylandCtx[mut, bor])apply_lua_gpu_font_effects(
     eff: lrt::BridgeEffects,
-    db[mut, bor]: dbus::DbusClient,
+    gpu[mut, bor]: pgpu::GpuRenderer,
+    face[mut, bor]: pfont::FontFace,
     master: int,
     cfg[mut, bor]: app::Config,
     ladj: layout::LayoutAdjust,
+): non = {
+    if (eff.font_changed) {
+        var es: int = self.client.effective_scale_120();
+        var spx: int = scaled_font_px(cfg.font_size, es);
+        var _ff: int = pfont::set_family(face, cfg.font_family);
+        var _fs: int = pfont::set_size(face, spx);
+        render::apply_font_config(face, cfg);
+        cfg.cell_w = pfont::cell_w(face);
+        cfg.cell_h = pfont::cell_h(face);
+        pgpu::clear_atlas(gpu);
+        var pcfg: app::Config = cfg_for_phys(cfg, es);
+        self.apply_lua_grid_resize(master, cfg, pcfg, ladj, true);
+        self.st.set_full_upload(true);
+        self.client.mark_dirty();
+    } else {};
+    if (eff.shaders_changed) {
+        render::apply_gpu_config(gpu, cfg);
+        if (eff.shader_reload_req) {
+            var _rs: int = pgpu::reload_shaders(gpu);
+        } else {
+            var[mut] spaths: str = "";
+            var[mut] spi: int = 0;
+            loop (spi < .len(cfg.custom_shaders)) {
+                if (spi > 0) { spaths = spaths + "\n"; } else {};
+                spaths = spaths + cfg.custom_shaders[spi];
+                spi = spi + 1;
+            };
+            var _ss: int = pgpu::set_shaders(gpu, spaths, cfg.custom_shader_animation);
+        };
+        var[mut] ui: int = 0;
+        loop (ui < .len(eff.shader_uniform_names) and ui < .len(eff.shader_uniform_vals)) {
+            var fval: flt = std::strn::to_flt(eff.shader_uniform_vals[ui], 0.0);
+            pgpu::set_user_uniform(gpu, eff.shader_uniform_names[ui], fval);
+            ui = ui + 1;
+        };
+        self.st.set_full_upload(true);
+        self.client.mark_dirty();
+    } else {};
+    return;
+};
+
+pro (WaylandCtx[mut, bor])apply_lua_effects(
+    eff: lrt::BridgeEffects,
+    live[mut, bor]: lrt::LuaLiveEngine,
+    db[mut, bor]: dbus::DbusClient,
+    master: int,
+    cfg[mut, bor]: app::Config,
     base_font_size: int,
     base_opacity: int,
     allow_zoom_search: bol,
@@ -154,17 +246,18 @@ pro (WaylandCtx[mut, bor])apply_lua_effects(
     if (eff.notify_send) {
         var _nr: int = db.notify("lua-notify", eff.notify_title, eff.notify_body, eff.notify_urgency, "", 4000);
     } else {};
-    var[mut] si: int = 0;
-    loop (si < .len(eff.spawn_progs)) {
-        var _sp: int = std::os::spawn(eff.spawn_progs[si], eff.spawn_args[si]);
-        si = si + 1;
-    };
+    if (.len(eff.spawn_progs) > 0) {
+        live.launch_effect_spawns([bor]eff);
+    } else {};
+    if (.len(eff.screenshot_path) > 0) {
+        var _sc: bol = render::write_screen_screenshot(eff.screenshot_path, [bor]self.screen, cfg);
+    } else {};
     if (eff.keys_changed or eff.mouse_changed) {
         self.reload_input_tables(cfg);
     } else {};
     if (eff.grid_changed) {
         var pcfg: app::Config = cfg_for_phys(cfg, self.client.effective_scale_120());
-        self.apply_lua_grid_resize(master, cfg, pcfg, ladj, with_tabs);
+        self.apply_lua_grid_resize(master, cfg, pcfg, live.layout_adj, with_tabs);
     } else {};
     var[mut] ai: int = 0;
     loop (ai < .len(eff.run_actions)) {
@@ -210,23 +303,29 @@ pro (WaylandCtx[mut, bor])pump_lua_live(
     allow_zoom_search: bol,
     with_tabs: bol,
     now_ms: int,
-): non = {
+): lrt::BridgeEffects = {
+    var[mut] total_eff: lrt::BridgeEffects = lrt::empty_bridge_effects();
+
     // 1. Drain any pending HostTx queued by key/mouse closures or custom actions.
     if (self.st.pending_lua_tx) {
         self.st.set_pending_lua_tx(false);
         live.sync_vm_only([mut, bor]self.watchers.lua_rt, now_ms);
         live.sync_screen_mask([mut, bor]self.screen);
+        sync_dbus_watches(db, [bor]live);
         var ptx: ltx::HostTx = lapi::drain_tx_from_vm([mut, bor]self.watchers.lua_rt.vm);
         if (.len(ptx.ops) > 0) {
             var peff: lrt::BridgeEffects = live.apply_tx([bor]ptx, cfg, [mut, bor]self.screen, now_ms);
-            self.apply_lua_effects(peff, db, master, cfg, live.layout_adj, base_font_size, base_opacity, allow_zoom_search, with_tabs);
+            self.apply_lua_effects(peff, live, db, master, cfg, base_font_size, base_opacity, allow_zoom_search, with_tabs);
+            total_eff.merge(peff);
         } else {};
     } else {};
 
     // 2. Drain spatial VT protocol hooks (OSC/DCS/APC/CSI/output) and lifecycle flags.
     var has_hooks: bol = .len(self.screen.hooks.pending) > 0 or .len(self.screen.hooks.output_lines) > 0
-    or self.screen.hooks.cwd_changed or self.screen.hooks.alt_changed or self.screen.hooks.reset_occurred;
+    or self.screen.hooks.cwd_changed or self.screen.hooks.alt_changed
+    or self.screen.hooks.mode_changed or self.screen.hooks.reset_occurred;
     if (has_hooks) {
+        self.sync_lua_state(cfg, [bor]live);
         var pevs: vec[shooks::ProtoHookEvent] = self.screen.hooks.take_events();
         var olines: vec[str] = self.screen.hooks.output_lines;
         var orows: vec[int] = self.screen.hooks.output_rows;
@@ -234,10 +333,12 @@ pro (WaylandCtx[mut, bor])pump_lua_live(
         self.screen.hooks.clear_output_lines();
         var cwd_c: bol = self.screen.hooks.cwd_changed;
         var alt_c: bol = self.screen.hooks.alt_changed;
+        var mod_c: bol = self.screen.hooks.mode_changed;
         var rst_c: bol = self.screen.hooks.reset_occurred;
         var rst_h: bol = self.screen.hooks.reset_hard;
         self.screen.hooks.cwd_changed = false;
         self.screen.hooks.alt_changed = false;
+        self.screen.hooks.mode_changed = false;
         self.screen.hooks.reset_occurred = false;
         self.screen.hooks.reset_hard = false;
 
@@ -248,9 +349,10 @@ pro (WaylandCtx[mut, bor])pump_lua_live(
         var h_tit: str = self.screen.title;
         var hout: lrt::HookTurnOut = live.process_screen_hooks_vm(
             [mut, bor]self.watchers.lua_rt, [bor]pevs, [bor]olines, [bor]orows, [bor]oabs,
-            h_in_alt, h_dfg, h_dbg, h_cwd, h_tit, cwd_c, alt_c, rst_c, rst_h, now_ms,
+            h_in_alt, h_dfg, h_dbg, h_cwd, h_tit, cwd_c, alt_c, mod_c, rst_c, rst_h, now_ms,
         );
         live.sync_screen_mask([mut, bor]self.screen);
+        sync_dbus_watches(db, [bor]live);
         var[mut] ri: int = 0;
         loop (ri < .len(hout.pty_replies)) {
             var rb_u8: vec[u8] = .str_bytes(hout.pty_replies[ri]);
@@ -259,17 +361,21 @@ pro (WaylandCtx[mut, bor])pump_lua_live(
             ri = ri + 1;
         };
         var[mut] wi: int = 0;
-        loop (wi < .len(hout.rewritten_oscs)) {
-            self.screen.dispatch_osc_raw(hout.rewritten_oscs[wi]);
-            wi = wi + 1;
-        };
+        loop (wi < .len(hout.deferred_oscs)) { self.screen.dispatch_osc_raw(hout.deferred_oscs[wi]); wi = wi + 1; };
+        wi = 0;
+        loop (wi < .len(hout.deferred_dcs)) { self.screen.dispatch_dcs_raw(hout.deferred_dcs[wi]); wi = wi + 1; };
+        wi = 0;
+        loop (wi < .len(hout.deferred_apcs)) { self.screen.dispatch_apc_raw(hout.deferred_apcs[wi]); wi = wi + 1; };
+        wi = 0;
+        loop (wi < .len(hout.deferred_csis)) { self.screen.dispatch_csi_raw(hout.deferred_csis[wi]); wi = wi + 1; };
         if (.len(hout.tx_out.ops) > 0) {
             var heff: lrt::BridgeEffects = live.apply_tx([bor]hout.tx_out, cfg, [mut, bor]self.screen, now_ms);
-            self.apply_lua_effects(heff, db, master, cfg, live.layout_adj, base_font_size, base_opacity, allow_zoom_search, with_tabs);
+            self.apply_lua_effects(heff, live, db, master, cfg, base_font_size, base_opacity, allow_zoom_search, with_tabs);
+            total_eff.merge(heff);
         } else {};
     } else {};
 
-    // 3. Periodically snapshot foreground /proc tree and evaluate reversible context rules.
+    // 3. Periodically snapshot foreground /proc tree, evaluate context rules, refresh dynamic overlays, and tick.
     var r_cwd: str = self.screen.cwd;
     var r_tit: str = self.screen.title;
     var r_alt: bol = self.screen.in_alt;
@@ -284,7 +390,32 @@ pro (WaylandCtx[mut, bor])pump_lua_live(
     if (rtick.changed or .len(rtick.tx_out.ops) > 0) {
         live.sync_screen_mask([mut, bor]self.screen);
         var reff: lrt::BridgeEffects = live.apply_rule_tick([bor]rtick, cfg, [mut, bor]self.screen, now_ms);
-        self.apply_lua_effects(reff, db, master, cfg, live.layout_adj, base_font_size, base_opacity, allow_zoom_search, with_tabs);
+        self.apply_lua_effects(reff, live, db, master, cfg, base_font_size, base_opacity, allow_zoom_search, with_tabs);
+        total_eff.merge(reff);
     } else {};
-    return;
+
+    // 4. Poll async jobs + periodic 1s tick + dynamic overlay.render(snap).
+    if (self.watchers.lua_rt.active and (live.last_tick_ms == 0 or (now_ms - live.last_tick_ms) >= 1000)) {
+        live.last_tick_ms = now_ms;
+        self.sync_lua_state(cfg, [bor]live);
+        lapi::fire_lifecycle_hook([mut, bor]self.watchers.lua_rt.vm, "tick", "", "", "now_ms", now_ms);
+        if (lapi::refresh_dynamic_overlays([mut, bor]self.watchers.lua_rt.vm, [mut, bor]live.ui_st)) {
+            self.client.mark_dirty();
+        } else {};
+        var t_tx: ltx::HostTx = lapi::drain_tx_from_vm([mut, bor]self.watchers.lua_rt.vm);
+        if (.len(t_tx.ops) > 0) {
+            var teff: lrt::BridgeEffects = live.apply_tx([bor]t_tx, cfg, [mut, bor]self.screen, now_ms);
+            self.apply_lua_effects(teff, live, db, master, cfg, base_font_size, base_opacity, allow_zoom_search, with_tabs);
+            total_eff.merge(teff);
+        } else {};
+    } else {};
+
+    var job_tx: ltx::HostTx = live.poll_async_jobs_vm([mut, bor]self.watchers.lua_rt, now_ms);
+    if (.len(job_tx.ops) > 0) {
+        var jeff: lrt::BridgeEffects = live.apply_tx([bor]job_tx, cfg, [mut, bor]self.screen, now_ms);
+        self.apply_lua_effects(jeff, live, db, master, cfg, base_font_size, base_opacity, allow_zoom_search, with_tabs);
+        total_eff.merge(jeff);
+    } else {};
+
+    return total_eff;
 };

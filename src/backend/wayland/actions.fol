@@ -9,6 +9,19 @@ pro open_url_with_rules(raw_url: str, cfg: app::Config): non = {
     return;
 };
 
+pro (WaylandCtx[mut, bor])open_url_lua(raw_url: str, cfg: app::Config): non = {
+    var[mut] url: str = raw_url;
+    if (self.watchers.lua_rt.active) {
+        var cwd_s: str = self.screen.cwd;
+        var out: lapi::TextInterceptOut = lapi::intercept_open_url([mut, bor]self.watchers.lua_rt.vm, url, cwd_s);
+        self.st.set_pending_lua_tx(true);
+        if (out.vetoed) { return; } else {};
+        if (out.rewritten) { url = out.text; } else {};
+    } else {};
+    open_url_with_rules(url, cfg);
+    return;
+};
+
 pro (WaylandCtx[mut, bor])commit_paste_raw(master: int, cfg: app::Config, raw: str): non = {
     var at_prompt: bol = self.screen.shell.in_prompt and not self.screen.shell.cmd_running;
     var prepped: str = grid::prepare_paste_text(
@@ -22,16 +35,25 @@ pro (WaylandCtx[mut, bor])commit_paste_raw(master: int, cfg: app::Config, raw: s
 
 pro (WaylandCtx[mut, bor])handle_paste_text(master: int, cfg: app::Config, raw: str): non = {
     if (.len(raw) == 0) { return; } else {};
+    var[mut] text: str = raw;
+    if (self.watchers.lua_rt.active) {
+        var bp: bol = self.screen.bracketed_paste;
+        var pout: lapi::TextInterceptOut = lapi::intercept_paste([mut, bor]self.watchers.lua_rt.vm, text, bp, "clipboard");
+        self.st.set_pending_lua_tx(true);
+        if (pout.vetoed) { return; } else {};
+        if (pout.rewritten) { text = pout.text; } else {};
+        if (.len(text) == 0) { return; } else {};
+    } else {};
     var chk: grid::PasteCheck = grid::classify_paste(
-        raw, self.screen.bracketed_paste, cfg.clipboard_paste_protection, cfg.paste_confirm_large,
+        text, self.screen.bracketed_paste, cfg.clipboard_paste_protection, cfg.paste_confirm_large,
     );
     if (chk.needs_confirm) {
-        self.screen.open_paste_banner(raw, chk.reason, chk.line_count, chk.byte_len);
+        self.screen.open_paste_banner(text, chk.reason, chk.line_count, chk.byte_len);
         self.st.set_full_upload(true);
         self.client.mark_dirty();
         return;
     } else {};
-    self.commit_paste_raw(master, cfg, raw);
+    self.commit_paste_raw(master, cfg, text);
     return;
 };
 
@@ -74,7 +96,7 @@ pro (WaylandCtx[mut, bor])handle_hints_key(master: int, cfg: app::Config, evdev:
     self.client.mark_dirty();
     if (not out.matched or .len(out.text) == 0) { return; } else {};
     if (out.action == grid::HINT_ACT_OPEN) {
-        open_url_with_rules(out.text, cfg);
+        self.open_url_lua(out.text, cfg);
         return;
     } else {};
     if (out.action == grid::HINT_ACT_COPY) {
@@ -142,6 +164,26 @@ pro (WaylandCtx[mut, bor])open_hints_param(param: str, cfg: app::Config): bol = 
             } else {};
             if (a_str == "copy") { act = grid::HINT_ACT_COPY; } else {};
             if (a_str == "insert") { act = grid::HINT_ACT_INSERT; } else {};
+        } else {};
+        if (self.watchers.lua_rt.active and .len(m_str) > 0) {
+            var[mut] vlines: vec[str] = {};
+            var[mut] r: int = 0;
+            loop (r < self.screen.rows) { vlines.push(self.screen.row_plain_text(r)); r = r + 1; };
+            var lhits: vec[lapi::LuaHintItem] = lapi::collect_lua_hint_matches([mut, bor]self.watchers.lua_rt.vm, m_str, [bor]vlines);
+            if (.len(lhits) > 0) {
+                var[mut] hms: vec[grid::HintMatch] = {};
+                var[mut] hi: int = 0;
+                loop (hi < .len(lhits)) {
+                    var li: lapi::LuaHintItem = lhits[hi];
+                    hms.push({ row = li.row, col0 = li.col0, col1 = li.col1, text = li.text, label = "" });
+                    hi = hi + 1;
+                };
+                if (self.screen.open_custom_hints([bor]hms, act, cfg.hints_alphabet)) {
+                    self.st.set_full_upload(true);
+                    self.client.mark_dirty();
+                    return true;
+                } else {};
+            } else {};
         } else {};
     } else {};
     var lps: vec[str] = cfg.link_patterns;
@@ -356,6 +398,8 @@ pro (WaylandCtx[mut, bor])execute_action(
     if (act == input::ACT_GOTO_TAB) { self.st.set_tab_op(TAB_OP_GOTO, .max(0, m.param_int - 1)); return true; } else {};
     if (act == input::ACT_CLOSE_WINDOW) { self.client.mark_closed(); return true; } else {};
     if (act == input::ACT_LUA_ACTION and self.watchers.lua_rt.active) {
+        var sb: lapi::ScreenSyncBundle = lapi::capture_screen_bundle([bor]self.screen);
+        lapi::sync_screen_bundle_to_vm([mut, bor]self.watchers.lua_rt.vm, [bor]sb);
         var ev_t: int = lheap::table_new([mut, bor]self.watchers.lua_rt.vm, 0, 4);
         var ok_k: bol = lapi::invoke_key_closure([mut, bor]self.watchers.lua_rt.vm, m.param, ev_t);
         if (not ok_k) {

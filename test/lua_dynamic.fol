@@ -182,7 +182,7 @@ pro[] run_lua_dynamic_tests(): int = {
     "    return { handled = true, reply = 'PONG:' .. ev.col .. ',' .. ev.row }\n" +
     "  end\n" +
     "end)\n" +
-    "term.on.output({ id = 'err_watch', pattern = '*FATAL*' }, function(ev)\n" +
+    "term.on.output({ id = 'err_watch', pattern = 'FATAL' }, function(ev)\n" +
     "  term.ui.toast('Caught: ' .. ev.line_text, { level = 'error' })\n" +
     "end)\n";
     var[mut] sr6: config::SessionLoadResult = config::apply_lua_session(app::default_config(), hook_src, "init.lua", "/home/u", true);
@@ -202,7 +202,7 @@ pro[] run_lua_dynamic_tests(): int = {
     scr6.hooks.clear_output_lines();
     var hout6: lrt::HookTurnOut = eng6.process_screen_hooks_vm(
         [mut, bor]sr6.rt, [bor]pevs6, [bor]olines6, [bor]orows6, [bor]oabs6,
-        false, scr6.default_fg, scr6.default_bg, scr6.cwd, scr6.title, false, false, false, false, 2000,
+        false, scr6.default_fg, scr6.default_bg, scr6.cwd, scr6.title, false, false, false, false, false, 2000,
     );
     var _heff6: lrt::BridgeEffects = eng6.apply_tx([bor]hout6.tx_out, [mut, bor]cfg6, [mut, bor]scr6, 2000);
     eng6.close();
@@ -306,6 +306,217 @@ pro[] run_lua_dynamic_tests(): int = {
     bad = bad + expect_true(
         "Dynamic Lua 8: LiveRpcServer + Unix socket framing handle multi-call persistent session and plain-Lua client stub",
         srv_ok and rpc_ok_all and std::strn::contains(stub_src, "connect") and std::strn::contains(stub_src, "verbs")
+    );
+
+    // 9. True pre-dispatch OSC veto & rewrite + NFA regex term.on.output.
+    var veto_src: str =
+    "local term = require('term')\n" +
+    "term.state.rx_hits = 0\n" +
+    "term.osc[2] = function(ev)\n" +
+    "  if ev.body == 'blocked' then return false end\n" +
+    "  if ev.body == 'raw' then return { body = 'rewritten:' .. ev.body } end\n" +
+    "end\n" +
+    "term.on.output({ id = 'rx_err', pattern = 'ERR-[0-9]+' }, function(ev)\n" +
+    "  term.state.rx_hits = term.state.rx_hits + 1\n" +
+    "end)\n";
+    var[mut] sr9: config::SessionLoadResult = config::apply_lua_session(app::default_config(), veto_src, "init.lua", "/home/u", true);
+    var[mut] cfg9: app::Config = sr9.load.cfg;
+    var[mut] scr9: grid::Screen = grid::new_screen(80, 24, 0xffffff, 0x000000);
+    scr9.title = "orig";
+    var[mut] eng9: lrt::LuaLiveEngine = lrt::init_live_engine([mut, bor]sr9.rt, cfg9, 0, false);
+    eng9.sync_screen_mask([mut, bor]scr9);
+    var s9a: vec[int] = sbytes(esc_s + "]2;blocked" + bel_s);
+    scr9.feed([bor]s9a);
+    var _e9a: lrt::BridgeEffects = eng9.drain_screen_hooks([mut, bor]sr9.rt, [mut, bor]scr9, [mut, bor]cfg9, 5000);
+    var title_after_veto: str = scr9.title;
+    var s9b: vec[int] = sbytes(esc_s + "]2;raw" + bel_s + "ERR-404 fail\r\nERR-abc ok\r\n");
+    scr9.feed([bor]s9b);
+    var _e9b: lrt::BridgeEffects = eng9.drain_screen_hooks([mut, bor]sr9.rt, [mut, bor]scr9, [mut, bor]cfg9, 5010);
+    var title_after_rw: str = scr9.title;
+    var rx_cnt_j: str = lapi::rpc_handle_state([mut, bor]sr9.rt.vm, "rx_hits", false, "");
+    eng9.close();
+    bad = bad + expect_true(
+        "Dynamic Lua 9: pre-dispatch OSC veto suppresses built-in title, rewrite modifies it, and NFA regex filters output",
+        title_after_veto == "orig" and title_after_rw == "rewritten:raw" and rx_cnt_j == "1"
+    );
+
+    // 10. Host interceptors (paste, key, bell, notify, open_url/open_actions, title_format, grid_layout, spawn_env).
+    var int_src: str =
+    "local term = require('term')\n" +
+    "term.on.paste(function(ev)\n" +
+    "  if ev.text == 'secret' then return false end\n" +
+    "  return { text = 'SAFE:' .. ev.text }\n" +
+    "end)\n" +
+    "term.on.key(function(ev)\n" +
+    "  if ev.codepoint == 120 then return { handled = true, reply = 'X_INTERCEPTED' } end\n" +
+    "end)\n" +
+    "term.on.bell(function(ev) return false end)\n" +
+    "term.on.notify(function(ev) return { body = '[tag] ' .. ev.body } end)\n" +
+    "term.open_actions.custom = { protocol = 'custom', action = function(u) term.state.opened = u; return true end }\n" +
+    "term.on.title_format(function(ev) return '[' .. ev.title .. ']' end)\n" +
+    "term.on.grid_layout(function(ev) return { cols = ev.cols - 2, rows = ev.rows - 1 } end)\n" +
+    "term.on.spawn_env(function(env) env.TERM_LUA_TEST = 'yes' end)\n";
+    var[mut] sr10: config::SessionLoadResult = config::apply_lua_session(app::default_config(), int_src, "init.lua", "/home/u", true);
+    var p_veto: lapi::TextInterceptOut = lapi::intercept_paste([mut, bor]sr10.rt.vm, "secret", false, "clipboard");
+    var p_rw: lapi::TextInterceptOut = lapi::intercept_paste([mut, bor]sr10.rt.vm, "hello", false, "clipboard");
+    var k_int: lapi::KeyInterceptOut = lapi::intercept_key([mut, bor]sr10.rt.vm, 45, 0, 120, true);
+    var b_veto: bol = lapi::intercept_bell([mut, bor]sr10.rt.vm, true, "/", "t");
+    var n_int: lapi::NotifyInterceptOut = lapi::intercept_notify([mut, bor]sr10.rt.vm, "t", "hi", 1, "n1");
+    var u_int: lapi::TextInterceptOut = lapi::intercept_open_url([mut, bor]sr10.rt.vm, "custom://item", "/");
+    var t_fmt: str = lapi::intercept_title_format([mut, bor]sr10.rt.vm, "shell", "/", 80, 24);
+    var g_ov: lapi::GridLayoutOverride = lapi::intercept_grid_layout([mut, bor]sr10.rt.vm, 800, 480, 10, 20, 80, 24, 0, 0, 0, 0);
+    var env_in: vec[str] = { "PATH=/usr/bin" };
+    var env_out: vec[str] = lapi::intercept_spawn_env([mut, bor]sr10.rt.vm, [bor]env_in);
+    var[mut] has_lua_env: bol = false;
+    var[mut] ei10: int = 0;
+    loop (ei10 < .len(env_out)) { if (env_out[ei10] == "TERM_LUA_TEST=yes") { has_lua_env = true; } else {}; ei10 = ei10 + 1; };
+    bad = bad + expect_true(
+        "Dynamic Lua 10: all host interceptors (paste, key, bell, notify, open_actions, title_format, grid_layout, spawn_env) work",
+        p_veto.vetoed and p_rw.rewritten and p_rw.text == "SAFE:hello"
+        and k_int.vetoed and k_int.reply == "X_INTERCEPTED"
+        and b_veto and n_int.body == "[tag] hi" and u_int.vetoed
+        and t_fmt == "[shell]" and g_ov.overridden and g_ov.cols == 78 and g_ov.rows == 23 and has_lua_env
+    );
+
+    // 11. term.modes, term.hints.sources, dynamic overlay.render, and rule apply.keys folding.
+    var adv_src: str =
+    "local term = require('term')\n" +
+    "term.state.mode_hits = 0\n" +
+    "term.modes.nav = { keys = { j = function() term.state.mode_hits = term.state.mode_hits + 1 end, q = function() return 'exit' end } }\n" +
+    "term.hints.sources.tickets = { pattern = 'JIRA-[0-9]+' }\n" +
+    "term.ui.overlays.clock = { anchor = 'top-right', text = 'init', render = function(s) return 'cols:' .. tostring(s.cols) end }\n" +
+    "term.rules.vim_keys = { match = { fg = 'nvim' }, apply = { keys = { ['ctrl+j'] = 'scroll_page_down' } } }\n";
+    var[mut] sr11: config::SessionLoadResult = config::apply_lua_session(app::default_config(), adv_src, "init.lua", "/home/u", true);
+    var[mut] cfg11: app::Config = sr11.load.cfg;
+    var[mut] scr11: grid::Screen = grid::new_screen(90, 24, 0xffffff, 0x000000);
+    var[mut] eng11: lrt::LuaLiveEngine = lrt::init_live_engine([mut, bor]sr11.rt, cfg11, 0, false);
+    var tx11: ltx::HostTx = lapi::drain_tx_from_vm([mut, bor]sr11.rt.vm);
+    var _e11: lrt::BridgeEffects = eng11.apply_tx([bor]tx11, [mut, bor]cfg11, [mut, bor]scr11, 6000);
+    var mk1: lapi::ModeKeyOut = lapi::dispatch_lua_mode_key([mut, bor]sr11.rt.vm, "nav", 36, 0, 106);
+    var mk2: lapi::ModeKeyOut = lapi::dispatch_lua_mode_key([mut, bor]sr11.rt.vm, "nav", 16, 0, 113);
+    var hlines11: vec[str] = { "see JIRA-123 and JIRA-456 now" };
+    var hhits11: vec[lapi::LuaHintItem] = lapi::collect_lua_hint_matches([mut, bor]sr11.rt.vm, "tickets", [bor]hlines11);
+    var snap11: ltx::HostSnapshot = {
+        pid = 1, now_ms = 6000, listen_on = "", cols = 90, rows = 24, fb_w = 900, fb_h = 480,
+        cell_w = 10, cell_h = 20, scale_120 = 120, dpi = 96, focused = true, fullscreen = false,
+        maximized = false, opacity = 100, in_alt_screen = false, at_prompt = true, color_scheme = 1,
+        title = "t", cwd = "/", cursor_col = 0, cursor_row = 0, cursor_abs_row = 0,
+        cursor_visible = true, cursor_shape = 0, sb_rows = 0, sb_cap = 1000, view_offset = 0,
+        extra_cursors = 0, clipboard_text = "", primary_text = "", selection_active = false,
+        selection_text = "", mode_bracketed_paste = false, mode_focus_events = false, mode_mouse = 0,
+        mode_kitty_kbd = 0, mode_sync_output = false, mode_paste_5522 = false,
+        proc = proc::empty_proc_snapshot(), layout = layout::default_layout_adjust(),
+    };
+    lapi::sync_snapshot_to_vm([mut, bor]sr11.rt.vm, snap11);
+    var ov_ch: bol = lapi::refresh_dynamic_overlays([mut, bor]sr11.rt.vm, [mut, bor]eng11.ui_st);
+    var ov_txt: str = eng11.ui_st.overlays[0].text;
+    var rctx11: ltx::RuleContext = {
+        shell_name = "bash", fg_name = "nvim", fg_cmdline = "nvim", cwd = "/", title = "t",
+        in_mux = false, mux_name = "", in_ssh = false, in_alt_screen = false,
+        at_prompt = false, focused = true, color_scheme = 1, cols = 90, rows = 24,
+    };
+    var rres11: lrules::RuleEvalResult = lapi::eval_rule_engine([mut, bor]sr11.rt.vm, [mut, bor]eng11.reng, rctx11);
+    eng11.close();
+    bad = bad + expect_true(
+        "Dynamic Lua 11: term.modes, term.hints.sources, dynamic overlay.render, and rule apply.keys all execute",
+        mk1.handled and (not mk1.exit_mode) and mk2.handled and mk2.exit_mode
+        and .len(hhits11) == 2 and hhits11[0].text == "JIRA-123" and hhits11[1].text == "JIRA-456"
+        and ov_ch and ov_txt == "cols:90"
+        and .len(rres11.apply_key_specs) == 1 and rres11.apply_key_specs[0] == "ctrl+j=scroll_page_down"
+    );
+
+    // 12. Full term.screen.* API (hyperlink_at, url_at, word_at, NFA search, set_selection, send_key).
+    var scr_src: str =
+    "local term = require('term')\n" +
+    "term.actions.inspect_screen = function()\n" +
+    "  term.state.hl = term.screen.hyperlink_at(2, 0) or ''\n" +
+    "  term.state.url = term.screen.url_at(10, 1) or ''\n" +
+    "  term.state.word = term.screen.word_at(2, 1) or ''\n" +
+    "  local m = term.screen.search('ERR-[0-9]+')\n" +
+    "  term.state.rx_n = #m\n" +
+    "  term.screen.set_selection(0, 1, 4, 1)\n" +
+    "  term.screen.send_key('ctrl+c')\n" +
+    "end\n";
+    var[mut] sr12: config::SessionLoadResult = config::apply_lua_session(app::default_config(), scr_src, "init.lua", "/home/u", true);
+    var[mut] cfg12: app::Config = sr12.load.cfg;
+    var[mut] scr12: grid::Screen = grid::new_screen(60, 6, 0xffffff, 0x000000);
+    var f12: vec[int] = sbytes(esc_s + "]8;;https://docs.rs" + bel_s + "CLICK" + esc_s + "]8;;" + bel_s + "\r\nhello https://example.org/p ERR-99\r\n");
+    scr12.feed([bor]f12);
+    var[mut] eng12: lrt::LuaLiveEngine = lrt::init_live_engine([mut, bor]sr12.rt, cfg12, 0, false);
+    lapi::sync_screen_to_vm([mut, bor]sr12.rt.vm, [bor]scr12);
+    var _act12: bol = lapi::invoke_custom_action([mut, bor]sr12.rt.vm, "inspect_screen", "");
+    var tx12: ltx::HostTx = lapi::drain_tx_from_vm([mut, bor]sr12.rt.vm);
+    var eff12: lrt::BridgeEffects = eng12.apply_tx([bor]tx12, [mut, bor]cfg12, [mut, bor]scr12, 7000);
+    var st_hl: str = lapi::rpc_handle_state([mut, bor]sr12.rt.vm, "hl", false, "");
+    var st_url: str = lapi::rpc_handle_state([mut, bor]sr12.rt.vm, "url", false, "");
+    var st_word: str = lapi::rpc_handle_state([mut, bor]sr12.rt.vm, "word", false, "");
+    var st_rxn: str = lapi::rpc_handle_state([mut, bor]sr12.rt.vm, "rx_n", false, "");
+    eng12.close();
+    bad = bad + expect_true(
+        "Dynamic Lua 12: term.screen.{hyperlink_at,url_at,word_at,search,set_selection,send_key} work end-to-end",
+        st_hl == "\"https://docs.rs\"" and st_url == "\"https://example.org/p\"" and st_word == "\"hello\""
+        and st_rxn == "1" and scr12.sel_active and scr12.selected_text() == "hello"
+        and .len(eff12.pty_writes) == 1 and eff12.pty_writes[0] == .byte_to_str(3)
+    );
+
+    // 13. Extended watchers (watch.signal, watch.dbus) & async term.spawn stdout/exit streaming.
+    var async_src: str =
+    "local term = require('term')\n" +
+    "term.state.sig_ok = false\n" +
+    "term.state.dbus_ok = ''\n" +
+    "term.state.spawn_out = ''\n" +
+    "term.state.spawn_code = -1\n" +
+    "term.watch.signal('SIGUSR2', function(ev) term.state.sig_ok = true end)\n" +
+    "term.watch.dbus({ interface = 'org.test.Iface', member = 'Ping' }, function(ev) term.state.dbus_ok = ev.raw end)\n" +
+    "term.actions.run_job = function()\n" +
+    "  term.spawn({ 'echo', 'async_ok' }, {\n" +
+    "    on_stdout = function(chunk) term.state.spawn_out = term.state.spawn_out .. chunk end,\n" +
+    "    on_exit = function(code) term.state.spawn_code = code end,\n" +
+    "  })\n" +
+    "end\n";
+    var[mut] sr13: config::SessionLoadResult = config::apply_lua_session(app::default_config(), async_src, "init.lua", "/home/u", true);
+    var[mut] cfg13: app::Config = sr13.load.cfg;
+    var[mut] scr13: grid::Screen = grid::new_screen(40, 6, 0xffffff, 0x000000);
+    var[mut] eng13: lrt::LuaLiveEngine = lrt::init_live_engine([mut, bor]sr13.rt, cfg13, 1234, false);
+    var _s13: ltx::HostTx = eng13.handle_signal_vm(std::os::SIGUSR2, [mut, bor]sr13.rt, 8000);
+    var _d13: ltx::HostTx = eng13.handle_dbus_signal_vm("org.test.Iface", "Ping", "pong_payload", [mut, bor]sr13.rt, 8005);
+    var _a13: bol = lapi::invoke_custom_action([mut, bor]sr13.rt.vm, "run_job", "");
+    var tx13: ltx::HostTx = lapi::drain_tx_from_vm([mut, bor]sr13.rt.vm);
+    var eff13: lrt::BridgeEffects = eng13.apply_tx([bor]tx13, [mut, bor]cfg13, [mut, bor]scr13, 8010);
+    eng13.launch_effect_spawns([bor]eff13);
+    var[mut] polls: int = 0;
+    loop (polls < 100 and .len(eng13.async_jobs) > 0) {
+        var _ptx: ltx::HostTx = eng13.poll_async_jobs_vm([mut, bor]sr13.rt, 8020 + (polls * 10));
+        if (.len(eng13.async_jobs) > 0) { var _sl: int = std::os::shell("sleep 0.01"); } else {};
+        polls = polls + 1;
+    };
+    var sig_j: str = lapi::rpc_handle_state([mut, bor]sr13.rt.vm, "sig_ok", false, "");
+    var dbus_j: str = lapi::rpc_handle_state([mut, bor]sr13.rt.vm, "dbus_ok", false, "");
+    var sout_j: str = lapi::rpc_handle_state([mut, bor]sr13.rt.vm, "spawn_out", false, "");
+    var scode_j: str = lapi::rpc_handle_state([mut, bor]sr13.rt.vm, "spawn_code", false, "");
+    eng13.close();
+    bad = bad + expect_true(
+        "Dynamic Lua 13: watch.signal, watch.dbus, and async term.spawn on_stdout/on_exit all execute",
+        sig_j == "true" and dbus_j == "\"pong_payload\"" and std::strn::contains(sout_j, "async_ok") and scode_j == "0"
+    );
+
+    // 14. Live RPC state (firing term.on.state listener) and text extents ('screen', 'all').
+    var rpc_st_src: str =
+    "local term = require('term')\n" +
+    "term.state.observed = ''\n" +
+    "term.on.state('mode', function(ev) term.state.observed = tostring(ev.new) end)\n";
+    var[mut] sr14: config::SessionLoadResult = config::apply_lua_session(app::default_config(), rpc_st_src, "init.lua", "/home/u", true);
+    var[mut] scr14: grid::Screen = grid::new_screen(40, 4, 0xffffff, 0x000000);
+    var f14: vec[int] = sbytes("line_alpha\r\nline_beta\r\n");
+    scr14.feed([bor]f14);
+    lapi::sync_screen_to_vm([mut, bor]sr14.rt.vm, [bor]scr14);
+    var w14: str = lapi::rpc_handle_state([mut, bor]sr14.rt.vm, "mode", true, "\"zen\"");
+    var r14: str = lapi::rpc_handle_state([mut, bor]sr14.rt.vm, "mode", false, "");
+    var obs14: str = lapi::rpc_handle_state([mut, bor]sr14.rt.vm, "observed", false, "");
+    var txt14: str = lapi::rpc_read_screen_text([bor]sr14.rt.vm, "screen", "");
+    bad = bad + expect_true(
+        "Dynamic Lua 14: term.live state reads/writes VM store firing on.state listeners and text returns screen extent",
+        w14 == "\"zen\"" and r14 == "\"zen\"" and obs14 == "\"zen\"" and std::strn::contains(txt14, "line_alpha") and std::strn::contains(txt14, "line_beta")
     );
 
     return bad;

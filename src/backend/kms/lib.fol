@@ -13,6 +13,7 @@ use media: loc = {"../../core/media"};
 use input: loc = {"../../core/input"};
 use ipc: loc = {"../../core/ipc"};
 use ltx: loc = {"../../core/lua/tx"};
+use lapi: loc = {"../../core/lua/api"};
 use lrt: loc = {"../../core/lua/runtime"};
 use render: loc = {"../../render"};
 use xkb_mod: loc = {"../../platform/xkb"};
@@ -233,13 +234,16 @@ pro kms_event_loop(
     var init_ltx: ltx::HostTx = lua_live.fire_immediate_vm([mut, bor]lua_rt, std::time::now_ms());
     if (.len(init_ltx.ops) > 0) {
         var init_leff: lrt::BridgeEffects = lua_live.apply_tx([bor]init_ltx, [mut, bor]cfg, [mut, bor]ctx.screen, std::time::now_ms());
-        var _d0: bol = kms_apply_lua_effects(init_leff, [mut, bor]ctx, master, fb_w, fb_h, cfg, lua_live.layout_adj);
+        var _d0: bol = kms_apply_lua_effects(init_leff, [mut, bor]lua_live, [mut, bor]ctx, master, fb_w, fb_h, cfg);
     } else {};
     var[mut] store: media::MediaStore = media::new_media_store();
     var[mut] sync_w: KmsSyncWatch = { start_ms = 0, last_seq = 0 };
 
     loop (running) {
         ctx.flush_screen_io(master);
+        if (kms_pump_lua_live([mut, bor]lua_live, [mut, bor]lua_rt, [mut, bor]ctx, master, child, fb_w, fb_h, [mut, bor]cfg, std::time::now_ms())) {
+            dirty = true;
+        } else {};
 
         if (want_reload) {
             want_reload = false;
@@ -254,7 +258,10 @@ pro kms_event_loop(
             } else {};
             ctx.apply_screen_theme(cfg, true);
             ctx.reload_keybinds(cfg);
-            var rg: app::Grid = app::compute_grid_sized(fb_w, fb_h, cfg.padding, cfg.cell_w, cfg.cell_h);
+            var rg: layout::AdjustedGrid = layout::compute_grid_adjusted(
+                fb_w, fb_h, cfg.padding, cfg.padding, cfg.padding, cfg.padding,
+                cfg.cell_w, cfg.cell_h, cfg.vis.placement_strategy, lua_live.layout_adj,
+            );
             ctx.screen.resize(rg.cols, rg.rows);
             ctx.screen.set_pixel_size(rg.cols * cfg.cell_w, rg.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
             var rzp: int = std::term::pty_resize(master, rg.cols, rg.rows, fb_w, fb_h);
@@ -333,17 +340,39 @@ pro kms_event_loop(
                                 var info: vec[int] = std::unix::signalfd_read(sig_fd);
                                 if (.len(info) > 0) {
                                     var sn: int = info[0];
-                                    if (sn == std::os::SIGUSR1 or sn == std::os::SIGUSR2) {
-                                        want_reload = true;
+                                    if (lua_live.wreg.has_signal_watch(sn)) {
+                                        var snow: int = std::time::now_ms();
+                                        var sig_tx: ltx::HostTx = lua_live.handle_signal_vm(sn, [mut, bor]lua_rt, snow);
+                                        if (.len(sig_tx.ops) > 0) {
+                                            var sig_eff: lrt::BridgeEffects = lua_live.apply_tx([bor]sig_tx, [mut, bor]cfg, [mut, bor]ctx.screen, snow);
+                                            if (kms_apply_lua_effects(sig_eff, [mut, bor]lua_live, [mut, bor]ctx, master, fb_w, fb_h, cfg)) { dirty = true; } else {};
+                                        } else {};
                                     } else {
-                                        running = false;
+                                        if (sn == std::os::SIGUSR1 or sn == std::os::SIGUSR2) {
+                                            want_reload = true;
+                                        } else {
+                                            running = false;
+                                        };
                                     };
                                 } else {};
                             } else {
                                 if (fd == ino_fd) {
                                     var changed: vec[str] = std::fs::inotify_read(ino_fd);
                                     if (.len(changed) > 0) { want_reload = true; } else {};
-                                } else {};
+                                } else {
+                                    var ksnap: ltx::HostSnapshot = kms_build_lua_snapshot([bor]ctx.screen, cfg, fb_w, fb_h, [bor]lua_live);
+                                    if (lua_rt.active) {
+                                        lapi::sync_snapshot_to_vm([mut, bor]lua_rt.vm, ksnap);
+                                        lapi::sync_screen_to_vm([mut, bor]lua_rt.vm, [bor]ctx.screen);
+                                    } else {};
+                                    var know: int = std::time::now_ms();
+                                    var fd_tx: ltx::HostTx = lua_live.handle_fd_vm(fd, [mut, bor]lua_rt, ksnap, know);
+                                    if (.len(fd_tx.ops) > 0) {
+                                        lua_live.sync_screen_mask([mut, bor]ctx.screen);
+                                        var fd_eff: lrt::BridgeEffects = lua_live.apply_tx([bor]fd_tx, [mut, bor]cfg, [mut, bor]ctx.screen, know);
+                                        if (kms_apply_lua_effects(fd_eff, [mut, bor]lua_live, [mut, bor]ctx, master, fb_w, fb_h, cfg)) { dirty = true; } else {};
+                                    } else {};
+                                };
                             };
                         };
                     };
@@ -376,22 +405,27 @@ pro kms_event_loop(
                                     } else {
                                         var cp_u: int = xkb.key_utf32(a, b);
                                         var unsh_u: int = xkb.key_level(a, 0);
-                                        if (ctx.screen.search_active) {
-                                            ctx.screen.search_handle_key(a, b, cp_u);
+                                        if (lua_live.ui_st.modal.kind != lui::MODAL_NONE) {
+                                            var _mh: bol = lua_live.handle_modal_key_queue([mut, bor]lua_rt, a, cp_u, std::time::now_ms());
                                             dirty = true;
                                         } else {
-                                            var act: KmsActionOut = ctx.dispatch_keybind(master, cfg, a, b, cp_u, unsh_u);
-                                            if (act.quit) { running = false; } else {};
-                                            if (act.want_reload) { want_reload = true; } else {};
-                                            if (act.dirty) { dirty = true; } else {};
-                                            if (not act.handled) {
-                                                var encoded: vec[int] = kms_encode_xkb_key(xkb, [bor]ctx.screen, a, b, kev_t);
-                                                if (.len(encoded) > 0) {
-                                                    write_all_pty(master, [bor]encoded);
-                                                    blink_on = true;
-                                                    dirty = true;
+                                            if (ctx.screen.search_active) {
+                                                ctx.screen.search_handle_key(a, b, cp_u);
+                                                dirty = true;
+                                            } else {
+                                                var act: KmsActionOut = ctx.dispatch_keybind(master, cfg, a, b, cp_u, unsh_u);
+                                                if (act.quit) { running = false; } else {};
+                                                if (act.want_reload) { want_reload = true; } else {};
+                                                if (act.dirty) { dirty = true; } else {};
+                                                if (not act.handled) {
+                                                    var encoded: vec[int] = kms_encode_xkb_key(xkb, [bor]ctx.screen, a, b, kev_t);
+                                                    if (.len(encoded) > 0) {
+                                                        write_all_pty(master, [bor]encoded);
+                                                        blink_on = true;
+                                                        dirty = true;
+                                                    } else {};
                                                 } else {};
-                                            } else {};
+                                            };
                                         };
                                     };
                                 } else {

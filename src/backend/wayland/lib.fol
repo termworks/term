@@ -14,6 +14,7 @@ use input: loc = {"../../core/input"};
 use ipc: loc = {"../../core/ipc"};
 use dbus: loc = {"../../core/dbus"};
 use ltx: loc = {"../../core/lua/tx"};
+use lwatch: loc = {"../../core/lua/watch"};
 use lapi: loc = {"../../core/lua/api"};
 use lrt: loc = {"../../core/lua/runtime"};
 use lheap: pkg = {"luna/heap"};
@@ -195,10 +196,11 @@ pro wayland_event_loop(
     cfg = ctx.sync_initial_dbus_theme_cfg([bor]db, cfg);
     var[mut] lua_live: lrt::LuaLiveEngine = lrt::init_live_engine([mut, bor]ctx.watchers.lua_rt, cfg, ipc::self_pid(), true);
     lua_live.sync_screen_mask([mut, bor]ctx.screen);
+    sync_dbus_watches([mut, bor]db, [bor]lua_live);
     var init_ltx: ltx::HostTx = lua_live.fire_immediate_vm([mut, bor]ctx.watchers.lua_rt, std::time::now_ms());
     if (.len(init_ltx.ops) > 0) {
         var init_leff: lrt::BridgeEffects = lua_live.apply_tx([bor]init_ltx, [mut, bor]cfg, [mut, bor]ctx.screen, std::time::now_ms());
-        ctx.apply_lua_effects(init_leff, [mut, bor]db, master, [mut, bor]cfg, lua_live.layout_adj, base_font_size, base_opacity, false, false);
+        ctx.apply_lua_effects(init_leff, [mut, bor]lua_live, [mut, bor]db, master, [mut, bor]cfg, base_font_size, base_opacity, false, false);
     } else {};
     var[mut] store: media::MediaStore = media::new_media_store();
     var[mut] sync_w: SyncWatch = { start_ms = 0, last_seq = 0 };
@@ -224,7 +226,7 @@ pro wayland_event_loop(
             } else {};
             if (not ctx.client.resized) {
                 var spcfg: app::Config = cfg_for_phys(cfg, es);
-                var sg: app::Grid = app::compute_grid_sized(ctx.client.width, ctx.client.height, spcfg.padding, cfg.cell_w, cfg.cell_h);
+                var sg: layout::AdjustedGrid = ctx.compute_adjusted_grid_lua(spcfg, lua_live.layout_adj);
                 ctx.screen.resize(sg.cols, sg.rows);
                 ctx.screen.set_pixel_size(sg.cols * cfg.cell_w, sg.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
                 var rzs: int = std::term::pty_resize(master, sg.cols, sg.rows, ctx.client.width, ctx.client.height);
@@ -235,7 +237,7 @@ pro wayland_event_loop(
         if (ctx.client.resized) {
             ctx.client.clear_resized();
             var r_pcfg: app::Config = cfg_for_phys(cfg, ctx.client.effective_scale_120());
-            var ng: app::Grid = app::compute_grid_sized(ctx.client.width, ctx.client.height, r_pcfg.padding, cfg.cell_w, cfg.cell_h);
+            var ng: layout::AdjustedGrid = ctx.compute_adjusted_grid_lua(r_pcfg, lua_live.layout_adj);
             ctx.screen.resize(ng.cols, ng.rows);
             ctx.screen.set_pixel_size(ng.cols * cfg.cell_w, ng.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
             var rz: int = std::term::pty_resize(master, ng.cols, ng.rows, ctx.client.width, ctx.client.height);
@@ -251,7 +253,7 @@ pro wayland_event_loop(
         ctx.drain_dcs_ipc_cmds(master, child, cfg, pcfg, cfg.font_size, base_opacity);
 
         ctx.dispatch_events(xkb, master, pcfg, cfg.font_size, base_opacity, blink_fd, repeat_fd, false, [mut, bor]lua_live);
-        ctx.pump_lua_live([mut, bor]lua_live, [mut, bor]db, master, child, [mut, bor]cfg, base_font_size, base_opacity, false, false, std::time::now_ms());
+        var _peff: lrt::BridgeEffects = ctx.pump_lua_live([mut, bor]lua_live, [mut, bor]db, master, child, [mut, bor]cfg, base_font_size, base_opacity, false, false, std::time::now_ms());
         if (ctx.st.pending_opacity >= 0) {
             cfg.opacity = ctx.st.pending_opacity;
             ctx.st.set_pending_opacity(0 - 1);
@@ -261,6 +263,9 @@ pro wayland_event_loop(
         } else {};
         if (ctx.st.pending_reload) {
             ctx.st.set_pending_reload(false);
+            if (ctx.watchers.lua_rt.active) {
+                lapi::fire_lifecycle_hook([mut, bor]ctx.watchers.lua_rt.vm, "before_reload", "path", cfg_path, "", 0);
+            } else {};
             var prev_cfg: app::Config = cfg;
             var rb: ReloadBundle = reload_full_config(cfg, cfg_path, cli_overrides, ctx.screen.portal_color_scheme, noplugin, clean);
             if (rb.ok) {
@@ -268,9 +273,13 @@ pro wayland_event_loop(
                 ctx.watchers.set_lua_runtime([mov]rb.lua_rt);
                 var rel_ltx: ltx::HostTx = lua_live.reload_vm_only([mut, bor]ctx.watchers.lua_rt, cfg, std::time::now_ms());
                 lua_live.sync_screen_mask([mut, bor]ctx.screen);
+                sync_dbus_watches([mut, bor]db, [bor]lua_live);
+                if (ctx.watchers.lua_rt.active) {
+                    lapi::fire_lifecycle_hook([mut, bor]ctx.watchers.lua_rt.vm, "reload", "path", cfg_path, "", 0);
+                } else {};
                 if (.len(rel_ltx.ops) > 0) {
                     var rel_leff: lrt::BridgeEffects = lua_live.apply_tx([bor]rel_ltx, [mut, bor]cfg, [mut, bor]ctx.screen, std::time::now_ms());
-                    ctx.apply_lua_effects(rel_leff, [mut, bor]db, master, [mut, bor]cfg, lua_live.layout_adj, base_font_size, base_opacity, false, false);
+                    ctx.apply_lua_effects(rel_leff, [mut, bor]lua_live, [mut, bor]db, master, [mut, bor]cfg, base_font_size, base_opacity, false, false);
                 } else {};
                 if (not same_dir_list([bor]watched_dirs, [bor]rb.watched_dirs)) {
                     if (ino_fd >= 0) { var ci_old: int = std::unix::close(ino_fd); } else {};
@@ -290,7 +299,7 @@ pro wayland_event_loop(
                 ctx.apply_screen_cfg_theme(cfg, true);
                 ctx.client.set_blur(cfg.background_blur and cfg.opacity < 100);
                 pcfg = cfg_for_phys(cfg, res);
-                var rg: app::Grid = app::compute_grid_sized(ctx.client.width, ctx.client.height, pcfg.padding, cfg.cell_w, cfg.cell_h);
+                var rg: layout::AdjustedGrid = ctx.compute_adjusted_grid_lua(pcfg, lua_live.layout_adj);
                 ctx.screen.resize(rg.cols, rg.rows);
                 ctx.screen.set_pixel_size(rg.cols * cfg.cell_w, rg.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
                 var rzp: int = std::term::pty_resize(master, rg.cols, rg.rows, ctx.client.width, ctx.client.height);
@@ -306,7 +315,13 @@ pro wayland_event_loop(
         } else {};
 
         if (ctx.screen.title_dirty) {
-            var tt: str = ctx.screen.take_title();
+            var[mut] tt: str = ctx.screen.take_title();
+            if (ctx.watchers.lua_rt.active) {
+                var t_cwd: str = ctx.screen.cwd;
+                var t_c: int = ctx.screen.cols;
+                var t_r: int = ctx.screen.rows;
+                tt = lapi::intercept_title_format([mut, bor]ctx.watchers.lua_rt.vm, tt, t_cwd, t_c, t_r);
+            } else {};
             ctx.client.set_title(tt);
         } else {};
 
@@ -425,13 +440,14 @@ pro wayland_event_loop(
                                         } else {
                                             var ih: bol = ctx.handle_ipc_fd(fd, master, child, cfg, pcfg, cfg.font_size, base_opacity);
                                             if (not ih) {
+                                                ctx.sync_lua_state(cfg, [bor]lua_live);
                                                 var lsnap: ltx::HostSnapshot = ctx.build_lua_snapshot(cfg, [bor]lua_live);
                                                 var lnow: int = std::time::now_ms();
                                                 var fd_tx: ltx::HostTx = lua_live.handle_fd_vm(fd, [mut, bor]ctx.watchers.lua_rt, lsnap, lnow);
                                                 if (.len(fd_tx.ops) > 0) {
                                                     lua_live.sync_screen_mask([mut, bor]ctx.screen);
                                                     var fd_eff: lrt::BridgeEffects = lua_live.apply_tx([bor]fd_tx, [mut, bor]cfg, [mut, bor]ctx.screen, lnow);
-                                                    ctx.apply_lua_effects(fd_eff, [mut, bor]db, master, [mut, bor]cfg, lua_live.layout_adj, base_font_size, base_opacity, false, false);
+                                                    ctx.apply_lua_effects(fd_eff, [mut, bor]lua_live, [mut, bor]db, master, [mut, bor]cfg, base_font_size, base_opacity, false, false);
                                                 } else {};
                                             } else {};
                                         };
