@@ -61,14 +61,17 @@ pro (Screen[mut, bor])sized_prune_box(r0: int, r1: int, c0: int, c1: int): non =
     return;
 };
 
-pro (Screen[mut, bor])apply_osc66(body: str): non = {
-    var cmd: osc::SizingCmd = osc::parse_osc66(body);
-    if (not cmd.valid or cmd.span_cols <= 0 or cmd.span_rows <= 0) { return; } else {};
-    self.clear_last_cell();
-    if (self.view_offset > 0) {
-        self.view_offset = 0;
-        self.mark_all_dirty();
-    } else {};
+pro (Screen[mut, bor])apply_osc66_one(
+    scale: int,
+    frac_n: int,
+    frac_d: int,
+    valign: int,
+    halign: int,
+    span_cols_in: int,
+    span_rows_in: int,
+    text: str,
+    cps[bor]: vec[int],
+): non = {
     var lm: int = self.eff_left();
     var rm: int = self.eff_right();
     var line_w: int = .max(1, rm - lm + 1);
@@ -81,7 +84,7 @@ pro (Screen[mut, bor])apply_osc66(body: str): non = {
         };
     } else {};
 
-    var[mut] span_cols: int = cmd.span_cols;
+    var[mut] span_cols: int = span_cols_in;
     if (span_cols > line_w) { span_cols = line_w; } else {};
     if (self.cur_col + span_cols > rm + 1 and self.auto_wrap and self.cur_col > lm) {
         self.cur_col = lm;
@@ -92,7 +95,7 @@ pro (Screen[mut, bor])apply_osc66(body: str): non = {
         };
     } else {};
 
-    var[mut] span_rows: int = cmd.span_rows;
+    var[mut] span_rows: int = span_rows_in;
     var reg_h: int = .max(1, self.scroll_bottom - self.scroll_top + 1);
     if (self.cur_row >= self.scroll_top and self.cur_row <= self.scroll_bottom) {
         if (span_rows > reg_h) { span_rows = reg_h; } else {};
@@ -123,7 +126,6 @@ pro (Screen[mut, bor])apply_osc66(body: str): non = {
         cell_flags = .bit_or(cell_flags, FLAG_FG_ANSI8 + .shl(self.cur_fg_idx, FLAG_FG_IDX_SHIFT));
     } else {};
     var cmeta: int = pack_color_meta(self.cur_fg_pal, self.cur_bg_pal);
-    var cps: vec[int] = cmd.cps;
     var ncps: int = .len(cps);
     var cols: int = self.cols;
     var[mut] buf: vec[Cell] = self.cells;
@@ -159,16 +161,16 @@ pro (Screen[mut, bor])apply_osc66(body: str): non = {
         col = start_col,
         span_cols = span_cols,
         span_rows = span_rows,
-        scale = cmd.scale,
-        frac_n = cmd.frac_n,
-        frac_d = cmd.frac_d,
-        valign = cmd.valign,
-        halign = cmd.halign,
+        scale = scale,
+        frac_n = frac_n,
+        frac_d = frac_d,
+        valign = valign,
+        halign = halign,
         fg = self.cur_fg,
         bg = self.cur_bg,
         flags = cell_flags,
         color_meta = cmeta,
-        text = cmd.text,
+        text = text,
     };
     if (self.in_alt) {
         if (.len(self.sized_alt) >= MAX_SIZED_SPANS) {
@@ -197,6 +199,68 @@ pro (Screen[mut, bor])apply_osc66(body: str): non = {
         self.cur_col = start_col + span_cols;
         self.wrap_next = false;
     };
+    return;
+};
+
+fun sized_cp_to_str(cp: int): str = {
+    if (cp < 128) { return std::strn::from_byte(cp); } else {};
+    var[mut] bs: vec[u8] = {};
+    if (cp < 2048) {
+        bs.push(.narrow(192 + .shr(cp, 6)) || 0);
+        bs.push(.narrow(128 + .bit_and(cp, 63)) || 0);
+    } else {
+        if (cp < 65536) {
+            bs.push(.narrow(224 + .shr(cp, 12)) || 0);
+            bs.push(.narrow(128 + .bit_and(.shr(cp, 6), 63)) || 0);
+            bs.push(.narrow(128 + .bit_and(cp, 63)) || 0);
+        } else {
+            bs.push(.narrow(240 + .shr(cp, 18)) || 0);
+            bs.push(.narrow(128 + .bit_and(.shr(cp, 12), 63)) || 0);
+            bs.push(.narrow(128 + .bit_and(.shr(cp, 6), 63)) || 0);
+            bs.push(.narrow(128 + .bit_and(cp, 63)) || 0);
+        };
+    };
+    return .str_from_bytes(bs);
+};
+
+pro (Screen[mut, bor])apply_osc66(body: str): non = {
+    var cmd: osc::SizingCmd = osc::parse_osc66(body);
+    if (not cmd.valid or cmd.span_cols <= 0 or cmd.span_rows <= 0) { return; } else {};
+    self.clear_last_cell();
+    if (self.view_offset > 0) {
+        self.view_offset = 0;
+        self.mark_all_dirty();
+    } else {};
+    var lm: int = self.eff_left();
+    var rm: int = self.eff_right();
+    var line_w: int = .max(1, rm - lm + 1);
+    var cps: vec[int] = cmd.cps;
+    var ncps: int = .len(cps);
+    if (cmd.width == 0 and ncps > 1 and self.auto_wrap and (self.cur_col + cmd.span_cols > rm + 1)) {
+        var[mut] ci: int = 0;
+        loop (ci < ncps) {
+            var[mut] seg_cps: vec[int] = {};
+            var[mut] seg_txt: str = "";
+            var[mut] seg_cols: int = 0;
+            var avail: int = .max(cmd.scale, (rm + 1) - self.cur_col);
+            var[mut] lim: int = avail;
+            if (self.wrap_next) { lim = line_w; } else {};
+            loop (ci < ncps) {
+                var cp: int = cps[ci];
+                var cw: int = .max(1, char_width(cp)) * cmd.scale;
+                if (seg_cols > 0 and seg_cols + cw > lim) { break; } else {};
+                seg_cps.push(cp);
+                seg_txt = seg_txt + sized_cp_to_str(cp);
+                seg_cols = seg_cols + cw;
+                ci = ci + 1;
+            };
+            if (seg_cols > 0) {
+                self.apply_osc66_one(cmd.scale, cmd.frac_n, cmd.frac_d, cmd.valign, cmd.halign, seg_cols, cmd.span_rows, seg_txt, [bor]seg_cps);
+            } else {};
+        };
+        return;
+    } else {};
+    self.apply_osc66_one(cmd.scale, cmd.frac_n, cmd.frac_d, cmd.valign, cmd.halign, cmd.span_cols, cmd.span_rows, cmd.text, [bor]cps);
     return;
 };
 
@@ -255,6 +319,20 @@ pro (Screen[mut, bor])sized_on_scroll_down(top: int, bottom: int, count: int): n
         i = i + 1;
     };
     if (self.in_alt) { self.sized_alt = next; } else { self.sized_main = next; };
+    return;
+};
+
+pro (Screen[mut, bor])sized_on_unscroll(new_sb_rows: int): non = {
+    if (.len(self.sized_main) == 0) { return; } else {};
+    var max_abs: int = new_sb_rows + self.rows;
+    var src: vec[SizedTextSpan] = self.sized_main;
+    var[mut] next: vec[SizedTextSpan] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(src)) {
+        if (src[i].abs_row < max_abs) { next.push(src[i]); } else {};
+        i = i + 1;
+    };
+    self.sized_main = next;
     return;
 };
 
