@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.2] - 2026-12-09
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Pin releases in bresilla cache
+
 ## [0.3.1] - 2026-12-09
 
 ### Build
