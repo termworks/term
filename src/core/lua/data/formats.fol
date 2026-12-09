@@ -1,0 +1,265 @@
+// TOML, KV/shell/conf, lines, sandboxed Lua data loader, FS helpers, and FNV-64 hashing.
+
+fun[exp] fnv64_hash_bytes(raw[bor]: vec[u8]): int = {
+    var[mut] h: int = 1469598103934665603;
+    var n: int = .len(raw);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var b: int = .widen(raw[i]);
+        h = .bit_xor(h, b);
+        h = .wrapping_mul(h, 1099511628211);
+        i = i + 1;
+    };
+    return h;
+};
+
+fun[exp] fnv64_hash_str(s: str): int = {
+    var bs: vec[u8] = .str_bytes(s);
+    return fnv64_hash_bytes([bor]bs);
+};
+
+fun strip_quotes(raw: str): str = {
+    var s: str = std::strn::trim(raw);
+    if (.len(s) >= 2) {
+        if ((std::strn::starts_with(s, "\"") and std::strn::ends_with(s, "\""))
+            or (std::strn::starts_with(s, "'") and std::strn::ends_with(s, "'"))) {
+            return std::strn::sub(s, 1, .len(s) - 2);
+        } else {};
+    } else {};
+    return s;
+};
+
+fun strip_inline_comment(line: str): str = {
+    var bs: vec[u8] = .str_bytes(line);
+    var n: int = .len(bs);
+    var[mut] in_sq: bol = false;
+    var[mut] in_dq: bol = false;
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var b: int = .widen(bs[i]);
+        if (b == 39 and not in_dq) { in_sq = not in_sq; } else {};
+        if (b == 34 and not in_sq) { in_dq = not in_dq; } else {};
+        if (b == 35 and not in_sq and not in_dq) {
+            return std::strn::trim(std::strn::sub(line, 0, i));
+        } else {};
+        i = i + 1;
+    };
+    return std::strn::trim(line);
+};
+
+pro parse_scalar_lval(v[mut, bor]: lheap::Vm, raw_in: str): lval::Value = {
+    var s: str = std::strn::trim(raw_in);
+    if (s == "true") { return lval::Value::Bool(true); } else {};
+    if (s == "false") { return lval::Value::Bool(false); } else {};
+    if (.len(s) >= 2 and ((std::strn::starts_with(s, "\"") and std::strn::ends_with(s, "\""))
+            or (std::strn::starts_with(s, "'") and std::strn::ends_with(s, "'")))) {
+        var sid: int = lheap::intern_str(v, std::strn::sub(s, 1, .len(s) - 2));
+        return lval::Value::Str(sid);
+    } else {};
+    if (std::strn::starts_with(s, "[") and std::strn::ends_with(s, "]")) {
+        var inner: str = std::strn::trim(std::strn::sub(s, 1, .len(s) - 2));
+        var parts: vec[str] = std::strn::split(inner, ",");
+        var tid: int = lheap::table_new(v, .len(parts), 0);
+        var[mut] out_i: int = 1;
+        var[mut] pi: int = 0;
+        loop (pi < .len(parts)) {
+            var item: str = std::strn::trim(parts[pi]);
+            if (.len(item) > 0) {
+                var iv: lval::Value = parse_scalar_lval(v, item);
+                var _st: int = lheap::table_raw_set(v, tid, lval::Value::Int(out_i), iv) || on(_) { 0 };
+                out_i = out_i + 1;
+            } else {};
+            pi = pi + 1;
+        };
+        return lval::Value::Table(tid);
+    } else {};
+    var bs: vec[u8] = .str_bytes(s);
+    var[mut] is_num: bol = .len(bs) > 0;
+    var[mut] has_dot: bol = false;
+    var[mut] bi: int = 0;
+    loop (bi < .len(bs)) {
+        var b: int = .widen(bs[bi]);
+        if (b == 46) { has_dot = true; } else {
+            if (not ((b >= 48 and b <= 57) or (bi == 0 and (b == 45 or b == 43)))) {
+                is_num = false;
+                break;
+            } else {};
+        };
+        bi = bi + 1;
+    };
+    if (is_num) {
+        if (has_dot) { return lval::Value::Float(parse_flt_data(s)); } else {};
+        return lval::Value::Int(std::strn::to_int(s, 0));
+    } else {};
+    var sid: int = lheap::intern_str(v, s);
+    return lval::Value::Str(sid);
+};
+
+// Parse flat or sectioned TOML (e.g. colors.toml, alacritty.toml) into a nested Lua table.
+pro[exp] toml_decode_to_lval(v[mut, bor]: lheap::Vm, text: str): lval::Value = {
+    var root: int = lheap::table_new(v, 0, 16);
+    var[mut] cur: int = root;
+    var lines: vec[str] = std::strn::lines(text);
+    var[mut] i: int = 0;
+    loop (i < .len(lines)) {
+        var ln: str = strip_inline_comment(lines[i]);
+        if (.len(ln) > 0) {
+            if (std::strn::starts_with(ln, "[") and std::strn::ends_with(ln, "]")) {
+                var sec: str = std::strn::trim(std::strn::sub(ln, 1, .len(ln) - 2));
+                var segs: vec[str] = std::strn::split(sec, ".");
+                cur = root;
+                var[mut] si: int = 0;
+                loop (si < .len(segs)) {
+                    var seg: str = strip_quotes(segs[si]);
+                    if (.len(seg) > 0) {
+                        var ex: lval::Value = lheap::table_raw_get_cstr([bor]v, cur, seg);
+                        var[mut] next_t: int = 0 - 1;
+                        when ([bor]ex) {
+                            is (lval::Value::Table(et)) { next_t = et; }
+                            * {}
+                        };
+                        if (next_t < 0) {
+                            next_t = lheap::table_new(v, 0, 8);
+                            lheap::set_field_str(v, cur, seg, lval::Value::Table(next_t));
+                        } else {};
+                        cur = next_t;
+                    } else {};
+                    si = si + 1;
+                };
+            } else {
+                var eq: int = std::strn::find(ln, "=");
+                if (eq > 0) {
+                    var k: str = strip_quotes(std::strn::sub(ln, 0, eq));
+                    var rv: str = std::strn::trim(std::strn::sub(ln, eq + 1, .len(ln) - eq - 1));
+                    if (.len(k) > 0) {
+                        var lv: lval::Value = parse_scalar_lval(v, rv);
+                        lheap::set_field_str(v, cur, k, lv);
+                    } else {};
+                } else {};
+            };
+        } else {};
+        i = i + 1;
+    };
+    return lval::Value::Table(root);
+};
+
+// Parse shell/conf/ini/Xresources key-value text (colors.sh, colors.conf, colors).
+pro[exp] kv_decode_to_lval(v[mut, bor]: lheap::Vm, text: str): lval::Value = {
+    var root: int = lheap::table_new(v, 0, 16);
+    var lines: vec[str] = std::strn::lines(text);
+    var[mut] i: int = 0;
+    loop (i < .len(lines)) {
+        var[mut] ln: str = strip_inline_comment(lines[i]);
+        if (std::strn::starts_with(ln, "export ")) {
+            ln = std::strn::trim(std::strn::sub(ln, 7, .len(ln) - 7));
+        } else {};
+        if (.len(ln) > 0 and not std::strn::starts_with(ln, "[")) {
+            var eq: int = std::strn::find(ln, "=");
+            var col: int = std::strn::find(ln, ":");
+            var sp: int = std::strn::find(ln, " ");
+            var[mut] sep: int = eq;
+            if (sep <= 0 and col > 0) { sep = col; } else {};
+            if (sep <= 0 and sp > 0) { sep = sp; } else {};
+            if (sep > 0) {
+                var k: str = strip_quotes(std::strn::sub(ln, 0, sep));
+                var val_s: str = strip_quotes(std::strn::sub(ln, sep + 1, .len(ln) - sep - 1));
+                if (.len(k) > 0) {
+                    var sid: int = lheap::intern_str(v, val_s);
+                    lheap::set_field_str(v, root, k, lval::Value::Str(sid));
+                } else {};
+            } else {};
+        } else {};
+        i = i + 1;
+    };
+    return lval::Value::Table(root);
+};
+
+pro[exp] lines_decode_to_lval(v[mut, bor]: lheap::Vm, text: str): lval::Value = {
+    var ls: vec[str] = std::strn::lines(text);
+    var tid: int = lheap::table_new(v, .len(ls), 0);
+    var[mut] i: int = 0;
+    loop (i < .len(ls)) {
+        var sid: int = lheap::intern_str(v, ls[i]);
+        var _st: int = lheap::table_raw_set(v, tid, lval::Value::Int(i + 1), lval::Value::Str(sid)) || on(_) { 0 };
+        i = i + 1;
+    };
+    return lval::Value::Table(tid);
+};
+
+// Load a Lua data file (e.g. ~/.cache/wal/colors.lua) in a fresh isolated text-only ("t") sandbox VM.
+pro[exp] lua_data_decode_to_lval(v[mut, bor]: lheap::Vm, text: str, chunk_name: str): JsonDecodeResult = {
+    var[mut] sb: lheap::Vm = lheap::new_vm();
+    var env_tid: int = lheap::table_new([mut, bor]sb, 0, 4);
+    var bytes: vec[u8] = .str_bytes(text);
+    var cid: int = lcmp::load_chunk([mut, bor]sb, [bor]bytes, chunk_name, "t", lval::Value::Table(env_tid)) || on(e) {
+        return { ok = false, val = lval::Value::Nil, err = e.msg };
+    };
+    var empty: vec[lval::Value] = {};
+    var res: vec[lval::Value] = lvm::run_closure([mut, bor]sb, cid, [bor]empty, lstd::dispatch_stdlib) || on(e) {
+        return { ok = false, val = lval::Value::Nil, err = e.msg };
+    };
+    if (.len(res) >= 1 and not lval::is_nil([bor]res[0])) {
+        var r0: lval::Value = res[0];
+        var jtxt: str = lval_to_json([bor]sb, [bor]r0, 0);
+        return json_decode_to_lval(v, jtxt);
+    } else {};
+    var env_v: lval::Value = lval::Value::Table(env_tid);
+    var env_j: str = lval_to_json([bor]sb, [bor]env_v, 0);
+    return json_decode_to_lval(v, env_j);
+};
+
+// Expand leading '~/' and simple $VAR references in paths.
+pro[exp] expand_user_path(raw: str): str = {
+    var[mut] out: str = raw;
+    if (std::strn::starts_with(out, "~/")) {
+        var home: str = std::os::env("HOME");
+        if (.len(home) > 0) {
+            out = home + std::strn::sub(out, 1, .len(out) - 1);
+        } else {};
+    } else {
+        if (out == "~") {
+            var home: str = std::os::env("HOME");
+            if (.len(home) > 0) { out = home; } else {};
+        } else {};
+    };
+    return out;
+};
+
+fun[exp] glob_match(pat: str, text: str): bol = {
+    var pb: vec[u8] = .str_bytes(pat);
+    var tb: vec[u8] = .str_bytes(text);
+    var pn: int = .len(pb);
+    var tn: int = .len(tb);
+    var[mut] pi: int = 0;
+    var[mut] ti: int = 0;
+    var[mut] sp: int = 0 - 1;
+    var[mut] st: int = 0;
+    loop (ti < tn) {
+        var[mut] pc: int = 0 - 1;
+        if (pi < pn) { pc = .widen(pb[pi]); } else {};
+        var tc: int = .widen(tb[ti]);
+        if (pi < pn and (pc == 63 or pc == tc)) {
+            pi = pi + 1;
+            ti = ti + 1;
+        } else {
+            if (pi < pn and pc == 42) {
+                sp = pi;
+                st = ti;
+                pi = pi + 1;
+            } else {
+                if (sp >= 0) {
+                    pi = sp + 1;
+                    st = st + 1;
+                    ti = st;
+                } else {
+                    return false;
+                };
+            };
+        };
+    };
+    loop (pi < pn) {
+        var pc: int = .widen(pb[pi]);
+        if (pc == 42) { pi = pi + 1; } else { break; };
+    };
+    return pi == pn;
+};

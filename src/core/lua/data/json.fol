@@ -1,0 +1,238 @@
+// Bidirectional JSON <-> Luna Value bridge built on std::jsondoc and std::json.
+
+use std: pkg = {"std"};
+use lheap: pkg = {"luna/heap"};
+use lval: pkg = {"luna/value"};
+use lcmp: pkg = {"luna/compiler"};
+use lvm: pkg = {"luna/vm"};
+use lstd: pkg = {"luna/stdlib"};
+use osc: loc = {"../../screen/osc"};
+
+fun parse_json_num_lval(raw: str): lval::Value = {
+    if (std::strn::contains(raw, ".") or std::strn::contains(raw, "e") or std::strn::contains(raw, "E")) {
+        var f: flt = parse_flt_data(raw);
+        return lval::Value::Float(f);
+    } else {};
+    var iv: int = std::strn::to_int(raw, 0);
+    return lval::Value::Int(iv);
+};
+
+fun parse_flt_data(raw: str): flt = {
+    var s: str = std::strn::trim(raw);
+    var bs: vec[u8] = .str_bytes(s);
+    var n: int = .len(bs);
+    if (n == 0) { return 0.0; } else {};
+    var[mut] i: int = 0;
+    var[mut] neg: bol = false;
+    var b0: int = .widen(bs[0]);
+    if (b0 == 45) { neg = true; i = 1; } else {
+        if (b0 == 43) { i = 1; } else {};
+    };
+    var[mut] whole: flt = 0.0;
+    loop (i < n) {
+        var b: int = .widen(bs[i]);
+        if (b >= 48 and b <= 57) {
+            whole = (whole * 10.0) + .int_to_flt(b - 48);
+            i = i + 1;
+        } else { break; };
+    };
+    var[mut] frac: flt = 0.0;
+    var[mut] scale: flt = 0.1;
+    if (i < n) {
+        var bd: int = .widen(bs[i]);
+        if (bd == 46) {
+            i = i + 1;
+            loop (i < n) {
+                var b: int = .widen(bs[i]);
+                if (b >= 48 and b <= 57) {
+                    frac = frac + (.int_to_flt(b - 48) * scale);
+                    scale = scale * 0.1;
+                    i = i + 1;
+                } else { break; };
+            };
+        } else {};
+    } else {};
+    var[mut] val: flt = whole + frac;
+    if (i < n) {
+        var be: int = .widen(bs[i]);
+        if (be == 101 or be == 69) {
+            i = i + 1;
+            var[mut] eneg: bol = false;
+            if (i < n) {
+                var bsgn: int = .widen(bs[i]);
+                if (bsgn == 45) { eneg = true; i = i + 1; } else {
+                    if (bsgn == 43) { i = i + 1; } else {};
+                };
+            } else {};
+            var[mut] expv: int = 0;
+            loop (i < n) {
+                var b: int = .widen(bs[i]);
+                if (b >= 48 and b <= 57) {
+                    expv = (expv * 10) + (b - 48);
+                    i = i + 1;
+                } else { break; };
+            };
+            var[mut] ei: int = 0;
+            loop (ei < expv and ei < 64) {
+                if (eneg) { val = val * 0.1; } else { val = val * 10.0; };
+                ei = ei + 1;
+            };
+        } else {};
+    } else {};
+    if (neg) { return 0.0 - val; } else {};
+    return val;
+};
+
+pro jsondoc_node_to_lval(v[mut, bor]: lheap::Vm, doc: std::jsondoc::Doc[bor], idx: int, depth: int): lval::Value = {
+    if (depth > 48 or idx < 0) { return lval::Value::Nil; } else {};
+    var k: int = std::jsondoc::kind_of(doc, idx);
+    if (k == std::jsondoc::NULL) { return lval::Value::Nil; } else {};
+    if (k == std::jsondoc::BOOL) {
+        return lval::Value::Bool(std::jsondoc::text_of(doc, idx) == "true");
+    } else {};
+    if (k == std::jsondoc::NUM) {
+        return parse_json_num_lval(std::jsondoc::text_of(doc, idx));
+    } else {};
+    if (k == std::jsondoc::STR) {
+        var raw: str = std::jsondoc::text_of(doc, idx);
+        var[mut] unq: str = raw;
+        if (.len(raw) >= 2 and std::strn::starts_with(raw, "\"") and std::strn::ends_with(raw, "\"")) {
+            unq = std::json::unescape(std::strn::sub(raw, 1, .len(raw) - 2));
+        } else {};
+        var sid: int = lheap::intern_str(v, unq);
+        return lval::Value::Str(sid);
+    } else {};
+    if (k == std::jsondoc::ARR) {
+        var kids: vec[int] = std::jsondoc::child_indices(doc, idx);
+        var tid: int = lheap::table_new(v, .len(kids), 0);
+        var[mut] i: int = 0;
+        loop (i < .len(kids)) {
+            var cv: lval::Value = jsondoc_node_to_lval(v, doc, kids[i], depth + 1);
+            var _s: int = lheap::table_raw_set(v, tid, lval::Value::Int(i + 1), cv) || on(_) { 0 };
+            i = i + 1;
+        };
+        return lval::Value::Table(tid);
+    } else {};
+    if (k == std::jsondoc::OBJ) {
+        var members: vec[int] = std::jsondoc::child_indices(doc, idx);
+        var tid: int = lheap::table_new(v, 0, .len(members));
+        var[mut] i: int = 0;
+        loop (i < .len(members)) {
+            var midx: int = members[i];
+            var mkey: str = std::jsondoc::text_of(doc, midx);
+            var mval_idx: int = std::jsondoc::member_value(doc, midx);
+            var cv: lval::Value = jsondoc_node_to_lval(v, doc, mval_idx, depth + 1);
+            lheap::set_field_str(v, tid, mkey, cv);
+            i = i + 1;
+        };
+        return lval::Value::Table(tid);
+    } else {};
+    return lval::Value::Nil;
+};
+
+typ[exp] JsonDecodeResult: rec = {
+    ok: bol,
+    val: lval::Value,
+    err: str,
+};
+
+pro[exp] json_decode_to_lval(v[mut, bor]: lheap::Vm, text: str): JsonDecodeResult = {
+    var trimmed: str = std::strn::trim(text);
+    if (.len(trimmed) == 0) {
+        return { ok = false, val = lval::Value::Nil, err = "empty JSON input" };
+    } else {};
+    var doc: std::jsondoc::Doc = std::jsondoc::parse(trimmed);
+    var doc_root: int = doc.root;
+    if (doc_root < 0) {
+        return { ok = false, val = lval::Value::Nil, err = "malformed JSON" };
+    } else {};
+    var lv: lval::Value = jsondoc_node_to_lval(v, [bor]doc, doc_root, 0);
+    return { ok = true, val = lv, err = "" };
+};
+
+fun flt_to_json_str(f: flt): str = {
+    if (.is_nan(f) or .is_inf(f)) { return "null"; } else {};
+    var neg: bol = f < 0.0;
+    var[mut] af: flt = f;
+    if (neg) { af = 0.0 - f; } else {};
+    var scaled: int = .flt_to_int(.flt_floor_f((af * 10000.0) + 0.5));
+    var whole: int = scaled / 10000;
+    var[mut] frac: int = scaled % 10000;
+    if (frac == 0) {
+        var w0: str = std::fmt::int_to_str(whole);
+        if (neg) { return "-" + w0; } else { return w0; };
+    } else {};
+    var[mut] fs: str = std::fmt::int_to_str(frac);
+    loop (.len(fs) < 4) { fs = "0" + fs; };
+    loop (.len(fs) > 1 and std::strn::ends_with(fs, "0")) {
+        fs = std::strn::sub(fs, 0, .len(fs) - 1);
+    };
+    var out: str = std::fmt::int_to_str(whole) + "." + fs;
+    if (neg) { return "-" + out; } else {};
+    return out;
+};
+
+fun data_empty_next(): lheap::NextPair = {
+    return { found = false, key = lval::Value::Nil, value = lval::Value::Nil };
+};
+
+fun lval_key_to_str(v[bor]: lheap::Vm, k[bor]: lval::Value): str = {
+    when (k) {
+        is (lval::Value::Str(sid)) { return lheap::str_to_str(v, sid); }
+        is (lval::Value::Int(n)) { return std::fmt::int_to_str(n); }
+        is (lval::Value::Float(f)) { return flt_to_json_str(f); }
+        is (lval::Value::Bool(b)) { if (b) { return "true"; } else { return "false"; }; }
+        * { return ""; }
+    };
+};
+
+fun[exp] lval_to_json(v[bor]: lheap::Vm, val[bor]: lval::Value, depth: int): str = {
+    if (depth > 32) { return "null"; } else {};
+    when (val) {
+        is (lval::Value::Nil) { return "null"; }
+        is (lval::Value::Bool(b)) { if (b) { return "true"; } else { return "false"; }; }
+        is (lval::Value::Int(n)) { return std::fmt::int_to_str(n); }
+        is (lval::Value::Float(f)) { return flt_to_json_str(f); }
+        is (lval::Value::Str(sid)) { return "\"" + std::json::escape(lheap::str_to_str(v, sid)) + "\""; }
+        is (lval::Value::Table(tid)) {
+            var arr_n: int = lheap::table_raw_len(v, tid);
+            var[mut] total_keys: int = 0;
+            var[mut] k_iter: lval::Value = lval::Value::Nil;
+            loop (total_keys < 4096) {
+                var np: lheap::NextPair = lheap::table_next(v, tid, k_iter) || on(_) { data_empty_next() };
+                if (not np.found) { break; } else {};
+                k_iter = np.key;
+                total_keys = total_keys + 1;
+            };
+            if (arr_n > 0 and arr_n == total_keys) {
+                var[mut] out: str = "[";
+                var[mut] i: int = 1;
+                loop (i <= arr_n) {
+                    if (i > 1) { out = out + ","; } else {};
+                    var ev: lval::Value = lheap::table_raw_get(v, tid, lval::Value::Int(i));
+                    out = out + lval_to_json(v, [bor]ev, depth + 1);
+                    i = i + 1;
+                };
+                return out + "]";
+            } else {};
+            var[mut] out: str = "{";
+            var[mut] first: bol = true;
+            var[mut] ek: lval::Value = lval::Value::Nil;
+            var[mut] guard: int = 0;
+            loop (guard < 4096) {
+                var np: lheap::NextPair = lheap::table_next(v, tid, ek) || on(_) { data_empty_next() };
+                if (not np.found) { break; } else {};
+                ek = np.key;
+                var ks: str = lval_key_to_str(v, [bor]np.key);
+                if (.len(ks) > 0) {
+                    if (not first) { out = out + ","; } else {};
+                    first = false;
+                    out = out + "\"" + std::json::escape(ks) + "\":" + lval_to_json(v, [bor]np.value, depth + 1);
+                } else {};
+                guard = guard + 1;
+            };
+            return out + "}";
+        }
+        * { return "null"; }
+    };
+};
