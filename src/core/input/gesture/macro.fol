@@ -1,0 +1,111 @@
+// Macro recording and timed playback queue driven by GestureEngine timerfd deadlines.
+
+pro[exp] (GestureEngine[mut, bor])macro_record_start(name: str, now_ms: int): non = {
+    self.rec_active = true;
+    self.rec_name = name;
+    self.rec_last_ms = now_ms;
+    self.rec_steps = {};
+    return;
+};
+
+pro[exp] (GestureEngine[mut, bor])macro_record_stop(): int = {
+    if (not self.rec_active) { return 0; } else {};
+    self.rec_active = false;
+    var count: int = .len(self.rec_steps);
+    var[mut] list: vec[MacroEntry] = self.macros;
+    var[mut] replaced: bol = false;
+    var[mut] i: int = 0;
+    loop (i < .len(list)) {
+        if (list[i].name == self.rec_name) {
+            list[i] = { name = self.rec_name, steps = self.rec_steps };
+            replaced = true;
+            break;
+        } else {};
+        i = i + 1;
+    };
+    if (not replaced) {
+        list.push({ name = self.rec_name, steps = self.rec_steps });
+    } else {};
+    self.macros = list;
+    self.rec_steps = {};
+    return count;
+};
+
+pro (GestureEngine[mut, bor])macro_capture(evdev: int, unshifted: int, utf32: int, mods: int, phase: int, now_ms: int): non = {
+    if (not self.rec_active) { return; } else {};
+    var[mut] delay: int = 0;
+    if (.len(self.rec_steps) > 0 and self.rec_last_ms > 0) {
+        delay = .max(0, .min(5000, now_ms - self.rec_last_ms));
+    } else {};
+    self.rec_last_ms = now_ms;
+    var[mut] st: vec[MacroStep] = self.rec_steps;
+    if (.len(st) < 512) {
+        st.push({ evdev = evdev, unshifted = unshifted, utf32 = utf32, mods = mods, phase = phase, delay_ms = delay });
+        self.rec_steps = st;
+    } else {};
+    return;
+};
+
+pro[exp] (GestureEngine[mut, bor])macro_play(name: str, speed_pct: int, instant: bol, now_ms: int): vec[GestureAction] = {
+    var[mut] acts: vec[GestureAction] = {};
+    var[mut] found: int = -1;
+    var[mut] i: int = 0;
+    loop (i < .len(self.macros)) {
+        if (self.macros[i].name == name) { found = i; break; } else {};
+        i = i + 1;
+    };
+    if (found < 0) { return acts; } else {};
+    var steps: vec[MacroStep] = self.macros[found].steps;
+    if (.len(steps) == 0) { return acts; } else {};
+    if (instant) {
+        var[mut] si: int = 0;
+        loop (si < .len(steps)) {
+            var ms: MacroStep = steps[si];
+            var[mut] a: GestureAction = empty_gesture_action(GACT_EMIT_KEY);
+            a.evdev = ms.evdev;
+            a.unshifted = ms.unshifted;
+            a.utf32 = ms.utf32;
+            a.mods = ms.mods;
+            a.phase = ms.phase;
+            acts.push(a);
+            si = si + 1;
+        };
+        return acts;
+    } else {};
+    var[mut] sp: int = speed_pct;
+    if (sp <= 0) { sp = 100; } else {};
+    var[mut] pbs: vec[MacroPlayback] = self.playback;
+    pbs.push({ steps = steps, idx = 0, next_ms = now_ms, speed_pct = sp });
+    self.playback = pbs;
+    return acts;
+};
+
+pro (GestureEngine[mut, bor])tick_macros(now_ms: int): vec[GestureAction] = {
+    var[mut] acts: vec[GestureAction] = {};
+    if (.len(self.playback) == 0) { return acts; } else {};
+    var[mut] kept: vec[MacroPlayback] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(self.playback)) {
+        var[mut] pb: MacroPlayback = self.playback[i];
+        loop (pb.idx < .len(pb.steps) and now_ms >= pb.next_ms) {
+            var st: MacroStep = pb.steps[pb.idx];
+            var[mut] a: GestureAction = empty_gesture_action(GACT_EMIT_KEY);
+            a.evdev = st.evdev;
+            a.unshifted = st.unshifted;
+            a.utf32 = st.utf32;
+            a.mods = st.mods;
+            a.phase = st.phase;
+            acts.push(a);
+            pb.idx = pb.idx + 1;
+            if (pb.idx < .len(pb.steps)) {
+                var raw_d: int = pb.steps[pb.idx].delay_ms;
+                var scaled: int = (raw_d * 100) / .max(10, pb.speed_pct);
+                pb.next_ms = now_ms + scaled;
+            } else {};
+        };
+        if (pb.idx < .len(pb.steps)) { kept.push(pb); } else {};
+        i = i + 1;
+    };
+    self.playback = kept;
+    return acts;
+};

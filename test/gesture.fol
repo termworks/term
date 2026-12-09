@@ -1,0 +1,252 @@
+// Unit tests for the deterministic FOL temporal gesture engine (src/core/input/gesture/).
+
+fun has_gact(acts[bor]: vec[gest::GestureAction], kind: int): bol = {
+    var[mut] i: int = 0;
+    loop (i < .len(acts)) {
+        if (acts[i].kind == kind) { return true; } else {};
+        i = i + 1;
+    };
+    return false;
+};
+
+fun has_gact_cb(acts[bor]: vec[gest::GestureAction], cb_id: int): bol = {
+    var[mut] i: int = 0;
+    loop (i < .len(acts)) {
+        if (acts[i].kind == gest::GACT_INVOKE_LUA and acts[i].cb_id == cb_id) { return true; } else {};
+        i = i + 1;
+    };
+    return false;
+};
+
+fun has_gact_action(acts[bor]: vec[gest::GestureAction], act_id: int): bol = {
+    var[mut] i: int = 0;
+    loop (i < .len(acts)) {
+        if (acts[i].kind == gest::GACT_RUN_ACTION and acts[i].action == act_id) { return true; } else {};
+        i = i + 1;
+    };
+    return false;
+};
+
+pro[] run_gesture_tests(): int = {
+    var[mut] bad: int = 0;
+    var ctx: gest::GestureContext = gest::empty_gesture_context();
+
+    // 1. 3-second hold: threshold fire, progress ticks, early cancel, and 0ms fast path for unbound keys.
+    var[mut] e1: gest::GestureEngine = gest::new_gesture_engine();
+    var[mut] sp1: gest::GestureSpec = gest::empty_gesture_spec("esc_3s", gest::GEST_HOLD);
+    sp1.trigger_evdevs = { input::KEY_ESC };
+    sp1.on_progress_cb = 101;
+    sp1.on_cancel_cb = 102;
+    sp1.on_release_cb = 103;
+    var[mut] sl1: gest::TapSlot = gest::empty_tap_slot(1);
+    sl1.tap_passthrough = true;
+    sl1.hold_ms = 3000;
+    sl1.hold_action = input::ACT_CLOSE_WINDOW;
+    sp1.taps = { sl1 };
+    e1.register_spec(sp1);
+
+    var fp_unbound: bol = e1.is_fast_path(30); // 'a' is not watched
+    var fp_bound: bol = not e1.is_fast_path(input::KEY_ESC);
+    // Short tap (<3s) cancels hold and flushes deferred ESC press+release.
+    var p1: gest::GestureStepOut = e1.on_key_press(input::KEY_ESC, 27, 27, 0, ctx, 1000);
+    var t1_prog: vec[gest::GestureAction] = e1.tick(1060, ctx);
+    var r1_short: gest::GestureStepOut = e1.on_key_release(input::KEY_ESC, 27, 27, 0, ctx, 1200);
+    // Full 3s hold triggers ACT_CLOSE_WINDOW at t=5000 and fires on_release at t=5100.
+    var p1b: gest::GestureStepOut = e1.on_key_press(input::KEY_ESC, 27, 27, 0, ctx, 2000);
+    var dl1: int = e1.nearest_deadline_ms(2000);
+    var t1_mid: vec[gest::GestureAction] = e1.tick(3500, ctx);
+    var t1_hit: vec[gest::GestureAction] = e1.tick(5000, ctx);
+    var r1_rel: gest::GestureStepOut = e1.on_key_release(input::KEY_ESC, 27, 27, 0, ctx, 5100);
+    bad = bad + expect_true(
+        "Gesture 1: 3s hold threshold, progress ticks, early tap flush, and 0ms fast-path bitmask work",
+        fp_unbound and fp_bound and p1.consumed and p1.suppress_repeat
+        and has_gact_cb([bor]t1_prog, 101)
+        and has_gact([bor]r1_short.actions, gest::GACT_EMIT_KEY) and has_gact_cb([bor]r1_short.actions, 102)
+        and dl1 > 0 and dl1 <= 50 and (not has_gact_action([bor]t1_mid, input::ACT_CLOSE_WINDOW))
+        and has_gact_action([bor]t1_hit, input::ACT_CLOSE_WINDOW)
+        and has_gact_cb([bor]r1_rel.actions, 103)
+    );
+
+    // 2. Multi-stage hold (500ms, 1500ms, 3000ms).
+    var[mut] e2: gest::GestureEngine = gest::new_gesture_engine();
+    var[mut] sp2: gest::GestureSpec = gest::empty_gesture_spec("stages_k", gest::GEST_HOLD);
+    sp2.trigger_evdevs = { 37 }; // 'k'
+    sp2.stages = {
+        { threshold_ms = 500,  label = "S1", arm = false, action = 0, param = "", param_int = 0, cb_id = 201 },
+        { threshold_ms = 1500, label = "S2", arm = false, action = 0, param = "", param_int = 0, cb_id = 202 },
+        { threshold_ms = 3000, label = "S3", arm = false, action = 0, param = "", param_int = 0, cb_id = 203 },
+    };
+    e2.register_spec(sp2);
+    var _p2: gest::GestureStepOut = e2.on_key_press(37, 107, 107, 0, ctx, 1000);
+    var s2_a: vec[gest::GestureAction] = e2.tick(1500, ctx);
+    var s2_b: vec[gest::GestureAction] = e2.tick(2500, ctx);
+    var s2_c: vec[gest::GestureAction] = e2.tick(4000, ctx);
+    var _r2: gest::GestureStepOut = e2.on_key_release(37, 107, 107, 0, ctx, 4100);
+    bad = bad + expect_true(
+        "Gesture 2: multi-stage hold fires distinct stage callbacks at 500ms, 1500ms, and 3000ms",
+        has_gact_cb([bor]s2_a, 201) and has_gact_cb([bor]s2_b, 202) and has_gact_cb([bor]s2_c, 203)
+    );
+
+    // 3. Double-Hold (tap + hold 2s) and Tap-Dance (1x vs 2x).
+    var[mut] e3: gest::GestureEngine = gest::new_gesture_engine();
+    var[mut] sp3: gest::GestureSpec = gest::empty_gesture_spec("dh_ctrl_r", gest::GEST_TAP_DANCE);
+    sp3.trigger_evdevs = { 19 }; // 'r'
+    sp3.trigger_mods = input::MOD_CTRL;
+    sp3.tap_window_ms = 250;
+    var[mut] ts3_1: gest::TapSlot = gest::empty_tap_slot(1);
+    ts3_1.tap_action = input::ACT_RELOAD_CONFIG;
+    var[mut] ts3_2: gest::TapSlot = gest::empty_tap_slot(2);
+    ts3_2.tap_cb = 301;
+    ts3_2.hold_ms = 2000;
+    ts3_2.hold_action = input::ACT_RESET;
+    sp3.taps = { ts3_1, ts3_2 };
+    e3.register_spec(sp3);
+    // Single tap -> wait tap_window_ms -> ACT_RELOAD_CONFIG.
+    var _p3a: gest::GestureStepOut = e3.on_key_press(19, 114, 114, input::MOD_CTRL, ctx, 1000);
+    var _r3a: gest::GestureStepOut = e3.on_key_release(19, 114, 114, input::MOD_CTRL, ctx, 1050);
+    var t3a: vec[gest::GestureAction] = e3.tick(1350, ctx);
+    // Double-hold: tap 1, then press 2 within 250ms and hold 2000ms -> ACT_RESET!
+    var _p3b1: gest::GestureStepOut = e3.on_key_press(19, 114, 114, input::MOD_CTRL, ctx, 2000);
+    var _r3b1: gest::GestureStepOut = e3.on_key_release(19, 114, 114, input::MOD_CTRL, ctx, 2050);
+    var _p3b2: gest::GestureStepOut = e3.on_key_press(19, 114, 114, input::MOD_CTRL, ctx, 2150);
+    var t3b_hit: vec[gest::GestureAction] = e3.tick(4150, ctx);
+    var _r3b2: gest::GestureStepOut = e3.on_key_release(19, 114, 114, input::MOD_CTRL, ctx, 4200);
+    bad = bad + expect_true(
+        "Gesture 3: tap-dance single tap and double-hold (2x + hold 2s) both resolve accurately",
+        has_gact_action([bor]t3a, input::ACT_RELOAD_CONFIG) and has_gact_action([bor]t3b_hit, input::ACT_RESET)
+    );
+
+    // 4. Simultaneous Combo & Dual-Key Hold (j+k tap -> remap ESC; j+k held 1500ms -> palette).
+    var[mut] e4: gest::GestureEngine = gest::new_gesture_engine();
+    var[mut] sp4: gest::GestureSpec = gest::empty_gesture_spec("jk_dual", gest::GEST_COMBO);
+    sp4.trigger_evdevs = { 36, 37 }; // 'j', 'k'
+    sp4.combo_window_ms = 40;
+    var[mut] sl4: gest::TapSlot = gest::empty_tap_slot(1);
+    sl4.tap_remap_evdev = input::KEY_ESC;
+    sl4.hold_ms = 1500;
+    sl4.hold_action = input::ACT_TOGGLE_COMMAND_PALETTE;
+    sp4.taps = { sl4 };
+    e4.register_spec(sp4);
+    // Incomplete single 'j' flushes to PTY after 40ms window.
+    var _p4_j: gest::GestureStepOut = e4.on_key_press(36, 106, 106, 0, ctx, 1000);
+    var t4_fl: vec[gest::GestureAction] = e4.tick(1050, ctx);
+    var _r4_j: gest::GestureStepOut = e4.on_key_release(36, 106, 106, 0, ctx, 1060);
+    // Simultaneous j+k tap (<1500ms) -> remap ESC!
+    var _p4a: gest::GestureStepOut = e4.on_key_press(36, 106, 106, 0, ctx, 2000);
+    var _p4b: gest::GestureStepOut = e4.on_key_press(37, 107, 107, 0, ctx, 2020);
+    var r4_tap: gest::GestureStepOut = e4.on_key_release(36, 106, 106, 0, ctx, 2100);
+    var _r4_b: gest::GestureStepOut = e4.on_key_release(37, 107, 107, 0, ctx, 2110);
+    // Simultaneous j+k dual-key hold (>=1500ms) -> command palette!
+    var _p4c1: gest::GestureStepOut = e4.on_key_press(37, 107, 107, 0, ctx, 3000);
+    var _p4c2: gest::GestureStepOut = e4.on_key_press(36, 106, 106, 0, ctx, 3015);
+    var t4_dh: vec[gest::GestureAction] = e4.tick(4520, ctx);
+    var _r4c1: gest::GestureStepOut = e4.on_key_release(36, 106, 106, 0, ctx, 4600);
+    var _r4c2: gest::GestureStepOut = e4.on_key_release(37, 107, 107, 0, ctx, 4610);
+    bad = bad + expect_true(
+        "Gesture 4: simultaneous combo flushes lone key, remaps j+k tap, and fires dual-key 1.5s hold",
+        has_gact([bor]t4_fl, gest::GACT_EMIT_KEY)
+        and has_gact([bor]r4_tap.actions, gest::GACT_REMAP_KEY)
+        and has_gact_action([bor]t4_dh, input::ACT_TOGGLE_COMMAND_PALETTE)
+    );
+
+    // 5. Armed Hold (hold 3s + another key / sub-chord / pointer wheel).
+    var[mut] e5: gest::GestureEngine = gest::new_gesture_engine();
+    var[mut] sp5: gest::GestureSpec = gest::empty_gesture_spec("space_arm", gest::GEST_HOLD);
+    sp5.trigger_evdevs = { input::KEY_SPACE };
+    sp5.on_arm_cb = 501;
+    sp5.on_release_cb = 502;
+    var[mut] sl5: gest::TapSlot = gest::empty_tap_slot(1);
+    sl5.tap_passthrough = true;
+    sl5.hold_ms = 3000;
+    sl5.arm_on_hold = true;
+    sp5.taps = { sl5 };
+    sp5.subkeys = {
+        { trigger_evdev = 37, trigger_mods = 0, trigger_cp = 107, chord_evdevs = { 37 }, action = input::ACT_CLEAR_SCREEN, param = "", param_int = 0, cb_id = 0, remap_evdev = 0, remap_mods = 0, desc = "clear" },
+        { trigger_evdev = 34, trigger_mods = 0, trigger_cp = 103, chord_evdevs = { 34, 20 }, action = input::ACT_NEXT_TAB, param = "", param_int = 0, cb_id = 0, remap_evdev = 0, remap_mods = 0, desc = "next_tab" },
+        { trigger_evdev = gest::PTR_WHEEL_UP, trigger_mods = 0, trigger_cp = 0, chord_evdevs = { gest::PTR_WHEEL_UP }, action = input::ACT_INCREASE_FONT_SIZE, param = "", param_int = 1, cb_id = 0, remap_evdev = 0, remap_mods = 0, desc = "zoom" },
+    };
+    e5.register_spec(sp5);
+    var _p5: gest::GestureStepOut = e5.on_key_press(input::KEY_SPACE, 32, 32, 0, ctx, 1000);
+    var t5_arm: vec[gest::GestureAction] = e5.tick(4000, ctx);
+    var s5_k: gest::GestureStepOut = e5.on_key_press(37, 107, 107, 0, ctx, 4100);
+    var s5_g: gest::GestureStepOut = e5.on_key_press(34, 103, 103, 0, ctx, 4200);
+    var s5_t: gest::GestureStepOut = e5.on_key_press(20, 116, 116, 0, ctx, 4250);
+    var s5_w: gest::GestureStepOut = e5.on_pointer(gest::PTR_WHEEL_UP, 0, 4300);
+    var r5_rel: gest::GestureStepOut = e5.on_key_release(input::KEY_SPACE, 32, 32, 0, ctx, 4400);
+    bad = bad + expect_true(
+        "Gesture 5: armed 3s hold fires on_arm, single sub-key, sub-chord g>t, wheel_up, and on_release",
+        has_gact_cb([bor]t5_arm, 501)
+        and has_gact_action([bor]s5_k.actions, input::ACT_CLEAR_SCREEN)
+        and s5_g.consumed and has_gact_action([bor]s5_t.actions, input::ACT_NEXT_TAB)
+        and s5_w.consumed and has_gact_action([bor]s5_w.actions, input::ACT_INCREASE_FONT_SIZE)
+        and has_gact_cb([bor]r5_rel.actions, 502)
+    );
+
+    // 6. Bare modifier tap (lshift alone fires; lshift+a does NOT) + focus-loss cleanup + DSL parser.
+    var[mut] e6: gest::GestureEngine = gest::new_gesture_engine();
+    var dsl1: gest::GestureDslResult = gest::parse_gesture_dsl("tap:lshift", "toggle_command_palette", 0);
+    var dsl2: gest::GestureDslResult = gest::parse_gesture_dsl("2x+hold(2s):esc", "reset", 0);
+    var dsl3: gest::GestureDslResult = gest::parse_gesture_dsl("combo(j+k,hold=1500ms)", "toggle_command_palette", 0);
+    var dsl4: gest::GestureDslResult = gest::parse_gesture_dsl("hold(3s):space+g>t", "next_tab", 0);
+    var dsl5: gest::GestureDslResult = gest::parse_gesture_dsl("hold(200ms):z+wheel_up", "increase_font_size", 0);
+    var dsl6: gest::GestureDslResult = gest::parse_gesture_dsl("2x:space>hold(1s):r", "reload_config", 0);
+    e6.register_spec(dsl1.spec);
+    // Clean bare lshift tap -> fires!
+    var _p6a: gest::GestureStepOut = e6.on_key_press(input::KEY_LSHIFT, 0, 0, input::MOD_SHIFT, ctx, 1000);
+    var r6a: gest::GestureStepOut = e6.on_key_release(input::KEY_LSHIFT, 0, 0, 0, ctx, 1080);
+    // lshift + 'a' -> does NOT fire bare modifier tap!
+    var _p6b: gest::GestureStepOut = e6.on_key_press(input::KEY_LSHIFT, 0, 0, input::MOD_SHIFT, ctx, 2000);
+    var _p6ba: gest::GestureStepOut = e6.on_key_press(30, 97, 65, input::MOD_SHIFT, ctx, 2030);
+    var _r6ba: gest::GestureStepOut = e6.on_key_release(30, 97, 65, input::MOD_SHIFT, ctx, 2060);
+    var r6b: gest::GestureStepOut = e6.on_key_release(input::KEY_LSHIFT, 0, 0, 0, ctx, 2090);
+    // Focus loss clears active holds and momentary layers cleanly.
+    var _p6c: gest::GestureStepOut = e6.on_key_press(input::KEY_LSHIFT, 0, 0, input::MOD_SHIFT, ctx, 3000);
+    var fl6: vec[gest::GestureAction] = e6.reset_on_focus_loss(3100);
+    bad = bad + expect_true(
+        "Gesture 6: bare modifier tap ignores Shift+A, focus-loss resets state, and all DSL forms parse",
+        dsl1.ok and dsl2.ok and dsl3.ok and dsl4.ok and dsl5.ok and dsl6.ok
+        and has_gact_action([bor]r6a.actions, input::ACT_TOGGLE_COMMAND_PALETTE)
+        and (not has_gact_action([bor]r6b.actions, input::ACT_TOGGLE_COMMAND_PALETTE))
+        and (.len(fl6) > 0) and (.len(e6.active_holds) == 0) and (.len(e6.held_keys) == 0)
+    );
+
+    // 7. Tap-Hold balanced permissive-hold + momentary layer + typing-streak guard + macro playback.
+    var[mut] e7: gest::GestureEngine = gest::new_gesture_engine();
+    e7.register_layer({
+        name = "nav", transparent = true, timeout_ms = 0, on_enter_cb = 701, on_exit_cb = 702,
+        keys = {
+            { evdev = 35, mods = 0, cp = 104, action = 0, param = "", param_int = 0, cb_id = 0, remap_evdev = input::KEY_LEFT, remap_mods = 0, exit_layer = false, desc = "left" },
+        },
+    });
+    var[mut] sp7: gest::GestureSpec = gest::empty_gesture_spec("space_nav", gest::GEST_TAP_HOLD);
+    sp7.trigger_evdevs = { input::KEY_SPACE };
+    sp7.flavor = gest::FLAVOR_HOLD_PREFERRED;
+    sp7.prior_idle_ms = 100;
+    var[mut] sl7: gest::TapSlot = gest::empty_tap_slot(1);
+    sl7.tap_passthrough = true;
+    sl7.hold_ms = 250;
+    sl7.hold_layer = "nav";
+    sp7.taps = { sl7 };
+    e7.register_spec(sp7);
+    // Hold space + press h -> promotes to nav layer immediately and remaps h -> LEFT!
+    var _p7s: gest::GestureStepOut = e7.on_key_press(input::KEY_SPACE, 32, 32, 0, ctx, 1000);
+    var p7h: gest::GestureStepOut = e7.on_key_press(35, 104, 104, 0, ctx, 1040);
+    var r7s: gest::GestureStepOut = e7.on_key_release(input::KEY_SPACE, 32, 32, 0, ctx, 1100);
+    // Typing-streak guard: typing 'a' at t=2000 then 'space' at t=2050 (<100ms) bypasses deferral!
+    var _p7t1: gest::GestureStepOut = e7.on_key_press(30, 97, 97, 0, ctx, 2000);
+    var p7t2: gest::GestureStepOut = e7.on_key_press(input::KEY_SPACE, 32, 32, 0, ctx, 2050);
+    // Macro record + instant playback.
+    e7.macro_record_start("m1", 3000);
+    var _m1: gest::GestureStepOut = e7.on_key_press(30, 97, 97, 0, ctx, 3010);
+    var _m2: gest::GestureStepOut = e7.on_key_release(30, 97, 97, 0, ctx, 3030);
+    var mcnt: int = e7.macro_record_stop();
+    var mplay: vec[gest::GestureAction] = e7.macro_play("m1", 100, true, 3100);
+    bad = bad + expect_true(
+        "Gesture 7: hold_preferred momentary layer remaps keys, typing-streak guard bypasses hold, and macros work",
+        has_gact_cb([bor]p7h.actions, 701) and has_gact([bor]p7h.actions, gest::GACT_REMAP_KEY)
+        and has_gact_cb([bor]r7s.actions, 702) and e7.active_layer_name() == ""
+        and (not p7t2.consumed) and mcnt == 2 and .len(mplay) == 2
+    );
+
+    return bad;
+};

@@ -1,0 +1,273 @@
+// Context guard evaluation, momentary/one-shot/locked layer stack, and virtual modifiers.
+
+fun glob_match_simple(pat: str, text: str): bol = {
+    var p: vec[u8] = .str_bytes(pat);
+    var t: vec[u8] = .str_bytes(text);
+    var pn: int = .len(p);
+    var tn: int = .len(t);
+    var[mut] pi: int = 0;
+    var[mut] ti: int = 0;
+    var[mut] star_p: int = -1;
+    var[mut] star_t: int = 0;
+    loop (ti < tn) {
+        var[mut] pb: int = 0;
+        if (pi < pn) { pb = .widen(p[pi]); } else {};
+        if (pi < pn and (pb == 63 or p[pi] == t[ti])) {
+            pi = pi + 1;
+            ti = ti + 1;
+        } else {
+            if (pi < pn and pb == 42) {
+                star_p = pi;
+                star_t = ti;
+                pi = pi + 1;
+            } else {
+                if (star_p >= 0) {
+                    pi = star_p + 1;
+                    star_t = star_t + 1;
+                    ti = star_t;
+                } else {
+                    return false;
+                };
+            };
+        };
+    };
+    loop (pi < pn) {
+        var pe: int = .widen(p[pi]);
+        if (pe != 42) { break; } else {};
+        pi = pi + 1;
+    };
+    return pi == pn;
+};
+
+fun[exp] eval_context_guard(g[bor]: ContextGuard, ctx: GestureContext): bol = {
+    if (g.alt_screen == 1 and not ctx.alt_screen) { return false; } else {};
+    if (g.alt_screen == 0 and ctx.alt_screen) { return false; } else {};
+    if (g.in_mux == 1 and not ctx.in_mux) { return false; } else {};
+    if (g.in_mux == 0 and ctx.in_mux) { return false; } else {};
+    if (g.has_selection == 1 and not ctx.has_selection) { return false; } else {};
+    if (g.has_selection == 0 and ctx.has_selection) { return false; } else {};
+    if (.len(g.shell) > 0 and std::strn::to_lower(ctx.shell) != std::strn::to_lower(g.shell)) {
+        return false;
+    } else {};
+    if (.len(g.cwd_glob) > 0 and not glob_match_simple(g.cwd_glob, ctx.cwd)) {
+        return false;
+    } else {};
+    var fg_lo: str = std::strn::to_lower(ctx.fg_proc);
+    if (.len(g.fg_procs) > 0) {
+        var[mut] hit: bol = false;
+        var[mut] i: int = 0;
+        loop (i < .len(g.fg_procs)) {
+            var p: str = std::strn::to_lower(g.fg_procs[i]);
+            if (fg_lo == p or glob_match_simple(p, fg_lo)) { hit = true; break; } else {};
+            i = i + 1;
+        };
+        if (not hit) { return false; } else {};
+    } else {};
+    if (.len(g.not_fg_procs) > 0) {
+        var[mut] i: int = 0;
+        loop (i < .len(g.not_fg_procs)) {
+            var p: str = std::strn::to_lower(g.not_fg_procs[i]);
+            if (fg_lo == p or glob_match_simple(p, fg_lo)) { return false; } else {};
+            i = i + 1;
+        };
+    } else {};
+    return true;
+};
+
+fun[exp] (GestureEngine[bor])active_layer_name(): str = {
+    var n: int = .len(self.layer_stack);
+    if (n == 0) { return ""; } else {};
+    return self.layer_stack[n - 1].name;
+};
+
+fun[exp] (GestureEngine[bor])active_layer_names(): vec[str] = {
+    var[mut] out: vec[str] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(self.layer_stack)) {
+        out.push(self.layer_stack[i].name);
+        i = i + 1;
+    };
+    return out;
+};
+
+fun[exp] (GestureEngine[bor])effective_mods(base_mods: int): int = {
+    return .bit_or(base_mods, self.virtual_mods);
+};
+
+fun (GestureEngine[bor])find_layer_spec(name: str): int = {
+    var[mut] i: int = 0;
+    loop (i < .len(self.layers)) {
+        if (self.layers[i].name == name) { return i; } else {};
+        i = i + 1;
+    };
+    return -1;
+};
+
+pro[exp] (GestureEngine[mut, bor])push_layer(
+    name: str,
+    kind: int,
+    owner_evdev: int,
+    timeout_ms: int,
+    now_ms: int,
+): vec[GestureAction] = {
+    var[mut] acts: vec[GestureAction] = {};
+    if (.len(name) == 0) { return acts; } else {};
+    var prev: str = self.active_layer_name();
+    var[mut] tms: int = timeout_ms;
+    var lidx: int = self.find_layer_spec(name);
+    if (lidx >= 0 and tms <= 0 and self.layers[lidx].timeout_ms > 0) {
+        tms = self.layers[lidx].timeout_ms;
+    } else {};
+    var[mut] exp_ms: int = 0;
+    if (tms > 0) { exp_ms = now_ms + tms; } else {};
+    var[mut] stk: vec[ActiveLayer] = self.layer_stack;
+    if (.len(stk) < 16) {
+        stk.push({ name = name, kind = kind, owner_evdev = owner_evdev, expires_ms = exp_ms });
+        self.layer_stack = stk;
+    } else {};
+    if (lidx >= 0 and self.layers[lidx].on_enter_cb > 0) {
+        var[mut] a: GestureAction = empty_gesture_action(GACT_INVOKE_LUA);
+        a.cb_id = self.layers[lidx].on_enter_cb;
+        a.spec_id = name;
+        acts.push(a);
+    } else {};
+    var[mut] h: GestureAction = empty_gesture_action(GACT_HOOK_EVENT);
+    h.hook_kind = GHOOK_LAYER_CHANGE;
+    h.spec_id = name;
+    h.reason = prev;
+    h.param_int = kind;
+    acts.push(h);
+    return acts;
+};
+
+pro[exp] (GestureEngine[mut, bor])pop_layer(): vec[GestureAction] = {
+    var[mut] acts: vec[GestureAction] = {};
+    var[mut] stk: vec[ActiveLayer] = self.layer_stack;
+    var n: int = .len(stk);
+    if (n == 0) { return acts; } else {};
+    var popped: ActiveLayer = stk[n - 1];
+    stk.pop();
+    self.layer_stack = stk;
+    var lidx: int = self.find_layer_spec(popped.name);
+    if (lidx >= 0 and self.layers[lidx].on_exit_cb > 0) {
+        var[mut] a: GestureAction = empty_gesture_action(GACT_INVOKE_LUA);
+        a.cb_id = self.layers[lidx].on_exit_cb;
+        a.spec_id = popped.name;
+        acts.push(a);
+    } else {};
+    var[mut] h: GestureAction = empty_gesture_action(GACT_HOOK_EVENT);
+    h.hook_kind = GHOOK_LAYER_CHANGE;
+    h.spec_id = self.active_layer_name();
+    h.reason = popped.name;
+    acts.push(h);
+    return acts;
+};
+
+pro[exp] (GestureEngine[mut, bor])pop_momentary_for_owner(owner_evdev: int): vec[GestureAction] = {
+    var[mut] acts: vec[GestureAction] = {};
+    var[mut] kept: vec[ActiveLayer] = {};
+    var[mut] popped_names: vec[str] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(self.layer_stack)) {
+        var al: ActiveLayer = self.layer_stack[i];
+        if (al.kind == LAYER_MOMENTARY and (owner_evdev < 0 or al.owner_evdev == owner_evdev)) {
+            popped_names.push(al.name);
+        } else {
+            kept.push(al);
+        };
+        i = i + 1;
+    };
+    self.layer_stack = kept;
+    var[mut] pi: int = 0;
+    loop (pi < .len(popped_names)) {
+        var pname: str = popped_names[pi];
+        var lidx: int = self.find_layer_spec(pname);
+        if (lidx >= 0 and self.layers[lidx].on_exit_cb > 0) {
+            var[mut] a: GestureAction = empty_gesture_action(GACT_INVOKE_LUA);
+            a.cb_id = self.layers[lidx].on_exit_cb;
+            a.spec_id = pname;
+            acts.push(a);
+        } else {};
+        var[mut] h: GestureAction = empty_gesture_action(GACT_HOOK_EVENT);
+        h.hook_kind = GHOOK_LAYER_CHANGE;
+        h.spec_id = self.active_layer_name();
+        h.reason = pname;
+        acts.push(h);
+        pi = pi + 1;
+    };
+    return acts;
+};
+
+pro[exp] (GestureEngine[mut, bor])clear_layers(): vec[GestureAction] = {
+    var[mut] acts: vec[GestureAction] = {};
+    loop (.len(self.layer_stack) > 0) {
+        var pa: vec[GestureAction] = self.pop_layer();
+        var[mut] i: int = 0;
+        loop (i < .len(pa)) { acts.push(pa[i]); i = i + 1; };
+    };
+    return acts;
+};
+
+pro (GestureEngine[mut, bor])dispatch_active_layers(evdev: int, unshifted: int, mods: int): GestureStepOut = {
+    var[mut] acts: vec[GestureAction] = {};
+    var n: int = .len(self.layer_stack);
+    if (n == 0) { return { consumed = false, suppress_repeat = false, actions = acts }; } else {};
+    var clean_mods: int = .bit_and(mods, 207);
+    var[mut] si: int = n - 1;
+    loop (si >= 0) {
+        var al: ActiveLayer = self.layer_stack[si];
+        var lidx: int = self.find_layer_spec(al.name);
+        if (lidx >= 0) {
+            var ls: LayerSpec = self.layers[lidx];
+            var[mut] ki: int = 0;
+            loop (ki < .len(ls.keys)) {
+                var kb: LayerKeyBind = ls.keys[ki];
+                var mod_ok: bol = kb.mods == clean_mods;
+                var key_ok: bol = (kb.evdev > 0 and kb.evdev == evdev) or (kb.cp > 0 and kb.cp == unshifted);
+                if (mod_ok and key_ok) {
+                    if (kb.cb_id > 0) {
+                        var[mut] a: GestureAction = empty_gesture_action(GACT_INVOKE_LUA);
+                        a.cb_id = kb.cb_id;
+                        a.spec_id = ls.name;
+                        a.evdev = evdev;
+                        a.key_name = inp::evdev_to_key_name(evdev);
+                        acts.push(a);
+                    } else {
+                        if (kb.remap_evdev > 0) {
+                            var[mut] r: GestureAction = empty_gesture_action(GACT_REMAP_KEY);
+                            r.evdev = kb.remap_evdev;
+                            r.mods = kb.remap_mods;
+                            r.phase = inp::KEY_EV_PRESS;
+                            acts.push(r);
+                        } else {
+                            if (kb.action > 0) {
+                                var[mut] ba: GestureAction = empty_gesture_action(GACT_RUN_ACTION);
+                                ba.action = kb.action;
+                                ba.param = kb.param;
+                                ba.param_int = kb.param_int;
+                                acts.push(ba);
+                            } else {};
+                        };
+                    };
+                    if (kb.exit_layer or al.kind == LAYER_ONESHOT) {
+                        var pa: vec[GestureAction] = self.pop_layer();
+                        var[mut] pi: int = 0;
+                        loop (pi < .len(pa)) { acts.push(pa[pi]); pi = pi + 1; };
+                    } else {};
+                    return { consumed = true, suppress_repeat = false, actions = acts };
+                } else {};
+                ki = ki + 1;
+            };
+            if (al.kind == LAYER_ONESHOT) {
+                var pa2: vec[GestureAction] = self.pop_layer();
+                var[mut] pi2: int = 0;
+                loop (pi2 < .len(pa2)) { acts.push(pa2[pi2]); pi2 = pi2 + 1; };
+            } else {};
+            if (not ls.transparent) {
+                return { consumed = true, suppress_repeat = true, actions = acts };
+            } else {};
+        } else {};
+        si = si - 1;
+    };
+    return { consumed = false, suppress_repeat = false, actions = acts };
+};

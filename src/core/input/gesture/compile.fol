@@ -1,0 +1,485 @@
+// Gesture table indexing, registration, and string DSL parser for temporal/combo/armed keybindings.
+
+typ[exp] GestureDslResult: rec = {
+    ok: bol,
+    is_gesture: bol,
+    spec: GestureSpec,
+    err: str,
+};
+
+fun parse_duration_ms(raw: str, fallback: int): int = {
+    var s: str = std::strn::to_lower(std::strn::trim(raw));
+    if (.len(s) == 0) { return fallback; } else {};
+    if (std::strn::ends_with(s, "ms")) {
+        return std::strn::to_int(std::strn::sub(s, 0, .len(s) - 2), fallback);
+    } else {};
+    if (std::strn::ends_with(s, "s")) {
+        var num_s: str = std::strn::sub(s, 0, .len(s) - 1);
+        var dot: int = std::strn::find(num_s, ".");
+        if (dot >= 0) {
+            var whole: int = std::strn::to_int(std::strn::sub(num_s, 0, dot), 0);
+            var frac_s: str = std::strn::sub(num_s, dot + 1, .len(num_s) - dot - 1);
+            var[mut] fms: int = 0;
+            if (.len(frac_s) == 1) { fms = std::strn::to_int(frac_s, 0) * 100; } else {
+                if (.len(frac_s) == 2) { fms = std::strn::to_int(frac_s, 0) * 10; } else {
+                    if (.len(frac_s) >= 3) { fms = std::strn::to_int(std::strn::sub(frac_s, 0, 3), 0); } else {};
+                };
+            };
+            return (whole * 1000) + fms;
+        } else {
+            return std::strn::to_int(num_s, 0) * 1000;
+        };
+    } else {};
+    return std::strn::to_int(s, fallback);
+};
+
+fun[exp] stroke_evdev_of(st: inp::KeyStroke): int = {
+    if (st.match_kind == inp::KEY_MATCH_EVDEV) { return st.key_code; } else {};
+    return st.evdev_fallback;
+};
+
+fun parse_rhs_action(rhs_raw: str): inp::KeybindMatch = {
+    var rhs: str = std::strn::trim(rhs_raw);
+    var[mut] act_name: str = rhs;
+    var[mut] param: str = "";
+    var pcol: int = std::strn::find(rhs, ":");
+    if (pcol > 0) {
+        act_name = std::strn::trim(std::strn::sub(rhs, 0, pcol));
+        param = std::strn::sub(rhs, pcol + 1, .len(rhs) - pcol - 1);
+    } else {};
+    var act_id: int = inp::lookup_action_id(std::strn::to_lower(act_name));
+    var[mut] p_int: int = 0;
+    if (act_id == inp::ACT_INCREASE_FONT_SIZE or act_id == inp::ACT_DECREASE_FONT_SIZE) { p_int = inp::parse_signed_param(param, 1); } else {};
+    if (act_id == inp::ACT_INCREASE_OPACITY or act_id == inp::ACT_DECREASE_OPACITY) { p_int = inp::parse_signed_param(param, 5); } else {};
+    if (act_id == inp::ACT_SET_BG_OPACITY) { p_int = inp::parse_signed_param(param, 100); } else {};
+    if (act_id == inp::ACT_SCROLL_PAGE_LINES) { p_int = inp::parse_signed_param(param, 1); } else {};
+    if (act_id == inp::ACT_GOTO_TAB) { p_int = inp::parse_signed_param(param, 1); } else {};
+    if (act_id == inp::ACT_TEXT or act_id == inp::ACT_CSI or act_id == inp::ACT_ESC) { param = inp::unescape_bind_text(param); } else {};
+    return { kind = inp::KB_MATCH_ACTION, action = act_id, param = param, param_int = p_int, flags = 0 };
+};
+
+fun split_top_char(s: str, sep: int): vec[str] = {
+    var bs: vec[u8] = .str_bytes(s);
+    var n: int = .len(bs);
+    var[mut] out: vec[str] = {};
+    var[mut] depth: int = 0;
+    var[mut] start: int = 0;
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var b: int = .widen(bs[i]);
+        if (b == 40) { depth = depth + 1; } else {
+            if (b == 41 and depth > 0) { depth = depth - 1; } else {
+                if (b == sep and depth == 0) {
+                    out.push(std::strn::sub(s, start, i - start));
+                    start = i + 1;
+                } else {};
+            };
+        };
+        i = i + 1;
+    };
+    out.push(std::strn::sub(s, start, n - start));
+    return out;
+};
+
+fun[exp] is_gesture_dsl_lhs(raw_lhs: str): bol = {
+    var lo: str = std::strn::to_lower(std::strn::trim(raw_lhs));
+    if (std::strn::contains(lo, "hold(") or std::strn::contains(lo, "combo(")) { return true; } else {};
+    if (std::strn::starts_with(lo, "tap:") or std::strn::contains(lo, "/tap:")) { return true; } else {};
+    if (std::strn::contains(lo, "2x:") or std::strn::contains(lo, "3x:") or std::strn::contains(lo, "4x:")) { return true; } else {};
+    if (std::strn::contains(lo, "2x+hold(") or std::strn::contains(lo, "3x+hold(")) { return true; } else {};
+    return false;
+};
+
+fun parse_subkey_expr(expr: str, act: inp::KeybindMatch, lua_cb: int): SubKeyBind = {
+    var chord_parts: vec[str] = split_top_char(std::strn::trim(expr), 62);
+    var[mut] cev: vec[int] = {};
+    var[mut] first_ev: int = 0;
+    var[mut] first_mods: int = 0;
+    var[mut] first_cp: int = 0;
+    var[mut] ci: int = 0;
+    loop (ci < .len(chord_parts)) {
+        var tok: str = std::strn::trim(chord_parts[ci]);
+        var pc: int = ptr_name_to_code(tok);
+        if (pc > 0) {
+            if (ci == 0) { first_ev = pc; } else {};
+            cev.push(pc);
+        } else {
+            var st: inp::KeyStroke = inp::parse_key_stroke(tok);
+            var ev: int = stroke_evdev_of(st);
+            if (ci == 0) {
+                first_ev = ev;
+                first_mods = st.mods;
+                if (st.match_kind == inp::KEY_MATCH_CP) { first_cp = st.key_code; } else {};
+            } else {};
+            if (ev > 0) { cev.push(ev); } else {};
+        };
+        ci = ci + 1;
+    };
+    return {
+        trigger_evdev = first_ev,
+        trigger_mods = first_mods,
+        trigger_cp = first_cp,
+        chord_evdevs = cev,
+        action = act.action,
+        param = act.param,
+        param_int = act.param_int,
+        cb_id = lua_cb,
+        remap_evdev = 0,
+        remap_mods = 0,
+        desc = expr,
+    };
+};
+
+// Parse extended keybind DSL string into a GestureSpec.
+fun[exp] parse_gesture_dsl(raw_lhs: str, raw_rhs: str, lua_cb: int): GestureDslResult = {
+    var empty: GestureSpec = empty_gesture_spec("", GEST_HOLD);
+    if (not is_gesture_dsl_lhs(raw_lhs)) {
+        return { ok = false, is_gesture = false, spec = empty, err = "" };
+    } else {};
+    var[mut] lhs: str = std::strn::trim(raw_lhs);
+    var act: inp::KeybindMatch = parse_rhs_action(raw_rhs);
+    if (lua_cb <= 0 and act.action == 0) {
+        return { ok = false, is_gesture = true, spec = empty, err = "unknown gesture action: " + raw_rhs };
+    } else {};
+
+    var[mut] layer: str = "";
+    var slash: int = std::strn::find(lhs, "/");
+    var paren: int = std::strn::find(lhs, "(");
+    if (slash > 0 and (paren < 0 or slash < paren)) {
+        layer = std::strn::to_lower(std::strn::trim(std::strn::sub(lhs, 0, slash)));
+        lhs = std::strn::trim(std::strn::sub(lhs, slash + 1, .len(lhs) - slash - 1));
+    } else {};
+
+    // Mixed sequence: e.g. 2x:space>hold(1s):r (only split on '>' outside hold-subkey 'hold(...):key+g>t').
+    var lo_lhs: str = std::strn::to_lower(lhs);
+    var seq_parts: vec[str] = split_top_char(lhs, 62);
+    if (.len(seq_parts) >= 2 and not (std::strn::starts_with(lo_lhs, "hold(") and std::strn::contains(seq_parts[0], "+"))) {
+        var[mut] sp_seq: GestureSpec = empty_gesture_spec("dsl_" + raw_lhs, GEST_SEQUENCE);
+        sp_seq.layer = layer;
+        var[mut] steps: vec[SeqStep] = {};
+        var[mut] si: int = 0;
+        loop (si < .len(seq_parts)) {
+            var seg: str = std::strn::trim(seq_parts[si]);
+            var lo_seg: str = std::strn::to_lower(seg);
+            var[mut] step: SeqStep = { evdev = 0, mods = 0, cp = 0, tap_count = 1, hold_ms = 0, combo_evdevs = {} };
+            if (std::strn::starts_with(lo_seg, "hold(")) {
+                var rp: int = std::strn::find(seg, ")");
+                var col: int = std::strn::find(seg, ":");
+                if (rp > 5 and col > rp) {
+                    step.hold_ms = parse_duration_ms(std::strn::sub(seg, 5, rp - 5), 500);
+                    var st_h: inp::KeyStroke = inp::parse_key_stroke(std::strn::sub(seg, col + 1, .len(seg) - col - 1));
+                    step.evdev = stroke_evdev_of(st_h);
+                    step.mods = st_h.mods;
+                } else {};
+            } else {
+                var col2: int = std::strn::find(seg, ":");
+                if (col2 == 2 and std::strn::sub(lo_seg, 1, 1) == "x") {
+                    step.tap_count = std::strn::to_int(std::strn::sub(lo_seg, 0, 1), 2);
+                    var st_t: inp::KeyStroke = inp::parse_key_stroke(std::strn::sub(seg, col2 + 1, .len(seg) - col2 - 1));
+                    step.evdev = stroke_evdev_of(st_t);
+                    step.mods = st_t.mods;
+                } else {
+                    var st_n: inp::KeyStroke = inp::parse_key_stroke(seg);
+                    step.evdev = stroke_evdev_of(st_n);
+                    step.mods = st_n.mods;
+                };
+            };
+            if (step.evdev <= 0) {
+                return { ok = false, is_gesture = true, spec = empty, err = "invalid sequence step: " + seg };
+            } else {};
+            steps.push(step);
+            si = si + 1;
+        };
+        sp_seq.seq_steps = steps;
+        sp_seq.trigger_evdevs = { steps[0].evdev };
+        sp_seq.trigger_mods = steps[0].mods;
+        var[mut] ts_s: TapSlot = empty_tap_slot(1);
+        ts_s.tap_action = act.action;
+        ts_s.tap_param = act.param;
+        ts_s.tap_param_int = act.param_int;
+        ts_s.tap_cb = lua_cb;
+        sp_seq.taps = { ts_s };
+        return { ok = true, is_gesture = true, spec = sp_seq, err = "" };
+    } else {};
+
+    // combo(j+k[,hold=1500ms][,window=40ms])
+    if (std::strn::starts_with(lo_lhs, "combo(")) {
+        var rp: int = std::strn::find(lhs, ")");
+        if (rp <= 6) {
+            return { ok = false, is_gesture = true, spec = empty, err = "malformed combo()" };
+        } else {};
+        var inner: str = std::strn::sub(lhs, 6, rp - 6);
+        var cparts: vec[str] = split_top_char(inner, 44);
+        var key_list: vec[str] = split_top_char(std::strn::trim(cparts[0]), 43);
+        var[mut] evs: vec[int] = {};
+        var[mut] ki: int = 0;
+        loop (ki < .len(key_list)) {
+            var st_c: inp::KeyStroke = inp::parse_key_stroke(key_list[ki]);
+            var ev_c: int = stroke_evdev_of(st_c);
+            if (ev_c <= 0) { return { ok = false, is_gesture = true, spec = empty, err = "invalid combo key: " + key_list[ki] }; } else {};
+            evs.push(ev_c);
+            ki = ki + 1;
+        };
+        if (.len(evs) < 2) {
+            return { ok = false, is_gesture = true, spec = empty, err = "combo requires at least 2 keys" };
+        } else {};
+        var[mut] sp_c: GestureSpec = empty_gesture_spec("dsl_" + raw_lhs, GEST_COMBO);
+        sp_c.layer = layer;
+        sp_c.trigger_evdevs = evs;
+        var[mut] hold_ms: int = 0;
+        var[mut] pi: int = 1;
+        loop (pi < .len(cparts)) {
+            var opt: str = std::strn::to_lower(std::strn::trim(cparts[pi]));
+            if (std::strn::starts_with(opt, "hold=")) {
+                hold_ms = parse_duration_ms(std::strn::sub(opt, 5, .len(opt) - 5), 1000);
+            } else {
+                if (std::strn::starts_with(opt, "window=")) {
+                    sp_c.combo_window_ms = parse_duration_ms(std::strn::sub(opt, 7, .len(opt) - 7), 40);
+                } else {};
+            };
+            pi = pi + 1;
+        };
+        var[mut] slot_c: TapSlot = empty_tap_slot(1);
+        if (hold_ms > 0) {
+            slot_c.hold_ms = hold_ms;
+            slot_c.hold_action = act.action;
+            slot_c.hold_param = act.param;
+            slot_c.hold_param_int = act.param_int;
+            slot_c.hold_cb = lua_cb;
+        } else {
+            slot_c.tap_action = act.action;
+            slot_c.tap_param = act.param;
+            slot_c.tap_param_int = act.param_int;
+            slot_c.tap_cb = lua_cb;
+        };
+        sp_c.taps = { slot_c };
+        return { ok = true, is_gesture = true, spec = sp_c, err = "" };
+    } else {};
+
+    // Double/triple-hold: 2x+hold(2s):esc
+    if (std::strn::contains(lo_lhs, "x+hold(")) {
+        var xp: int = std::strn::find(lo_lhs, "x+hold(");
+        var tap_n: int = std::strn::to_int(std::strn::sub(lo_lhs, 0, xp), 2);
+        var rest: str = std::strn::sub(lhs, xp + 7, .len(lhs) - xp - 7);
+        var rp: int = std::strn::find(rest, ")");
+        var col: int = std::strn::find(rest, ":");
+        if (rp < 0 or col <= rp) {
+            return { ok = false, is_gesture = true, spec = empty, err = "malformed Nx+hold(): " + lhs };
+        } else {};
+        var dur_ms: int = parse_duration_ms(std::strn::sub(rest, 0, rp), 1000);
+        var key_str: str = std::strn::trim(std::strn::sub(rest, col + 1, .len(rest) - col - 1));
+        var st_dh: inp::KeyStroke = inp::parse_key_stroke(key_str);
+        var ev_dh: int = stroke_evdev_of(st_dh);
+        if (ev_dh <= 0) { return { ok = false, is_gesture = true, spec = empty, err = "invalid key: " + key_str }; } else {};
+        var[mut] sp_dh: GestureSpec = empty_gesture_spec("dsl_" + raw_lhs, GEST_TAP_DANCE);
+        sp_dh.layer = layer;
+        sp_dh.trigger_evdevs = { ev_dh };
+        sp_dh.trigger_mods = st_dh.mods;
+        if (st_dh.match_kind == inp::KEY_MATCH_CP) { sp_dh.trigger_cp = st_dh.key_code; } else {};
+        var[mut] s1: TapSlot = empty_tap_slot(1);
+        s1.tap_passthrough = true;
+        var[mut] sn: TapSlot = empty_tap_slot(tap_n);
+        sn.hold_ms = dur_ms;
+        sn.hold_action = act.action;
+        sn.hold_param = act.param;
+        sn.hold_param_int = act.param_int;
+        sn.hold_cb = lua_cb;
+        sp_dh.taps = { s1, sn };
+        return { ok = true, is_gesture = true, spec = sp_dh, err = "" };
+    } else {};
+
+    // tap:lshift or 2x:lctrl / 3x:esc
+    var col_idx: int = std::strn::find(lhs, ":");
+    if (col_idx > 0 and not std::strn::starts_with(lo_lhs, "hold(")) {
+        var pfx: str = std::strn::to_lower(std::strn::trim(std::strn::sub(lhs, 0, col_idx)));
+        var key_str: str = std::strn::trim(std::strn::sub(lhs, col_idx + 1, .len(lhs) - col_idx - 1));
+        var st_t: inp::KeyStroke = inp::parse_key_stroke(key_str);
+        var ev_t: int = stroke_evdev_of(st_t);
+        if (ev_t <= 0) { return { ok = false, is_gesture = true, spec = empty, err = "invalid key: " + key_str }; } else {};
+        var[mut] tc: int = 1;
+        if (pfx != "tap" and std::strn::ends_with(pfx, "x")) {
+            tc = std::strn::to_int(std::strn::sub(pfx, 0, .len(pfx) - 1), 2);
+        } else {};
+        var[mut] kind: int = GEST_TAP_DANCE;
+        if (inp::is_modifier_evdev(ev_t) and st_t.mods == 0) { kind = GEST_BARE_MOD; } else {};
+        var[mut] sp_t: GestureSpec = empty_gesture_spec("dsl_" + raw_lhs, kind);
+        sp_t.layer = layer;
+        sp_t.trigger_evdevs = { ev_t };
+        sp_t.trigger_mods = st_t.mods;
+        if (kind == GEST_BARE_MOD) { sp_t.defer = false; } else {};
+        if (st_t.match_kind == inp::KEY_MATCH_CP) { sp_t.trigger_cp = st_t.key_code; } else {};
+        var[mut] slots: vec[TapSlot] = {};
+        if (tc > 1) {
+            var[mut] s_p: TapSlot = empty_tap_slot(1);
+            s_p.tap_passthrough = (kind != GEST_BARE_MOD);
+            slots.push(s_p);
+        } else {};
+        var[mut] s_n: TapSlot = empty_tap_slot(tc);
+        s_n.tap_action = act.action;
+        s_n.tap_param = act.param;
+        s_n.tap_param_int = act.param_int;
+        s_n.tap_cb = lua_cb;
+        slots.push(s_n);
+        sp_t.taps = slots;
+        return { ok = true, is_gesture = true, spec = sp_t, err = "" };
+    } else {};
+
+    // hold(3s[,release|eager]):key[+subkey]
+    if (std::strn::starts_with(lo_lhs, "hold(")) {
+        var rp: int = std::strn::find(lhs, ")");
+        var col: int = std::strn::find(lhs, ":");
+        if (rp <= 5 or col <= rp) {
+            return { ok = false, is_gesture = true, spec = empty, err = "malformed hold(): " + lhs };
+        } else {};
+        var h_args: vec[str] = split_top_char(std::strn::sub(lhs, 5, rp - 5), 44);
+        var hold_ms: int = parse_duration_ms(h_args[0], 500);
+        var[mut] fire_rel: bol = false;
+        var[mut] flavor: int = FLAVOR_BALANCED;
+        var[mut] defer_k: bol = true;
+        var[mut] hi: int = 1;
+        loop (hi < .len(h_args)) {
+            var fl: str = std::strn::to_lower(std::strn::trim(h_args[hi]));
+            if (fl == "release" or fl == "on_release") { fire_rel = true; } else {};
+            if (fl == "eager") { flavor = FLAVOR_EAGER; defer_k = false; } else {};
+            if (fl == "balanced") { flavor = FLAVOR_BALANCED; } else {};
+            if (fl == "hold_preferred") { flavor = FLAVOR_HOLD_PREFERRED; } else {};
+            if (fl == "tap_preferred") { flavor = FLAVOR_TAP_PREFERRED; } else {};
+            hi = hi + 1;
+        };
+        var body: str = std::strn::trim(std::strn::sub(lhs, col + 1, .len(lhs) - col - 1));
+        var plus_parts: vec[str] = split_top_char(body, 43);
+        var[mut] trig_str: str = body;
+        var[mut] sub_str: str = "";
+        if (.len(plus_parts) >= 2) {
+            var last_tok: str = std::strn::trim(plus_parts[.len(plus_parts) - 1]);
+            var[mut] prefix_str: str = "";
+            var[mut] pi: int = 0;
+            loop (pi + 1 < .len(plus_parts)) {
+                if (pi > 0) { prefix_str = prefix_str + "+"; } else {};
+                prefix_str = prefix_str + std::strn::trim(plus_parts[pi]);
+                pi = pi + 1;
+            };
+            var pfx_st: inp::KeyStroke = inp::parse_key_stroke(prefix_str);
+            if (stroke_evdev_of(pfx_st) > 0) {
+                trig_str = prefix_str;
+                sub_str = last_tok;
+            } else {};
+        } else {};
+        var st_h: inp::KeyStroke = inp::parse_key_stroke(trig_str);
+        var ev_h: int = stroke_evdev_of(st_h);
+        if (ev_h <= 0) {
+            return { ok = false, is_gesture = true, spec = empty, err = "invalid hold trigger: " + trig_str };
+        } else {};
+        var[mut] gkind: int = GEST_HOLD;
+        if (inp::is_modifier_evdev(ev_h) and st_h.mods == 0) { gkind = GEST_BARE_MOD; defer_k = false; } else {};
+        var[mut] sp_h: GestureSpec = empty_gesture_spec("dsl_" + raw_lhs, gkind);
+        sp_h.layer = layer;
+        sp_h.flavor = flavor;
+        sp_h.defer = defer_k;
+        sp_h.trigger_evdevs = { ev_h };
+        sp_h.trigger_mods = st_h.mods;
+        if (st_h.match_kind == inp::KEY_MATCH_CP) { sp_h.trigger_cp = st_h.key_code; } else {};
+        var[mut] slot_h: TapSlot = empty_tap_slot(1);
+        slot_h.tap_passthrough = (gkind != GEST_BARE_MOD);
+        slot_h.hold_ms = hold_ms;
+        slot_h.hold_fire_on_release = fire_rel;
+        if (.len(sub_str) > 0) {
+            slot_h.arm_on_hold = true;
+            sp_h.subkeys = { parse_subkey_expr(sub_str, act, lua_cb) };
+        } else {
+            slot_h.hold_action = act.action;
+            slot_h.hold_param = act.param;
+            slot_h.hold_param_int = act.param_int;
+            slot_h.hold_cb = lua_cb;
+        };
+        sp_h.taps = { slot_h };
+        return { ok = true, is_gesture = true, spec = sp_h, err = "" };
+    } else {};
+
+    return { ok = false, is_gesture = false, spec = empty, err = "" };
+};
+
+pro[exp] (GestureEngine[mut, bor])rebuild_index(): non = {
+    self.watched_w0 = 0;
+    self.watched_w1 = 0;
+    self.watched_w2 = 0;
+    self.watched_w3 = 0;
+    var[mut] i: int = 0;
+    loop (i < .len(self.specs)) {
+        var sp: GestureSpec = self.specs[i];
+        var[mut] k: int = 0;
+        loop (k < .len(sp.trigger_evdevs)) {
+            self.mark_evdev_watched(sp.trigger_evdevs[k]);
+            k = k + 1;
+        };
+        var[mut] si: int = 0;
+        loop (si < .len(sp.seq_steps)) {
+            self.mark_evdev_watched(sp.seq_steps[si].evdev);
+            si = si + 1;
+        };
+        i = i + 1;
+    };
+    return;
+};
+
+pro[exp] (GestureEngine[mut, bor])register_spec(spec_in: GestureSpec): non = {
+    var[mut] list: vec[GestureSpec] = self.specs;
+    var[mut] i: int = 0;
+    loop (i < .len(list)) {
+        if (.len(spec_in.id) > 0 and list[i].id == spec_in.id) {
+            list[i] = spec_in;
+            self.specs = list;
+            self.rebuild_index();
+            return;
+        } else {};
+        i = i + 1;
+    };
+    if (.len(list) < MAX_GESTURE_SPECS) {
+        list.push(spec_in);
+        self.specs = list;
+        self.rebuild_index();
+    } else {};
+    return;
+};
+
+pro[exp] (GestureEngine[mut, bor])remove_spec(id: str): bol = {
+    var[mut] kept: vec[GestureSpec] = {};
+    var[mut] removed: bol = false;
+    var[mut] i: int = 0;
+    loop (i < .len(self.specs)) {
+        if (self.specs[i].id == id) { removed = true; } else { kept.push(self.specs[i]); };
+        i = i + 1;
+    };
+    self.specs = kept;
+    self.rebuild_index();
+    return removed;
+};
+
+pro[exp] (GestureEngine[mut, bor])register_layer(ls: LayerSpec): non = {
+    var[mut] list: vec[LayerSpec] = self.layers;
+    var[mut] i: int = 0;
+    loop (i < .len(list)) {
+        if (list[i].name == ls.name) {
+            list[i] = ls;
+            self.layers = list;
+            return;
+        } else {};
+        i = i + 1;
+    };
+    list.push(ls);
+    self.layers = list;
+    return;
+};
+
+pro[exp] (GestureEngine[mut, bor])clear_all_specs(): non = {
+    self.specs = {};
+    self.layers = {};
+    self.layer_stack = {};
+    self.active_holds = {};
+    self.pending_taps = {};
+    self.deferred = {};
+    self.seq_prog = {};
+    self.virtual_mods = 0;
+    self.rebuild_index();
+    return;
+};

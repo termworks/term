@@ -1,0 +1,221 @@
+// Timerfd deadline calculation and tick processing for holds, stages, progress, tap-dance, combos, and macros.
+
+fun[exp] (GestureEngine[bor])nearest_deadline_ms(now_ms: int): int = {
+    var[mut] best: int = -1;
+    var[mut] i: int = 0;
+    loop (i < .len(self.active_holds)) {
+        var ah: ActiveHold = self.active_holds[i];
+        if (ah.spec_idx >= 0 and ah.spec_idx < .len(self.specs)) {
+            var sp: GestureSpec = self.specs[ah.spec_idx];
+            if (ah.is_combo and not ah.combo_locked) {
+                var rem_c: int = .max(1, (ah.started_ms + sp.combo_window_ms) - now_ms);
+                if (best < 0 or rem_c < best) { best = rem_c; } else {};
+            } else {
+                if (not ah.triggered and not ah.armed) {
+                    var target: int = spec_primary_hold_ms([bor]sp, ah.tap_count);
+                    if (target > 0) {
+                        var rem_h: int = .max(1, (ah.started_ms + target) - now_ms);
+                        if (best < 0 or rem_h < best) { best = rem_h; } else {};
+                    } else {};
+                    var next_stg: int = ah.stage_idx + 1;
+                    if (next_stg < .len(sp.stages)) {
+                        var rem_s: int = .max(1, (ah.started_ms + sp.stages[next_stg].threshold_ms) - now_ms);
+                        if (best < 0 or rem_s < best) { best = rem_s; } else {};
+                    } else {};
+                    if ((sp.on_progress_cb > 0 or self.has_global_progress) and (target > 0 or .len(sp.stages) > 0)) {
+                        var iv: int = .max(16, sp.progress_interval_ms);
+                        var rem_p: int = .max(1, (ah.last_progress_ms + iv) - now_ms);
+                        if (best < 0 or rem_p < best) { best = rem_p; } else {};
+                    } else {};
+                } else {};
+            };
+        } else {};
+        i = i + 1;
+    };
+    i = 0;
+    loop (i < .len(self.pending_taps)) {
+        var rem_t: int = .max(1, self.pending_taps[i].expires_ms - now_ms);
+        if (best < 0 or rem_t < best) { best = rem_t; } else {};
+        i = i + 1;
+    };
+    i = 0;
+    loop (i < .len(self.layer_stack)) {
+        if (self.layer_stack[i].expires_ms > 0) {
+            var rem_l: int = .max(1, self.layer_stack[i].expires_ms - now_ms);
+            if (best < 0 or rem_l < best) { best = rem_l; } else {};
+        } else {};
+        i = i + 1;
+    };
+    i = 0;
+    loop (i < .len(self.playback)) {
+        var rem_m: int = .max(1, self.playback[i].next_ms - now_ms);
+        if (best < 0 or rem_m < best) { best = rem_m; } else {};
+        i = i + 1;
+    };
+    return best;
+};
+
+pro[exp] (GestureEngine[mut, bor])tick(now_ms: int, ctx: GestureContext): vec[GestureAction] = {
+    var[mut] acts: vec[GestureAction] = {};
+
+    // 1. Advance active holds, incomplete combos, multi-stage thresholds, and progress ticks.
+    var[mut] kept_holds: vec[ActiveHold] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(self.active_holds)) {
+        var[mut] ah: ActiveHold = self.active_holds[i];
+        var[mut] keep: bol = true;
+        if (ah.spec_idx >= 0 and ah.spec_idx < .len(self.specs)) {
+            var sp: GestureSpec = self.specs[ah.spec_idx];
+            var elapsed: int = .max(0, now_ms - ah.started_ms);
+
+            if (ah.is_combo and not ah.combo_locked) {
+                if (elapsed >= sp.combo_window_ms) {
+                    keep = false;
+                    var fl: vec[GestureAction] = self.flush_deferred_for(sp.id);
+                    append_actions([mut, bor]acts, [bor]fl);
+                } else {};
+            } else {
+                if (sp.kind == GEST_BARE_MOD and ah.intervening_key) {
+                    keep = true;
+                } else {
+                    if (not ah.triggered and not ah.armed) {
+                        // Advance multi-stage holds.
+                        loop (ah.stage_idx + 1 < .len(sp.stages) and elapsed >= sp.stages[ah.stage_idx + 1].threshold_ms) {
+                            ah.stage_idx = ah.stage_idx + 1;
+                            var stg: HoldStage = sp.stages[ah.stage_idx];
+                            if (stg.arm) {
+                                ah.armed = true;
+                                if (sp.on_arm_cb > 0) {
+                                    var[mut] aa: GestureAction = empty_gesture_action(GACT_INVOKE_LUA);
+                                    aa.cb_id = sp.on_arm_cb;
+                                    aa.spec_id = sp.id;
+                                    aa.evdev = ah.trigger_evdev;
+                                    aa.key_name = inp::evdev_to_key_name(ah.trigger_evdev);
+                                    aa.elapsed_ms = elapsed;
+                                    aa.stage_idx = ah.stage_idx;
+                                    aa.stage_label = stg.label;
+                                    aa.armed = true;
+                                    acts.push(aa);
+                                } else {};
+                            } else {
+                                if (not sp.stage_highest_on_release) {
+                                    self.drop_deferred_for(sp.id);
+                                    if (stg.cb_id > 0) {
+                                        var[mut] sa: GestureAction = empty_gesture_action(GACT_INVOKE_LUA);
+                                        sa.cb_id = stg.cb_id;
+                                        sa.spec_id = sp.id;
+                                        sa.evdev = ah.trigger_evdev;
+                                        sa.key_name = inp::evdev_to_key_name(ah.trigger_evdev);
+                                        sa.elapsed_ms = elapsed;
+                                        sa.stage_idx = ah.stage_idx;
+                                        sa.stage_label = stg.label;
+                                        acts.push(sa);
+                                    } else {
+                                        if (stg.action > 0) {
+                                            var[mut] ba: GestureAction = empty_gesture_action(GACT_RUN_ACTION);
+                                            ba.action = stg.action;
+                                            ba.param = stg.param;
+                                            ba.param_int = stg.param_int;
+                                            acts.push(ba);
+                                        } else {};
+                                    };
+                                    if (ah.stage_idx + 1 >= .len(sp.stages) and .len(sp.subkeys) == 0) {
+                                        ah.triggered = true;
+                                    } else {};
+                                } else {};
+                            };
+                        };
+
+                        // Check primary tap-slot hold threshold.
+                        var sl_i: int = find_tap_slot([bor]sp, ah.tap_count);
+                        if (not ah.triggered and not ah.armed and sl_i >= 0) {
+                            var sl: TapSlot = sp.taps[sl_i];
+                            if (sl.hold_ms > 0 and elapsed >= sl.hold_ms and not sl.hold_fire_on_release) {
+                                var ha: vec[GestureAction] = self.emit_slot_hold([bor]sp, sl, [mut, bor]ah, elapsed, now_ms);
+                                append_actions([mut, bor]acts, [bor]ha);
+                            } else {};
+                        } else {};
+
+                        // Emit live progress tick if still holding toward a threshold.
+                        if (not ah.triggered and not ah.armed and (sp.on_progress_cb > 0 or self.has_global_progress)) {
+                            var target: int = spec_primary_hold_ms([bor]sp, ah.tap_count);
+                            var iv: int = .max(16, sp.progress_interval_ms);
+                            if (target > 0 and (now_ms - ah.last_progress_ms) >= iv) {
+                                ah.last_progress_ms = now_ms;
+                                if (sp.on_progress_cb > 0) {
+                                    var[mut] pa: GestureAction = empty_gesture_action(GACT_INVOKE_LUA);
+                                    pa.cb_id = sp.on_progress_cb;
+                                    pa.spec_id = sp.id;
+                                    pa.evdev = ah.trigger_evdev;
+                                    pa.key_name = inp::evdev_to_key_name(ah.trigger_evdev);
+                                    pa.elapsed_ms = elapsed;
+                                    pa.target_ms = target;
+                                    pa.tap_count = ah.tap_count;
+                                    pa.stage_idx = ah.stage_idx;
+                                    acts.push(pa);
+                                } else {};
+                                if (self.has_global_progress) {
+                                    var[mut] hp: GestureAction = empty_gesture_action(GACT_HOOK_EVENT);
+                                    hp.hook_kind = GHOOK_PROGRESS;
+                                    hp.spec_id = sp.id;
+                                    hp.evdev = ah.trigger_evdev;
+                                    hp.key_name = inp::evdev_to_key_name(ah.trigger_evdev);
+                                    hp.elapsed_ms = elapsed;
+                                    hp.target_ms = target;
+                                    hp.tap_count = ah.tap_count;
+                                    hp.stage_idx = ah.stage_idx;
+                                    acts.push(hp);
+                                } else {};
+                            } else {};
+                        } else {};
+                    } else {};
+                };
+            };
+        } else {};
+        if (keep) { kept_holds.push(ah); } else {};
+        i = i + 1;
+    };
+    self.active_holds = kept_holds;
+    self.recompute_virtual_mods();
+
+    // 2. Resolve expired tap-dance pending taps.
+    var[mut] kept_pts: vec[PendingTap] = {};
+    i = 0;
+    loop (i < .len(self.pending_taps)) {
+        var pt: PendingTap = self.pending_taps[i];
+        if (now_ms >= pt.expires_ms) {
+            if (pt.spec_idx >= 0 and pt.spec_idx < .len(self.specs)) {
+                var sp_pt: GestureSpec = self.specs[pt.spec_idx];
+                var sl_pt: int = find_tap_slot([bor]sp_pt, pt.tap_count);
+                if (sl_pt >= 0) {
+                    var sl_ptv: TapSlot = sp_pt.taps[sl_pt];
+                    var ta: vec[GestureAction] = self.emit_slot_tap([bor]sp_pt, sl_ptv, pt.evdev, pt.unshifted, pt.utf32, pt.mods, now_ms);
+                    append_actions([mut, bor]acts, [bor]ta);
+                } else {
+                    var fl2: vec[GestureAction] = self.flush_deferred_for(sp_pt.id);
+                    append_actions([mut, bor]acts, [bor]fl2);
+                };
+                self.last_tap_evdev = pt.evdev;
+                self.last_tap_ms = now_ms;
+                var sa_pt: vec[GestureAction] = self.advance_sequences(pt.evdev, pt.mods, pt.tap_count, 0, now_ms, ctx);
+                append_actions([mut, bor]acts, [bor]sa_pt);
+            } else {};
+        } else {
+            kept_pts.push(pt);
+        };
+        i = i + 1;
+    };
+    self.pending_taps = kept_pts;
+
+    // 3. Expire timed layers.
+    loop (.len(self.layer_stack) > 0 and self.layer_stack[.len(self.layer_stack) - 1].expires_ms > 0 and now_ms >= self.layer_stack[.len(self.layer_stack) - 1].expires_ms) {
+        var pl: vec[GestureAction] = self.pop_layer();
+        append_actions([mut, bor]acts, [bor]pl);
+    };
+
+    // 4. Advance timed macro playback.
+    var ma: vec[GestureAction] = self.tick_macros(now_ms);
+    append_actions([mut, bor]acts, [bor]ma);
+
+    return acts;
+};
