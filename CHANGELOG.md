@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.3.0] - 2026-12-09
+
+### <!-- 0 -->⛰️  Features
+
+- Finish predicates, candidates, and KMS
+- Wire Lua gesture API and backends
+- Add temporal gesture state machine
+- Wire Wayland/KMS parity and tests
+- Full VT veto, interceptors, async jobs
+- Wire live Lua bridge, KMS, CLI RPC
+- Dynamic engine, watchers, rules, RPC
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Eliminate 4k lua freeze and live bugs
+- Track data codec pkg and isolate sandbox
+
+### <!-- 6 -->🧪 Testing
+
+- Add dynamic tests, plugins, and docs
+
+### Build
+
+- Fetch luna from github.com/fol-libs/luna
+
 ## [0.2.0] - 2026-12-09
 
 ### <!-- 0 -->⛰️  Features
