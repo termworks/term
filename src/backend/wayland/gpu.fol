@@ -9,6 +9,9 @@ pro wayland_gpu_loop(
     cfg_path: str,
     cli_overrides[bor]: vec[str],
     initial_watch_dirs[bor]: vec[str],
+    initial_lua_rt: config::LuaRuntime,
+    noplugin: bol,
+    clean: bol,
 ): int = {
     var[mut] client: wayland::Client = [mov]initial_client;
     var[mut] cfg: app::Config = initial_cfg;
@@ -58,6 +61,7 @@ pro wayland_gpu_loop(
     var[mut] ipc_srv: IpcServer = open_ipc_server(cfg);
     var[mut] si_srv: SingleInstanceServer = open_single_instance_server(cfg);
     var[mut] watchers: WatcherRunner = new_watcher_runner(ipc::self_pid(), ipc_srv.listen_addr);
+    watchers.set_lua_runtime([mov]initial_lua_rt);
 
     var sp: SpawnSpec = build_spawn_spec_with_ipc(cfg, ipc_srv.listen_addr);
     var[mut] child: int = std::term::pty_spawn(slave, sp.prog, sp.args, sp.cwd, sp.env);
@@ -221,30 +225,33 @@ pro wayland_gpu_loop(
         if (ctx.st.pending_reload) {
             ctx.st.set_pending_reload(false);
             var prev_cfg: app::Config = cfg;
-            var rb: ReloadBundle = reload_full_config(cfg, cfg_path, cli_overrides, ctx.screen.portal_color_scheme);
-            cfg = rb.cfg;
-            if (not same_dir_list([bor]watched_dirs, [bor]rb.watched_dirs)) {
-                if (ino_fd >= 0) { var ci_old: int = std::unix::close(ino_fd); } else {};
-                watched_dirs = rb.watched_dirs;
-                ino_fd = open_config_watcher_dirs([bor]watched_dirs);
+            var rb: ReloadBundle = reload_full_config(cfg, cfg_path, cli_overrides, ctx.screen.portal_color_scheme, noplugin, clean);
+            if (rb.ok) {
+                cfg = rb.cfg;
+                ctx.watchers.set_lua_runtime([mov]rb.lua_rt);
+                if (not same_dir_list([bor]watched_dirs, [bor]rb.watched_dirs)) {
+                    if (ino_fd >= 0) { var ci_old: int = std::unix::close(ino_fd); } else {};
+                    watched_dirs = rb.watched_dirs;
+                    ino_fd = open_config_watcher_dirs([bor]watched_dirs);
+                } else {};
+                var res: int = ctx.client.effective_scale_120();
+                var fch: bol = render::reload_gpu_font_if_changed(gpu, face, prev_cfg, cfg, scaled_font_px(cfg.font_size, res));
+                render::apply_gpu_config(gpu, cfg);
+                cfg.cell_w = pfont::cell_w(face);
+                cfg.cell_h = pfont::cell_h(face);
+                ctx.reload_input_tables(cfg);
+                ctx.apply_screen_cfg_theme(cfg, true);
+                ctx.client.set_blur(cfg.background_blur and cfg.opacity < 100);
+                pcfg = cfg_for_phys(cfg, res);
+                var rg: app::Grid = app::compute_grid_sized(ctx.client.width, ctx.client.height, pcfg.padding, cfg.cell_w, cfg.cell_h);
+                var r_rows: int = .max(1, rg.rows - ctx.tabs.bar_rows());
+                ctx.screen.resize(rg.cols, r_rows);
+                ctx.screen.set_pixel_size(rg.cols * cfg.cell_w, r_rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
+                var rzp: int = std::term::pty_resize(master, rg.cols, r_rows, ctx.client.width, ctx.client.height);
+                ctx.tabs.resize_all_bg(rg.cols, r_rows, ctx.client.width, ctx.client.height, cfg.cell_w, cfg.cell_h);
+                ctx.st.set_full_upload(true);
+                ctx.client.mark_dirty();
             } else {};
-            var res: int = ctx.client.effective_scale_120();
-            var fch: bol = render::reload_gpu_font_if_changed(gpu, face, prev_cfg, cfg, scaled_font_px(cfg.font_size, res));
-            render::apply_gpu_config(gpu, cfg);
-            cfg.cell_w = pfont::cell_w(face);
-            cfg.cell_h = pfont::cell_h(face);
-            ctx.reload_input_tables(cfg);
-            ctx.apply_screen_cfg_theme(cfg, true);
-            ctx.client.set_blur(cfg.background_blur and cfg.opacity < 100);
-            pcfg = cfg_for_phys(cfg, res);
-            var rg: app::Grid = app::compute_grid_sized(ctx.client.width, ctx.client.height, pcfg.padding, cfg.cell_w, cfg.cell_h);
-            var r_rows: int = .max(1, rg.rows - ctx.tabs.bar_rows());
-            ctx.screen.resize(rg.cols, r_rows);
-            ctx.screen.set_pixel_size(rg.cols * cfg.cell_w, r_rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
-            var rzp: int = std::term::pty_resize(master, rg.cols, r_rows, ctx.client.width, ctx.client.height);
-            ctx.tabs.resize_all_bg(rg.cols, r_rows, ctx.client.width, ctx.client.height, cfg.cell_w, cfg.cell_h);
-            ctx.st.set_full_upload(true);
-            ctx.client.mark_dirty();
         } else {};
         if (ctx.st.pending_zoom > 0) {
             var zsize: int = ctx.st.pending_zoom;

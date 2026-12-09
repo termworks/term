@@ -9,8 +9,10 @@ typ SpawnSpec: rec = {
 };
 
 typ ReloadBundle: rec = {
+    ok: bol,
     cfg: app::Config,
     watched_dirs: vec[str],
+    lua_rt: config::LuaRuntime,
 };
 
 pro discover_resources_dir(): str = {
@@ -204,19 +206,31 @@ pro reload_full_config(
     cfg_path: str,
     cli_overrides[bor]: vec[str],
     portal_scheme: int,
+    noplugin: bol,
+    clean: bol,
 ): ReloadBundle = {
     var[mut] fresh: app::Config = app::default_config();
     fresh.kms_mode = prev_cfg.kms_mode;
     fresh.login_mode = prev_cfg.login_mode;
     fresh.vt_num = prev_cfg.vt_num;
     fresh.exec_args = prev_cfg.exec_args;
-    var res: config::LoadResult = config::load_config_full(fresh, cfg_path, false);
+    var sr: config::SessionLoadResult = config::load_config_session(fresh, cfg_path, false, noplugin, clean);
+    if (sr.load.had_errors) {
+        var ds: vec[config::ConfigDiag] = sr.load.diags;
+        var[mut] di: int = 0;
+        loop (di < .len(ds)) {
+            var d: config::ConfigDiag = ds[di];
+            std::io::write_err("term: config reload failed: " + d.file + ":" + std::fmt::int_to_str(d.line) + ": " + d.message + "\n");
+            di = di + 1;
+        };
+        return { ok = false, cfg = prev_cfg, watched_dirs = {}, lua_rt = config::empty_lua_runtime() };
+    } else {};
     var home: str = std::os::env("HOME");
-    var with_cli: app::Config = config::replay_cli_overrides(res.cfg, cli_overrides, home);
+    var with_cli: app::Config = config::replay_cli_overrides(sr.load.cfg, cli_overrides, home);
     var[mut] scheme: int = portal_scheme;
     if (scheme != 1 and scheme != 2) { scheme = 1; } else {};
     var themed: app::Config = config::apply_theme_for_scheme(with_cli, scheme);
-    return { cfg = themed, watched_dirs = res.watched_dirs };
+    return { ok = true, cfg = themed, watched_dirs = sr.load.watched_dirs, lua_rt = [mov]sr.rt };
 };
 
 pro (WaylandCtx[mut, bor])apply_screen_cfg_theme(cfg: app::Config, emit_notify: bol): non = {
@@ -232,6 +246,6 @@ pro (WaylandCtx[mut, bor])apply_screen_cfg_theme(cfg: app::Config, emit_notify: 
     self.screen.set_clipboard_policy(cfg.clipboard_read, cfg.clipboard_write);
     self.screen.set_notify_cmd_threshold(cfg.notify_on_command_finish);
     self.screen.set_file_xfer_policy(cfg.file_transfer_allow);
-    self.screen.set_watchers_enabled(.len(cfg.watchers) > 0);
+    self.screen.set_watchers_enabled(.len(cfg.watchers) > 0 or self.watchers.has_lua_hooks());
     return;
 };

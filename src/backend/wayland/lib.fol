@@ -88,6 +88,9 @@ pro wayland_event_loop(
     cfg_path: str,
     cli_overrides[bor]: vec[str],
     initial_watch_dirs[bor]: vec[str],
+    initial_lua_rt: config::LuaRuntime,
+    noplugin: bol,
+    clean: bol,
 ): int = {
     var[mut] cfg: app::Config = initial_cfg;
     var base_opacity: int = cfg.opacity;
@@ -166,6 +169,8 @@ pro wayland_event_loop(
     var init_focused: bol = client.focused;
     var init_kbs: vec[str] = cfg.keybind_specs;
     var init_mms: vec[str] = cfg.mouse_map_specs;
+    var[mut] watchers: WatcherRunner = new_watcher_runner(ipc::self_pid(), ipc_srv.listen_addr);
+    watchers.set_lua_runtime([mov]initial_lua_rt);
     var[mut] ctx: WaylandCtx = {
         client = [mov]client,
         screen = screen,
@@ -175,7 +180,7 @@ pro wayland_event_loop(
         tabs = new_tab_manager(cfg.title, child),
         ipc_srv = ipc_srv,
         si_srv = { listen_fd = 0 - 1, addr = "" },
-        watchers = new_watcher_runner(ipc::self_pid(), ipc_srv.listen_addr),
+        watchers = [mov]watchers,
     };
     ctx.sync_screen_config(cfg);
     cfg = ctx.sync_initial_dbus_theme_cfg([bor]db, cfg);
@@ -240,32 +245,35 @@ pro wayland_event_loop(
         if (ctx.st.pending_reload) {
             ctx.st.set_pending_reload(false);
             var prev_cfg: app::Config = cfg;
-            var rb: ReloadBundle = reload_full_config(cfg, cfg_path, cli_overrides, ctx.screen.portal_color_scheme);
-            cfg = rb.cfg;
-            if (not same_dir_list([bor]watched_dirs, [bor]rb.watched_dirs)) {
-                if (ino_fd >= 0) { var ci_old: int = std::unix::close(ino_fd); } else {};
-                watched_dirs = rb.watched_dirs;
-                ino_fd = open_config_watcher_dirs([bor]watched_dirs);
+            var rb: ReloadBundle = reload_full_config(cfg, cfg_path, cli_overrides, ctx.screen.portal_color_scheme, noplugin, clean);
+            if (rb.ok) {
+                cfg = rb.cfg;
+                ctx.watchers.set_lua_runtime([mov]rb.lua_rt);
+                if (not same_dir_list([bor]watched_dirs, [bor]rb.watched_dirs)) {
+                    if (ino_fd >= 0) { var ci_old: int = std::unix::close(ino_fd); } else {};
+                    watched_dirs = rb.watched_dirs;
+                    ino_fd = open_config_watcher_dirs([bor]watched_dirs);
+                } else {};
+                var res: int = ctx.client.effective_scale_120();
+                if (cfg.font_family != prev_cfg.font_family or cfg.font_size != prev_cfg.font_size or cfg.font_variation != prev_cfg.font_variation or cfg.symbol_map != prev_cfg.symbol_map or cfg.adjust_cell_w != prev_cfg.adjust_cell_w or cfg.adjust_cell_h != prev_cfg.adjust_cell_h or cfg.adjust_baseline != prev_cfg.adjust_baseline) {
+                    var[mut] fcfg: app::Config = cfg;
+                    fcfg.font_size = scaled_font_px(cfg.font_size, res);
+                    atlas = render::load_font_atlas_cfg(fcfg);
+                    live_face = false;
+                    cfg.cell_w = atlas.cell_w;
+                    cfg.cell_h = atlas.cell_h;
+                } else {};
+                ctx.reload_input_tables(cfg);
+                ctx.apply_screen_cfg_theme(cfg, true);
+                ctx.client.set_blur(cfg.background_blur and cfg.opacity < 100);
+                pcfg = cfg_for_phys(cfg, res);
+                var rg: app::Grid = app::compute_grid_sized(ctx.client.width, ctx.client.height, pcfg.padding, cfg.cell_w, cfg.cell_h);
+                ctx.screen.resize(rg.cols, rg.rows);
+                ctx.screen.set_pixel_size(rg.cols * cfg.cell_w, rg.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
+                var rzp: int = std::term::pty_resize(master, rg.cols, rg.rows, ctx.client.width, ctx.client.height);
+                ctx.screen.mark_all_dirty();
+                ctx.client.mark_dirty();
             } else {};
-            var res: int = ctx.client.effective_scale_120();
-            if (cfg.font_family != prev_cfg.font_family or cfg.font_size != prev_cfg.font_size or cfg.font_variation != prev_cfg.font_variation or cfg.symbol_map != prev_cfg.symbol_map or cfg.adjust_cell_w != prev_cfg.adjust_cell_w or cfg.adjust_cell_h != prev_cfg.adjust_cell_h or cfg.adjust_baseline != prev_cfg.adjust_baseline) {
-                var[mut] fcfg: app::Config = cfg;
-                fcfg.font_size = scaled_font_px(cfg.font_size, res);
-                atlas = render::load_font_atlas_cfg(fcfg);
-                live_face = false;
-                cfg.cell_w = atlas.cell_w;
-                cfg.cell_h = atlas.cell_h;
-            } else {};
-            ctx.reload_input_tables(cfg);
-            ctx.apply_screen_cfg_theme(cfg, true);
-            ctx.client.set_blur(cfg.background_blur and cfg.opacity < 100);
-            pcfg = cfg_for_phys(cfg, res);
-            var rg: app::Grid = app::compute_grid_sized(ctx.client.width, ctx.client.height, pcfg.padding, cfg.cell_w, cfg.cell_h);
-            ctx.screen.resize(rg.cols, rg.rows);
-            ctx.screen.set_pixel_size(rg.cols * cfg.cell_w, rg.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
-            var rzp: int = std::term::pty_resize(master, rg.cols, rg.rows, ctx.client.width, ctx.client.height);
-            ctx.screen.mark_all_dirty();
-            ctx.client.mark_dirty();
         } else {};
         ctx.sync_ime(master, pcfg);
 
@@ -424,11 +432,14 @@ pro wayland_event_loop_client(
     cfg_path: str,
     cli_overrides[bor]: vec[str],
     watched_dirs[bor]: vec[str],
+    initial_lua_rt: config::LuaRuntime,
+    noplugin: bol,
+    clean: bol,
 ): int = {
     var[mut] c: wayland::Client = [mov]existing;
     c.close();
     var atlas: render::FontAtlas = render::build_atlas_ft(face);
-    return wayland_event_loop(xkb, face, true, atlas, cfg, cfg_path, cli_overrides, watched_dirs);
+    return wayland_event_loop(xkb, face, true, atlas, cfg, cfg_path, cli_overrides, watched_dirs, [mov]initial_lua_rt, noplugin, clean);
 };
 
 pro run_wayland_with_font(
@@ -437,13 +448,16 @@ pro run_wayland_with_font(
     cfg_path: str,
     cli_overrides[bor]: vec[str],
     watched_dirs[bor]: vec[str],
+    initial_lua_rt: config::LuaRuntime,
+    noplugin: bol,
+    clean: bol,
 ): int = {
     var[mut] face: pfont::FontFace = pfont::open(cfg.font_family, cfg.font_size);
     if (not face.ok) {
         return wayland_loop_no_face(xkb, cfg, cfg_path);
     } else {};
     render::apply_font_config([mut, bor]face, cfg);
-    var rc: int = try_wayland_gpu(xkb, [mut, bor]face, cfg, cfg_path, cli_overrides, watched_dirs);
+    var rc: int = try_wayland_gpu(xkb, [mut, bor]face, cfg, cfg_path, cli_overrides, watched_dirs, [mov]initial_lua_rt, noplugin, clean);
     pfont::close([mut, bor]face);
     return rc;
 };
@@ -453,10 +467,13 @@ pro[exp] run_wayland_ex(
     cfg_path: str,
     cli_overrides[bor]: vec[str],
     watched_dirs[bor]: vec[str],
+    initial_lua_rt: config::LuaRuntime,
+    noplugin: bol,
+    clean: bol,
 ): int = {
     var[mut] xkb: xkb_mod::XkbMap = xkb_mod::xkb_open();
     if (not xkb.ok) { return 3; } else {};
-    var rc: int = run_wayland_with_font([mut, bor]xkb, cfg, cfg_path, cli_overrides, watched_dirs);
+    var rc: int = run_wayland_with_font([mut, bor]xkb, cfg, cfg_path, cli_overrides, watched_dirs, [mov]initial_lua_rt, noplugin, clean);
     xkb.close();
     return rc;
 };
@@ -465,5 +482,5 @@ pro[exp] run_wayland(cfg: app::Config, cfg_path: str): int = {
     var empty: vec[str] = {};
     var[mut] wdirs: vec[str] = {};
     if (.len(cfg_path) > 0) { wdirs.push(std::path::parent(cfg_path)); } else {};
-    return run_wayland_ex(cfg, cfg_path, [bor]empty, [bor]wdirs);
+    return run_wayland_ex(cfg, cfg_path, [bor]empty, [bor]wdirs, config::empty_lua_runtime(), false, false);
 };

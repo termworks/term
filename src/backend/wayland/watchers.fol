@@ -1,13 +1,28 @@
-// Non-blocking event watcher runner with structured TERM_* env vars and zombie-free reaping.
+// Non-blocking event watcher runner (live Lua event hooks + shell hooks with structured TERM_* env).
 
 typ WatcherRunner: rec = {
     active_pids: vec[int],
     self_pid: int,
     listen_addr: str,
+    lua_rt: config::LuaRuntime,
 };
 
-fun new_watcher_runner(pid: int, listen_addr: str): WatcherRunner = {
-    return { active_pids = {}, self_pid = pid, listen_addr = listen_addr };
+pro new_watcher_runner(pid: int, listen_addr: str): WatcherRunner = {
+    return {
+        active_pids = {},
+        self_pid = pid,
+        listen_addr = listen_addr,
+        lua_rt = config::empty_lua_runtime(),
+    };
+};
+
+pro (WatcherRunner[mut, bor])set_lua_runtime(rt: config::LuaRuntime): non = {
+    self.lua_rt = [mov]rt;
+    return;
+};
+
+fun (WatcherRunner[bor])has_lua_hooks(): bol = {
+    return config::lua_runtime_has_hooks([bor]self.lua_rt);
 };
 
 pro (WatcherRunner[mut, bor])set_listen_addr(addr: str): non = {
@@ -60,10 +75,25 @@ pro (WatcherRunner[mut, bor])fire(
     uv_k: str,
     uv_v: str,
 ): non = {
+    var norm_cwd: str = ipc::normalize_match_cwd(cwd);
+    if (self.has_lua_hooks()) {
+        var spid: int = self.self_pid;
+        var laddr: str = self.listen_addr;
+        var lerrs: vec[str] = config::fire_lua_event(
+            [mut, bor]self.lua_rt, event_kind, spid, tab_id, title, norm_cwd,
+            cols, rows, focused, cmd_state, cmdline, exit_code, color_scheme,
+            uv_k, uv_v, laddr,
+        );
+        var[mut] ei_l: int = 0;
+        loop (ei_l < .len(lerrs)) {
+            std::io::write_err("term: lua event handler error: " + lerrs[ei_l] + "\n");
+            ei_l = ei_l + 1;
+        };
+    } else {};
+
     var rules: vec[app::WatcherRule] = cfg.watchers;
     var rn: int = .len(rules);
     if (rn == 0) { return; } else {};
-    var norm_cwd: str = ipc::normalize_match_cwd(cwd);
     var envs: vec[str] = config::build_watcher_env(
         event_kind, self.self_pid, tab_id, title, norm_cwd, cols, rows,
         focused, cmd_state, cmdline, exit_code, color_scheme, uv_k, uv_v, self.listen_addr,

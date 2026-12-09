@@ -13,7 +13,7 @@ A minimal, low-level terminal emulator written in **FOL 0.3.5** that runs as a s
 - **Keyboard, IME & Mouse**: `libxkbcommon` with dead keys & Compose sequences, full Kitty Keyboard Protocol flags `1..31` + per-screen stacks + `modifyOtherKeys`, Wayland `zwp_text_input_v3` IME with inline preedit, and complete mouse reporting (`?9`/`?1000`/`?1002`/`?1003`/`?1005`/`?1006`/`?1015`/`?1016` SGR-pixels + `Shift` bypass).
 - **Pure-FOL Wayland & D-Bus Integration**: True fractional HiDPI (`wp_fractional_scale_v1` + `wp_viewport`), server-side cursor shapes (`wp_cursor_shape_v1` + `OSC 22`), primary selection (`zwp_primary_selection_v1`), Drag-and-Drop (`wl_data_device`), `xdg_activation_v1`, `xdg_system_bell_v1`, `org_kde_kwin_blur_manager`, `zwlr_layer_shell_v1` quick-terminal/panel (`--quick-terminal`), and zero-header `dlopen` `sd-bus` for `org.freedesktop.Notifications` + `org.freedesktop.appearance.color-scheme` (`Mode ?2031`).
 - **Complete OSC Ecosystem**: `OSC 0/2` title, `OSC 4/104/10-19/21/110-119/30001/30101` dynamic palette & color stack, `OSC 7` cwd, `OSC 8` interned hyperlinks + URL preview toast, `OSC 9;4` GPU progress bar, `OSC 9`/`777`/`99` desktop notifications, `OSC 22` pointer shapes, `OSC 52` & `OSC 5522` rich multi-MIME clipboard, `OSC 66` text sizing, `OSC 133`/`1337`/`7501` shell integration, and `OSC 5113` TTY file transfer.
-- **Daily-Driver UX, Themes, Keybinds & IPC**: 15 built-in dark/light themes + external theme files + automatic OS dark/light theme sync, recursive config `include`/`?include`/`globinclude`/`envinclude` + `inotify`/`SIGUSR1` hot-reload, configurable keybind & modal key-table engine, rectangular selection, Thompson NFA regex search & markers, keyboard hints (`Ctrl+Shift+O`), paste safety & safe-close overlays, live 4-tab VT Inspector (`Ctrl+Shift+I`), fuzzy Command Palette (`Ctrl+Shift+P`), lightweight native tabs (`Ctrl+Shift+T`), Unix socket & `DCS @term-cmd` Remote Control (`term @ ...`), `--single-instance`, event watchers, `xterm-term` terminfo, and zero-config `bash`/`zsh`/`fish`/`oslo` shell integration.
+- **Daily-Driver UX, Lua Config, Plugins & IPC**: Full embedded Lua 5.4 (`luna`) configuration (`~/.config/term/init.lua`) with Neovim-style runtimepath plugin discovery (`lua/`, `plugin/**/*.lua`, `pack/*/start/*`, `after/plugin/`, `--noplugin`, `--clean`), live Lua event hooks (`term.on.*`), 15 built-in dark/light themes + Lua themes + automatic OS dark/light theme sync, `inotify`/`SIGUSR1` hot-reload, configurable keybind & modal key-table engine, rectangular selection, Thompson NFA regex search & markers, keyboard hints (`Ctrl+Shift+O`), paste safety & safe-close overlays, live 4-tab VT Inspector (`Ctrl+Shift+I`), fuzzy Command Palette (`Ctrl+Shift+P`), lightweight native tabs (`Ctrl+Shift+T`), Unix socket & `DCS @term-cmd` Remote Control (`term @ ...`), `--single-instance`, `xterm-term` terminfo, and zero-config `bash`/`zsh`/`fish`/`oslo` shell integration.
 - **Bare-Metal Linux Boot VT (`--kms --login --vt N`)**: `libseat` VT switching (`Ctrl+Alt+F1..F12`), `libudev`/`evdev` live hotplug, EDID physical DPI, and PAM auth (`nix/term-vt.nix`).
 
 ## Build & Run
@@ -30,8 +30,8 @@ Desktop, Quick-Terminal, IPC & CLI Utilities:
 .fol/install/bin/term --theme tokyonight --font "IosevkaTerm Nerd Font Mono" --font-size 16
 .fol/install/bin/term --quick-terminal --edge top
 .fol/install/bin/term @ ls                          # remote control IPC
-.fol/install/bin/term +show-config                  # resolved active config
-.fol/install/bin/term +validate-config              # validate config & includes
+.fol/install/bin/term +show-config                  # resolved active Lua config
+.fol/install/bin/term +validate-config              # validate init.lua, modules & plugins
 .fol/install/bin/term +list-themes                  # list themes with color swatches
 .fol/install/bin/term +list-fonts                   # list monospace font families
 .fol/install/bin/term +icat image.png               # render image via Kitty graphics
@@ -40,19 +40,23 @@ Desktop, Quick-Terminal, IPC & CLI Utilities:
 .fol/install/bin/term +show-key                     # live key sequence debugger
 ```
 
-Config file (`~/.config/term/config`, hot-reloaded on save):
+Config file (`~/.config/term/init.lua`, hot-reloaded on save; plugins in `plugin/**/*.lua`, libraries in `lua/*.lua`, overrides in `after/plugin/`):
 
-```ini
-font = monospace
-font_size = 16
-padding = 12
-width = 1000
-height = 640
-bg = #10141c
-fg = #e6edf3
-cursor = #e6edf3
-shell = /bin/sh
-title = term
+```lua
+local term = require("term")
+
+term.theme = { dark = "tokyonight", light = "tokyonight-day" }
+term.title = "term"
+term.font.family = "monospace"
+term.font.size = 16
+term.window.width = 1000
+term.window.height = 640
+term.window.padding = 12
+term.cursor.shape = "block"
+term.keys["ctrl+shift+r"] = "reload_config"
+term.on.title(function(ev)
+    -- handle title changes in Lua
+end)
 ```
 
 ## Linux Boot VT & NixOS Rollout
