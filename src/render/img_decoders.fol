@@ -1,0 +1,320 @@
+// Pure-FOL BMP (24/32-bit DIB) and GIF (87a/89a LZW first-frame) decoders and glob wallpaper resolver.
+
+fun dec_u16_le(src[bor]: vec[u8], off: int): int = {
+    return io_u8_i(src[off]) + (io_u8_i(src[off + 1]) * 256);
+};
+
+fun dec_u32_le(src[bor]: vec[u8], off: int): int = {
+    return io_u8_i(src[off]) + (io_u8_i(src[off + 1]) * 256)
+    + (io_u8_i(src[off + 2]) * 65536) + (io_u8_i(src[off + 3]) * 16777216);
+};
+
+fun dec_i32_le(src[bor]: vec[u8], off: int): int = {
+    var v: int = dec_u32_le(src, off);
+    if (v >= 2147483648) { return v - 4294967296; } else {};
+    return v;
+};
+
+fun[exp] decode_bmp_bytes(src[bor]: vec[u8]): media::DecodedImage = {
+    var n: int = .len(src);
+    if (n < 54 or io_u8_i(src[0]) != 66 or io_u8_i(src[1]) != 77) {
+        return io_invalid_image();
+    } else {};
+    var px_off: int = dec_u32_le(src, 10);
+    var dib_sz: int = dec_u32_le(src, 14);
+    if (dib_sz < 40 or px_off < 54 or px_off >= n) { return io_invalid_image(); } else {};
+    var w: int = dec_i32_le(src, 18);
+    var raw_h: int = dec_i32_le(src, 22);
+    var top_down: bol = raw_h < 0;
+    var[mut] h: int = raw_h;
+    if (top_down) { h = 0 - raw_h; } else {};
+    var bpp: int = dec_u16_le(src, 28);
+    var comp: int = dec_u32_le(src, 30);
+    if (w < 1 or h < 1 or w > media::MEDIA_MAX_DIM or h > media::MEDIA_MAX_DIM) {
+        return io_invalid_image();
+    } else {};
+    if (comp != 0 or (bpp != 24 and bpp != 32)) { return io_invalid_image(); } else {};
+    var bytes_pp: int = bpp / 8;
+    var row_stride: int = ((w * bytes_pp) + 3) / 4 * 4;
+    if (px_off + (row_stride * h) > n) { return io_invalid_image(); } else {};
+    var total: int = w * h * 4;
+    if (total > media::MEDIA_MAX_BYTES) { return io_invalid_image(); } else {};
+    var[mut] rgba: vec[u8] = io_zero_u8(total);
+    var ff: u8 = .narrow(255) || 0;
+    var[mut] y: int = 0;
+    loop (y < h) {
+        var[mut] src_y: int = (h - 1) - y;
+        if (top_down) { src_y = y; } else {};
+        var row_off: int = px_off + (src_y * row_stride);
+        var dst_row: int = y * w * 4;
+        var[mut] x: int = 0;
+        loop (x < w) {
+            var sp: int = row_off + (x * bytes_pp);
+            var dp: int = dst_row + (x * 4);
+            rgba[dp + 0] = src[sp + 2];
+            rgba[dp + 1] = src[sp + 1];
+            rgba[dp + 2] = src[sp + 0];
+            if (bytes_pp == 4) { rgba[dp + 3] = src[sp + 3]; } else { rgba[dp + 3] = ff; };
+            x = x + 1;
+        };
+        y = y + 1;
+    };
+    return { ok = true, width = w, height = h, rgba = rgba };
+};
+
+fun gif_read_subblocks(src[bor]: vec[u8], start_pos: int): vec[int] = {
+    var n: int = .len(src);
+    var[mut] pos: int = start_pos;
+    var[mut] out: vec[int] = {};
+    loop (pos < n) {
+        var bsz: int = io_u8_i(src[pos]);
+        pos = pos + 1;
+        if (bsz == 0) { break; } else {};
+        var end: int = .min(n, pos + bsz);
+        loop (pos < end) {
+            out.push(io_u8_i(src[pos]));
+            pos = pos + 1;
+        };
+    };
+    return out;
+};
+
+fun gif_lzw_decode(data[bor]: vec[int], min_code_sz: int, max_pixels: int): vec[int] = {
+    if (min_code_sz < 2 or min_code_sz > 8) { return {}; } else {};
+    var clear_code: int = .shl(1, min_code_sz);
+    var eoi_code: int = clear_code + 1;
+    var[mut] code_size: int = min_code_sz + 1;
+    var[mut] next_code: int = eoi_code + 1;
+    var[mut] prefix: vec[int] = {};
+    var[mut] suffix: vec[int] = {};
+    var[mut] i: int = 0;
+    loop (i < 4096) {
+        prefix.push(0 - 1);
+        suffix.push(i % 256);
+        i = i + 1;
+    };
+    var[mut] pixels: vec[int] = {};
+    var[mut] bit_buf: int = 0;
+    var[mut] bit_cnt: int = 0;
+    var[mut] byte_i: int = 0;
+    var dlen: int = .len(data);
+    var[mut] prev_code: int = 0 - 1;
+    var[mut] first_char: int = 0;
+    var[mut] stack: vec[int] = {};
+    var[mut] done: bol = false;
+
+    loop (not done and .len(pixels) < max_pixels) {
+        loop (bit_cnt < code_size and byte_i < dlen) {
+            bit_buf = bit_buf + .shl(data[byte_i], bit_cnt);
+            bit_cnt = bit_cnt + 8;
+            byte_i = byte_i + 1;
+        };
+        if (bit_cnt < code_size) { break; } else {};
+        var mask: int = .shl(1, code_size) - 1;
+        var code: int = .bit_and(bit_buf, mask);
+        bit_buf = .shr(bit_buf, code_size);
+        bit_cnt = bit_cnt - code_size;
+
+        if (code == clear_code) {
+            code_size = min_code_sz + 1;
+            next_code = eoi_code + 1;
+            prev_code = 0 - 1;
+        } else {
+            if (code == eoi_code) {
+                done = true;
+            } else {
+                var[mut] cur: int = code;
+                stack = {};
+                if (code >= next_code) {
+                    if (prev_code < 0 or code > next_code) { done = true; } else {
+                        stack.push(first_char);
+                        cur = prev_code;
+                    };
+                } else {};
+                if (not done) {
+                    var[mut] guard: int = 0;
+                    loop (cur >= clear_code and guard < 4096) {
+                        stack.push(suffix[cur]);
+                        cur = prefix[cur];
+                        guard = guard + 1;
+                    };
+                    if (cur >= 0 and cur < 4096) {
+                        first_char = cur;
+                        stack.push(cur);
+                        var[mut] sp: int = .len(stack) - 1;
+                        loop (sp >= 0 and .len(pixels) < max_pixels) {
+                            pixels.push(stack[sp]);
+                            sp = sp - 1;
+                        };
+                        if (prev_code >= 0 and next_code < 4096) {
+                            prefix[next_code] = prev_code;
+                            suffix[next_code] = first_char;
+                            next_code = next_code + 1;
+                            if (next_code == .shl(1, code_size) and code_size < 12) {
+                                code_size = code_size + 1;
+                            } else {};
+                        } else {};
+                        prev_code = code;
+                    } else {
+                        done = true;
+                    };
+                } else {};
+            };
+        };
+    };
+    return pixels;
+};
+
+fun[exp] decode_gif_bytes(src[bor]: vec[u8]): media::DecodedImage = {
+    var n: int = .len(src);
+    if (n < 14 or io_u8_i(src[0]) != 71 or io_u8_i(src[1]) != 73 or io_u8_i(src[2]) != 70) {
+        return io_invalid_image();
+    } else {};
+    var w: int = dec_u16_le(src, 6);
+    var h: int = dec_u16_le(src, 8);
+    if (w < 1 or h < 1 or w > media::MEDIA_MAX_DIM or h > media::MEDIA_MAX_DIM) {
+        return io_invalid_image();
+    } else {};
+    var packed: int = io_u8_i(src[10]);
+    var[mut] pos: int = 13;
+    var[mut] gct_off: int = 0 - 1;
+    var[mut] gct_cnt: int = 0;
+    if (.bit_and(packed, 128) != 0) {
+        gct_cnt = .shl(1, .bit_and(packed, 7) + 1);
+        gct_off = pos;
+        pos = pos + (gct_cnt * 3);
+    } else {};
+    if (pos >= n) { return io_invalid_image(); } else {};
+
+    var[mut] trans_idx: int = 0 - 1;
+    loop (pos < n) {
+        var intro: int = io_u8_i(src[pos]);
+        pos = pos + 1;
+        if (intro == 0x21) {
+            if (pos >= n) { break; } else {};
+            var label: int = io_u8_i(src[pos]);
+            pos = pos + 1;
+            if (label == 0xF9 and pos + 5 < n and io_u8_i(src[pos]) == 4) {
+                var gce_f: int = io_u8_i(src[pos + 1]);
+                if (.bit_and(gce_f, 1) != 0) { trans_idx = io_u8_i(src[pos + 4]); } else {};
+            } else {};
+            loop (pos < n) {
+                var sb: int = io_u8_i(src[pos]);
+                pos = pos + 1;
+                if (sb == 0) { break; } else {};
+                pos = pos + sb;
+            };
+        } else {
+            if (intro == 0x2C) {
+                if (pos + 9 >= n) { return io_invalid_image(); } else {};
+                var ix: int = dec_u16_le(src, pos);
+                var iy: int = dec_u16_le(src, pos + 2);
+                var iw: int = dec_u16_le(src, pos + 4);
+                var ih: int = dec_u16_le(src, pos + 6);
+                var ipack: int = io_u8_i(src[pos + 8]);
+                pos = pos + 9;
+                var[mut] ct_off: int = gct_off;
+                var[mut] ct_cnt: int = gct_cnt;
+                if (.bit_and(ipack, 128) != 0) {
+                    ct_cnt = .shl(1, .bit_and(ipack, 7) + 1);
+                    ct_off = pos;
+                    pos = pos + (ct_cnt * 3);
+                } else {};
+                if (ct_off < 0 or pos >= n) { return io_invalid_image(); } else {};
+                var min_cs: int = io_u8_i(src[pos]);
+                pos = pos + 1;
+                var sub: vec[int] = gif_read_subblocks(src, pos);
+                var idx_px: vec[int] = gif_lzw_decode([bor]sub, min_cs, iw * ih);
+                var total: int = w * h * 4;
+                if (total > media::MEDIA_MAX_BYTES) { return io_invalid_image(); } else {};
+                var[mut] rgba: vec[u8] = io_zero_u8(total);
+                var ff: u8 = .narrow(255) || 0;
+                var pn: int = .len(idx_px);
+                var[mut] pi: int = 0;
+                loop (pi < pn and pi < iw * ih) {
+                    var lx: int = ix + (pi % iw);
+                    var ly: int = iy + (pi / iw);
+                    if (lx < w and ly < h) {
+                        var ci: int = idx_px[pi];
+                        if (ci != trans_idx and ci >= 0 and ci < ct_cnt) {
+                            var dp: int = ((ly * w) + lx) * 4;
+                            var cp: int = ct_off + (ci * 3);
+                            if (cp + 2 < n) {
+                                rgba[dp + 0] = src[cp + 0];
+                                rgba[dp + 1] = src[cp + 1];
+                                rgba[dp + 2] = src[cp + 2];
+                                rgba[dp + 3] = ff;
+                            } else {};
+                        } else {};
+                    } else {};
+                    pi = pi + 1;
+                };
+                return { ok = true, width = w, height = h, rgba = rgba };
+            } else {
+                break;
+            };
+        };
+    };
+    return io_invalid_image();
+};
+
+fun glob_match_simple(pat: str, text: str): bol = {
+    var pb: vec[u8] = .str_bytes(pat);
+    var tb: vec[u8] = .str_bytes(text);
+    var pn: int = .len(pb);
+    var tn: int = .len(tb);
+    var[mut] pi: int = 0;
+    var[mut] ti: int = 0;
+    var[mut] star_p: int = 0 - 1;
+    var[mut] star_t: int = 0;
+    loop (ti < tn) {
+        var[mut] p_ch: int = 0 - 1;
+        if (pi < pn) { p_ch = .widen(pb[pi]); } else {};
+        var t_ch: int = .widen(tb[ti]);
+        if (pi < pn and (p_ch == 63 or p_ch == t_ch)) {
+            pi = pi + 1;
+            ti = ti + 1;
+        } else {
+            if (pi < pn and p_ch == 42) {
+                star_p = pi;
+                star_t = ti;
+                pi = pi + 1;
+            } else {
+                if (star_p >= 0) {
+                    pi = star_p + 1;
+                    star_t = star_t + 1;
+                    ti = star_t;
+                } else {
+                    return false;
+                };
+            };
+        };
+    };
+    loop (pi < pn) {
+        var pch: int = .widen(pb[pi]);
+        if (pch == 42) { pi = pi + 1; } else { break; };
+    };
+    return pi == pn;
+};
+
+pro[exp] resolve_bg_image_glob(spec: str, cycle_idx: int): str = {
+    if (.len(spec) == 0) { return ""; } else {};
+    if (not std::strn::contains(spec, "*") and not std::strn::contains(spec, "?")) { return spec; } else {};
+    var dir: str = std::path::parent(spec);
+    var pat: str = std::path::basename(spec);
+    var[mut] scan_dir: str = dir;
+    if (.len(scan_dir) == 0) { scan_dir = "."; } else {};
+    if (not .is_dir(scan_dir)) { return ""; } else {};
+    var ents: vec[str] = std::fs::list_dir(scan_dir);
+    var[mut] matched: vec[str] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(ents)) {
+        if (glob_match_simple(pat, ents[i])) {
+            matched.push(std::path::join(scan_dir, ents[i]));
+        } else {};
+        i = i + 1;
+    };
+    if (.len(matched) == 0) { return ""; } else {};
+    var idx: int = .max(0, cycle_idx) % .len(matched);
+    return matched[idx];
+};

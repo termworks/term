@@ -6,7 +6,8 @@ fun cell_vs_src(): str = {
     s = s + "uniform vec2 u_fb_size;\nuniform vec2 u_cell_size;\nuniform vec2 u_pad_origin;\nuniform vec2 u_grid_size;\n";
     s = s + "uniform vec4 u_render_opts;\nuniform float u_flip_y;\nuniform vec4 u_cursor;\nuniform vec4 u_cursor_rgb;\n";
     s = s + "uniform vec4 u_default_bg;\nuniform vec4 u_sel_bg;\nuniform vec4 u_sel_fg;\nuniform vec4 u_mark_bg[3];\n";
-    s = s + "uniform vec4 u_trans_bg[7];\nuniform vec4 u_visual_opts;\nuniform vec4 u_cursor_text;\n";
+    s = s + "uniform vec4 u_mark_fg[3];\nuniform vec4 u_trans_bg[7];\nuniform float u_trans_bg_alpha[7];\n";
+    s = s + "uniform vec4 u_visual_opts;\nuniform vec4 u_cursor_text;\nuniform vec4 u_render_ext;\nuniform float u_scroll_px;\n";
     s = s + "out vec2 v_local;\nout vec2 v_atlas_origin;\nout vec2 v_cell_dim;\nout vec3 v_fg;\nout vec3 v_bg;\n";
     s = s + "out vec3 v_pad_bg;\nout vec3 v_ul;\nflat out float v_bg_alpha;\nflat out float v_pad_alpha;\n";
     s = s + "flat out uint v_flags;\nflat out uint v_has_glyph;\nflat out int v_cur_mode;\nflat out int v_is_def_bg;\n";
@@ -18,14 +19,19 @@ fun cell_vs_src(): str = {
     s = s + "  return 0.2126 * srgb_lin(rgb.r) + 0.7152 * srgb_lin(rgb.g) + 0.0722 * srgb_lin(rgb.b);\n}\n";
     s = s + "float contrast_ratio(float l1, float l2) {\n";
     s = s + "  return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05);\n}\n";
-    s = s + "vec3 enforce_contrast(vec3 fg, vec3 bg, float min_cr) {\n";
-    s = s + "  if (min_cr <= 1.001 || all(lessThan(abs(fg - bg), vec3(0.004)))) return fg;\n";
+    s = s + "vec3 enforce_contrast(vec3 fg, vec3 bg, float min_cr, float ov_thresh, float ov_mode) {\n";
     s = s + "  float lf = rel_luma(fg);\n  float lb = rel_luma(bg);\n";
-    s = s + "  if (contrast_ratio(lf, lb) >= min_cr) return fg;\n";
+    s = s + "  if (ov_mode > 1.5 && ov_thresh > 0.001) {\n";
+    s = s + "    if (abs(lf - lb) < ov_thresh) return (lb > 0.5) ? vec3(0.0) : vec3(1.0);\n";
+    s = s + "  }\n";
+    s = s + "  float eff_cr = min_cr;\n";
+    s = s + "  if (ov_mode > 0.5 && ov_mode < 1.5 && ov_thresh > eff_cr) eff_cr = ov_thresh;\n";
+    s = s + "  if (eff_cr <= 1.001 || all(lessThan(abs(fg - bg), vec3(0.004)))) return fg;\n";
+    s = s + "  if (contrast_ratio(lf, lb) >= eff_cr) return fg;\n";
     s = s + "  vec3 target = (contrast_ratio(1.0, lb) >= contrast_ratio(0.0, lb)) ? vec3(1.0) : vec3(0.0);\n";
     s = s + "  float lo = 0.0;\n  float hi = 1.0;\n";
     s = s + "  for (int i = 0; i < 8; i++) {\n    float mid = 0.5 * (lo + hi);\n";
-    s = s + "    if (contrast_ratio(rel_luma(mix(fg, target, mid)), lb) >= min_cr) hi = mid;\n    else lo = mid;\n  }\n";
+    s = s + "    if (contrast_ratio(rel_luma(mix(fg, target, mid)), lb) >= eff_cr) hi = mid;\n    else lo = mid;\n  }\n";
     s = s + "  return mix(fg, target, hi);\n}\n";
     s = s + "void main() {\n  uint flags = a_p1.x;\n";
     s = s + "  if ((flags & 512u) != 0u) {\n    gl_Position = vec4(2.0, 2.0, 0.0, 1.0);\n    return;\n  }\n";
@@ -33,7 +39,7 @@ fun cell_vs_src(): str = {
     s = s + "  uint col = a_p0.x & 65535u;\n  uint row = (a_p0.x >> 16u) & 65535u;\n";
     s = s + "  float span = ((flags & 256u) != 0u) ? 2.0 : 1.0;\n";
     s = s + "  vec2 cdim = vec2(u_cell_size.x * span, u_cell_size.y);\n";
-    s = s + "  vec2 cell_origin = u_pad_origin + vec2(float(col) * u_cell_size.x, float(row) * u_cell_size.y);\n";
+    s = s + "  vec2 cell_origin = u_pad_origin + vec2(float(col) * u_cell_size.x, float(row) * u_cell_size.y + u_scroll_px);\n";
     s = s + "  vec2 q0 = cell_origin;\n  vec2 q1 = cell_origin + cdim;\n";
     s = s + "  if (u_render_opts.w > 0.5) {\n";
     s = s + "    if (col == 0u) q0.x = 0.0;\n";
@@ -48,31 +54,36 @@ fun cell_vs_src(): str = {
     s = s + "  v_atlas_origin = vec2(float(a_p0.y & 65535u), float((a_p0.y >> 16u) & 65535u));\n";
     s = s + "  vec3 fg = unpack_rgb(a_p0.z);\n  vec3 bg = unpack_rgb(a_p0.w);\n";
     s = s + "  if ((flags & 16u) != 0u) { vec3 t = fg; fg = bg; bg = t; }\n";
-    s = s + "  if ((flags & 16777216u) != 0u) { bg = u_mark_bg[0].rgb; fg = vec3(0.055, 0.063, 0.082); }\n";
-    s = s + "  if ((flags & 33554432u) != 0u) { bg = u_mark_bg[1].rgb; fg = vec3(0.055, 0.063, 0.082); }\n";
-    s = s + "  if ((flags & 67108864u) != 0u) { bg = u_mark_bg[2].rgb; fg = vec3(0.055, 0.063, 0.082); }\n";
-    s = s + "  if ((flags & 128u) != 0u) { bg = u_sel_bg.rgb; if (u_sel_fg.a > 0.5) fg = u_sel_fg.rgb; }\n";
+    s = s + "  if ((flags & 16777216u) != 0u) { bg = u_mark_bg[0].rgb; fg = u_mark_fg[0].rgb; }\n";
+    s = s + "  if ((flags & 33554432u) != 0u) { bg = u_mark_bg[1].rgb; fg = u_mark_fg[1].rgb; }\n";
+    s = s + "  if ((flags & 67108864u) != 0u) { bg = u_mark_bg[2].rgb; fg = u_mark_fg[2].rgb; }\n";
+    s = s + "  if ((flags & 128u) != 0u) {\n";
+    s = s + "    if (u_sel_bg.a < 0.5) { vec3 t = fg; fg = bg; bg = t; }\n";
+    s = s + "    else { bg = u_sel_bg.rgb; if (u_sel_fg.a > 0.5) fg = u_sel_fg.rgb; }\n  }\n";
     s = s + "  if ((flags & 1024u) != 0u) { bg = vec3(0.38, 0.30, 0.11); fg = vec3(0.98, 0.94, 0.80); }\n";
     s = s + "  if ((flags & 2048u) != 0u) { bg = vec3(0.88, 0.58, 0.14); fg = vec3(0.06, 0.07, 0.10); }\n";
     s = s + "  if ((flags & 2u) != 0u) { fg = mix(bg, fg, u_render_opts.y); }\n";
     s = s + "  bool is_def_bg = all(lessThan(abs(bg - u_default_bg.rgb), vec3(0.004)));\n";
-    s = s + "  bool is_trans = is_def_bg;\n";
+    s = s + "  float bg_a = is_def_bg ? u_default_bg.a : 1.0;\n";
     s = s + "  for (int ti = 0; ti < 7; ti++) {\n";
     s = s + "    if (u_trans_bg[ti].a > 0.5 && all(lessThan(abs(bg - u_trans_bg[ti].rgb), vec3(0.004)))) {\n";
-    s = s + "      is_trans = true;\n    }\n  }\n";
-    s = s + "  float bg_a = is_trans ? u_default_bg.a : 1.0;\n";
+    s = s + "      bg_a = (u_trans_bg_alpha[ti] >= 0.0) ? u_trans_bg_alpha[ti] : u_default_bg.a;\n    }\n  }\n";
     s = s + "  v_is_def_bg = is_def_bg ? 1 : 0;\n  v_pad_bg = bg;\n  v_pad_alpha = bg_a;\n  v_cur_mode = 0;\n";
     s = s + "  if (int(col) == int(u_cursor.x) && int(row) == int(u_cursor.y)) {\n";
     s = s + "    int cm = int(u_cursor.z);\n";
     s = s + "    if (cm == 1) {\n";
+    s = s + "      vec3 cell_bg_orig = bg;\n";
     s = s + "      if (u_visual_opts.z > 0.5) {\n";
     s = s + "        vec3 orig_fg = fg;\n        fg = bg;\n        bg = mix(bg, orig_fg, u_visual_opts.y);\n";
     s = s + "      } else {\n";
     s = s + "        bg = mix(bg, u_cursor_rgb.rgb, u_visual_opts.y);\n";
-    s = s + "        fg = (u_cursor_text.a > 0.5) ? u_cursor_text.rgb : vec3(0.063, 0.078, 0.110);\n      }\n";
+    s = s + "        if (u_cursor_text.a > 1.5) fg = cell_bg_orig;\n";
+    s = s + "        else if (u_cursor_text.a > 0.5) fg = u_cursor_text.rgb;\n";
+    s = s + "        else fg = (rel_luma(bg) > 0.4) ? vec3(0.063, 0.078, 0.110) : vec3(0.95, 0.96, 0.98);\n      }\n";
+    s = s + "      if (contrast_ratio(rel_luma(fg), rel_luma(bg)) < 1.5) fg = (rel_luma(bg) > 0.5) ? vec3(0.0) : vec3(1.0);\n";
     s = s + "      bg_a = max(bg_a, u_visual_opts.y);\n      v_cur_mode = 1;\n";
     s = s + "    } else if (cm >= 2) { v_cur_mode = cm; }\n  }\n";
-    s = s + "  fg = enforce_contrast(fg, bg, u_render_opts.x);\n";
+    s = s + "  fg = enforce_contrast(fg, bg, u_render_opts.x, u_render_ext.z, u_render_ext.w);\n";
     s = s + "  v_fg = fg;\n  v_bg = bg;\n  v_bg_alpha = bg_a;\n";
     s = s + "  v_ul = (a_p1.y == 0xFFFFFFFFu) ? fg : unpack_rgb(a_p1.y);\n";
     s = s + "  v_flags = flags;\n  v_has_glyph = a_p1.z;\n}\n";
@@ -85,7 +96,8 @@ fun cell_fs_src(): str = {
     s = s + "in vec2 v_local;\nin vec2 v_atlas_origin;\nin vec2 v_cell_dim;\nin vec3 v_fg;\nin vec3 v_bg;\n";
     s = s + "in vec3 v_pad_bg;\nin vec3 v_ul;\nflat in float v_bg_alpha;\nflat in float v_pad_alpha;\n";
     s = s + "flat in uint v_flags;\nflat in uint v_has_glyph;\nflat in int v_cur_mode;\nflat in int v_is_def_bg;\n";
-    s = s + "uniform vec4 u_render_opts;\nuniform vec4 u_visual_opts;\nuniform vec4 u_cursor;\nuniform vec4 u_cursor_rgb;\n";
+    s = s + "uniform vec4 u_render_opts;\nuniform vec4 u_render_ext;\nuniform vec4 u_deco_opts;\nuniform vec4 u_deco_metrics;\n";
+    s = s + "uniform vec4 u_cursor_metrics;\nuniform vec4 u_visual_opts;\nuniform vec4 u_cursor;\nuniform vec4 u_cursor_rgb;\n";
     s = s + "uniform sampler2D u_atlas_tex;\nuniform sampler2D u_color_atlas_tex;\nuniform int u_pass;\nout vec4 o_color;\n";
     s = s + "vec3 srgb_to_lin(vec3 c) {\n  vec3 lo = c / 12.92;\n";
     s = s + "  vec3 hi = pow((max(c, vec3(0.0)) + 0.055) / 1.055, vec3(2.4));\n";
@@ -93,108 +105,111 @@ fun cell_fs_src(): str = {
     s = s + "vec3 lin_to_srgb(vec3 c) {\n  vec3 lo = c * 12.92;\n";
     s = s + "  vec3 hi = 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055;\n";
     s = s + "  return mix(lo, hi, step(vec3(0.0031308), c));\n}\n";
-    s = s + "float lin_alpha(float a, vec3 fg, vec3 bg) {\n  if (a <= 0.0 || a >= 1.0) return a;\n";
+    s = s + "float shaped_alpha(float a, vec3 fg, vec3 bg) {\n  if (a <= 0.0 || a >= 1.0) return a;\n";
+    s = s + "  float ga = clamp(pow(a, max(0.25, u_render_opts.z)), 0.0, 1.0);\n";
+    s = s + "  float cboost = u_render_ext.x;\n";
+    s = s + "  if (cboost > 0.001) ga = clamp(ga + ga * (1.0 - ga) * cboost, 0.0, 1.0);\n";
+    s = s + "  if (u_render_ext.y > 0.5 || u_deco_opts.w < 0.5) return ga;\n";
     s = s + "  float fl = dot(srgb_to_lin(fg), vec3(0.2126, 0.7152, 0.0722));\n";
     s = s + "  float bl = dot(srgb_to_lin(bg), vec3(0.2126, 0.7152, 0.0722));\n";
     s = s + "  float fs = lin_to_srgb(vec3(fl)).r;\n  float bs = lin_to_srgb(vec3(bl)).r;\n";
-    s = s + "  float d = fs - bs;\n  if (abs(d) < 0.0001) return a;\n";
-    s = s + "  float ms = lin_to_srgb(vec3(mix(bl, fl, a))).r;\n";
+    s = s + "  float d = fs - bs;\n  if (abs(d) < 0.0001) return ga;\n";
+    s = s + "  float ms = lin_to_srgb(vec3(mix(bl, fl, ga))).r;\n";
     s = s + "  return clamp((ms - bs) / d, 0.0, 1.0);\n}\n";
+    s = s + "bool hit_underline(vec2 p, ivec2 tc, ivec2 max_p) {\n";
+    s = s + "  float ul_y = (u_deco_metrics.x > 0.5) ? u_deco_metrics.x : (v_cell_dim.y - 2.0);\n";
+    s = s + "  float ul_h = max(1.0, u_deco_metrics.y);\n";
+    s = s + "  bool hit = false;\n";
+    s = s + "  if ((v_flags & 64u) != 0u) {\n";
+    s = s + "    int us = int(u_deco_opts.x);\n";
+    s = s + "    float freq = (us == 1 || us == 3) ? 2.094395 : 1.047198;\n";
+    s = s + "    float rad = (us >= 2) ? 1.25 : 0.80;\n";
+    s = s + "    float wave = ul_y + sin(p.x * freq) * 1.15;\n";
+    s = s + "    hit = abs(p.y - wave) < rad;\n";
+    s = s + "  } else if ((v_flags & 4096u) != 0u) {\n";
+    s = s + "    hit = (p.y >= ul_y && p.y < ul_y + ul_h) || (p.y >= ul_y - 2.0 * ul_h && p.y < ul_y - ul_h);\n";
+    s = s + "  } else if ((v_flags & 8192u) != 0u) {\n";
+    s = s + "    hit = (p.y >= ul_y && p.y < ul_y + ul_h && mod(floor(p.x), 2.0) < 1.0);\n";
+    s = s + "  } else if ((v_flags & 16384u) != 0u) {\n";
+    s = s + "    hit = (p.y >= ul_y && p.y < ul_y + ul_h && mod(floor(p.x), 5.0) < 3.0);\n";
+    s = s + "  } else {\n";
+    s = s + "    hit = (p.y >= ul_y && p.y < ul_y + ul_h);\n  }\n";
+    s = s + "  if (!hit) return false;\n";
+    s = s + "  if (u_deco_opts.y > 0.5 && v_has_glyph == 1u) {\n";
+    s = s + "    ivec2 ao = ivec2(v_atlas_origin);\n";
+    s = s + "    ivec2 lp = tc - ao;\n";
+    s = s + "    float g0 = texelFetch(u_atlas_tex, ao + clamp(lp, ivec2(0), max_p), 0).r;\n";
+    s = s + "    float g1 = texelFetch(u_atlas_tex, ao + clamp(lp + ivec2(-1, 0), ivec2(0), max_p), 0).r;\n";
+    s = s + "    float g2 = texelFetch(u_atlas_tex, ao + clamp(lp + ivec2(1, 0), ivec2(0), max_p), 0).r;\n";
+    s = s + "    if (max(g0, max(g1, g2)) > 0.25) return false;\n  }\n";
+    s = s + "  return true;\n}\n";
     s = s + "void main() {\n";
     s = s + "  bool in_cell = all(greaterThanEqual(v_local, vec2(0.0))) && all(lessThan(v_local, vec2(1.0)));\n";
     s = s + "  float t_alpha = u_visual_opts.x;\n  float cur_op = u_visual_opts.y;\n";
+    s = s + "  float beam_w = max(1.0, u_cursor_metrics.x);\n  float cur_ul_h = max(1.0, u_cursor_metrics.y);\n";
+    s = s + "  float st_y = (u_deco_metrics.z > 0.5) ? u_deco_metrics.z : floor(v_cell_dim.y * 0.5);\n";
+    s = s + "  float st_h = max(1.0, u_deco_metrics.w);\n";
     s = s + "  if (u_pass == 0) {\n    if (v_is_def_bg != 0) discard;\n";
-    s = s + "    if (!in_cell) { o_color = vec4(v_pad_bg * v_pad_alpha, v_pad_alpha); return; }\n";
     s = s + "    o_color = vec4(v_pad_bg * v_pad_alpha, v_pad_alpha);\n    return;\n  }\n";
     s = s + "  if (u_pass == 1) {\n    if (!in_cell) discard;\n    vec2 p = v_local * v_cell_dim;\n";
+    s = s + "    ivec2 max_p = max(ivec2(v_cell_dim) - ivec2(1), ivec2(0));\n";
+    s = s + "    ivec2 tc = ivec2(v_atlas_origin) + clamp(ivec2(floor(p)), ivec2(0), max_p);\n";
     s = s + "    vec3 fg_rgb = vec3(0.0);\n    float fg_a = 0.0;\n";
     s = s + "    if (v_cur_mode == 1) { fg_rgb = v_bg * cur_op; fg_a = cur_op; }\n";
     s = s + "    bool conceal = (v_flags & 65536u) != 0u;\n";
     s = s + "    bool hide_glyph = conceal || (((v_flags & 32768u) != 0u) && (u_cursor.w < 0.5));\n";
     s = s + "    if (v_has_glyph != 0u && !hide_glyph) {\n";
-    s = s + "      ivec2 max_p = max(ivec2(v_cell_dim) - ivec2(1), ivec2(0));\n";
-    s = s + "      ivec2 tc = ivec2(v_atlas_origin) + clamp(ivec2(floor(p)), ivec2(0), max_p);\n";
     s = s + "      if (v_has_glyph == 2u) {\n";
     s = s + "        vec4 ce = texelFetch(u_color_atlas_tex, tc, 0) * t_alpha;\n";
     s = s + "        if ((v_flags & 2u) != 0u) { ce *= u_render_opts.y; }\n";
     s = s + "        if (v_cur_mode == 1) { fg_rgb = ce.rgb + fg_rgb * (1.0 - ce.a); fg_a = ce.a + fg_a * (1.0 - ce.a); }\n";
     s = s + "        else { fg_rgb = ce.rgb; fg_a = ce.a; }\n";
     s = s + "      } else {\n        float a = texelFetch(u_atlas_tex, tc, 0).r;\n";
-    s = s + "        a = lin_alpha(a, v_fg, v_bg) * t_alpha;\n";
+    s = s + "        a = shaped_alpha(a, v_fg, v_bg) * t_alpha;\n";
     s = s + "        if (v_cur_mode == 1) {\n";
-    s = s + "          vec3 bl = lin_to_srgb(mix(srgb_to_lin(v_bg), srgb_to_lin(v_fg), a));\n";
+    s = s + "          vec3 bl = (u_render_ext.y > 0.5) ? mix(v_bg, v_fg, a) : lin_to_srgb(mix(srgb_to_lin(v_bg), srgb_to_lin(v_fg), a));\n";
     s = s + "          fg_a = mix(cur_op, 1.0, a);\n          fg_rgb = bl * fg_a;\n";
     s = s + "        } else {\n          fg_rgb = v_fg * a;\n          fg_a = a;\n        }\n      }\n    }\n";
-    s = s + "    if ((v_flags & 8u) != 0u && !conceal) {\n";
-    s = s + "      if ((v_flags & 64u) != 0u) {\n";
-    s = s + "        float wave = v_cell_dim.y - 2.0 + sin(p.x * 1.5707963) * 1.0;\n";
-    s = s + "        if (abs(p.y - wave) < 0.85) { fg_rgb = v_ul * t_alpha; fg_a = t_alpha; }\n";
-    s = s + "      } else if ((v_flags & 4096u) != 0u) {\n";
-    s = s + "        if ((p.y >= v_cell_dim.y - 1.0 && p.y < v_cell_dim.y) || (p.y >= v_cell_dim.y - 3.0 && p.y < v_cell_dim.y - 2.0)) {\n";
-    s = s + "          fg_rgb = v_ul * t_alpha; fg_a = t_alpha;\n        }\n";
-    s = s + "      } else if ((v_flags & 8192u) != 0u) {\n";
-    s = s + "        if (p.y >= v_cell_dim.y - 2.0 && p.y < v_cell_dim.y - 1.0 && mod(floor(p.x), 2.0) < 1.0) {\n";
-    s = s + "          fg_rgb = v_ul * t_alpha; fg_a = t_alpha;\n        }\n";
-    s = s + "      } else if ((v_flags & 16384u) != 0u) {\n";
-    s = s + "        if (p.y >= v_cell_dim.y - 2.0 && p.y < v_cell_dim.y - 1.0 && mod(floor(p.x), 5.0) < 3.0) {\n";
-    s = s + "          fg_rgb = v_ul * t_alpha; fg_a = t_alpha;\n        }\n";
-    s = s + "      } else if (p.y >= v_cell_dim.y - 2.0 && p.y < v_cell_dim.y - 1.0) {\n";
-    s = s + "        fg_rgb = v_ul * t_alpha; fg_a = t_alpha;\n      }\n    }\n";
-    s = s + "    if ((v_flags & 32u) != 0u && !conceal) {\n      float mid = floor(v_cell_dim.y * 0.5);\n";
-    s = s + "      if (p.y >= mid && p.y < mid + 1.0) { fg_rgb = v_fg * t_alpha; fg_a = t_alpha; }\n    }\n";
-    s = s + "    if ((v_flags & 131072u) != 0u && !conceal) {\n";
-    s = s + "      if (p.y < 1.0) { fg_rgb = v_fg * t_alpha; fg_a = t_alpha; }\n    }\n";
+    s = s + "    if ((v_flags & 8u) != 0u && !conceal && hit_underline(p, tc, max_p)) { fg_rgb = v_ul * t_alpha; fg_a = t_alpha; }\n";
+    s = s + "    if ((v_flags & 32u) != 0u && !conceal && p.y >= st_y && p.y < st_y + st_h) { fg_rgb = v_fg * t_alpha; fg_a = t_alpha; }\n";
+    s = s + "    if ((v_flags & 131072u) != 0u && !conceal && p.y < 1.0) { fg_rgb = v_fg * t_alpha; fg_a = t_alpha; }\n";
     s = s + "    if (v_cur_mode == 2) {\n";
     s = s + "      if (p.x < 1.0 || p.x >= v_cell_dim.x - 1.0 || p.y < 1.0 || p.y >= v_cell_dim.y - 1.0) {\n";
     s = s + "        fg_rgb = u_cursor_rgb.rgb * cur_op; fg_a = cur_op;\n      }\n";
     s = s + "    } else if (v_cur_mode == 3) {\n";
-    s = s + "      if (p.y >= v_cell_dim.y - 2.0) { fg_rgb = u_cursor_rgb.rgb * cur_op; fg_a = cur_op; }\n";
+    s = s + "      if (p.y >= v_cell_dim.y - cur_ul_h) { fg_rgb = u_cursor_rgb.rgb * cur_op; fg_a = cur_op; }\n";
     s = s + "    } else if (v_cur_mode == 4) {\n";
-    s = s + "      if (p.x < 2.0) { fg_rgb = u_cursor_rgb.rgb * cur_op; fg_a = cur_op; }\n    }\n";
+    s = s + "      if (p.x < beam_w) { fg_rgb = u_cursor_rgb.rgb * cur_op; fg_a = cur_op; }\n    }\n";
     s = s + "    if (fg_a <= 0.0) discard;\n    o_color = vec4(fg_rgb, fg_a);\n    return;\n  }\n";
     s = s + "  if (!in_cell) {\n    o_color = vec4(v_pad_bg * v_pad_alpha, v_pad_alpha);\n    return;\n  }\n";
-    s = s + "  vec2 p = v_local * v_cell_dim;\n  float out_a = v_bg_alpha;\n  vec3 out_rgb = v_bg * v_bg_alpha;\n";
+    s = s + "  vec2 p = v_local * v_cell_dim;\n  ivec2 max_p = max(ivec2(v_cell_dim) - ivec2(1), ivec2(0));\n";
+    s = s + "  ivec2 tc = ivec2(v_atlas_origin) + clamp(ivec2(floor(p)), ivec2(0), max_p);\n";
+    s = s + "  float out_a = v_bg_alpha;\n  vec3 out_rgb = v_bg * v_bg_alpha;\n";
     s = s + "  bool conceal = (v_flags & 65536u) != 0u;\n";
     s = s + "  bool hide_glyph = conceal || (((v_flags & 32768u) != 0u) && (u_cursor.w < 0.5));\n";
     s = s + "  if (v_has_glyph != 0u && !hide_glyph) {\n";
-    s = s + "    ivec2 max_p = max(ivec2(v_cell_dim) - ivec2(1), ivec2(0));\n";
-    s = s + "    ivec2 tc = ivec2(v_atlas_origin) + clamp(ivec2(floor(p)), ivec2(0), max_p);\n";
     s = s + "    if (v_has_glyph == 2u) {\n";
     s = s + "      vec4 ce = texelFetch(u_color_atlas_tex, tc, 0) * t_alpha;\n";
     s = s + "      if ((v_flags & 2u) != 0u) { ce *= u_render_opts.y; }\n";
     s = s + "      out_rgb = ce.rgb + out_rgb * (1.0 - ce.a);\n      out_a = ce.a + out_a * (1.0 - ce.a);\n";
     s = s + "    } else {\n      float raw_a = texelFetch(u_atlas_tex, tc, 0).r * t_alpha;\n";
-    s = s + "      if (raw_a > 0.0) {\n        if (v_bg_alpha >= 0.999) {\n";
-    s = s + "          out_rgb = lin_to_srgb(mix(srgb_to_lin(v_bg), srgb_to_lin(v_fg), raw_a));\n          out_a = 1.0;\n";
-    s = s + "        } else {\n          float ca = lin_alpha(raw_a, v_fg, v_bg);\n";
-    s = s + "          out_rgb = v_fg * ca + out_rgb * (1.0 - ca);\n          out_a = ca + out_a * (1.0 - ca);\n";
+    s = s + "      if (raw_a > 0.0) {\n        float ga = shaped_alpha(raw_a, v_fg, v_bg);\n";
+    s = s + "        if (v_bg_alpha >= 0.999) {\n";
+    s = s + "          out_rgb = (u_render_ext.y > 0.5 || u_deco_opts.w < 0.5) ? mix(v_bg, v_fg, ga) : lin_to_srgb(mix(srgb_to_lin(v_bg), srgb_to_lin(v_fg), pow(raw_a, max(0.25, u_render_opts.z))));\n";
+    s = s + "          out_a = 1.0;\n";
+    s = s + "        } else {\n";
+    s = s + "          out_rgb = v_fg * ga + out_rgb * (1.0 - ga);\n          out_a = ga + out_a * (1.0 - ga);\n";
     s = s + "        }\n      }\n    }\n  }\n";
-    s = s + "  if ((v_flags & 8u) != 0u && !conceal) {\n";
-    s = s + "    if ((v_flags & 64u) != 0u) {\n";
-    s = s + "      float wave = v_cell_dim.y - 2.0 + sin(p.x * 1.5707963) * 1.0;\n";
-    s = s + "      if (abs(p.y - wave) < 0.85) { out_rgb = mix(out_rgb, v_ul, t_alpha); out_a = mix(out_a, 1.0, t_alpha); }\n";
-    s = s + "    } else if ((v_flags & 4096u) != 0u) {\n";
-    s = s + "      if ((p.y >= v_cell_dim.y - 1.0 && p.y < v_cell_dim.y) || (p.y >= v_cell_dim.y - 3.0 && p.y < v_cell_dim.y - 2.0)) {\n";
-    s = s + "        out_rgb = mix(out_rgb, v_ul, t_alpha); out_a = mix(out_a, 1.0, t_alpha);\n      }\n";
-    s = s + "    } else if ((v_flags & 8192u) != 0u) {\n";
-    s = s + "      if (p.y >= v_cell_dim.y - 2.0 && p.y < v_cell_dim.y - 1.0 && mod(floor(p.x), 2.0) < 1.0) {\n";
-    s = s + "        out_rgb = mix(out_rgb, v_ul, t_alpha); out_a = mix(out_a, 1.0, t_alpha);\n      }\n";
-    s = s + "    } else if ((v_flags & 16384u) != 0u) {\n";
-    s = s + "      if (p.y >= v_cell_dim.y - 2.0 && p.y < v_cell_dim.y - 1.0 && mod(floor(p.x), 5.0) < 3.0) {\n";
-    s = s + "        out_rgb = mix(out_rgb, v_ul, t_alpha); out_a = mix(out_a, 1.0, t_alpha);\n      }\n";
-    s = s + "    } else if (p.y >= v_cell_dim.y - 2.0 && p.y < v_cell_dim.y - 1.0) {\n";
-    s = s + "      out_rgb = mix(out_rgb, v_ul, t_alpha); out_a = mix(out_a, 1.0, t_alpha);\n    }\n  }\n";
-    s = s + "  if ((v_flags & 32u) != 0u && !conceal) {\n    float mid = floor(v_cell_dim.y * 0.5);\n";
-    s = s + "    if (p.y >= mid && p.y < mid + 1.0) { out_rgb = mix(out_rgb, v_fg, t_alpha); out_a = mix(out_a, 1.0, t_alpha); }\n  }\n";
-    s = s + "  if ((v_flags & 131072u) != 0u && !conceal) {\n";
-    s = s + "    if (p.y < 1.0) { out_rgb = mix(out_rgb, v_fg, t_alpha); out_a = mix(out_a, 1.0, t_alpha); }\n  }\n";
+    s = s + "  if ((v_flags & 8u) != 0u && !conceal && hit_underline(p, tc, max_p)) { out_rgb = mix(out_rgb, v_ul, t_alpha); out_a = mix(out_a, 1.0, t_alpha); }\n";
+    s = s + "  if ((v_flags & 32u) != 0u && !conceal && p.y >= st_y && p.y < st_y + st_h) { out_rgb = mix(out_rgb, v_fg, t_alpha); out_a = mix(out_a, 1.0, t_alpha); }\n";
+    s = s + "  if ((v_flags & 131072u) != 0u && !conceal && p.y < 1.0) { out_rgb = mix(out_rgb, v_fg, t_alpha); out_a = mix(out_a, 1.0, t_alpha); }\n";
     s = s + "  if (v_cur_mode == 2) {\n";
     s = s + "    if (p.x < 1.0 || p.x >= v_cell_dim.x - 1.0 || p.y < 1.0 || p.y >= v_cell_dim.y - 1.0) {\n";
     s = s + "      out_rgb = mix(out_rgb, u_cursor_rgb.rgb, cur_op); out_a = mix(out_a, 1.0, cur_op);\n    }\n";
     s = s + "  } else if (v_cur_mode == 3) {\n";
-    s = s + "    if (p.y >= v_cell_dim.y - 2.0) { out_rgb = mix(out_rgb, u_cursor_rgb.rgb, cur_op); out_a = mix(out_a, 1.0, cur_op); }\n";
+    s = s + "    if (p.y >= v_cell_dim.y - cur_ul_h) { out_rgb = mix(out_rgb, u_cursor_rgb.rgb, cur_op); out_a = mix(out_a, 1.0, cur_op); }\n";
     s = s + "  } else if (v_cur_mode == 4) {\n";
-    s = s + "    if (p.x < 2.0) { out_rgb = mix(out_rgb, u_cursor_rgb.rgb, cur_op); out_a = mix(out_a, 1.0, cur_op); }\n  }\n";
+    s = s + "    if (p.x < beam_w) { out_rgb = mix(out_rgb, u_cursor_rgb.rgb, cur_op); out_a = mix(out_a, 1.0, cur_op); }\n  }\n";
     s = s + "  o_color = vec4(out_rgb, out_a);\n}\n";
     return s;
 };
@@ -213,7 +228,11 @@ fun img_vs_src(): str = {
 
 fun img_fs_src(): str = {
     var[mut] s: str = "#version 300 es\nprecision highp float;\nin vec2 v_uv;\nuniform sampler2D u_img_tex;\n";
-    s = s + "out vec4 o_color;\nvoid main() {\n  vec4 c = texture(u_img_tex, v_uv);\n  o_color = vec4(c.rgb * c.a, c.a);\n}\n";
+    s = s + "uniform int u_img_mode;\nuniform float u_img_alpha;\nuniform vec4 u_img_fg;\nuniform vec4 u_img_bg;\n";
+    s = s + "out vec4 o_color;\nvoid main() {\n  vec4 c = texture(u_img_tex, v_uv);\n";
+    s = s + "  if (u_img_mode == 1) { o_color = c * u_img_alpha; }\n";
+    s = s + "  else if (u_img_mode == 2) { vec4 m = mix(u_img_bg, vec4(u_img_fg.rgb, 1.0), c.a); o_color = vec4(m.rgb * m.a * u_img_alpha, m.a * u_img_alpha); }\n";
+    s = s + "  else { float a = c.a * u_img_alpha; o_color = vec4(c.rgb * a, a); }\n}\n";
     return s;
 };
 
@@ -228,45 +247,64 @@ fun bg_vs_src(): str = {
 fun bg_fs_src(): str = {
     var[mut] s: str = "#version 300 es\nprecision highp float;\nin vec2 v_uv;\nuniform vec2 u_bg_fb;\n";
     s = s + "uniform vec2 u_bg_img_size;\nuniform int u_bg_layout;\nuniform sampler2D u_bg_tex;\n";
-    s = s + "uniform vec4 u_bg_def_bg;\nuniform vec2 u_bg_opts;\nout vec4 o_color;\nvoid main() {\n";
+    s = s + "uniform vec4 u_bg_def_bg;\nuniform vec2 u_bg_opts;\nuniform vec4 u_bg_grid_rect;\nuniform float u_bg_tint_gaps;\n";
+    s = s + "out vec4 o_color;\nvoid main() {\n";
     s = s + "  vec2 frag = v_uv * u_bg_fb;\n  vec2 uv = v_uv;\n";
     s = s + "  if (u_bg_layout == 0) {\n    float s = min(u_bg_fb.x / u_bg_img_size.x, u_bg_fb.y / u_bg_img_size.y);\n";
     s = s + "    vec2 scaled = u_bg_img_size * s;\n    vec2 off = (u_bg_fb - scaled) * 0.5;\n";
     s = s + "    uv = (frag - off) / scaled;\n    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) discard;\n";
-    s = s + "  } else if (u_bg_layout == 1) {\n    float s = max(u_bg_fb.x / u_bg_img_size.x, u_bg_fb.y / u_bg_img_size.y);\n";
+    s = s + "  } else if (u_bg_layout == 1 || u_bg_layout == 7) {\n    float s = max(u_bg_fb.x / u_bg_img_size.x, u_bg_fb.y / u_bg_img_size.y);\n";
     s = s + "    vec2 scaled = u_bg_img_size * s;\n    vec2 off = (u_bg_fb - scaled) * 0.5;\n";
-    s = s + "    uv = (frag - off) / scaled;\n  } else if (u_bg_layout == 3) {\n    uv = frag / u_bg_img_size;\n  }\n";
-    s = s + "  vec4 tex = texture(u_bg_tex, uv);\n  vec3 rgb = mix(tex.rgb, u_bg_def_bg.rgb, u_bg_opts.y);\n";
+    s = s + "    uv = (frag - off) / scaled;\n";
+    s = s + "  } else if (u_bg_layout == 3 || u_bg_layout == 4) {\n    uv = frag / u_bg_img_size;\n";
+    s = s + "  } else if (u_bg_layout == 5) {\n    uv = clamp(frag / u_bg_img_size, vec2(0.0), vec2(1.0));\n";
+    s = s + "  } else if (u_bg_layout == 6) {\n    vec2 off = (u_bg_fb - u_bg_img_size) * 0.5;\n";
+    s = s + "    uv = (frag - off) / u_bg_img_size;\n    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) discard;\n  }\n";
+    s = s + "  vec4 tex = texture(u_bg_tex, uv);\n";
+    s = s + "  bool in_grid = (frag.x >= u_bg_grid_rect.x && frag.x < u_bg_grid_rect.z && frag.y >= u_bg_grid_rect.y && frag.y < u_bg_grid_rect.w);\n";
+    s = s + "  float tint = in_grid ? u_bg_opts.y : clamp(u_bg_opts.y * u_bg_tint_gaps, 0.0, 1.0);\n";
+    s = s + "  vec3 rgb = mix(tex.rgb, u_bg_def_bg.rgb, tint);\n";
     s = s + "  float a = tex.a * u_bg_opts.x * u_bg_def_bg.a;\n  o_color = vec4(rgb * a, a);\n}\n";
     return s;
 };
 
 fun trail_vs_src(): str = {
     var[mut] s: str = "#version 300 es\nprecision highp float;\nuniform vec2 u_trail_pts[4];\n";
-    s = s + "uniform vec2 u_trail_fb;\nuniform float u_trail_flip;\nvoid main() {\n";
-    s = s + "  vec2 px = u_trail_pts[gl_VertexID & 3];\n  float nx = (px.x / u_trail_fb.x) * 2.0 - 1.0;\n";
+    s = s + "uniform vec2 u_trail_fb;\nuniform float u_trail_flip;\nout vec2 v_px;\nvoid main() {\n";
+    s = s + "  vec2 px = u_trail_pts[gl_VertexID & 3];\n  v_px = px;\n  float nx = (px.x / u_trail_fb.x) * 2.0 - 1.0;\n";
     s = s + "  float ny = ((px.y / u_trail_fb.y) * 2.0 - 1.0) * u_trail_flip;\n  gl_Position = vec4(nx, ny, 0.0, 1.0);\n}\n";
     return s;
 };
 
 fun trail_fs_src(): str = {
-    var[mut] s: str = "#version 300 es\nprecision highp float;\nuniform vec4 u_trail_color;\nout vec4 o_color;\n";
-    s = s + "void main() {\n  o_color = vec4(u_trail_color.rgb * u_trail_color.a, u_trail_color.a);\n}\n";
+    var[mut] s: str = "#version 300 es\nprecision highp float;\nin vec2 v_px;\nuniform vec4 u_trail_color;\nuniform vec4 u_trail_cutout;\nout vec4 o_color;\n";
+    s = s + "void main() {\n";
+    s = s + "  if (u_trail_cutout.z > u_trail_cutout.x && v_px.x >= u_trail_cutout.x && v_px.x <= u_trail_cutout.z && v_px.y >= u_trail_cutout.y && v_px.y <= u_trail_cutout.w) discard;\n";
+    s = s + "  o_color = vec4(u_trail_color.rgb * u_trail_color.a, u_trail_color.a);\n}\n";
     return s;
 };
 
 fun blend_rect_vs_src(): str = {
     var[mut] s: str = "#version 300 es\nprecision highp float;\nuniform vec4 u_br_rect;\n";
-    s = s + "uniform vec2 u_br_fb;\nuniform float u_br_flip;\nvoid main() {\n";
+    s = s + "uniform vec2 u_br_fb;\nuniform float u_br_flip;\nout vec2 v_local_px;\nvoid main() {\n";
     s = s + "  vec2 c = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));\n";
-    s = s + "  vec2 px = u_br_rect.xy + c * u_br_rect.zw;\n  float nx = (px.x / u_br_fb.x) * 2.0 - 1.0;\n";
+    s = s + "  v_local_px = c * u_br_rect.zw;\n";
+    s = s + "  vec2 px = u_br_rect.xy + v_local_px;\n  float nx = (px.x / u_br_fb.x) * 2.0 - 1.0;\n";
     s = s + "  float ny = ((px.y / u_br_fb.y) * 2.0 - 1.0) * u_br_flip;\n  gl_Position = vec4(nx, ny, 0.0, 1.0);\n}\n";
     return s;
 };
 
 fun blend_rect_fs_src(): str = {
-    var[mut] s: str = "#version 300 es\nprecision highp float;\nuniform vec4 u_br_color;\nout vec4 o_color;\n";
-    s = s + "void main() {\n  o_color = vec4(u_br_color.rgb * u_br_color.a, u_br_color.a);\n}\n";
+    var[mut] s: str = "#version 300 es\nprecision highp float;\nin vec2 v_local_px;\nuniform vec4 u_br_color;\nuniform float u_br_radius;\nuniform vec2 u_br_size;\nout vec4 o_color;\n";
+    s = s + "void main() {\n  float cov = 1.0;\n";
+    s = s + "  if (u_br_radius > 0.5) {\n";
+    s = s + "    vec2 half_sz = u_br_size * 0.5;\n";
+    s = s + "    float r = min(u_br_radius, min(half_sz.x, half_sz.y));\n";
+    s = s + "    vec2 q = abs(v_local_px - half_sz) - (half_sz - vec2(r));\n";
+    s = s + "    float d = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;\n";
+    s = s + "    cov = 1.0 - smoothstep(-0.75, 0.75, d);\n";
+    s = s + "    if (cov <= 0.001) discard;\n  }\n";
+    s = s + "  float a = u_br_color.a * cov;\n  o_color = vec4(u_br_color.rgb * a, a);\n}\n";
     return s;
 };
 
@@ -279,7 +317,7 @@ fun post_vs_src(): str = {
 
 fun post_fs_header(): str = {
     var[mut] s: str = "#version 300 es\nprecision highp float;\nuniform vec3 iResolution;\n";
-    s = s + "uniform float iTime;\nuniform float iTimeDelta;\nuniform int iFrame;\nuniform sampler2D iChannel0;\n";
+    s = s + "uniform float iTime;\nuniform float iTimeDelta;\nuniform int iFrame;\nuniform sampler2D iChannel0;\nuniform sampler2D iChannel1;\nuniform vec4 iMouse;\n";
     s = s + "uniform vec4 iCurrentCursor;\nuniform vec4 iPreviousCursor;\nuniform vec4 iCurrentCursorColor;\n";
     s = s + "uniform vec4 iPreviousCursorColor;\nuniform float iTimeCursorChange;\nuniform int iFocus;\n";
     s = s + "uniform vec3 iPalette[16];\nuniform vec4 iBackgroundColor;\nout vec4 _term_frag_out;\n#line 1\n";
@@ -344,6 +382,7 @@ pro shaders_init_gl(g[mut, bor]: GpuRenderer): bol = {
     g.u_trail_fb = get_uloc(g.trail_prog, "u_trail_fb");
     g.u_trail_flip = get_uloc(g.trail_prog, "u_trail_flip");
     g.u_trail_color = get_uloc(g.trail_prog, "u_trail_color");
+    g.ext.u_trail_cutout = get_uloc(g.trail_prog, "u_trail_cutout");
 
     g.u_bg_fb = get_uloc(g.bg_prog, "u_bg_fb");
     g.u_bg_img_size = get_uloc(g.bg_prog, "u_bg_img_size");
@@ -352,11 +391,15 @@ pro shaders_init_gl(g[mut, bor]: GpuRenderer): bol = {
     g.u_bg_tex = get_uloc(g.bg_prog, "u_bg_tex");
     g.u_bg_def_bg = get_uloc(g.bg_prog, "u_bg_def_bg");
     g.u_bg_opts = get_uloc(g.bg_prog, "u_bg_opts");
+    g.ext.u_bg_grid_rect = get_uloc(g.bg_prog, "u_bg_grid_rect");
+    g.ext.u_bg_tint_gaps = get_uloc(g.bg_prog, "u_bg_tint_gaps");
 
     g.u_br_rect = get_uloc(g.blend_rect_prog, "u_br_rect");
     g.u_br_fb = get_uloc(g.blend_rect_prog, "u_br_fb");
     g.u_br_flip = get_uloc(g.blend_rect_prog, "u_br_flip");
     g.u_br_color = get_uloc(g.blend_rect_prog, "u_br_color");
+    g.ext.u_br_radius = get_uloc(g.blend_rect_prog, "u_br_radius");
+    g.ext.u_br_size = get_uloc(g.blend_rect_prog, "u_br_size");
     return true;
 };
 
@@ -386,14 +429,18 @@ pro compile_shadertoy_file(path: str): CustomShader = {
     var neg1: i32 = to_i32(0 - 1);
     var empty: CustomShader = {
         prog = 0, u_res = neg1, u_time = neg1, u_time_delta = neg1, u_frame = neg1, u_channel0 = neg1,
+        u_channel1 = neg1, u_mouse = neg1,
         u_cur_cursor = neg1, u_prev_cursor = neg1, u_cur_cursor_color = neg1, u_prev_cursor_color = neg1,
         u_time_cursor_change = neg1, u_focus = neg1, u_palette = neg1, u_bg_color = neg1,
     };
-    if (not .file_exists(path)) {
-        std::io::write_err("term: unable to read shader file: " + path + "\n");
-        return empty;
+    var[mut] raw: str = resolve_builtin_shader_src(path);
+    if (.len(raw) == 0) {
+        if (not .file_exists(path)) {
+            std::io::write_err("term: unable to read shader file: " + path + "\n");
+            return empty;
+        } else {};
+        raw = std::fs::read_file(path);
     } else {};
-    var raw: str = std::fs::read_file(path);
     if (.len(raw) == 0 or .len(raw) > MAX_SHADER_FILE_BYTES) {
         std::io::write_err("term: unable to read shader file: " + path + "\n");
         return empty;
@@ -408,6 +455,8 @@ pro compile_shadertoy_file(path: str): CustomShader = {
         u_time_delta = get_uloc(prog, "iTimeDelta"),
         u_frame = get_uloc(prog, "iFrame"),
         u_channel0 = get_uloc(prog, "iChannel0"),
+        u_channel1 = get_uloc(prog, "iChannel1"),
+        u_mouse = get_uloc(prog, "iMouse"),
         u_cur_cursor = get_uloc(prog, "iCurrentCursor"),
         u_prev_cursor = get_uloc(prog, "iPreviousCursor"),
         u_cur_cursor_color = get_uloc(prog, "iCurrentCursorColor"),
@@ -444,6 +493,13 @@ pro init_gl_objects(g[mut, bor]: GpuRenderer): bol = {
     g.u_atlas_tex = get_uloc(cp, "u_atlas_tex");
     g.u_color_atlas_tex = get_uloc(cp, "u_color_atlas_tex");
     g.u_pass = get_uloc(cp, "u_pass");
+    g.ext.u_render_ext = get_uloc(cp, "u_render_ext");
+    g.ext.u_deco_opts = get_uloc(cp, "u_deco_opts");
+    g.ext.u_deco_metrics = get_uloc(cp, "u_deco_metrics");
+    g.ext.u_cursor_metrics = get_uloc(cp, "u_cursor_metrics");
+    g.ext.u_mark_fg = get_uloc(cp, "u_mark_fg");
+    g.ext.u_trans_bg_alpha = get_uloc(cp, "u_trans_bg_alpha");
+    g.ext.u_scroll_px = get_uloc(cp, "u_scroll_px");
 
     var ip: u32 = g.img_prog;
     g.u_img_rect = get_uloc(ip, "u_img_rect");
@@ -451,6 +507,10 @@ pro init_gl_objects(g[mut, bor]: GpuRenderer): bol = {
     g.u_img_fb = get_uloc(ip, "u_img_fb");
     g.u_img_flip = get_uloc(ip, "u_img_flip");
     g.u_img_tex = get_uloc(ip, "u_img_tex");
+    g.ext.u_img_mode = get_uloc(ip, "u_img_mode");
+    g.ext.u_img_alpha = get_uloc(ip, "u_img_alpha");
+    g.ext.u_img_fg = get_uloc(ip, "u_img_fg");
+    g.ext.u_img_bg = get_uloc(ip, "u_img_bg");
 
     g.cell_vao = gen_one_vao();
     gl::glBindVertexArray(g.cell_vao);

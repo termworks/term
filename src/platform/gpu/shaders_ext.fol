@@ -1,0 +1,366 @@
+// Extended GPU shader state, built-in post-processing presets, and linear 2x2 downsampler.
+
+con GL_MIRRORED_REPEAT: i32 = 0x8370;
+
+typ GpuExtState: rec = {
+    text_contrast: int,
+    text_legacy_comp: int,
+    fg_override_thresh_x10: int,
+    fg_override_mode: int,
+    linear_comp: int,
+    undercurl_style: int,
+    underline_exclusion: int,
+    ul_pos: int,
+    ul_thick: int,
+    st_pos: int,
+    st_thick: int,
+    beam_thick_x10: int,
+    ul_cur_thick_x10: int,
+    trail_color_rgb: int,
+    trail_start_x: int,
+    trail_start_y: int,
+    mark_fg: vec[int],
+    trans_bg_alpha: vec[int],
+    bg_linear: bol,
+    bg_tint_gaps_pct: int,
+    pad_left: int,
+    pad_top: int,
+    pad_origin_override: bol,
+    scroll_px_y: flt,
+    logo_tex: u32,
+    logo_w: int,
+    logo_h: int,
+    logo_path: str,
+    logo_alpha_pct: int,
+    logo_x: int,
+    logo_y: int,
+    logo_dw: int,
+    logo_dh: int,
+    mouse_x: flt,
+    mouse_y: flt,
+    mouse_down: flt,
+    fbo_persist: u32,
+    tex_persist: u32,
+    u_render_ext: i32,
+    u_deco_opts: i32,
+    u_deco_metrics: i32,
+    u_cursor_metrics: i32,
+    u_mark_fg: i32,
+    u_trans_bg_alpha: i32,
+    u_scroll_px: i32,
+    u_img_mode: i32,
+    u_img_alpha: i32,
+    u_img_fg: i32,
+    u_img_bg: i32,
+    u_bg_grid_rect: i32,
+    u_bg_tint_gaps: i32,
+    u_trail_cutout: i32,
+    u_br_radius: i32,
+    u_br_size: i32,
+};
+
+fun empty_gpu_ext(): GpuExtState = {
+    var neg1: i32 = to_i32(0 - 1);
+    return {
+        text_contrast = 0, text_legacy_comp = 0,
+        fg_override_thresh_x10 = 0, fg_override_mode = 0, linear_comp = 1,
+        undercurl_style = 0, underline_exclusion = 1,
+        ul_pos = 0, ul_thick = 0, st_pos = 0, st_thick = 0,
+        beam_thick_x10 = 15, ul_cur_thick_x10 = 20,
+        trail_color_rgb = 0 - 1, trail_start_x = 2, trail_start_y = 2,
+        mark_fg = { 0x0e1015, 0x0e1015, 0x0e1015 },
+        trans_bg_alpha = { 0 - 1, 0 - 1, 0 - 1, 0 - 1, 0 - 1, 0 - 1, 0 - 1 },
+        bg_linear = false, bg_tint_gaps_pct = 100,
+        pad_left = 0, pad_top = 0, pad_origin_override = false,
+        scroll_px_y = 0.0,
+        logo_tex = 0, logo_w = 0, logo_h = 0, logo_path = "",
+        logo_alpha_pct = 50, logo_x = 0, logo_y = 0, logo_dw = 0, logo_dh = 0,
+        mouse_x = 0.0, mouse_y = 0.0, mouse_down = 0.0,
+        fbo_persist = 0, tex_persist = 0,
+        u_render_ext = neg1, u_deco_opts = neg1, u_deco_metrics = neg1,
+        u_cursor_metrics = neg1, u_mark_fg = neg1, u_trans_bg_alpha = neg1,
+        u_scroll_px = neg1,
+        u_img_mode = neg1, u_img_alpha = neg1, u_img_fg = neg1, u_img_bg = neg1,
+        u_bg_grid_rect = neg1, u_bg_tint_gaps = neg1,
+        u_trail_cutout = neg1,
+        u_br_radius = neg1, u_br_size = neg1,
+    };
+};
+
+fun[exp] resolve_builtin_shader_src(spec: str): str = {
+    var[mut] name: str = spec;
+    if (std::strn::starts_with(spec, "builtin:")) {
+        name = std::strn::sub(spec, 8, .len(spec) - 8);
+    } else {};
+    if (name == "crt") {
+        return "void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n"
+        + "  vec2 uv = fragCoord / iResolution.xy;\n"
+        + "  vec2 c = uv - 0.5;\n"
+        + "  vec2 d = uv + c * dot(c, c) * 0.12;\n"
+        + "  if (d.x < 0.0 || d.x > 1.0 || d.y < 0.0 || d.y > 1.0) { fragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }\n"
+        + "  vec4 col = texture(iChannel0, d);\n"
+        + "  float scan = 0.90 + 0.10 * sin(fragCoord.y * 3.14159);\n"
+        + "  float vig = 1.0 - dot(c, c) * 0.45;\n"
+        + "  fragColor = vec4(col.rgb * scan * vig, col.a);\n"
+        + "}\n";
+    } else {};
+    if (name == "bloom") {
+        return "void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n"
+        + "  vec2 uv = fragCoord / iResolution.xy;\n"
+        + "  vec2 px = 1.5 / iResolution.xy;\n"
+        + "  vec4 base = texture(iChannel0, uv);\n"
+        + "  vec3 sum = vec3(0.0);\n"
+        + "  sum += texture(iChannel0, uv + vec2(px.x, 0.0)).rgb;\n"
+        + "  sum += texture(iChannel0, uv - vec2(px.x, 0.0)).rgb;\n"
+        + "  sum += texture(iChannel0, uv + vec2(0.0, px.y)).rgb;\n"
+        + "  sum += texture(iChannel0, uv - vec2(0.0, px.y)).rgb;\n"
+        + "  vec3 glow = max(sum * 0.25 - vec3(0.45), vec3(0.0));\n"
+        + "  fragColor = vec4(min(base.rgb + glow * 0.55, vec3(1.0)), base.a);\n"
+        + "}\n";
+    } else {};
+    if (name == "negative") {
+        return "void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n"
+        + "  vec4 c = texture(iChannel0, fragCoord / iResolution.xy);\n"
+        + "  fragColor = vec4(max(vec3(c.a) - c.rgb, vec3(0.0)), c.a);\n"
+        + "}\n";
+    } else {};
+    if (name == "spotlight") {
+        return "void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n"
+        + "  vec2 uv = fragCoord / iResolution.xy;\n"
+        + "  vec4 c = texture(iChannel0, uv);\n"
+        + "  vec2 cp = iCurrentCursor.xy + iCurrentCursor.zw * 0.5;\n"
+        + "  float dist = length(fragCoord - cp) / max(iResolution.x, iResolution.y);\n"
+        + "  float dim = mix(1.0, 0.55, smoothstep(0.08, 0.45, dist));\n"
+        + "  fragColor = vec4(c.rgb * dim, c.a);\n"
+        + "}\n";
+    } else {};
+    if (name == "focus-highlight") {
+        return "void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n"
+        + "  vec4 c = texture(iChannel0, fragCoord / iResolution.xy);\n"
+        + "  float mul = (iFocus != 0) ? 1.0 : 0.78;\n"
+        + "  fragColor = vec4(c.rgb * mul, c.a);\n"
+        + "}\n";
+    } else {};
+    if (name == "dim-inactive-windows") {
+        return "void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n"
+        + "  vec4 c = texture(iChannel0, fragCoord / iResolution.xy);\n"
+        + "  if (iFocus == 0) {\n"
+        + "    float l = dot(c.rgb, vec3(0.2126, 0.7152, 0.0722));\n"
+        + "    c.rgb = mix(c.rgb, vec3(l), 0.35) * 0.72;\n"
+        + "  }\n"
+        + "  fragColor = c;\n"
+        + "}\n";
+    } else {};
+    return "";
+};
+
+fun srgb_u8_to_lin(v: int): flt = {
+    var c: flt = .int_to_flt(clamp_i(v, 0, 255)) / 255.0;
+    if (c <= 0.04045) { return c / 12.92; } else {};
+    var t: flt = (c + 0.055) / 1.055;
+    return t * t * .hypot(t, 0.0);
+};
+
+fun lin_to_srgb_u8(v: flt): u8 = {
+    if (v <= 0.0) { return to_u8(0); } else {};
+    if (v >= 1.0) { return to_u8(255); } else {};
+    var[mut] lo: flt = 0.0;
+    var[mut] hi: flt = 1.0;
+    var[mut] it: int = 0;
+    loop (it < 12) {
+        var mid: flt = (lo + hi) * 0.5;
+        var sq: flt = mid * mid;
+        var g: flt = sq * mid;
+        if (g < v) { lo = mid; } else { hi = mid; };
+        it = it + 1;
+    };
+    var s: flt = (lo + hi) * 0.5;
+    var[mut] out: flt = s * 1.055 - 0.055;
+    if (v <= 0.0031308) { out = v * 12.92; } else {};
+    return to_u8(clamp_i(.flt_to_int(out * 255.0 + 0.5), 0, 255));
+};
+
+fun[exp] downsample_rgba_2x2_linear(src[bor]: vec[u8], w: int, h: int): vec[u8] = {
+    var nw: int = w / 2;
+    var nh: int = h / 2;
+    if (nw < 1 or nh < 1 or .len(src) < w * h * 4) { return {}; } else {};
+    var[mut] dst: vec[u8] = zero_bytes(nw * nh * 4);
+    var[mut] y: int = 0;
+    loop (y < nh) {
+        var[mut] x: int = 0;
+        loop (x < nw) {
+            var p00: int = (((y * 2) * w) + (x * 2)) * 4;
+            var p10: int = p00 + 4;
+            var p01: int = ((((y * 2) + 1) * w) + (x * 2)) * 4;
+            var p11: int = p01 + 4;
+            var r: flt = (srgb_u8_to_lin(.widen(src[p00])) + srgb_u8_to_lin(.widen(src[p10]))
+                + srgb_u8_to_lin(.widen(src[p01])) + srgb_u8_to_lin(.widen(src[p11]))) * 0.25;
+            var g: flt = (srgb_u8_to_lin(.widen(src[p00 + 1])) + srgb_u8_to_lin(.widen(src[p10 + 1]))
+                + srgb_u8_to_lin(.widen(src[p01 + 1])) + srgb_u8_to_lin(.widen(src[p11 + 1]))) * 0.25;
+            var b: flt = (srgb_u8_to_lin(.widen(src[p00 + 2])) + srgb_u8_to_lin(.widen(src[p10 + 2]))
+                + srgb_u8_to_lin(.widen(src[p01 + 2])) + srgb_u8_to_lin(.widen(src[p11 + 2]))) * 0.25;
+            var a00: int = .widen(src[p00 + 3]);
+            var a10: int = .widen(src[p10 + 3]);
+            var a01: int = .widen(src[p01 + 3]);
+            var a11: int = .widen(src[p11 + 3]);
+            var a: int = (a00 + a10 + a01 + a11) / 4;
+            var dp: int = ((y * nw) + x) * 4;
+            dst[dp + 0] = lin_to_srgb_u8(r);
+            dst[dp + 1] = lin_to_srgb_u8(g);
+            dst[dp + 2] = lin_to_srgb_u8(b);
+            dst[dp + 3] = to_u8(clamp_i(a, 0, 255));
+            x = x + 1;
+        };
+        y = y + 1;
+    };
+    return dst;
+};
+
+pro[exp] set_render_ext(
+    g[mut, bor]: GpuRenderer,
+    text_contrast: int,
+    text_legacy: bol,
+    fg_override_thresh_x10: int,
+    fg_override_mode: int,
+    linear_comp: bol,
+): non = {
+    g.ext.text_contrast = clamp_i(text_contrast, 0, 100);
+    if (text_legacy) { g.ext.text_legacy_comp = 1; } else { g.ext.text_legacy_comp = 0; };
+    g.ext.fg_override_thresh_x10 = .max(0, fg_override_thresh_x10);
+    g.ext.fg_override_mode = clamp_i(fg_override_mode, 0, 2);
+    if (linear_comp) { g.ext.linear_comp = 1; } else { g.ext.linear_comp = 0; };
+    return;
+};
+
+pro[exp] set_decoration_opts(
+    g[mut, bor]: GpuRenderer,
+    undercurl_style: int,
+    underline_exclusion: bol,
+    ul_pos: int,
+    ul_thick: int,
+    st_pos: int,
+    st_thick: int,
+): non = {
+    g.ext.undercurl_style = clamp_i(undercurl_style, 0, 3);
+    if (underline_exclusion) { g.ext.underline_exclusion = 1; } else { g.ext.underline_exclusion = 0; };
+    g.ext.ul_pos = ul_pos;
+    g.ext.ul_thick = .max(0, ul_thick);
+    g.ext.st_pos = st_pos;
+    g.ext.st_thick = .max(0, st_thick);
+    return;
+};
+
+pro[exp] set_cursor_ext(
+    g[mut, bor]: GpuRenderer,
+    beam_thick_x10: int,
+    ul_thick_x10: int,
+    trail_color_rgb: int,
+    trail_start_x: int,
+    trail_start_y: int,
+): non = {
+    g.ext.beam_thick_x10 = .max(5, beam_thick_x10);
+    g.ext.ul_cur_thick_x10 = .max(5, ul_thick_x10);
+    g.ext.trail_color_rgb = trail_color_rgb;
+    g.ext.trail_start_x = .max(0, trail_start_x);
+    g.ext.trail_start_y = .max(0, trail_start_y);
+    return;
+};
+
+pro[exp] set_marker_fg(g[mut, bor]: GpuRenderer, f1: int, f2: int, f3: int): non = {
+    g.ext.mark_fg = { .bit_and(f1, 0xFFFFFF), .bit_and(f2, 0xFFFFFF), .bit_and(f3, 0xFFFFFF) };
+    return;
+};
+
+pro[exp] set_trans_bg_alphas(g[mut, bor]: GpuRenderer, alphas[bor]: vec[int]): non = {
+    var[mut] out: vec[int] = { 0 - 1, 0 - 1, 0 - 1, 0 - 1, 0 - 1, 0 - 1, 0 - 1 };
+    var n: int = .min(7, .len(alphas));
+    var[mut] i: int = 0;
+    loop (i < n) {
+        out[i] = alphas[i];
+        i = i + 1;
+    };
+    g.ext.trans_bg_alpha = out;
+    return;
+};
+
+pro[exp] set_bg_ext(g[mut, bor]: GpuRenderer, linear: bol, tint_gaps_pct: int): non = {
+    g.ext.bg_linear = linear;
+    g.ext.bg_tint_gaps_pct = clamp_i(tint_gaps_pct, 0, 100);
+    return;
+};
+
+pro[exp] set_pad_origin(g[mut, bor]: GpuRenderer, left: int, top: int, use_override: bol): non = {
+    g.ext.pad_left = .max(0, left);
+    g.ext.pad_top = .max(0, top);
+    g.ext.pad_origin_override = use_override;
+    return;
+};
+
+pro[exp] set_scroll_px_y(g[mut, bor]: GpuRenderer, px_y: flt): non = {
+    g.ext.scroll_px_y = px_y;
+    return;
+};
+
+pro[exp] set_shader_mouse(g[mut, bor]: GpuRenderer, x: flt, y: flt, down: bol): non = {
+    g.ext.mouse_x = x;
+    g.ext.mouse_y = y;
+    if (down) { g.ext.mouse_down = 1.0; } else { g.ext.mouse_down = 0.0; };
+    return;
+};
+
+pro[exp] set_window_logo(
+    g[mut, bor]: GpuRenderer,
+    path: str,
+    rgba: vec[u8],
+    img_w: int,
+    img_h: int,
+    alpha_pct: int,
+): int = {
+    g.ext.logo_alpha_pct = clamp_i(alpha_pct, 0, 100);
+    if (.len(path) == 0) {
+        del_one_tex(g.ext.logo_tex);
+        g.ext.logo_tex = 0;
+        g.ext.logo_w = 0;
+        g.ext.logo_h = 0;
+        g.ext.logo_path = "";
+        return 0;
+    } else {};
+    if (path == g.ext.logo_path) {
+        if (g.ext.logo_tex == 0) { return 0 - 1; } else {};
+        return 1;
+    } else {};
+    if (img_w == 0 and img_h == 0) { return 2; } else {};
+    if (img_w < 1 or img_h < 1 or .len(rgba) < img_w * img_h * 4) {
+        del_one_tex(g.ext.logo_tex);
+        g.ext.logo_tex = 0;
+        g.ext.logo_w = 0;
+        g.ext.logo_h = 0;
+        g.ext.logo_path = path;
+        return 0 - 1;
+    } else {};
+    if (g.ext.logo_tex == 0) { g.ext.logo_tex = gen_one_tex(); } else {};
+    gl::glActiveTexture(GL_TEXTURE0);
+    set_tex_clamp(g.ext.logo_tex, GL_LINEAR);
+    gl::glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    gl::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, to_i32(img_w), to_i32(img_h), 0, GL_RGBA, GL_UNSIGNED_BYTE, [bor]rgba);
+    g.ext.logo_w = img_w;
+    g.ext.logo_h = img_h;
+    g.ext.logo_path = path;
+    return 1;
+};
+
+pro[exp] draw_window_logo(g[mut, bor]: GpuRenderer, x: int, y: int, dw: int, dh: int): non = {
+    if (not g.ok or g.ext.logo_tex == 0 or dw < 1 or dh < 1 or g.ext.logo_alpha_pct <= 0) { return; } else {};
+    gl::glActiveTexture(GL_TEXTURE0);
+    gl::glBindTexture(GL_TEXTURE_2D, g.ext.logo_tex);
+    draw_bound_quad_ext(
+        g, x, y, dw, dh,
+        to_f32(0.0), to_f32(0.0), to_f32(1.0), to_f32(1.0),
+        0, to_f32(.int_to_flt(g.ext.logo_alpha_pct) / 100.0), 0xFFFFFF, 0x000000,
+    );
+    return;
+};
+
+fun[exp] logo_img_dims(g[bor]: GpuRenderer): vec[int] = {
+    return { g.ext.logo_w, g.ext.logo_h };
+};

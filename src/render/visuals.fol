@@ -22,6 +22,27 @@ fun[exp] visual_bell_alpha_255(now_ms: int, start_ms: int, duration_ms: int): in
     return (rem * rem * 90) / 1000000;
 };
 
+fun[exp] visual_bell_alpha_255_eased(now_ms: int, start_ms: int, duration_ms: int, ease_spec: str): int = {
+    if (start_ms <= 0 or duration_ms <= 0) { return 0; } else {};
+    var elapsed: int = now_ms - start_ms;
+    if (elapsed < 0 or elapsed >= duration_ms) { return 0; } else {};
+    var t: flt = .int_to_flt(elapsed) / .int_to_flt(duration_ms);
+    var e: flt = app::eval_easing(app::parse_easing(ease_spec), 1.0 - t);
+    var a: int = .flt_to_int(e * 90.0);
+    if (a < 0) { return 0; } else {};
+    if (a > 255) { return 255; } else {};
+    return a;
+};
+
+fun url_style_flags(style: int): int = {
+    if (style == app::URL_STYLE_NONE) { return 0; } else {};
+    if (style == app::URL_STYLE_DOUBLE) { return .bit_or(grid::FLAG_UNDERLINE, grid::FLAG_DOUBLE_UL); } else {};
+    if (style == app::URL_STYLE_CURLY) { return .bit_or(grid::FLAG_UNDERLINE, grid::FLAG_CURLY_UL); } else {};
+    if (style == app::URL_STYLE_DOTTED) { return .bit_or(grid::FLAG_UNDERLINE, grid::FLAG_DOTTED_UL); } else {};
+    if (style == app::URL_STYLE_DASHED) { return .bit_or(grid::FLAG_UNDERLINE, grid::FLAG_DASHED_UL); } else {};
+    return grid::FLAG_UNDERLINE;
+};
+
 pro[exp] sync_gpu_visuals(
     gpu[mut, bor]: pgpu::GpuRenderer,
     cfg: app::Config,
@@ -43,16 +64,50 @@ pro[exp] sync_gpu_visuals(
         ctext,
     );
     pgpu::set_marker_colors(gpu, cfg.mark1_bg, cfg.mark2_bg, cfg.mark3_bg);
+    pgpu::set_marker_fg(gpu, cfg.vis.mark1_fg, cfg.vis.mark2_fg, cfg.vis.mark3_fg);
+    pgpu::set_render_ext(
+        gpu,
+        cfg.vis.text_contrast,
+        cfg.vis.text_legacy_comp,
+        cfg.vis.text_fg_override_thresh_x10,
+        cfg.vis.text_fg_override_mode,
+        cfg.vis.linear_compositing,
+    );
+    pgpu::set_decoration_opts(
+        gpu,
+        cfg.vis.undercurl_style,
+        cfg.vis.underline_exclusion,
+        cfg.vis.underline_pos,
+        cfg.vis.underline_thick,
+        cfg.vis.strike_pos,
+        cfg.vis.strike_thick,
+    );
+    pgpu::set_cursor_ext(
+        gpu,
+        cfg.vis.cursor_beam_thick_x10,
+        cfg.vis.cursor_ul_thick_x10,
+        cfg.vis.cursor_trail_color,
+        cfg.vis.cursor_trail_start_x,
+        cfg.vis.cursor_trail_start_y,
+    );
+    pgpu::set_bg_ext(gpu, cfg.vis.bg_image_linear, cfg.vis.bg_tint_gaps_pct);
 
     var ctb: vec[int] = cfg.trans_bg_colors;
     var stb: vec[int] = screen.trans_bg_colors;
+    var cto: vec[int] = cfg.vis.trans_bg_opacities;
+    var sto: vec[int] = screen.trans_bg_opacities;
     var[mut] t: vec[int] = app::make_unset_trans_bg();
+    var[mut] to_a: vec[int] = app::make_default_trans_opacities();
     var[mut] ti: int = 0;
     loop (ti < 7) {
         if (ti < .len(stb) and stb[ti] >= 0) {
             t[ti] = stb[ti];
+            if (ti < .len(sto)) { to_a[ti] = sto[ti]; } else {};
         } else {
-            if (ti < .len(ctb) and ctb[ti] >= 0) { t[ti] = ctb[ti]; } else {};
+            if (ti < .len(ctb) and ctb[ti] >= 0) {
+                t[ti] = ctb[ti];
+                if (ti < .len(cto)) { to_a[ti] = cto[ti]; } else {};
+            } else {};
         };
         ti = ti + 1;
     };
@@ -61,6 +116,7 @@ pro[exp] sync_gpu_visuals(
         t[0], t[1], t[2], t[3],
         t[4], t[5], t[6],
     );
+    pgpu::set_trans_bg_alphas(gpu, [bor]to_a);
 
     var rpal: vec[int] = screen.resolved_palette;
     var[mut] pal16: vec[int] = {};
@@ -81,7 +137,7 @@ pro[exp] sync_gpu_visuals(
 
     var shader_spec: str = join_nl_paths([bor]cfg.custom_shaders);
     var sh_cnt: int = pgpu::set_shaders(gpu, shader_spec, cfg.custom_shader_animation);
-    var bg_img: str = cfg.background_image;
+    var bg_img: str = resolve_bg_image_glob(cfg.background_image, 0);
     var empty_rgba: vec[u8] = {};
     var bg_rc: int = pgpu::set_bg_image(
         gpu,
@@ -119,6 +175,20 @@ pro[exp] sync_gpu_visuals(
                 cfg.background_image_opacity,
                 cfg.background_tint,
             );
+        };
+    } else {};
+
+    var logo_p: str = cfg.vis.window_logo_path;
+    var empty_l: vec[u8] = {};
+    var lrc: int = pgpu::set_window_logo(gpu, logo_p, empty_l, 0, 0, cfg.vis.window_logo_alpha);
+    if (lrc == 2) {
+        var ldec: media::DecodedImage = decode_image_file(logo_p);
+        if (ldec.ok and ldec.width > 0 and ldec.height > 0 and .len(ldec.rgba) >= ldec.width * ldec.height * 4) {
+            var lrgba: vec[u8] = ldec.rgba;
+            var lrc2: int = pgpu::set_window_logo(gpu, logo_p, lrgba, ldec.width, ldec.height, cfg.vis.window_logo_alpha);
+        } else {
+            var empty_l2: vec[u8] = {};
+            var lrc2: int = pgpu::set_window_logo(gpu, logo_p, empty_l2, 0 - 1, 0 - 1, cfg.vis.window_logo_alpha);
         };
     } else {};
     return;
