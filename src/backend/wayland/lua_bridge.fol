@@ -91,7 +91,15 @@ pro (WaylandCtx[mut, bor])compute_adjusted_grid_lua(pcfg: app::Config, ladj: lay
     return ag;
 };
 
-// Synchronize current HostSnapshot and visible Screen cells/lines/prompts into the Lua VM.
+// Synchronize lightweight HostSnapshot (scalars only) into the Lua VM.
+pro (WaylandCtx[mut, bor])sync_lua_snap_only(cfg: app::Config, live[bor]: lrt::LuaLiveEngine): non = {
+    if (not self.watchers.lua_rt.active) { return; } else {};
+    var snap: ltx::HostSnapshot = self.build_lua_snapshot(cfg, live);
+    lapi::sync_snapshot_to_vm([mut, bor]self.watchers.lua_rt.vm, snap);
+    return;
+};
+
+// Synchronize current HostSnapshot and visible Screen lines/prompts into the Lua VM.
 pro (WaylandCtx[mut, bor])sync_lua_state(cfg: app::Config, live[bor]: lrt::LuaLiveEngine): non = {
     if (not self.watchers.lua_rt.active) { return; } else {};
     var snap: ltx::HostSnapshot = self.build_lua_snapshot(cfg, live);
@@ -325,7 +333,7 @@ pro (WaylandCtx[mut, bor])pump_lua_live(
     or self.screen.hooks.cwd_changed or self.screen.hooks.alt_changed
     or self.screen.hooks.mode_changed or self.screen.hooks.reset_occurred;
     if (has_hooks) {
-        self.sync_lua_state(cfg, [bor]live);
+        self.sync_lua_snap_only(cfg, [bor]live);
         var pevs: vec[shooks::ProtoHookEvent] = self.screen.hooks.take_events();
         var olines: vec[str] = self.screen.hooks.output_lines;
         var orows: vec[int] = self.screen.hooks.output_rows;
@@ -394,19 +402,25 @@ pro (WaylandCtx[mut, bor])pump_lua_live(
         total_eff.merge(reff);
     } else {};
 
-    // 4. Poll async jobs + periodic 1s tick + dynamic overlay.render(snap).
+    // 4. Periodic 1s tick + dynamic overlay.render(snap) only when registered.
     if (self.watchers.lua_rt.active and (live.last_tick_ms == 0 or (now_ms - live.last_tick_ms) >= 1000)) {
         live.last_tick_ms = now_ms;
-        self.sync_lua_state(cfg, [bor]live);
-        lapi::fire_lifecycle_hook([mut, bor]self.watchers.lua_rt.vm, "tick", "", "", "now_ms", now_ms);
-        if (lapi::refresh_dynamic_overlays([mut, bor]self.watchers.lua_rt.vm, [mut, bor]live.ui_st)) {
-            self.client.mark_dirty();
-        } else {};
-        var t_tx: ltx::HostTx = lapi::drain_tx_from_vm([mut, bor]self.watchers.lua_rt.vm);
-        if (.len(t_tx.ops) > 0) {
-            var teff: lrt::BridgeEffects = live.apply_tx([bor]t_tx, cfg, [mut, bor]self.screen, now_ms);
-            self.apply_lua_effects(teff, live, db, master, cfg, base_font_size, base_opacity, allow_zoom_search, with_tabs);
-            total_eff.merge(teff);
+        var has_tick: bol = lapi::has_extra_hooks([bor]self.watchers.lua_rt.vm, "tick");
+        var has_ovs: bol = .len(live.ui_st.overlays) > 0;
+        if (has_tick or has_ovs) {
+            self.sync_lua_snap_only(cfg, [bor]live);
+            if (has_tick) {
+                lapi::fire_lifecycle_hook([mut, bor]self.watchers.lua_rt.vm, "tick", "", "", "now_ms", now_ms);
+            } else {};
+            if (has_ovs and lapi::refresh_dynamic_overlays([mut, bor]self.watchers.lua_rt.vm, [mut, bor]live.ui_st)) {
+                self.client.mark_dirty();
+            } else {};
+            var t_tx: ltx::HostTx = lapi::drain_tx_from_vm([mut, bor]self.watchers.lua_rt.vm);
+            if (.len(t_tx.ops) > 0) {
+                var teff: lrt::BridgeEffects = live.apply_tx([bor]t_tx, cfg, [mut, bor]self.screen, now_ms);
+                self.apply_lua_effects(teff, live, db, master, cfg, base_font_size, base_opacity, allow_zoom_search, with_tabs);
+                total_eff.merge(teff);
+            } else {};
         } else {};
     } else {};
 

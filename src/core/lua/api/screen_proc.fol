@@ -135,7 +135,7 @@ fun cp_to_utf8_str(cp: int): str = {
     return .str_from_bytes(out);
 };
 
-// Snapshot bundle captured from Screen without holding a simultaneous borrow on the Lua VM.
+// Lightweight snapshot bundle captured from Screen without allocating per-cell tables on large grids.
 typ[exp] ScreenSyncBundle: rec = {
     rows: int,
     cols: int,
@@ -149,6 +149,10 @@ typ[exp] ScreenSyncBundle: rec = {
     prompts: vec[grid::CmdBlock],
     user_var_keys: vec[str],
     user_var_vals: vec[str],
+    link_rows: vec[int],
+    link_cols: vec[int],
+    link_uris: vec[str],
+    include_cells: bol,
     cell_cps: vec[int],
     cell_fgs: vec[int],
     cell_bgs: vec[int],
@@ -157,45 +161,71 @@ typ[exp] ScreenSyncBundle: rec = {
     cell_link_uris: vec[str],
 };
 
-fun[exp] capture_screen_bundle(s[bor]: grid::Screen): ScreenSyncBundle = {
+fun[exp] capture_screen_bundle_ex(s[bor]: grid::Screen, include_all_sb: bol, include_cells: bol): ScreenSyncBundle = {
     var[mut] lines: vec[str] = {};
+    var[mut] link_rows: vec[int] = {};
+    var[mut] link_cols: vec[int] = {};
+    var[mut] link_uris: vec[str] = {};
     var[mut] cps: vec[int] = {};
     var[mut] fgs: vec[int] = {};
     var[mut] bgs: vec[int] = {};
     var[mut] fls: vec[int] = {};
     var[mut] lids: vec[int] = {};
     var[mut] luris: vec[str] = {};
+    var do_cells: bol = include_cells and ((s.rows * s.cols) <= 2048);
+    var has_links: bol = .len(s.link_uris) > 0;
     var[mut] r: int = 0;
     loop (r < s.rows) {
-        var[mut] row_txt: str = "";
-        var[mut] c: int = 0;
-        loop (c < s.cols) {
-            var cell: grid::Cell = s.cell_at(c, r);
-            row_txt = row_txt + cp_to_utf8_str(cell.cp);
-            cps.push(cell.cp);
-            fgs.push(cell.fg);
-            bgs.push(cell.bg);
-            fls.push(cell.flags);
-            lids.push(cell.link_id);
-            if (cell.link_id > 0) { luris.push(s.link_uri_of(cell.link_id)); } else { luris.push(""); };
-            c = c + 1;
-        };
-        lines.push(row_txt);
+        lines.push(s.row_plain_text(r));
+        if (do_cells or has_links) {
+            var[mut] c: int = 0;
+            loop (c < s.cols) {
+                var cell: grid::Cell = s.cell_at(c, r);
+                var[mut] uri: str = "";
+                if (cell.link_id > 0) {
+                    uri = s.link_uri_of(cell.link_id);
+                    if (.len(uri) > 0 and .len(link_rows) < 256) {
+                        link_rows.push(r);
+                        link_cols.push(c);
+                        link_uris.push(uri);
+                    } else {};
+                } else {};
+                if (do_cells) {
+                    cps.push(cell.cp);
+                    fgs.push(cell.fg);
+                    bgs.push(cell.bg);
+                    fls.push(cell.flags);
+                    lids.push(cell.link_id);
+                    luris.push(uri);
+                } else {};
+                c = c + 1;
+            };
+        } else {};
         r = r + 1;
     };
+    var[mut] all_p: str = "";
+    var[mut] scr_a: str = "";
+    if (include_all_sb) {
+        all_p = s.dump_scrollback_ansi(false, false);
+        scr_a = s.dump_viewport_ansi(true);
+    } else {};
     return {
         rows = s.rows,
         cols = s.cols,
         lines = lines,
         word_chars = s.sel_word_chars,
         screen_plain = s.dump_viewport_ansi(false),
-        all_plain = s.dump_scrollback_ansi(false, false),
-        screen_ansi = s.dump_viewport_ansi(true),
+        all_plain = all_p,
+        screen_ansi = scr_a,
         last_cmd_output = s.last_command_output(),
         cwd = s.cwd,
         prompts = s.shell.cmd_blocks,
         user_var_keys = s.user_var_keys,
         user_var_vals = s.user_var_vals,
+        link_rows = link_rows,
+        link_cols = link_cols,
+        link_uris = link_uris,
+        include_cells = do_cells,
         cell_cps = cps,
         cell_fgs = fgs,
         cell_bgs = bgs,
@@ -205,50 +235,73 @@ fun[exp] capture_screen_bundle(s[bor]: grid::Screen): ScreenSyncBundle = {
     };
 };
 
+fun[exp] capture_screen_bundle(s[bor]: grid::Screen): ScreenSyncBundle = {
+    return capture_screen_bundle_ex(s, false, false);
+};
+
 pro[exp] sync_screen_bundle_to_vm(v[mut, bor]: lheap::Vm, b[bor]: ScreenSyncBundle): non = {
     var reg: int = v.registry_table;
     var sv: lval::Value = lheap::table_raw_get_cstr([bor]v, reg, "_TERM_SCREEN");
     when ([bor]sv) {
         is (lval::Value::Table(stid)) {
             var lines_t: int = lheap::table_new(v, b.rows, 0);
-            var rows_cells_t: int = lheap::table_new(v, b.rows, 0);
             var[mut] r: int = 0;
             loop (r < b.rows) {
-                var rcells: int = lheap::table_new(v, b.cols, 0);
-                var[mut] c: int = 0;
-                loop (c < b.cols) {
-                    var idx: int = (r * b.cols) + c;
-                    var cp: int = b.cell_cps[idx];
-                    var fg: int = b.cell_fgs[idx];
-                    var bg: int = b.cell_bgs[idx];
-                    var fl: int = b.cell_flags[idx];
-                    var lid: int = b.cell_link_ids[idx];
-                    var uri: str = b.cell_link_uris[idx];
-                    var ct: int = lheap::table_new(v, 0, 10);
-                    lheap::set_field_str(v, ct, "cp", lval::Value::Int(cp));
-                    set_str(v, ct, "text", cp_to_utf8_str(cp));
-                    set_str(v, ct, "fg", ldata::rgb_to_hex(fg));
-                    set_str(v, ct, "bg", ldata::rgb_to_hex(bg));
-                    lheap::set_field_str(v, ct, "flags", lval::Value::Int(fl));
-                    lheap::set_field_str(v, ct, "bold", lval::Value::Bool(.bit_and(fl, grid::FLAG_BOLD) != 0));
-                    lheap::set_field_str(v, ct, "italic", lval::Value::Bool(.bit_and(fl, grid::FLAG_ITALIC) != 0));
-                    lheap::set_field_str(v, ct, "underline", lval::Value::Bool(.bit_and(fl, grid::FLAG_UNDERLINE) != 0));
-                    lheap::set_field_str(v, ct, "hyperlink_id", lval::Value::Int(lid));
-                    if (.len(uri) > 0) { set_str(v, ct, "hyperlink", uri); } else {};
-                    var _cs: int = lheap::table_raw_set(v, rcells, lval::Value::Int(c + 1), lval::Value::Table(ct)) || on(_) { 0 };
-                    c = c + 1;
-                };
                 var lsid: int = lheap::intern_str(v, b.lines[r]);
                 var _ls: int = lheap::table_raw_set(v, lines_t, lval::Value::Int(r + 1), lval::Value::Str(lsid)) || on(_) { 0 };
-                var _rcs: int = lheap::table_raw_set(v, rows_cells_t, lval::Value::Int(r + 1), lval::Value::Table(rcells)) || on(_) { 0 };
                 r = r + 1;
             };
             lheap::set_field_str(v, stid, "lines", lval::Value::Table(lines_t));
-            lheap::set_field_str(v, stid, "cells", lval::Value::Table(rows_cells_t));
+
+            if (b.include_cells) {
+                var rows_cells_t: int = lheap::table_new(v, b.rows, 0);
+                var[mut] cr: int = 0;
+                loop (cr < b.rows) {
+                    var rcells: int = lheap::table_new(v, b.cols, 0);
+                    var[mut] c: int = 0;
+                    loop (c < b.cols) {
+                        var idx: int = (cr * b.cols) + c;
+                        var cp: int = b.cell_cps[idx];
+                        var fg: int = b.cell_fgs[idx];
+                        var bg: int = b.cell_bgs[idx];
+                        var fl: int = b.cell_flags[idx];
+                        var lid: int = b.cell_link_ids[idx];
+                        var uri: str = b.cell_link_uris[idx];
+                        var ct: int = lheap::table_new(v, 0, 10);
+                        lheap::set_field_str(v, ct, "cp", lval::Value::Int(cp));
+                        set_str(v, ct, "text", cp_to_utf8_str(cp));
+                        set_str(v, ct, "fg", ldata::rgb_to_hex(fg));
+                        set_str(v, ct, "bg", ldata::rgb_to_hex(bg));
+                        lheap::set_field_str(v, ct, "flags", lval::Value::Int(fl));
+                        lheap::set_field_str(v, ct, "bold", lval::Value::Bool(.bit_and(fl, grid::FLAG_BOLD) != 0));
+                        lheap::set_field_str(v, ct, "italic", lval::Value::Bool(.bit_and(fl, grid::FLAG_ITALIC) != 0));
+                        lheap::set_field_str(v, ct, "underline", lval::Value::Bool(.bit_and(fl, grid::FLAG_UNDERLINE) != 0));
+                        lheap::set_field_str(v, ct, "hyperlink_id", lval::Value::Int(lid));
+                        if (.len(uri) > 0) { set_str(v, ct, "hyperlink", uri); } else {};
+                        var _cs: int = lheap::table_raw_set(v, rcells, lval::Value::Int(c + 1), lval::Value::Table(ct)) || on(_) { 0 };
+                        c = c + 1;
+                    };
+                    var _rcs: int = lheap::table_raw_set(v, rows_cells_t, lval::Value::Int(cr + 1), lval::Value::Table(rcells)) || on(_) { 0 };
+                    cr = cr + 1;
+                };
+                lheap::set_field_str(v, stid, "cells", lval::Value::Table(rows_cells_t));
+            } else {
+                lheap::set_field_str(v, stid, "cells", lval::Value::Nil);
+            };
+
+            var links_t: int = lheap::table_new(v, 0, .len(b.link_rows));
+            var[mut] li: int = 0;
+            loop (li < .len(b.link_rows) and li < .len(b.link_cols) and li < .len(b.link_uris)) {
+                var lkey: str = std::fmt::int_to_str(b.link_rows[li]) + ":" + std::fmt::int_to_str(b.link_cols[li]);
+                set_str(v, links_t, lkey, b.link_uris[li]);
+                li = li + 1;
+            };
+            lheap::set_field_str(v, stid, "links", lval::Value::Table(links_t));
+
             set_str(v, stid, "word_chars", b.word_chars);
             set_str(v, stid, "screen_plain", b.screen_plain);
-            set_str(v, stid, "all_plain", b.all_plain);
-            set_str(v, stid, "screen_ansi", b.screen_ansi);
+            if (.len(b.all_plain) > 0) { set_str(v, stid, "all_plain", b.all_plain); } else { set_str(v, stid, "all_plain", b.screen_plain); };
+            if (.len(b.screen_ansi) > 0) { set_str(v, stid, "screen_ansi", b.screen_ansi); } else {};
             set_str(v, stid, "last_cmd_output", b.last_cmd_output);
 
             var blks: vec[grid::CmdBlock] = b.prompts;
@@ -282,9 +335,9 @@ pro[exp] sync_screen_bundle_to_vm(v[mut, bor]: lheap::Vm, b[bor]: ScreenSyncBund
     return;
 };
 
-// Synchronize visible Screen lines, cell metadata, prompts, and user vars into registry._TERM_SCREEN.
+// Synchronize visible Screen lines, metadata, prompts, and user vars into registry._TERM_SCREEN.
 pro[exp] sync_screen_to_vm(v[mut, bor]: lheap::Vm, s[bor]: grid::Screen): non = {
-    var b: ScreenSyncBundle = capture_screen_bundle(s);
+    var b: ScreenSyncBundle = capture_screen_bundle_ex(s, true, true);
     sync_screen_bundle_to_vm(v, [bor]b);
     return;
 };
