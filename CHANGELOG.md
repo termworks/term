@@ -1,0 +1,46 @@
+# Changelog
+
+## [0.1.0] - 2026-12-09
+
+### <!-- 0 -->⛰️  Features
+
+- Wire lua hooks and cli flags
+- Replace config engine with luna
+- Import luna as FOL library
+- Add dynamic library path resolver
+- Shit, i didnt init
+- Add IPC, inspector, layer-shell, and VT420
+- Add themes, keybinds, hints, and shaders
+- Add Wayland polish, D-Bus, and full OSCs
+- Add full Kitty graphics, keyboard, and IME
+- Add HarfBuzz, color emoji, and graphemes
+- Harden VT500, DCS, SGR, and line reflow
+- Fix TTC fonts, colon SGR, search, and URLs
+- Add typography, cursors, zoom, and opacity
+- Add EGL/GLES3 GPU renderer and KMS vsync
+- Implement Wayland and DRM/KMS terminal
+
+### <!-- 2 -->🚜 Refactor
+
+- Extract C bindings to binds.fol
+- Use standard dirs and ELF rpath
+- Organize src into hierarchical modules
+
+### <!-- 3 -->📚 Documentation
+
+- Update README with full feature set
+
+### <!-- 6 -->🧪 Testing
+
+- Migrate and add luna config suite
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump fol to v0.3.14
+- Bump fol to v0.3.13
+
+### Build
+
+- Patch term ELF interpreter for portability
+
+<!-- WARP -->
