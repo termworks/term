@@ -11,65 +11,71 @@ pro[] run_slice7_config_tests(): int = {
     var esc: str = .byte_to_str(27);
     var st: str = esc + "\\";
 
-    // 1. Key normalization & Kitty/Ghostty syntax.
+    // 1. Nested Lua subsystem assignments and palette overrides.
     var ktxt: str =
-    "font-size = 18\n" +
-    "foreground #aabbcc\n" +
-    "color1 #f7768e\n" +
-    "palette = 2=#9ece6a\n" +
-    "cursor-text = #112233\n" +
-    "selection-background = #223344\n" +
-    "selection-foreground = #eeeeee\n";
-    var kcfg: app::Config = config::apply_text(app::default_config(), ktxt);
+    "local term = require('term')\n" +
+    "term.font.size = 18\n" +
+    "term.colors.fg = '#aabbcc'\n" +
+    "term.colors.palette[1] = '#f7768e'\n" +
+    "term.colors.palette[2] = '#9ece6a'\n" +
+    "term.colors.cursor_text = '#112233'\n" +
+    "term.colors.selection_bg = '#223344'\n" +
+    "term.colors.selection_fg = '#eeeeee'\n";
+    var kcfg: app::Config = config::apply_lua(app::default_config(), ktxt);
     bad = bad + expect_true(
-        "key normalization supports Kitty/Ghostty syntax and palette overrides",
+        "Lua config applies font size, colors, and palette overrides",
         kcfg.font_size == 18 and kcfg.fg_rgb == 0xaabbcc and kcfg.palette[1] == 0xf7768e and kcfg.palette[2] == 0x9ece6a and kcfg.cursor_text_rgb == 0x112233 and kcfg.sel_bg_rgb == 0x223344 and kcfg.sel_fg_rgb == 0xeeeeee
     );
 
     // 2. Diagnostic validation (+validate-config core).
-    var bad_txt: str = "unknown_opt = 1\nbg = #zzzzzz\nopacity = 200\npalette = 999=#ffffff\nkeybind = badspec\n";
-    var vbad: config::LoadResult = config::apply_text_validated(app::default_config(), bad_txt, "test.conf", "/home/u", true);
-    var vok: config::LoadResult = config::apply_text_validated(app::default_config(), "font_size = 16\nopacity = 90\n", "ok.conf", "/home/u", true);
+    var bad_txt: str =
+    "local term = require('term')\n" +
+    "term.unknown_opt = 1\n" +
+    "term.colors.bg = '#zzzzzz'\n" +
+    "term.window.opacity = 200\n" +
+    "term.colors.palette[999] = '#ffffff'\n" +
+    "term.keys['badspec'] = 'bogus_action'\n";
+    var vbad: config::LoadResult = config::apply_lua_validated(app::default_config(), bad_txt, "init.lua", "/home/u", true);
+    var vok: config::LoadResult = config::apply_lua_validated(app::default_config(), "local term = require('term')\nterm.font.size = 16\nterm.window.opacity = 90\n", "ok.lua", "/home/u", true);
     bad = bad + expect_true(
-        "config validator reports file:line errors for invalid keys/values and passes valid configs",
-        vbad.had_errors and .len(vbad.diags) >= 5 and vbad.diags[0].line == 1 and vbad.diags[1].line == 2 and (not vok.had_errors)
+        "config validator reports unknown keys and invalid values and passes valid Lua configs",
+        vbad.had_errors and .len(vbad.diags) >= 5 and (not vok.had_errors)
     );
 
-    // 3. Recursive include, ?include, globinclude, watched_dirs.
-    var tmp_dir: str = "/tmp/term-test-s7-inc";
-    var sub_dir: str = tmp_dir + "/conf.d";
-    var mk1: int = test_mkdir(sub_dir);
-    var w1: int = std::fs::write_file(sub_dir + "/01.conf", "font_size = 20\npadding = 12\n");
-    var w2: int = std::fs::write_file(sub_dir + "/02.conf", "font_size = 22\n");
-    var w3: int = std::fs::write_file(tmp_dir + "/extra.conf", "title = FromInclude\n");
-    var main_p: str = tmp_dir + "/config";
+    // 3. Lua require() from lua/ directory and plugin/ auto-discovery with watched_dirs tracking.
+    var tmp_dir: str = "/tmp/term-test-s7-lua";
+    var lua_dir: str = tmp_dir + "/lua";
+    var plg_dir: str = tmp_dir + "/plugin";
+    var mk1: int = test_mkdir(lua_dir);
+    var mk2: int = test_mkdir(plg_dir);
+    var w1: int = std::fs::write_file(lua_dir + "/helper.lua", "return { title = 'FromRequire', padding = 12 }\n");
+    var w2: int = std::fs::write_file(plg_dir + "/01_first.lua", "local term = require('term')\nterm.font.size = 20\n");
+    var w3: int = std::fs::write_file(plg_dir + "/02_second.lua", "local term = require('term')\nterm.font.size = 22\n");
+    var main_p: str = tmp_dir + "/init.lua";
     var w4: int = std::fs::write_file(
         main_p,
-        "?include missing.conf\ninclude extra.conf\nglobinclude conf.d/*.conf\n"
+        "local term = require('term')\nlocal h = require('helper')\nterm.title = h.title\nterm.window.padding = h.padding\n"
     );
     var lres: config::LoadResult = config::load_config_full(app::default_config(), main_p, true);
-    var miss_p: str = tmp_dir + "/missing_req.conf";
-    var w5: int = std::fs::write_file(miss_p, "include does_not_exist.conf\n");
+    var miss_p: str = tmp_dir + "/missing_req.lua";
+    var w5: int = std::fs::write_file(miss_p, "require('does_not_exist')\n");
     var lmiss: config::LoadResult = config::load_config_full(app::default_config(), miss_p, true);
     bad = bad + expect_true(
-        "include, ?include, and sorted globinclude load recursively and track watched_dirs",
-        (not lres.had_errors) and lres.cfg.title == "FromInclude" and lres.cfg.padding == 12 and lres.cfg.font_size == 22 and .len(lres.watched_dirs) >= 2 and lmiss.had_errors
+        "Lua require() and sorted plugin/*.lua load cleanly and track watched_dirs",
+        (not lres.had_errors) and lres.cfg.title == "FromRequire" and lres.cfg.padding == 12 and lres.cfg.font_size == 22 and .len(lres.watched_dirs) >= 3 and lmiss.had_errors
     );
 
-    // 4. Include cycle detection & diamond include.
-    var cyc_dir: str = "/tmp/term-test-s7-cyc";
-    var mk2: int = test_mkdir(cyc_dir);
-    var cw1: int = std::fs::write_file(cyc_dir + "/a.conf", "include b.conf\n");
-    var cw2: int = std::fs::write_file(cyc_dir + "/b.conf", "include a.conf\n");
-    var cres: config::LoadResult = config::load_config_full(app::default_config(), cyc_dir + "/a.conf", true);
-    var dw1: int = std::fs::write_file(cyc_dir + "/leaf.conf", "padding = 14\n");
-    var dw2: int = std::fs::write_file(cyc_dir + "/left.conf", "include leaf.conf\n");
-    var dw3: int = std::fs::write_file(cyc_dir + "/right.conf", "include leaf.conf\n");
-    var dw4: int = std::fs::write_file(cyc_dir + "/root.conf", "include left.conf\ninclude right.conf\n");
-    var dres: config::LoadResult = config::load_config_full(app::default_config(), cyc_dir + "/root.conf", true);
+    // 4. Syntax/runtime errors in init.lua are fatal and report file:line.
+    var err_dir: str = "/tmp/term-test-s7-err";
+    var mk_e: int = test_mkdir(err_dir);
+    var ew1: int = std::fs::write_file(err_dir + "/syntax.lua", "local x = 1\nlocal y = (\n");
+    var ew2: int = std::fs::write_file(err_dir + "/runtime.lua", "local a = 1\nlocal b = 2\nerror('boom')\n");
+    var sres: config::LoadResult = config::load_config_full(app::default_config(), err_dir + "/syntax.lua", true);
+    var rres: config::LoadResult = config::load_config_full(app::default_config(), err_dir + "/runtime.lua", true);
     bad = bad + expect_true(
-        "include cycle is rejected with error while sibling diamond include succeeds",
-        cres.had_errors and (not dres.had_errors) and dres.cfg.padding == 14
+        "init.lua syntax and runtime raises are fatal with file and line diagnostics",
+        sres.had_errors and .len(sres.diags) >= 1 and sres.diags[0].line >= 2
+        and rres.had_errors and .len(rres.diags) >= 1 and rres.diags[0].line == 3 and std::strn::contains(rres.diags[0].message, "boom")
     );
 
     // 5. All 15 built-in themes + aliases.
@@ -88,20 +94,29 @@ pro[] run_slice7_config_tests(): int = {
         all_found and tn_alias.found and (not tn_alias.is_light) and day_th.found and day_th.is_light
     );
 
-    // 6. External theme file + user override precedence.
+    // 6. External Lua theme file + user override precedence.
     var th_dir: str = "/tmp/term-test-s7-themes";
     var mk3: int = test_mkdir(th_dir);
-    var tw1: int = std::fs::write_file(th_dir + "/mytheme", "bg = #101010\nfg = #f0f0f0\npalette = 1=#aa0000\npalette = 2=#00aa00\n");
+    var tw1: int = std::fs::write_file(
+        th_dir + "/mytheme.lua",
+        "return { bg = '#101010', fg = '#f0f0f0', palette = { [1] = '#aa0000', [2] = '#00aa00' } }\n"
+    );
     var tdirs: vec[str] = { th_dir };
-    var ucfg0: app::Config = config::apply_text(app::default_config(), "theme = mytheme\nfg = #123456\npalette = 1=#ff0000\n");
+    var ucfg0: app::Config = config::apply_lua(
+        app::default_config(),
+        "local term = require('term')\nterm.theme = 'mytheme'\nterm.colors.fg = '#123456'\nterm.colors.palette[1] = '#ff0000'\n"
+    );
     var ucfg1: app::Config = config::apply_theme_for_scheme_in_dirs(ucfg0, 1, [bor]tdirs);
     bad = bad + expect_true(
-        "external theme loads while explicit user fg and palette entries win",
+        "external Lua theme loads while explicit user fg and palette entries win",
         ucfg1.bg_rgb == 0x101010 and ucfg1.fg_rgb == 0x123456 and ucfg1.palette[1] == 0xff0000 and ucfg1.palette[2] == 0x00aa00
     );
 
     // 7. Dark/Light auto-switch + Screen palette + OSC 104 reset to active theme + Mode ?2031.
-    var dl0: app::Config = config::apply_text(app::default_config(), "theme = dark:tokyonight,light:tokyonight-day\npalette = 1=#ff0000\n");
+    var dl0: app::Config = config::apply_lua(
+        app::default_config(),
+        "local term = require('term')\nterm.theme = { dark = 'tokyonight', light = 'tokyonight-day' }\nterm.colors.palette[1] = '#ff0000'\n"
+    );
     var dl_dark: app::Config = config::apply_theme_for_scheme(dl0, 1);
     var dl_light: app::Config = config::apply_theme_for_scheme(dl0, 2);
     var[mut] tscr: grid::Screen = grid::new_screen(20, 4, dl_dark.fg_rgb, dl_dark.bg_rgb);
@@ -256,23 +271,28 @@ pro[] run_slice7_config_tests(): int = {
         has_xterm_term and has_ti_dirs and has_strip_tmux and has_fb_256 and std::strn::contains(xtrep, "1+r544E=") and std::strn::contains(xtrep, "1+r4373=") and std::strn::contains(xtrep, "1+r4372=") and std::strn::contains(xtrep, "1+r4533=") and std::strn::contains(xtrep, "1+r786D=") and std::strn::contains(xtrep, "1+r536D756C78=")
     );
 
-    // 15. format_active_config round-trip & +icat payload formatting.
-    var rt_in: app::Config = config::apply_theme_for_scheme(config::apply_text(app::default_config(), "theme = nord\nopacity = 85\nfont_size = 17\n"), 1);
+    // 15. format_active_config Lua round-trip & +icat payload formatting.
+    var rt_in: app::Config = config::apply_theme_for_scheme(
+        config::apply_lua(app::default_config(), "local term = require('term')\nterm.theme = 'nord'\nterm.window.opacity = 85\nterm.font.size = 17\n"),
+        1,
+    );
     var dump_cfg: str = config::format_active_config(rt_in);
-    var rt_out: app::Config = config::apply_text(app::default_config(), dump_cfg);
+    var rt_out: app::Config = config::apply_lua(app::default_config(), dump_cfg);
     var icat_seq: str = osc::format_icat_payload("/tmp/demo.png", 40, 20);
     bad = bad + expect_true(
-        "format_active_config round-trips cleanly and +icat formats valid Kitty APC G payload",
-        rt_out.opacity == 85 and rt_out.font_size == 17 and rt_out.bg_rgb == rt_in.bg_rgb and std::strn::starts_with(icat_seq, esc + "_Ga=T,f=100,t=f,c=40,r=20;") and std::strn::contains(icat_seq, osc::base64_encode("/tmp/demo.png"))
+        "format_active_config emits valid Lua that round-trips cleanly and +icat formats APC G",
+        std::strn::starts_with(dump_cfg, "local term = require(\"term\")") and rt_out.opacity == 85 and rt_out.font_size == 17 and rt_out.bg_rgb == rt_in.bg_rgb and std::strn::starts_with(icat_seq, esc + "_Ga=T,f=100,t=f,c=40,r=20;") and std::strn::contains(icat_seq, osc::base64_encode("/tmp/demo.png"))
     );
 
-    // 16. Regression: ctrl+/ keybind parsing and --theme before +show-config prescan.
+    // 16. Regression: ctrl+/ keybind parsing and --theme/--noplugin/--clean prescan.
     var slash_kb: input::KeybindParseResult = input::parse_keybind_line("ctrl+/=start_search");
     var pre_args: vec[str] = { "--theme", "tokyonight", "+show-config" };
-    var pre_res: config::CliPreScan = config::prescan_cli_args([bor]pre_args, "/etc/term/config");
+    var pre_res: config::CliPreScan = config::prescan_cli_args([bor]pre_args, "/etc/term/init.lua");
+    var np_args: vec[str] = { "--noplugin", "--clean" };
+    var np_res: config::CliPreScan = config::prescan_cli_args([bor]np_args, "/etc/term/init.lua");
     bad = bad + expect_true(
-        "regression: ctrl+/ parses as slash key and +subcommand works after CLI flags",
-        slash_kb.ok and slash_kb.bind.table == "" and slash_kb.bind.action == input::ACT_START_SEARCH and pre_res.subcommand == "+show-config" and .len(pre_res.sub_args) == 2 and pre_res.sub_args[0] == "--theme"
+        "regression: ctrl+/ parses as slash key and +subcommand/--noplugin/--clean prescan work",
+        slash_kb.ok and slash_kb.bind.table == "" and slash_kb.bind.action == input::ACT_START_SEARCH and pre_res.subcommand == "+show-config" and .len(pre_res.sub_args) == 2 and pre_res.sub_args[0] == "--theme" and np_res.noplugin and np_res.clean
     );
 
     return bad;

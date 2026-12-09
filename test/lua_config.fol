@@ -1,0 +1,188 @@
+// Comprehensive Luna config API and Neovim-style runtimepath plugin test suite.
+
+pro test_rm_rf(dir: str): int = {
+    var p: int = std::os::spawn("rm", { "-rf", dir });
+    if (p < 0) { return 1; } else {};
+    return std::os::await_child(p);
+};
+
+pro[] run_lua_config_tests(): int = {
+    var[mut] bad: int = 0;
+
+    // 1. Rule 1: Missing keys stay unset (preserve base) and typos are caught.
+    var[mut] base_c: app::Config = app::default_config();
+    base_c.font_size = 21;
+    base_c.padding = 18;
+    var unset_res: config::LoadResult = config::apply_lua_validated(
+        base_c,
+        "local term = require('term')\nterm.title = 'UnsetTest'\n",
+        "init.lua", "/home/u", true,
+    );
+    var typo_res: config::LoadResult = config::apply_lua_validated(
+        app::default_config(),
+        "local term = require('term')\nterm.thmee = 'nord'\nterm.font.sz = 16\nterm.on.resize = function() end\n",
+        "init.lua", "/home/u", true,
+    );
+    bad = bad + expect_true(
+        "Lua Rule 1: unset fields preserve base config while unknown keys and assigned registrars fail validation",
+        (not unset_res.had_errors) and unset_res.cfg.title == "UnsetTest" and unset_res.cfg.font_size == 21 and unset_res.cfg.padding == 18
+        and typo_res.had_errors and .len(typo_res.diags) >= 3
+    );
+
+    // 2. Rule 2 & 4: Keyed maps (keys, mouse_maps, themes) override cleanly; clear_keys works.
+    var km_src: str =
+    "local term = require('term')\n" +
+    "term.clear_keys()\n" +
+    "term.keys['ctrl+shift+r'] = 'copy_to_clipboard'\n" +
+    "term.keys['ctrl+shift+r'] = 'reload_config'\n" +
+    "term.keys['ctrl+shift+c'] = false\n" +
+    "term.mouse_maps['ctrl+left click'] = 'open_url'\n" +
+    "term.themes['my_dark'] = { bg = '#111111', fg = '#eeeeee', palette = { [1] = '#cc2222' } }\n" +
+    "term.themes['my_light'] = { bg = '#fafafa', fg = '#222222', palette = { [1] = '#991111' } }\n" +
+    "term.theme = { dark = 'my_dark', light = 'my_light' }\n";
+    var km_res: config::LoadResult = config::apply_lua_validated(app::default_config(), km_src, "init.lua", "/home/u", true);
+    var km_dark: app::Config = config::apply_theme_for_scheme(km_res.cfg, 1);
+    var km_light: app::Config = config::apply_theme_for_scheme(km_res.cfg, 2);
+    var kbs_km: vec[str] = km_res.cfg.keybind_specs;
+    var tbl_km: input::KeybindTable = input::compile_keybinds([bor]kbs_km);
+    var[mut] kst_km: input::KeybindState = input::new_keybind_state();
+    var m_rel: input::KeybindMatch = kst_km.match_key([bor]tbl_km, 19, 114, input::MOD_CTRL + input::MOD_SHIFT, 100, 1000);
+    var m_unb: input::KeybindMatch = kst_km.match_key([bor]tbl_km, 46, 99, input::MOD_CTRL + input::MOD_SHIFT, 150, 1000);
+    bad = bad + expect_true(
+        "Lua Rule 2/4: keyed keys/mouse_maps/themes override cleanly and dark/light custom themes switch",
+        (not km_res.had_errors) and m_rel.action == input::ACT_RELOAD_CONFIG and m_unb.kind == input::KB_MATCH_NONE
+        and .len(km_res.cfg.mouse_map_specs) == 1
+        and km_dark.bg_rgb == 0x111111 and km_dark.palette[1] == 0xcc2222
+        and km_light.bg_rgb == 0xfafafa and km_light.palette[1] == 0x991111
+    );
+
+    // 3. Rule 3: Real Lua program (branching, loops, host metadata, returns nothing).
+    var prog_src: str =
+    "local term = require('term')\n" +
+    "if #term.version > 0 then term.title = 'v-' .. term.version end\n" +
+    "for i = 0, 3 do term.colors.palette[i] = string.format('#%02x0000', i * 16) end\n" +
+    "term.quick.margin = { top = 4, right = 8, bottom = 12, left = 16 }\n";
+    var prog_res: config::LoadResult = config::apply_lua_validated(app::default_config(), prog_src, "init.lua", "/home/u", true);
+    bad = bad + expect_true(
+        "Lua Rule 3: init.lua runs loops, branches on term.version, and returns nothing",
+        (not prog_res.had_errors) and prog_res.cfg.title == ("v-" + app::VERSION)
+        and prog_res.cfg.palette[0] == 0x000000 and prog_res.cfg.palette[3] == 0x300000
+        and prog_res.cfg.quick.margin_top == 4 and prog_res.cfg.quick.margin_left == 16
+    );
+
+    // 4. Rule 2 & 5: Live Lua event handlers share event table, run in order, and isolate runtime raises.
+    var ev_log: str = "/tmp/term-test-lua-events.log";
+    var _rm_ev: int = test_rm_rf(ev_log);
+    var ev_src: str =
+    "local term = require('term')\n" +
+    "local function append(line)\n" +
+    "  local f = io.open('/tmp/term-test-lua-events.log', 'a')\n" +
+    "  f:write(line .. '\\n')\n" +
+    "  f:close()\n" +
+    "end\n" +
+    "term.on.resize(function(ev) ev.shared_tag = 'from_h1'; append('h1:' .. ev.cols .. 'x' .. ev.rows) end)\n" +
+    "term.on.resize(function(ev) error('handler2 boom') end)\n" +
+    "term.on.resize(function(ev) append('h3:' .. tostring(ev.shared_tag) .. ':' .. ev.title) end)\n";
+    var[mut] ev_sr: config::SessionLoadResult = config::apply_lua_session(app::default_config(), ev_src, "init.lua", "/home/u", true);
+    var ev_errs: vec[str] = config::fire_lua_event(
+        [mut, bor]ev_sr.rt, app::WATCH_RESIZE, 42, 1, "zsh", "/tmp", 120, 40, true, "", "", "", "", "", "", "",
+    );
+    var ev_out: str = std::fs::read_file(ev_log);
+    bad = bad + expect_true(
+        "Lua Rule 2/5: live event handlers run in order, share event table, and isolate raises",
+        (not ev_sr.load.had_errors) and .len(ev_errs) == 1 and std::strn::contains(ev_errs[0], "handler2 boom")
+        and std::strn::contains(ev_out, "h1:120x40\n") and std::strn::contains(ev_out, "h3:from_h1:zsh\n")
+    );
+
+    // 5. Neovim-style runtimepath: plugin/** sorted, lua/ lazy-only, pack/*/start/*, after/plugin/ last.
+    var rtp_root: str = "/tmp/term-test-lua-rtp";
+    var _rm_rtp: int = test_rm_rf(rtp_root);
+    var _m1: int = test_mkdir(rtp_root + "/lua");
+    var _m2: int = test_mkdir(rtp_root + "/plugin/nested");
+    var _m3: int = test_mkdir(rtp_root + "/pack/bundle/start/myplug/plugin");
+    var _m4: int = test_mkdir(rtp_root + "/pack/bundle/start/myplug/lua");
+    var _m5: int = test_mkdir(rtp_root + "/after/plugin");
+
+    var _f1: int = std::fs::write_file(rtp_root + "/lua/unused_mod.lua", "local term = require('term')\nterm.title = 'BUG_AUTO_RAN_LUA'\n");
+    var _f2: int = std::fs::write_file(rtp_root + "/pack/bundle/start/myplug/lua/myplug_lib.lua", "return { val = 19 }\n");
+    var _f3: int = std::fs::write_file(
+        rtp_root + "/init.lua",
+        "local term = require('term')\nlocal lib = require('myplug_lib')\nterm.font.size = lib.val\nterm.title = 'init'\nterm.keys['ctrl+k'] = 'scroll_to_top'\n"
+    );
+    var _f4: int = std::fs::write_file(
+        rtp_root + "/plugin/01_base.lua",
+        "local term = require('term')\nterm.title = term.title .. ':p1'\n"
+    );
+    var _f5: int = std::fs::write_file(
+        rtp_root + "/plugin/nested/02_sub.lua",
+        "local term = require('term')\nterm.title = term.title .. ':p2'\n"
+    );
+    var _f6: int = std::fs::write_file(
+        rtp_root + "/pack/bundle/start/myplug/plugin/01_pack.lua",
+        "local term = require('term')\nterm.title = term.title .. ':pack'\n"
+    );
+    var _f7: int = std::fs::write_file(
+        rtp_root + "/after/plugin/99_override.lua",
+        "local term = require('term')\nterm.title = term.title .. ':after'\nterm.keys['ctrl+k'] = 'scroll_to_bottom'\n"
+    );
+
+    var rtp_res: config::LoadResult = config::load_config_ex(app::default_config(), rtp_root + "/init.lua", true, false, false);
+    var np_res: config::LoadResult = config::load_config_ex(app::default_config(), rtp_root + "/init.lua", true, true, false);
+    var cln_res: config::LoadResult = config::load_config_ex(app::default_config(), rtp_root + "/init.lua", true, false, true);
+    var kbs_rtp: vec[str] = rtp_res.cfg.keybind_specs;
+    var tbl_rtp: input::KeybindTable = input::compile_keybinds([bor]kbs_rtp);
+    var[mut] kst_rtp: input::KeybindState = input::new_keybind_state();
+    var m_aft: input::KeybindMatch = kst_rtp.match_key([bor]tbl_rtp, 37, 107, input::MOD_CTRL, 100, 1000);
+    bad = bad + expect_true(
+        "runtimepath loads init -> plugin/** -> pack/*/start/* -> after/plugin/, skips lazy lua/, respects --noplugin & --clean",
+        (not rtp_res.had_errors) and rtp_res.cfg.title == "init:p1:p2:pack:after"
+        and rtp_res.cfg.font_size == 19 and m_aft.action == input::ACT_SCROLL_TO_BOTTOM
+        and np_res.had_errors and cln_res.cfg.title == app::DEFAULT_TITLE and (not cln_res.had_errors)
+    );
+
+    // 6. --noplugin skips plugins while still allowing init.lua and user lua/ require().
+    var np_dir: str = "/tmp/term-test-lua-noplug";
+    var _rm_np: int = test_rm_rf(np_dir);
+    var _nm1: int = test_mkdir(np_dir + "/lua");
+    var _nm2: int = test_mkdir(np_dir + "/plugin");
+    var _nf1: int = std::fs::write_file(np_dir + "/lua/u.lua", "return { pad = 24 }\n");
+    var _nf2: int = std::fs::write_file(np_dir + "/init.lua", "local term = require('term')\nterm.window.padding = require('u').pad\n");
+    var _nf3: int = std::fs::write_file(np_dir + "/plugin/p.lua", "local term = require('term')\nterm.window.padding = 4\n");
+    var np_on: config::LoadResult = config::load_config_ex(app::default_config(), np_dir + "/init.lua", true, false, false);
+    var np_off: config::LoadResult = config::load_config_ex(app::default_config(), np_dir + "/init.lua", true, true, false);
+    bad = bad + expect_true(
+        "--noplugin runs init.lua and lua/ require() while skipping plugin/",
+        np_on.cfg.padding == 4 and np_off.cfg.padding == 24 and (not np_off.had_errors)
+    );
+
+    // 7. Plugin error isolation & source-only bytecode refusal ("t" mode only).
+    var iso_dir: str = "/tmp/term-test-lua-iso";
+    var _rm_iso: int = test_rm_rf(iso_dir);
+    var _im1: int = test_mkdir(iso_dir + "/plugin");
+    var _if0: int = std::fs::write_file(iso_dir + "/init.lua", "local term = require('term')\nterm.title = 'base'\n");
+    var _if1: int = std::fs::write_file(iso_dir + "/plugin/01_broken.lua", "error('broken plugin')\n");
+    var _if2: int = std::fs::write_file(iso_dir + "/plugin/02_binary.lua", .byte_to_str(27) + "Lua\x54\x00");
+    var _if3: int = std::fs::write_file(iso_dir + "/plugin/03_good.lua", "local term = require('term')\nterm.title = 'survived'\n");
+    var iso_run: config::LoadResult = config::load_config_ex(app::default_config(), iso_dir + "/init.lua", false, false, false);
+    var iso_val: config::LoadResult = config::load_config_ex(app::default_config(), iso_dir + "/init.lua", true, false, false);
+    var bin_init: config::LoadResult = config::apply_lua_validated(app::default_config(), .byte_to_str(27) + "LuaT", "bin.lua", "/home/u", true);
+    bad = bad + expect_true(
+        "broken and binary plugins are isolated so good plugins still load, and bytecode is refused",
+        (not iso_run.had_errors) and iso_run.cfg.title == "survived" and .len(iso_run.diags) == 2
+        and iso_val.had_errors and bin_init.had_errors
+    );
+
+    // 8. Reload safety: loading twice creates fresh VMs with zero handler doubling.
+    var rl_dir: str = "/tmp/term-test-lua-reload";
+    var _rm_rl: int = test_rm_rf(rl_dir);
+    var _rm1: int = test_mkdir(rl_dir + "/plugin");
+    var _rf1: int = std::fs::write_file(rl_dir + "/plugin/h.lua", "local term = require('term')\nterm.on.focus(function(ev) end)\n");
+    var sr1: config::SessionLoadResult = config::load_config_session(app::default_config(), rl_dir + "/init.lua", false, false, false);
+    var sr2: config::SessionLoadResult = config::load_config_session(app::default_config(), rl_dir + "/init.lua", false, false, false);
+    bad = bad + expect_true(
+        "reload builds a fresh Luna VM without doubling plugin event registrations",
+        .len(sr1.rt.hooks) == 1 and .len(sr2.rt.hooks) == 1
+    );
+
+    return bad;
+};
