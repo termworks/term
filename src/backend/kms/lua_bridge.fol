@@ -215,31 +215,61 @@ pro kms_exec_gesture_actions(
     master: int,
     cfg: app::Config,
     now_ms: int,
-): bol = {
-    var[mut] dirty: bol = false;
+): KmsActionOut = {
+    var[mut] out: KmsActionOut = kms_no_action();
     var[mut] i: int = 0;
     loop (i < .len(acts)) {
         var a: gest::GestureAction = acts[i];
         if (a.kind == gest::GACT_INVOKE_LUA or a.kind == gest::GACT_HOOK_EVENT) {
             if (lua_rt.active) {
                 lapi::sync_held_and_layers_to_vm([mut, bor]lua_rt.vm, [bor]live.gestures, now_ms);
-                lapi::dispatch_gesture_action_lua([mut, bor]lua_rt.vm, a);
-                dirty = true;
+                lapi::dispatch_gesture_action_lua([mut, bor]lua_rt.vm, a, [bor]live.gestures);
+                out.dirty = true;
             } else {};
         } else {
             if (a.kind == gest::GACT_EMIT_KEY or a.kind == gest::GACT_REMAP_KEY) {
                 var enc: vec[int] = kms_encode_xkb_key(xkb, [bor]ctx.screen, a.evdev, a.mods, a.phase);
-                if (.len(enc) > 0) { write_all_pty(master, [bor]enc); dirty = true; } else {};
+                if (.len(enc) > 0) { write_all_pty(master, [bor]enc); out.dirty = true; } else {};
             } else {
                 if (a.kind == gest::GACT_SEND_PTY and .len(a.param) > 0) {
                     var pb_u8: vec[u8] = .str_bytes(a.param);
                     var pb: vec[int] = kms_u8_to_ints([bor]pb_u8);
                     write_all_pty(master, [bor]pb);
-                    dirty = true;
-                } else {};
+                    out.dirty = true;
+                } else {
+                    if (a.kind == gest::GACT_RUN_ACTION and a.action > 0) {
+                        var km: input::KeybindMatch = {
+                            kind = input::KB_MATCH_ACTION,
+                            action = a.action,
+                            param = a.param,
+                            param_int = a.param_int,
+                            flags = 0,
+                        };
+                        var sub: KmsActionOut = ctx.execute_kms_match(master, km);
+                        if (sub.dirty) { out.dirty = true; } else {};
+                        if (sub.full_upload) { out.full_upload = true; } else {};
+                        if (sub.want_reload) { out.want_reload = true; } else {};
+                        if (sub.quit) { out.quit = true; } else {};
+                        if (sub.zoom_delta != 0) { out.zoom_delta = sub.zoom_delta; } else {};
+                    } else {};
+                };
             };
         };
         i = i + 1;
     };
-    return dirty;
+    return out;
+};
+
+pro kms_drain_pending_gesture_actions(
+    live[mut, bor]: lrt::LuaLiveEngine,
+    lua_rt[mut, bor]: config::LuaRuntime,
+    ctx[mut, bor]: KmsCtx,
+    xkb[mut, bor]: xkb_mod::XkbMap,
+    master: int,
+    cfg: app::Config,
+    now_ms: int,
+): KmsActionOut = {
+    if (.len(live.pending_gacts) == 0) { return kms_no_action(); } else {};
+    var gacts: vec[gest::GestureAction] = live.take_pending_gacts();
+    return kms_exec_gesture_actions([bor]gacts, live, lua_rt, ctx, xkb, master, cfg, now_ms);
 };

@@ -130,5 +130,127 @@ pro[] run_lua_gesture_tests(): int = {
         and std::strn::to_int(st_gm, 0) >= 4
     );
 
+    // 2. Lua when(ctx) predicate, chord_pending candidates, on.key phases filter, on_stage + highest_on_release,
+    //    on_subkey, and term.input.{press_mod,release_mod,send_text,send_key("esc","tap")}.
+    var lua_src2: str =
+    "local term = require('term')\n" +
+    "term.state.pred_hits = 0\n" +
+    "term.state.cand_n = 0\n" +
+    "term.state.leg_cand_n = 0\n" +
+    "term.state.phase_log = ''\n" +
+    "term.state.stages_seen = ''\n" +
+    "term.state.rel_stage = ''\n" +
+    "term.state.subkey_obs = ''\n" +
+    "term.on.chord_pending(function(ev)\n" +
+    "  if ev.prefix == 'space' then term.state.cand_n = #(ev.candidates or {}) end\n" +
+    "  if ev.prefix == 'a' then term.state.leg_cand_n = #(ev.candidates or {}) end\n" +
+    "end)\n" +
+    "term.on.key({ phases = { 'repeat', 'release' } }, function(ev)\n" +
+    "  term.state.phase_log = term.state.phase_log .. ev.phase .. ';'\n" +
+    "end)\n" +
+    "term.keys.bind('f1', {\n" +
+    "  when = function(ctx) return ctx.fg_proc == 'oslo' end,\n" +
+    "  hold = { ms = 100, on_trigger = function() term.state.pred_hits = term.state.pred_hits + 1 end },\n" +
+    "})\n" +
+    "term.keys.bind('f2', {\n" +
+    "  stage_mode = 'highest_on_release',\n" +
+    "  on_stage = function(ev) term.state.stages_seen = term.state.stages_seen .. ev.stage_label .. ',' end,\n" +
+    "  stages = {\n" +
+    "    { ms = 200, label = 'A', run = function() term.state.rel_stage = 'A' end },\n" +
+    "    { ms = 500, label = 'B', run = function() term.state.rel_stage = 'B' end },\n" +
+    "  },\n" +
+    "})\n" +
+    "term.keys.bind('space', {\n" +
+    "  hold = {\n" +
+    "    ms = 100,\n" +
+    "    on_subkey = function(ev) term.state.subkey_obs = ev.sub_key end,\n" +
+    "    keys = { k = 'clear_screen', r = 'reload_config' },\n" +
+    "  },\n" +
+    "})\n" +
+    "term.actions.drive_input = function()\n" +
+    "  term.input.press_mod('ctrl')\n" +
+    "  term.input.send_text('hi')\n" +
+    "  term.input.send_key('esc', 'tap')\n" +
+    "end\n" +
+    "term.actions.rel_mod = function() term.input.release_mod('ctrl') end\n";
+
+    var[mut] sr2: config::SessionLoadResult = config::apply_lua_session(app::default_config(), lua_src2, "init.lua", "/home/u", true);
+    var[mut] cfg2: app::Config = sr2.load.cfg;
+    var[mut] scr2: grid::Screen = grid::new_screen(40, 6, 0xffffff, 0x000000);
+    var[mut] eng2: lrt::LuaLiveEngine = lrt::init_live_engine([mut, bor]sr2.rt, cfg2, 0, false);
+
+    // Lua when(ctx): denied under nvim, allowed under oslo.
+    var[mut] c_nvim: gest::GestureContext = gest::empty_gesture_context();
+    c_nvim.fg_proc = "nvim";
+    lapi::eval_gesture_lua_preds([mut, bor]sr2.rt.vm, [mut, bor]eng2.gestures, input::KEY_F1, c_nvim);
+    var p_deny: gest::GestureStepOut = eng2.gestures.on_key_press(input::KEY_F1, 0, 0, 0, c_nvim, 1000);
+    var _r_deny: gest::GestureStepOut = eng2.gestures.on_key_release(input::KEY_F1, 0, 0, 0, c_nvim, 1200);
+    var[mut] c_oslo: gest::GestureContext = gest::empty_gesture_context();
+    c_oslo.fg_proc = "oslo";
+    lapi::eval_gesture_lua_preds([mut, bor]sr2.rt.vm, [mut, bor]eng2.gestures, input::KEY_F1, c_oslo);
+    var _p_ok: gest::GestureStepOut = eng2.gestures.on_key_press(input::KEY_F1, 0, 0, 0, c_oslo, 2000);
+    var t_ok: vec[gest::GestureAction] = eng2.gestures.tick(2120, c_oslo);
+    eng2.dispatch_gacts_vm([mut, bor]sr2.rt, [bor]t_ok, 2120);
+    var _r_ok: gest::GestureStepOut = eng2.gestures.on_key_release(input::KEY_F1, 0, 0, 0, c_oslo, 2150);
+
+    // on_stage + stage_mode = highest_on_release.
+    var _pf2: gest::GestureStepOut = eng2.gestures.on_key_press(input::KEY_F2, 0, 0, 0, c_oslo, 3000);
+    var tf2_a: vec[gest::GestureAction] = eng2.gestures.tick(3250, c_oslo);
+    eng2.dispatch_gacts_vm([mut, bor]sr2.rt, [bor]tf2_a, 3250);
+    var tf2_b: vec[gest::GestureAction] = eng2.gestures.tick(3550, c_oslo);
+    eng2.dispatch_gacts_vm([mut, bor]sr2.rt, [bor]tf2_b, 3550);
+    var rf2: gest::GestureStepOut = eng2.gestures.on_key_release(input::KEY_F2, 0, 0, 0, c_oslo, 3600);
+    eng2.dispatch_gacts_vm([mut, bor]sr2.rt, [bor]rf2.actions, 3600);
+
+    // chord_pending candidates (armed hold + legacy chord) + on_subkey.
+    var _press_sp2: gest::GestureStepOut = eng2.gestures.on_key_press(input::KEY_SPACE, 32, 32, 0, c_oslo, 4000);
+    var tick_sp2: vec[gest::GestureAction] = eng2.gestures.tick(4150, c_oslo);
+    eng2.dispatch_gacts_vm([mut, bor]sr2.rt, [bor]tick_sp2, 4150);
+    var press_sk2: gest::GestureStepOut = eng2.gestures.on_key_press(37, 107, 107, 0, c_oslo, 4200);
+    eng2.dispatch_gacts_vm([mut, bor]sr2.rt, [bor]press_sk2.actions, 4200);
+    var _rel_sp2: gest::GestureStepOut = eng2.gestures.on_key_release(input::KEY_SPACE, 32, 32, 0, c_oslo, 4250);
+    var leg_specs: vec[str] = { "ctrl+a>c=new_tab", "ctrl+a>x=close_tab" };
+    var leg_tbl: input::KeybindTable = input::compile_keybinds([bor]leg_specs);
+    var leg_pfx: vec[input::KeyStroke] = { input::parse_key_stroke("ctrl+a") };
+    lapi::fire_legacy_chord_pending([mut, bor]sr2.rt.vm, [bor]leg_tbl, [bor]leg_pfx, 1000);
+
+    // term.on.key phases filter (ignores press, accepts repeat and release).
+    var _kp_p: lapi::KeyInterceptOut = lapi::intercept_key_stream([mut, bor]sr2.rt.vm, 30, 97, 0, 97, input::KEY_EV_PRESS, 0, 5000, "");
+    var _kp_r: lapi::KeyInterceptOut = lapi::intercept_key_stream([mut, bor]sr2.rt.vm, 30, 97, 0, 97, input::KEY_EV_REPEAT, 300, 5300, "");
+    var _kp_u: lapi::KeyInterceptOut = lapi::intercept_key_stream([mut, bor]sr2.rt.vm, 30, 97, 0, 97, input::KEY_EV_RELEASE, 400, 5400, "");
+
+    // term.input.press_mod / release_mod / send_text / send_key('esc','tap').
+    var _clear_prev: vec[gest::GestureAction] = eng2.take_pending_gacts();
+    var _da: bol = lapi::invoke_custom_action([mut, bor]sr2.rt.vm, "drive_input", "");
+    var tx_d: ltx::HostTx = lapi::drain_tx_from_vm([mut, bor]sr2.rt.vm);
+    var eff_d: lrt::BridgeEffects = eng2.apply_tx([bor]tx_d, [mut, bor]cfg2, [mut, bor]scr2, 6000);
+    var mod_after_press: int = eng2.gestures.effective_mods(0);
+    var tap_gacts: vec[gest::GestureAction] = eng2.take_pending_gacts();
+    var _rm: bol = lapi::invoke_custom_action([mut, bor]sr2.rt.vm, "rel_mod", "");
+    var tx_rm: ltx::HostTx = lapi::drain_tx_from_vm([mut, bor]sr2.rt.vm);
+    var _eff_rm: lrt::BridgeEffects = eng2.apply_tx([bor]tx_rm, [mut, bor]cfg2, [mut, bor]scr2, 6050);
+    var mod_after_rel: int = eng2.gestures.effective_mods(0);
+
+    var s2_pred: str = lapi::rpc_handle_state([mut, bor]sr2.rt.vm, "pred_hits", false, "");
+    var s2_cn: str = lapi::rpc_handle_state([mut, bor]sr2.rt.vm, "cand_n", false, "");
+    var s2_lcn: str = lapi::rpc_handle_state([mut, bor]sr2.rt.vm, "leg_cand_n", false, "");
+    var s2_ph: str = lapi::rpc_handle_state([mut, bor]sr2.rt.vm, "phase_log", false, "");
+    var s2_st: str = lapi::rpc_handle_state([mut, bor]sr2.rt.vm, "stages_seen", false, "");
+    var s2_rs: str = lapi::rpc_handle_state([mut, bor]sr2.rt.vm, "rel_stage", false, "");
+    var s2_sk: str = lapi::rpc_handle_state([mut, bor]sr2.rt.vm, "subkey_obs", false, "");
+    eng2.close();
+
+    bad = bad + expect_true(
+        "Lua Gesture 2: when(ctx) predicate, chord candidates, phases filter, on_stage/on_subkey, and term.input helpers work",
+        (not sr2.load.had_errors)
+        and (not p_deny.consumed) and s2_pred == "1"
+        and s2_cn == "2" and s2_lcn == "2"
+        and s2_ph == "\"repeat;release;\""
+        and s2_st == "\"A,B,\"" and s2_rs == "\"B\"" and s2_sk == "\"k\""
+        and mod_after_press == input::MOD_CTRL and mod_after_rel == 0
+        and .len(eff_d.pty_writes) == 1 and eff_d.pty_writes[0] == "hi"
+        and .len(tap_gacts) == 2 and tap_gacts[0].phase == input::KEY_EV_PRESS and tap_gacts[1].phase == input::KEY_EV_RELEASE
+    );
+
     return bad;
 };

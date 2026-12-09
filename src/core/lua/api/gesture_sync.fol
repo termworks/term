@@ -192,8 +192,10 @@ pro[exp] sync_gestures_from_vm(v[mut, bor]: lheap::Vm, geng[mut, bor]: gest::Ges
                         var f_sk: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "subkeys");
                         var f_c1: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "on_press_cb");
                         var f_c2: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "on_arm_cb");
+                        var f_c2b: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "on_stage_cb");
                         var f_c3: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "on_progress_cb");
                         var f_c4: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "on_trigger_cb");
+                        var f_c4b: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "on_subkey_cb");
                         var f_c5: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "on_release_cb");
                         var f_c6: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "on_cancel_cb");
 
@@ -244,8 +246,10 @@ pro[exp] sync_gestures_from_vm(v[mut, bor]: lheap::Vm, geng[mut, bor]: gest::Ges
                             sp.guard = parse_guard_from_vm([bor]v, [bor]f_ws, lval_int([bor]f_wc, 0));
                             sp.on_press_cb = lval_int([bor]f_c1, 0);
                             sp.on_arm_cb = lval_int([bor]f_c2, 0);
+                            sp.on_stage_cb = lval_int([bor]f_c2b, 0);
                             sp.on_progress_cb = lval_int([bor]f_c3, 0);
                             sp.on_trigger_cb = lval_int([bor]f_c4, 0);
+                            sp.on_subkey_cb = lval_int([bor]f_c4b, 0);
                             sp.on_release_cb = lval_int([bor]f_c5, 0);
                             sp.on_cancel_cb = lval_int([bor]f_c6, 0);
                             sp.subkeys = parse_subkeys_from_vm([bor]v, [bor]f_sk);
@@ -512,8 +516,101 @@ pro[exp] sync_held_and_layers_to_vm(v[mut, bor]: lheap::Vm, geng[bor]: gest::Ges
     return;
 };
 
+// Evaluate Lua `when = function(ctx)` predicates for watched gesture specs matching evdev.
+pro[exp] eval_gesture_lua_preds(
+    v[mut, bor]: lheap::Vm,
+    geng[mut, bor]: gest::GestureEngine,
+    evdev: int,
+    ctx: gest::GestureContext,
+): non = {
+    if (not geng.has_lua_preds) { return; } else {};
+    var[mut] pa: vec[bol] = geng.pred_allowed;
+    var[mut] ctx_tid: int = -1;
+    var[mut] i: int = 0;
+    loop (i < .len(geng.specs)) {
+        var sp: gest::GestureSpec = geng.specs[i];
+        if (sp.guard.lua_pred_cb > 0) {
+            var[mut] relevant: bol = false;
+            var[mut] k: int = 0;
+            loop (k < .len(sp.trigger_evdevs)) {
+                if (sp.trigger_evdevs[k] == evdev) { relevant = true; break; } else {};
+                k = k + 1;
+            };
+            if (relevant) {
+                if (ctx_tid < 0) {
+                    ctx_tid = lheap::table_new(v, 0, 8);
+                    lheap::set_field_str(v, ctx_tid, "alt_screen", lval::Value::Bool(ctx.alt_screen));
+                    lheap::set_field_str(v, ctx_tid, "in_mux", lval::Value::Bool(ctx.in_mux));
+                    lheap::set_field_str(v, ctx_tid, "has_selection", lval::Value::Bool(ctx.has_selection));
+                    set_str(v, ctx_tid, "fg_proc", ctx.fg_proc);
+                    set_str(v, ctx_tid, "shell", ctx.shell);
+                    set_str(v, ctx_tid, "cwd", ctx.cwd);
+                } else {};
+                var args: vec[lval::Value] = { lval::Value::Table(ctx_tid) };
+                var res: vec[lval::Value] = invoke_cb(v, sp.guard.lua_pred_cb, [bor]args);
+                var[mut] allow: bol = false;
+                if (.len(res) > 0) { allow = lval::is_truthy([bor]res[0]); } else {};
+                if (i < .len(pa)) { pa[i] = allow; } else {};
+            } else {};
+        } else {};
+        i = i + 1;
+    };
+    geng.pred_allowed = pa;
+    return;
+};
+
+// Fire term.on.chord_pending for legacy KeybindTable multi-step chords with matching candidate next keys.
+pro[exp] fire_legacy_chord_pending(
+    v[mut, bor]: lheap::Vm,
+    tbl[bor]: inp::KeybindTable,
+    prefix_steps[bor]: vec[inp::KeyStroke],
+    timeout_ms: int,
+): non = {
+    if (not has_extra_hooks([bor]v, "chord_pending")) { return; } else {};
+    var pn: int = .len(prefix_steps);
+    var[mut] pfx: str = "";
+    var[mut] pi: int = 0;
+    loop (pi < pn) {
+        if (pi > 0) { pfx = pfx + ">"; } else {};
+        pfx = pfx + inp::evdev_to_key_name(gest::stroke_evdev_of(prefix_steps[pi]));
+        pi = pi + 1;
+    };
+    var ev_t: int = lheap::table_new(v, 0, 6);
+    set_str(v, ev_t, "prefix", pfx);
+    lheap::set_field_str(v, ev_t, "timeout_ms", lval::Value::Int(timeout_ms));
+    var cands: int = lheap::table_new(v, 8, 0);
+    var[mut] cn: int = 0;
+    var[mut] bi: int = 0;
+    loop (bi < .len(tbl.bindings)) {
+        var b: inp::Keybind = tbl.bindings[bi];
+        if (.len(b.steps) > pn) {
+            var[mut] ok_p: bol = true;
+            var[mut] j: int = 0;
+            loop (j < pn) {
+                if (gest::stroke_evdev_of(b.steps[j]) != gest::stroke_evdev_of(prefix_steps[j]) or b.steps[j].mods != prefix_steps[j].mods) {
+                    ok_p = false;
+                    break;
+                } else {};
+                j = j + 1;
+            };
+            if (ok_p) {
+                cn = cn + 1;
+                var ct: int = lheap::table_new(v, 0, 4);
+                var nk: str = inp::evdev_to_key_name(gest::stroke_evdev_of(b.steps[pn]));
+                set_str(v, ct, "key", nk);
+                set_str(v, ct, "desc", b.param);
+                var _cs: int = lheap::table_raw_set(v, cands, lval::Value::Int(cn), lval::Value::Table(ct)) || on(_) { 0 };
+            } else {};
+        } else {};
+        bi = bi + 1;
+    };
+    lheap::set_field_str(v, ev_t, "candidates", lval::Value::Table(cands));
+    var _o: shooks::ProtoHookOutcome = invoke_extra_hooks(v, "chord_pending", ev_t, false);
+    return;
+};
+
 // Dispatch a Lua-facing GestureAction (callback or global observer hook) into the Luna VM.
-pro[exp] dispatch_gesture_action_lua(v[mut, bor]: lheap::Vm, act: gest::GestureAction): non = {
+pro[exp] dispatch_gesture_action_lua(v[mut, bor]: lheap::Vm, act: gest::GestureAction, geng[bor]: gest::GestureEngine): non = {
     if (act.kind != gest::GACT_INVOKE_LUA and act.kind != gest::GACT_HOOK_EVENT) { return; } else {};
     var ev_t: int = lheap::table_new(v, 0, 14);
     set_str(v, ev_t, "id", act.spec_id);
@@ -550,6 +647,28 @@ pro[exp] dispatch_gesture_action_lua(v[mut, bor]: lheap::Vm, act: gest::GestureA
         if (act.hook_kind == gest::GHOOK_CHORD_PENDING) {
             hname = "chord_pending";
             set_str(v, ev_t, "prefix", act.key_name);
+            var cands_t: int = lheap::table_new(v, 8, 0);
+            var[mut] ci_out: int = 0;
+            var[mut] si: int = 0;
+            loop (si < .len(geng.specs)) {
+                if (geng.specs[si].id == act.spec_id) {
+                    var[mut] ki: int = 0;
+                    loop (ki < .len(geng.specs[si].subkeys)) {
+                        var sk: gest::SubKeyBind = geng.specs[si].subkeys[ki];
+                        ci_out = ci_out + 1;
+                        var ct: int = lheap::table_new(v, 0, 4);
+                        var[mut] kn: str = "";
+                        if (sk.trigger_evdev >= 1000) { kn = gest::ptr_code_to_name(sk.trigger_evdev); } else { kn = inp::evdev_to_key_name(sk.trigger_evdev); };
+                        set_str(v, ct, "key", kn);
+                        set_str(v, ct, "desc", sk.desc);
+                        var _cs: int = lheap::table_raw_set(v, cands_t, lval::Value::Int(ci_out), lval::Value::Table(ct)) || on(_) { 0 };
+                        ki = ki + 1;
+                    };
+                    break;
+                } else {};
+                si = si + 1;
+            };
+            lheap::set_field_str(v, ev_t, "candidates", lval::Value::Table(cands_t));
         } else {};
         if (act.hook_kind == gest::GHOOK_LAYER_CHANGE) {
             hname = "layer_change";

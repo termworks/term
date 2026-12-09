@@ -245,6 +245,10 @@ pro kms_event_loop(
         if (kms_pump_lua_live([mut, bor]lua_live, [mut, bor]lua_rt, [mut, bor]ctx, master, child, fb_w, fb_h, [mut, bor]cfg, std::time::now_ms())) {
             dirty = true;
         } else {};
+        var pg_o: KmsActionOut = kms_drain_pending_gesture_actions([mut, bor]lua_live, [mut, bor]lua_rt, [mut, bor]ctx, xkb, master, cfg, std::time::now_ms());
+        if (pg_o.quit) { running = false; } else {};
+        if (pg_o.want_reload) { want_reload = true; } else {};
+        if (pg_o.dirty) { dirty = true; } else {};
 
         if (want_reload) {
             want_reload = false;
@@ -404,7 +408,8 @@ pro kms_event_loop(
                                     var fnow: int = std::time::now_ms();
                                     var facts: vec[gest::GestureAction] = lua_live.gestures.reset_on_focus_loss(fnow);
                                     if (.len(facts) > 0) {
-                                        if (kms_exec_gesture_actions([bor]facts, [mut, bor]lua_live, [mut, bor]lua_rt, [mut, bor]ctx, xkb, master, cfg, fnow)) { dirty = true; } else {};
+                                        var fo: KmsActionOut = kms_exec_gesture_actions([bor]facts, [mut, bor]lua_live, [mut, bor]lua_rt, [mut, bor]ctx, xkb, master, cfg, fnow);
+                                        if (fo.dirty) { dirty = true; } else {};
                                     } else {};
                                     lua_live.arm_next_timer(fnow);
                                 } else {
@@ -416,7 +421,7 @@ pro kms_event_loop(
                                             var sw: int = pkms::switch_vt(kms, target_vt);
                                         } else {
                                             var cp_u: int = xkb.key_utf32(a, b);
-                                            var unsh_u: int = xkb.key_level(a, 0);
+                                            var[mut] unsh_u: int = xkb.key_level(a, 0);
                                             if (lua_live.ui_st.modal.kind != lui::MODAL_NONE) {
                                                 var _mh: bol = lua_live.handle_modal_key_queue([mut, bor]lua_rt, a, cp_u, std::time::now_ms());
                                                 dirty = true;
@@ -426,27 +431,56 @@ pro kms_event_loop(
                                                     dirty = true;
                                                 } else {
                                                     var know: int = std::time::now_ms();
+                                                    var[mut] key_ev: int = a;
+                                                    var[mut] key_mods: int = lua_live.gestures.effective_mods(b);
                                                     var[mut] gcons: bol = false;
-                                                    if (ev == KMS_EV_KEY_REPEAT and .len(lua_live.gestures.active_holds) > 0) {
+                                                    if (lua_rt.active and lapi::has_extra_hooks([bor]lua_rt.vm, "key")) {
+                                                        var hms_k: int = lua_live.gestures.held_duration_ms(key_ev, know);
+                                                        lapi::sync_held_and_layers_to_vm([mut, bor]lua_rt.vm, [bor]lua_live.gestures, know);
+                                                        var kly: str = lua_live.gestures.active_layer_name();
+                                                        var kout: lapi::KeyInterceptOut = lapi::intercept_key_stream([mut, bor]lua_rt.vm, key_ev, unsh_u, key_mods, cp_u, kev_t, hms_k, know, kly);
+                                                        if (kout.vetoed) {
+                                                            gcons = true;
+                                                            if (.len(kout.reply) > 0) {
+                                                                var kr_u8: vec[u8] = .str_bytes(kout.reply);
+                                                                var kr: vec[int] = kms_u8_to_ints([bor]kr_u8);
+                                                                write_all_pty(master, [bor]kr);
+                                                                dirty = true;
+                                                            } else {};
+                                                        } else {
+                                                            if (kout.remap_evdev > 0) {
+                                                                key_ev = kout.remap_evdev;
+                                                                key_mods = kout.remap_mods;
+                                                                unsh_u = xkb.key_level(key_ev, 0);
+                                                            } else {};
+                                                        };
+                                                    } else {};
+                                                    if (not gcons and ev == KMS_EV_KEY_REPEAT and .len(lua_live.gestures.active_holds) > 0) {
                                                         gcons = true;
                                                     } else {};
                                                     if (not gcons and ev == KMS_EV_KEY_PRESS) {
                                                         var gctx_k: gest::GestureContext = kms_build_gesture_ctx([bor]ctx.screen, [bor]lua_live);
-                                                        var gstep: gest::GestureStepOut = lua_live.gestures.on_key_press(a, unsh_u, cp_u, lua_live.gestures.effective_mods(b), gctx_k, know);
+                                                        if (lua_rt.active and lua_live.gestures.has_lua_preds) {
+                                                            lapi::eval_gesture_lua_preds([mut, bor]lua_rt.vm, [mut, bor]lua_live.gestures, key_ev, gctx_k);
+                                                        } else {};
+                                                        var gstep: gest::GestureStepOut = lua_live.gestures.on_key_press(key_ev, unsh_u, cp_u, key_mods, gctx_k, know);
                                                         if (.len(gstep.actions) > 0) {
-                                                            if (kms_exec_gesture_actions([bor]gstep.actions, [mut, bor]lua_live, [mut, bor]lua_rt, [mut, bor]ctx, xkb, master, cfg, know)) { dirty = true; } else {};
+                                                            var go: KmsActionOut = kms_exec_gesture_actions([bor]gstep.actions, [mut, bor]lua_live, [mut, bor]lua_rt, [mut, bor]ctx, xkb, master, cfg, know);
+                                                            if (go.quit) { running = false; } else {};
+                                                            if (go.want_reload) { want_reload = true; } else {};
+                                                            if (go.dirty) { dirty = true; } else {};
                                                         } else {};
                                                         if (gstep.consumed) { gcons = true; } else {};
                                                         lua_live.arm_next_timer(know);
                                                     } else {};
                                                     if (not gcons) {
-                                                        var eff_b: int = lua_live.gestures.effective_mods(b);
-                                                        var act: KmsActionOut = ctx.dispatch_keybind(master, cfg, a, eff_b, cp_u, unsh_u);
+                                                        var eff_b: int = lua_live.gestures.effective_mods(key_mods);
+                                                        var act: KmsActionOut = ctx.dispatch_keybind(master, cfg, key_ev, eff_b, cp_u, unsh_u);
                                                         if (act.quit) { running = false; } else {};
                                                         if (act.want_reload) { want_reload = true; } else {};
                                                         if (act.dirty) { dirty = true; } else {};
                                                         if (not act.handled) {
-                                                            var encoded: vec[int] = kms_encode_xkb_key(xkb, [bor]ctx.screen, a, eff_b, kev_t);
+                                                            var encoded: vec[int] = kms_encode_xkb_key(xkb, [bor]ctx.screen, key_ev, eff_b, kev_t);
                                                             if (.len(encoded) > 0) {
                                                                 write_all_pty(master, [bor]encoded);
                                                                 blink_on = true;
@@ -460,12 +494,20 @@ pro kms_event_loop(
                                     } else {
                                         if (ev == KMS_EV_KEY_RELEASE) {
                                             var rnow: int = std::time::now_ms();
+                                            var r_hms: int = lua_live.gestures.held_duration_ms(a, rnow);
                                             var runsh: int = xkb.key_level(a, 0);
                                             var ru32: int = xkb.key_utf32(a, b);
+                                            if (lua_rt.active and lapi::has_extra_hooks([bor]lua_rt.vm, "key")) {
+                                                lapi::sync_held_and_layers_to_vm([mut, bor]lua_rt.vm, [bor]lua_live.gestures, rnow);
+                                                var _rk: lapi::KeyInterceptOut = lapi::intercept_key_stream([mut, bor]lua_rt.vm, a, runsh, b, ru32, input::KEY_EV_RELEASE, r_hms, rnow, lua_live.gestures.active_layer_name());
+                                            } else {};
                                             var gctx_r: gest::GestureContext = kms_build_gesture_ctx([bor]ctx.screen, [bor]lua_live);
                                             var grstep: gest::GestureStepOut = lua_live.gestures.on_key_release(a, runsh, ru32, b, gctx_r, rnow);
                                             if (.len(grstep.actions) > 0) {
-                                                if (kms_exec_gesture_actions([bor]grstep.actions, [mut, bor]lua_live, [mut, bor]lua_rt, [mut, bor]ctx, xkb, master, cfg, rnow)) { dirty = true; } else {};
+                                                var gro: KmsActionOut = kms_exec_gesture_actions([bor]grstep.actions, [mut, bor]lua_live, [mut, bor]lua_rt, [mut, bor]ctx, xkb, master, cfg, rnow);
+                                                if (gro.quit) { running = false; } else {};
+                                                if (gro.want_reload) { want_reload = true; } else {};
+                                                if (gro.dirty) { dirty = true; } else {};
                                             } else {};
                                             lua_live.arm_next_timer(rnow);
                                             if (not grstep.consumed and ctx.screen.kitty_kbd_flags > 0) {
