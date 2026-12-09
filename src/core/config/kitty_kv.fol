@@ -1,0 +1,441 @@
+// Kitty Domain 2 & 3 key-value option parser for CLI flags, -o overrides, and Lua config bridges.
+
+fun kv_ok(cfg: app::Config): UxKvResult = {
+    return { matched = true, ok = true, cfg = cfg, err = "" };
+};
+
+fun kv_err(cfg: app::Config, msg: str): UxKvResult = {
+    return { matched = true, ok = false, cfg = cfg, err = msg };
+};
+
+fun parse_padding_edges(raw: str, cur: app::VisualExtConfig): app::VisualExtConfig = {
+    var toks: vec[str] = split_space_tokens(raw);
+    var n: int = .len(toks);
+    if (n == 0) { return cur; } else {};
+    var[mut] v: app::VisualExtConfig = cur;
+    v.pad_edges_set = true;
+    var p0: int = .max(0, std::strn::to_int(toks[0], 0));
+    if (n == 1) {
+        v.pad_top = p0; v.pad_right = p0; v.pad_bottom = p0; v.pad_left = p0;
+        return v;
+    } else {};
+    var p1: int = .max(0, std::strn::to_int(toks[1], p0));
+    if (n == 2) {
+        v.pad_top = p0; v.pad_bottom = p0; v.pad_left = p1; v.pad_right = p1;
+        return v;
+    } else {};
+    var p2: int = .max(0, std::strn::to_int(toks[2], p0));
+    if (n == 3) {
+        v.pad_top = p0; v.pad_left = p1; v.pad_right = p1; v.pad_bottom = p2;
+        return v;
+    } else {};
+    var p3: int = .max(0, std::strn::to_int(toks[3], p1));
+    v.pad_top = p0; v.pad_right = p1; v.pad_bottom = p2; v.pad_left = p3;
+    return v;
+};
+
+fun parse_signed_scaled(text: str, scale: int, lo: int, hi: int, fallback: int): int = {
+    var s: str = std::strn::trim(text);
+    if (std::strn::starts_with(s, "-")) {
+        var mag: int = parse_scaled(std::strn::sub(s, 1, .len(s) - 1), scale, 0, .max(0 - lo, hi), 0 - 1);
+        if (mag < 0) { return fallback; } else {};
+        var nv: int = 0 - mag;
+        if (nv >= lo and nv <= hi) { return nv; } else {};
+        return fallback;
+    } else {};
+    return parse_scaled(s, scale, lo, hi, fallback);
+};
+
+fun apply_text_comp_strategy(base: app::Config, raw: str): app::Config = {
+    var[mut] cfg: app::Config = base;
+    var[mut] v: app::VisualExtConfig = cfg.vis;
+    var t: str = std::strn::trim(raw);
+    if (t == "legacy") {
+        v.text_legacy_comp = true;
+        cfg.text_gamma = 100;
+        v.text_contrast = 0;
+        cfg.vis = v;
+        return cfg;
+    } else {};
+    if (t == "platform") {
+        v.text_legacy_comp = false;
+        cfg.text_gamma = 140;
+        v.text_contrast = 0;
+        cfg.vis = v;
+        return cfg;
+    } else {};
+    var toks: vec[str] = split_space_tokens(t);
+    if (.len(toks) >= 1) {
+        var g: int = parse_scaled(toks[0], 100, 30, 250, 0 - 1);
+        if (g >= 30) {
+            v.text_legacy_comp = false;
+            cfg.text_gamma = g;
+        } else {};
+    } else {};
+    if (.len(toks) >= 2) {
+        var c: int = std::strn::to_int(toks[1], 0 - 1);
+        if (c >= 0 and c <= 100) { v.text_contrast = c; } else {};
+    } else {};
+    cfg.vis = v;
+    return cfg;
+};
+
+fun apply_kitty_visual_kv(base: app::Config, key: str, val: str, home_dir: str): UxKvResult = {
+    var[mut] cfg: app::Config = base;
+    var[mut] v: app::VisualExtConfig = cfg.vis;
+
+    if (key == "bold_font") { v.bold_font = val; cfg.vis = v; return kv_ok(cfg); } else {};
+    if (key == "italic_font") { v.italic_font = val; cfg.vis = v; return kv_ok(cfg); } else {};
+    if (key == "bold_italic_font") { v.bold_italic_font = val; cfg.vis = v; return kv_ok(cfg); } else {};
+    if (key == "force_ltr") { v.force_ltr = parse_bool(val, v.force_ltr); cfg.vis = v; return kv_ok(cfg); } else {};
+    if (key == "box_drawing_scale") {
+        var toks: vec[str] = split_space_tokens(val);
+        if (.len(toks) == 4) {
+            var[mut] sc: vec[int] = {};
+            var[mut] i: int = 0;
+            loop (i < 4) { sc.push(.max(1, parse_scaled(toks[i], 10, 1, 200, 10))); i = i + 1; };
+            v.box_drawing_scale = sc;
+            cfg.vis = v;
+            return kv_ok(cfg);
+        } else { return kv_err(cfg, "box_drawing_scale requires 4 values"); };
+    } else {};
+    if (key == "modify_font") {
+        var toks: vec[str] = split_space_tokens(val);
+        if (.len(toks) >= 2) {
+            var mk: str = normalize_key(toks[0]);
+            var mv: int = parse_signed_int(toks[1], 0);
+            if (mk == "cell_width") { cfg.adjust_cell_w = mv; } else {};
+            if (mk == "cell_height") { cfg.adjust_cell_h = mv; } else {};
+            if (mk == "baseline") { cfg.adjust_baseline = mv; } else {};
+            if (mk == "underline_position") { v.underline_pos = mv; } else {};
+            if (mk == "underline_thickness") { v.underline_thick = .max(0, mv); } else {};
+            if (mk == "strikethrough_position") { v.strike_pos = mv; } else {};
+            if (mk == "strikethrough_thickness") { v.strike_thick = .max(0, mv); } else {};
+            cfg.vis = v;
+        } else {};
+        return kv_ok(cfg);
+    } else {};
+    if (key == "text_composition_strategy") {
+        return kv_ok(apply_text_comp_strategy(cfg, val));
+    } else {};
+    if (key == "text_fg_override_threshold") {
+        var t: str = std::strn::trim(val);
+        if (t == "0" or t == "none" or .len(t) == 0) {
+            v.text_fg_override_thresh_x10 = 0; v.text_fg_override_mode = 0;
+        } else {
+            if (std::strn::ends_with(t, "%")) {
+                var p: int = parse_scaled(std::strn::sub(t, 0, .len(t) - 1), 10, 0, 1000, 0);
+                v.text_fg_override_thresh_x10 = p; v.text_fg_override_mode = 2;
+            } else {
+                var r_tok: str = split_space_tokens(t)[0];
+                v.text_fg_override_thresh_x10 = parse_scaled(r_tok, 10, 0, 210, 0);
+                v.text_fg_override_mode = 1;
+            };
+        };
+        cfg.vis = v;
+        return kv_ok(cfg);
+    } else {};
+    if (key == "undercurl_style") {
+        v.undercurl_style = app::parse_undercurl_style(val, v.undercurl_style);
+        cfg.vis = v;
+        return kv_ok(cfg);
+    } else {};
+    if (key == "underline_exclusion") {
+        v.underline_exclusion = parse_bool(val, v.underline_exclusion);
+        cfg.vis = v;
+        return kv_ok(cfg);
+    } else {};
+    if (key == "background_image_linear") {
+        v.bg_image_linear = parse_bool(val, v.bg_image_linear);
+        cfg.vis = v;
+        return kv_ok(cfg);
+    } else {};
+    if (key == "background_tint_gaps") {
+        v.bg_tint_gaps_pct = parse_pct(val, 0, 100, v.bg_tint_gaps_pct);
+        cfg.vis = v;
+        return kv_ok(cfg);
+    } else {};
+    if (key == "cursor_shape_unfocused") {
+        v.cursor_shape_unfocused = app::parse_unfocused_cursor(normalize_key(val), v.cursor_shape_unfocused);
+        cfg.vis = v;
+        return kv_ok(cfg);
+    } else {};
+    if (key == "cursor_beam_thickness") {
+        v.cursor_beam_thick_x10 = parse_scaled(val, 10, 5, 200, v.cursor_beam_thick_x10);
+        cfg.vis = v;
+        return kv_ok(cfg);
+    } else {};
+    if (key == "cursor_underline_thickness") {
+        v.cursor_ul_thick_x10 = parse_scaled(val, 10, 5, 200, v.cursor_ul_thick_x10);
+        cfg.vis = v;
+        return kv_ok(cfg);
+    } else {};
+    if (key == "cursor_blink_interval") {
+        var toks: vec[str] = split_space_tokens(val);
+        if (.len(toks) >= 1) {
+            var ms: int = parse_duration_flex_ms(toks[0], 0 - 1);
+            if (ms >= 0) { v.cursor_blink_ms = ms; } else {};
+        } else {};
+        if (.len(toks) >= 2) { v.cursor_blink_ease = toks[1]; } else {};
+        cfg.vis = v;
+        return kv_ok(cfg);
+    } else {};
+    if (key == "cursor_trail_color") {
+        if (val == "none" or .len(val) == 0) { v.cursor_trail_color = 0 - 1; } else {
+            var rgb: int = parse_hex_rgb(val, 0 - 1);
+            if (rgb < 0) { return kv_err(cfg, "invalid cursor_trail_color: " + val); } else {};
+            v.cursor_trail_color = rgb;
+        };
+        cfg.vis = v;
+        return kv_ok(cfg);
+    } else {};
+    if (key == "url_color") {
+        var rgb: int = parse_hex_rgb(val, 0 - 1);
+        if (rgb < 0) { return kv_err(cfg, "invalid url_color: " + val); } else {};
+        v.url_color = rgb;
+        cfg.vis = v;
+        return kv_ok(cfg);
+    } else {};
+    if (key == "url_style") {
+        v.url_style = app::parse_url_style(normalize_key(val), v.url_style);
+        cfg.vis = v;
+        return kv_ok(cfg);
+    } else {};
+    if (key == "underline_hyperlinks") {
+        v.underline_hyperlinks = app::parse_hyperlink_ul(normalize_key(val), v.underline_hyperlinks);
+        cfg.vis = v;
+        return kv_ok(cfg);
+    } else {};
+    if (key == "show_hyperlink_targets") {
+        v.show_hyperlink_targets = val;
+        cfg.link_previews = val != "never" and val != "false" and val != "no";
+        cfg.vis = v;
+        return kv_ok(cfg);
+    } else {};
+    if (key == "mark1_foreground" or key == "mark2_foreground" or key == "mark3_foreground") {
+        var rgb: int = parse_hex_rgb(val, 0 - 1);
+        if (rgb < 0) { return kv_err(cfg, "invalid mark foreground: " + val); } else {};
+        if (key == "mark1_foreground") { v.mark1_fg = rgb; } else {};
+        if (key == "mark2_foreground") { v.mark2_fg = rgb; } else {};
+        if (key == "mark3_foreground") { v.mark3_fg = rgb; } else {};
+        cfg.vis = v;
+        return kv_ok(cfg);
+    } else {};
+    if (key == "palette_generate") {
+        v.palette_generate = app::parse_palette_generate(normalize_key(val), v.palette_generate);
+        cfg.vis = v;
+        return kv_ok(cfg);
+    } else {};
+    if (key == "window_logo_path") {
+        if (val == "none" or .len(val) == 0) { v.window_logo_path = ""; } else { v.window_logo_path = expand_tilde(val, home_dir); };
+        cfg.vis = v;
+        return kv_ok(cfg);
+    } else {};
+    if (key == "window_logo_position") {
+        v.window_logo_pos = app::parse_placement(val, v.window_logo_pos);
+        cfg.vis = v;
+        return kv_ok(cfg);
+    } else {};
+    if (key == "window_logo_alpha") {
+        v.window_logo_alpha = parse_pct(val, 0, 100, v.window_logo_alpha);
+        cfg.vis = v;
+        return kv_ok(cfg);
+    } else {};
+    if (key == "window_logo_scale") {
+        var toks: vec[str] = split_space_tokens(val);
+        if (.len(toks) >= 1) { v.window_logo_scale_w = .max(0, .min(100, std::strn::to_int(toks[0], 0))); } else {};
+        if (.len(toks) >= 2) { v.window_logo_scale_h = .max(0, .min(100, std::strn::to_int(toks[1], 0))); } else { v.window_logo_scale_h = 0; };
+        cfg.vis = v;
+        return kv_ok(cfg);
+    } else {};
+    if (key == "window_padding_width") {
+        v = parse_padding_edges(val, v);
+        cfg.padding = v.pad_left;
+        cfg.vis = v;
+        return kv_ok(cfg);
+    } else {};
+    if (key == "placement_strategy") {
+        v.placement_strategy = app::parse_placement(val, v.placement_strategy);
+        cfg.vis = v;
+        return kv_ok(cfg);
+    } else {};
+    if (key == "pixel_scroll") { v.pixel_scroll = parse_bool(val, v.pixel_scroll); cfg.vis = v; return kv_ok(cfg); } else {};
+    if (key == "momentum_scroll") { v.momentum_scroll = parse_bool(val, v.momentum_scroll); cfg.vis = v; return kv_ok(cfg); } else {};
+
+    var[mut] sb: app::ScrollbarStyle = v.sb;
+    if (key == "scrollbar_width") { sb.width_x10 = parse_scaled(val, 10, 1, 100, sb.width_x10); v.sb = sb; cfg.vis = v; return kv_ok(cfg); } else {};
+    if (key == "scrollbar_hover_width") { sb.hover_width_x10 = parse_scaled(val, 10, 1, 100, sb.hover_width_x10); v.sb = sb; cfg.vis = v; return kv_ok(cfg); } else {};
+    if (key == "scrollbar_handle_opacity") { sb.handle_opacity = parse_pct(val, 0, 100, sb.handle_opacity); v.sb = sb; cfg.vis = v; return kv_ok(cfg); } else {};
+    if (key == "scrollbar_radius") { sb.radius_x10 = parse_scaled(val, 10, 0, 100, sb.radius_x10); v.sb = sb; cfg.vis = v; return kv_ok(cfg); } else {};
+    if (key == "scrollbar_gap") { sb.gap_x10 = parse_scaled(val, 10, 0, 100, sb.gap_x10); v.sb = sb; cfg.vis = v; return kv_ok(cfg); } else {};
+    if (key == "scrollbar_min_handle_height") { sb.min_handle_height_x10 = parse_scaled(val, 10, 1, 200, sb.min_handle_height_x10); v.sb = sb; cfg.vis = v; return kv_ok(cfg); } else {};
+    if (key == "scrollbar_hitbox_expansion") { sb.hitbox_expansion_x10 = parse_scaled(val, 10, 0, 100, sb.hitbox_expansion_x10); v.sb = sb; cfg.vis = v; return kv_ok(cfg); } else {};
+    if (key == "scrollbar_track_opacity") { sb.track_opacity = parse_pct(val, 0, 100, sb.track_opacity); v.sb = sb; cfg.vis = v; return kv_ok(cfg); } else {};
+    if (key == "scrollbar_track_hover_opacity") { sb.track_hover_opacity = parse_pct(val, 0, 100, sb.track_hover_opacity); v.sb = sb; cfg.vis = v; return kv_ok(cfg); } else {};
+    if (key == "scrollbar_handle_color") {
+        if (val == "system" or val == "selection" or val == "foreground") { sb.handle_color = 0 - 1; } else {
+            var rgb: int = parse_hex_rgb(val, 0 - 1);
+            if (rgb >= 0) { sb.handle_color = rgb; } else {};
+        };
+        v.sb = sb; cfg.vis = v; return kv_ok(cfg);
+    } else {};
+    if (key == "scrollbar_track_color") {
+        if (val == "system" or val == "foreground") { sb.track_color = 0 - 1; } else {
+            var rgb: int = parse_hex_rgb(val, 0 - 1);
+            if (rgb >= 0) { sb.track_color = rgb; } else {};
+        };
+        v.sb = sb; cfg.vis = v; return kv_ok(cfg);
+    } else {};
+    if (key == "scrollbar_interactive") { sb.interactive = parse_bool(val, sb.interactive); v.sb = sb; cfg.vis = v; return kv_ok(cfg); } else {};
+    if (key == "scrollbar_jump_on_click") { sb.jump_on_click = parse_bool(val, sb.jump_on_click); v.sb = sb; cfg.vis = v; return kv_ok(cfg); } else {};
+    return { matched = false, ok = true, cfg = cfg, err = "" };
+};
+
+fun apply_kitty_kv(base: app::Config, key: str, val: str, home_dir: str): UxKvResult = {
+    var vr: UxKvResult = apply_kitty_visual_kv(base, key, val, home_dir);
+    if (vr.matched) { return vr; } else {};
+    var[mut] cfg: app::Config = base;
+    var[mut] b: app::BehaviorConfig = cfg.beh;
+
+    if (key == "scrollback_lines") { b.scrollback_lines = parse_signed_int(val, b.scrollback_lines); cfg.beh = b; return kv_ok(cfg); } else {};
+    if (key == "scrollback_pager_history_size") { b.scrollback_pager_history_mb = .max(0, std::strn::to_int(val, 0)); cfg.beh = b; return kv_ok(cfg); } else {};
+    if (key == "scrollback_fill_enlarged_window") { b.scrollback_fill_enlarged = parse_bool(val, b.scrollback_fill_enlarged); cfg.beh = b; return kv_ok(cfg); } else {};
+    if (key == "wheel_scroll_multiplier") {
+        b.wheel_scroll_mult_x10 = parse_signed_scaled(val, 10, 0 - 500, 500, b.wheel_scroll_mult_x10);
+        var abs_m: int = b.wheel_scroll_mult_x10 / 10;
+        if (abs_m > 0) { cfg.mouse_scroll_multiplier = .min(20, abs_m); } else {};
+        cfg.beh = b; return kv_ok(cfg);
+    } else {};
+    if (key == "wheel_scroll_min_lines") { b.wheel_scroll_min_lines = .max(0, std::strn::to_int(val, 1)); cfg.beh = b; return kv_ok(cfg); } else {};
+    if (key == "touch_scroll_multiplier") { b.touch_scroll_mult_x10 = parse_signed_scaled(val, 10, 0 - 500, 500, b.touch_scroll_mult_x10); cfg.beh = b; return kv_ok(cfg); } else {};
+
+    if (key == "mouse_hide_wait") {
+        var toks: vec[str] = split_space_tokens(val);
+        if (.len(toks) >= 1) {
+            var s0: str = toks[0];
+            if (std::strn::starts_with(s0, "-")) {
+                b.mouse_hide_wait_ms = 0 - 1;
+                cfg.mouse_hide_while_typing = true;
+            } else {
+                var ms: int = parse_duration_flex_ms(s0, 0);
+                b.mouse_hide_wait_ms = ms;
+                cfg.mouse_hide_while_typing = ms > 0;
+            };
+        } else {};
+        if (.len(toks) >= 2) { b.mouse_unhide_wait_ms = parse_duration_flex_ms(toks[1], 0); } else {};
+        cfg.beh = b; return kv_ok(cfg);
+    } else {};
+    if (key == "open_url_with") { b.open_url_with = val; cfg.beh = b; return kv_ok(cfg); } else {};
+    if (key == "url_prefixes") { b.url_prefixes = val; cfg.beh = b; return kv_ok(cfg); } else {};
+    if (key == "detect_urls") { b.detect_urls = parse_bool(val, b.detect_urls); cfg.beh = b; return kv_ok(cfg); } else {};
+    if (key == "url_excluded_characters") { b.url_excluded_chars = val; cfg.beh = b; return kv_ok(cfg); } else {};
+    if (key == "clear_selection_on_clipboard_loss") { b.clear_sel_on_clip_loss = parse_bool(val, b.clear_sel_on_clip_loss); cfg.beh = b; return kv_ok(cfg); } else {};
+    if (key == "strip_trailing_spaces") {
+        b.strip_trailing_spaces = app::parse_strip_spaces(normalize_key(val), b.strip_trailing_spaces);
+        cfg.clipboard_trim_trailing_spaces = b.strip_trailing_spaces != app::STRIP_SPACES_NEVER;
+        cfg.beh = b; return kv_ok(cfg);
+    } else {};
+    if (key == "select_by_word_characters_forward") { b.select_word_chars_fwd = val; cfg.beh = b; return kv_ok(cfg); } else {};
+    if (key == "click_interval") {
+        var ms: int = parse_duration_flex_ms(val, 0 - 1);
+        if (ms > 0) { cfg.click_repeat_interval = .max(100, .min(2000, ms)); } else {};
+        return kv_ok(cfg);
+    } else {};
+    if (key == "pointer_shape_when_grabbed") { b.pointer_shape_grabbed = val; cfg.beh = b; return kv_ok(cfg); } else {};
+    if (key == "default_pointer_shape") { b.default_pointer_shape = val; cfg.beh = b; return kv_ok(cfg); } else {};
+    if (key == "pointer_shape_when_dragging") { b.pointer_shape_dragging = val; cfg.beh = b; return kv_ok(cfg); } else {};
+    if (key == "drag_threshold") { b.drag_threshold = .max(1, std::strn::to_int(val, 4)); cfg.beh = b; return kv_ok(cfg); } else {};
+
+    if (key == "repaint_delay") { b.repaint_delay_ms = .max(0, std::strn::to_int(val, 10)); cfg.beh = b; return kv_ok(cfg); } else {};
+    if (key == "input_delay") { b.input_delay_ms = .max(0, std::strn::to_int(val, 3)); cfg.beh = b; return kv_ok(cfg); } else {};
+    if (key == "sync_to_monitor") { b.sync_to_monitor = parse_bool(val, b.sync_to_monitor); cfg.beh = b; return kv_ok(cfg); } else {};
+
+    if (key == "command_on_bell") { b.command_on_bell = val; cfg.beh = b; return kv_ok(cfg); } else {};
+    if (key == "bell_path") { b.bell_path = expand_tilde(val, home_dir); cfg.beh = b; return kv_ok(cfg); } else {};
+    if (key == "linux_bell_theme") { b.linux_bell_theme = val; cfg.beh = b; return kv_ok(cfg); } else {};
+
+    if (key == "remember_window_size") { b.remember_window_size = parse_bool(val, b.remember_window_size); cfg.beh = b; return kv_ok(cfg); } else {};
+    if (key == "initial_window_width") {
+        if (std::strn::ends_with(val, "c")) {
+            b.init_width_cells = .max(10, std::strn::to_int(std::strn::sub(val, 0, .len(val) - 1), 80));
+        } else {
+            var px: int = std::strn::to_int(val, 0);
+            if (px >= app::MIN_DIM and px <= app::MAX_DIM) { cfg.width = px; } else {};
+        };
+        cfg.beh = b; return kv_ok(cfg);
+    } else {};
+    if (key == "initial_window_height") {
+        if (std::strn::ends_with(val, "c")) {
+            b.init_height_cells = .max(4, std::strn::to_int(std::strn::sub(val, 0, .len(val) - 1), 24));
+        } else {
+            var px: int = std::strn::to_int(val, 0);
+            if (px >= app::MIN_DIM and px <= app::MAX_DIM) { cfg.height = px; } else {};
+        };
+        cfg.beh = b; return kv_ok(cfg);
+    } else {};
+    if (key == "hide_window_decorations") { b.hide_window_decorations = parse_bool(val, b.hide_window_decorations); cfg.beh = b; return kv_ok(cfg); } else {};
+    if (key == "resize_debounce_time") { b.resize_debounce_ms = parse_duration_flex_ms(split_space_tokens(val)[0], 100); cfg.beh = b; return kv_ok(cfg); } else {};
+    if (key == "resize_in_steps") { b.resize_in_steps = parse_bool(val, b.resize_in_steps); cfg.beh = b; return kv_ok(cfg); } else {};
+    if (key == "os_window_tag" or key == "name") { b.os_window_tag = val; cfg.beh = b; return kv_ok(cfg); } else {};
+    if (key == "start_as") { b.start_as = app::parse_start_as(normalize_key(val), b.start_as); cfg.beh = b; return kv_ok(cfg); } else {};
+    if (key == "grab_keyboard") { b.grab_keyboard = parse_bool(val, b.grab_keyboard); cfg.beh = b; return kv_ok(cfg); } else {};
+
+    if (key == "editor") { b.editor = val; cfg.beh = b; return kv_ok(cfg); } else {};
+    if (key == "close_on_child_death") { b.close_on_child_death = parse_bool(val, b.close_on_child_death); cfg.beh = b; return kv_ok(cfg); } else {};
+    if (key == "env") {
+        var[mut] es: vec[str] = b.env_overrides;
+        es.push(val);
+        b.env_overrides = es;
+        cfg.beh = b; return kv_ok(cfg);
+    } else {};
+    if (key == "filter_notification") {
+        var[mut] fn: vec[str] = b.filter_notifications;
+        fn.push(val);
+        b.filter_notifications = fn;
+        cfg.beh = b; return kv_ok(cfg);
+    } else {};
+    if (key == "exe_search_path") { b.exe_search_path = val; cfg.beh = b; return kv_ok(cfg); } else {};
+    if (key == "auto_reload_config") {
+        if (val == "false" or val == "no" or val == "0") { b.auto_reload_config_ms = 0; } else {
+            b.auto_reload_config_ms = .max(100, parse_duration_flex_ms(val, 1000));
+        };
+        cfg.beh = b; return kv_ok(cfg);
+    } else {};
+    if (key == "clipboard_control") {
+        b.clipboard_control = val;
+        cfg.clipboard_write = std::strn::contains(val, "write-clipboard") or std::strn::contains(val, "write-primary");
+        cfg.clipboard_read = std::strn::contains(val, "read-clipboard") or std::strn::contains(val, "read-primary");
+        cfg.beh = b; return kv_ok(cfg);
+    } else {};
+    if (key == "clipboard_max_size") { b.clipboard_max_size_mb = .max(0, std::strn::to_int(val, 512)); cfg.beh = b; return kv_ok(cfg); } else {};
+    if (key == "file_transfer_confirmation_bypass") {
+        var[mut] pws: vec[str] = b.file_transfer_bypass;
+        pws.push(val);
+        b.file_transfer_bypass = pws;
+        cfg.beh = b; return kv_ok(cfg);
+    } else {};
+    if (key == "allow_hyperlinks") { b.allow_hyperlinks = app::parse_allow_tri(normalize_key(val), b.allow_hyperlinks); cfg.beh = b; return kv_ok(cfg); } else {};
+    if (key == "allow_cloning") { b.allow_cloning = app::parse_allow_tri(normalize_key(val), b.allow_cloning); cfg.beh = b; return kv_ok(cfg); } else {};
+    if (key == "clone_source_strategies") { b.clone_source_strategies = val; cfg.beh = b; return kv_ok(cfg); } else {};
+    if (key == "terminfo_type") { b.terminfo_type = val; cfg.beh = b; return kv_ok(cfg); } else {};
+    if (key == "forward_stdio") { b.forward_stdio = parse_bool(val, b.forward_stdio); cfg.beh = b; return kv_ok(cfg); } else {};
+    if (key == "wayland_titlebar_color") { b.wayland_titlebar_color = val; cfg.beh = b; return kv_ok(cfg); } else {};
+    if (key == "wayland_enable_ime") { b.wayland_enable_ime = parse_bool(val, b.wayland_enable_ime); cfg.beh = b; return kv_ok(cfg); } else {};
+
+    if (key == "kitty_mod") { b.kitty_mod = val; cfg.beh = b; return kv_ok(cfg); } else {};
+    if (key == "remap_modifiers") { b.remap_modifiers = val; cfg.beh = b; return kv_ok(cfg); } else {};
+    if (key == "action_alias") {
+        var[mut] aa: vec[str] = b.action_aliases;
+        aa.push(val);
+        b.action_aliases = aa;
+        cfg.beh = b; return kv_ok(cfg);
+    } else {};
+    if (key == "kitten_alias") {
+        var[mut] ka: vec[str] = b.kitten_aliases;
+        ka.push(val);
+        b.kitten_aliases = ka;
+        cfg.beh = b; return kv_ok(cfg);
+    } else {};
+
+    return { matched = false, ok = true, cfg = cfg, err = "" };
+};

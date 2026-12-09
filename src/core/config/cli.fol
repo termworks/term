@@ -42,21 +42,28 @@ fun[exp] prescan_cli_args(args[bor]: vec[str], default_cfg_path: str): CliPreSca
     var[mut] i: int = 0;
     loop (i < n) {
         var a: str = args[i];
-        if (a == "-e" or a == "--command" or a == "--") { break; } else {};
+        if (a == "-e" or a == "--command" or a == "--execute" or a == "--") { break; } else {};
         if ((std::strn::starts_with(a, "+") or a == "@") and sub_idx < 0) {
             sub_idx = i;
             i = i + 1;
         } else {
             if (a == "-h" or a == "--help") { want_help = true; } else {};
-            if (a == "-V" or a == "--version") { want_version = true; } else {};
+            if (a == "-V" or a == "-v" or a == "--version") { want_version = true; } else {};
             if (a == "--noplugin") { noplugin = true; } else {};
             if (a == "--clean") { clean = true; noplugin = true; } else {};
             if ((a == "-c" or a == "--config") and i + 1 < n) {
-                cfg_path = args[i + 1];
+                var cp: str = args[i + 1];
+                if (cp == "NONE" or cp == "none") {
+                    clean = true;
+                    noplugin = true;
+                } else {
+                    cfg_path = cp;
+                };
                 i = i + 2;
             } else {
                 if (std::strn::starts_with(a, "--config=")) {
-                    cfg_path = std::strn::sub(a, 9, .len(a) - 9);
+                    var cp: str = std::strn::sub(a, 9, .len(a) - 9);
+                    if (cp == "NONE" or cp == "none") { clean = true; noplugin = true; } else { cfg_path = cp; };
                 } else {};
                 i = i + 1;
             };
@@ -97,7 +104,7 @@ fun[exp] apply_cli_args(base: app::Config, args[bor]: vec[str], home_dir: str): 
     var[mut] i: int = 0;
     loop (i < n) {
         var arg: str = args[i];
-        if (arg == "-e" or arg == "--command" or arg == "--") {
+        if (arg == "-e" or arg == "--command" or arg == "--execute" or arg == "--") {
             if (i + 1 < n) {
                 var[mut] eargs: vec[str] = {};
                 var[mut] j: int = i + 1;
@@ -111,107 +118,210 @@ fun[exp] apply_cli_args(base: app::Config, args[bor]: vec[str], home_dir: str): 
             };
             break;
         } else {};
+
+        var[mut] adv: int = 0;
+
         if (arg == "-c" or arg == "--config") {
-            i = i + 2;
-        } else {
-            if (std::strn::starts_with(arg, "--config=") or arg == "--noplugin" or arg == "--clean") {
-                i = i + 1;
+            if (i + 1 < n) {
+                var cp: str = args[i + 1];
+                if (cp != "NONE" and cp != "none") {
+                    var[mut] b0: app::BehaviorConfig = cfg.beh;
+                    var[mut] ec: vec[str] = b0.extra_config_paths;
+                    ec.push(cp);
+                    b0.extra_config_paths = ec;
+                    cfg.beh = b0;
+                } else {};
+            } else {};
+            adv = 2;
+        } else {};
+        if (adv == 0 and (std::strn::starts_with(arg, "--config=") or arg == "--noplugin" or arg == "--clean")) {
+            adv = 1;
+        } else {};
+        if (adv == 0 and (arg == "-o" or arg == "--override")) {
+            if (i + 1 >= n) { return { cfg = cfg, overrides = overrides, ok = false, err = "missing value for " + arg }; } else {};
+            var ov: str = args[i + 1];
+            var eq_o: int = std::strn::find(ov, "=");
+            if (eq_o <= 0) { return { cfg = cfg, overrides = overrides, ok = false, err = "override expects key=val: " + ov }; } else {};
+            var ok_k: str = normalize_key(std::strn::sub(ov, 0, eq_o));
+            var ok_v: str = std::strn::sub(ov, eq_o + 1, .len(ov) - eq_o - 1);
+            var ro: UxKvResult = apply_kv_core(cfg, ok_k, ok_v, home_dir, false);
+            if (not ro.matched or not ro.ok) {
+                var[mut] em: str = ro.err;
+                if (.len(em) == 0) { em = "unknown override: " + ok_k; } else {};
+                return { cfg = cfg, overrides = overrides, ok = false, err = em };
+            } else {};
+            cfg = ro.cfg;
+            overrides.push(ok_k + "=" + ok_v);
+            adv = 2;
+        } else {};
+        if (adv == 0 and arg == "-T" and i + 1 < n) {
+            cfg.title = args[i + 1];
+            var[mut] bt: app::BehaviorConfig = cfg.beh;
+            bt.title_locked = true;
+            cfg.beh = bt;
+            overrides.push("title=" + args[i + 1]);
+            adv = 2;
+        } else {};
+        if (adv == 0 and (arg == "-d" or arg == "--directory") and i + 1 < n) {
+            var wd: str = expand_tilde(args[i + 1], home_dir);
+            cfg.working_directory = wd;
+            overrides.push("working_directory=" + wd);
+            adv = 2;
+        } else {};
+        if (adv == 0 and (arg == "-1" or arg == "--single-instance")) {
+            var[mut] ins: app::InstanceConfig = cfg.instance;
+            ins.single_instance = true;
+            cfg.instance = ins;
+            overrides.push("single_instance=true");
+            adv = 1;
+        } else {};
+        if (adv == 0 and arg == "--detach") {
+            var[mut] bd: app::BehaviorConfig = cfg.beh;
+            bd.detach = true;
+            cfg.beh = bd;
+            adv = 1;
+        } else {};
+        if (adv == 0 and arg == "--detached-log" and i + 1 < n) {
+            var[mut] bd: app::BehaviorConfig = cfg.beh;
+            bd.detached_log = expand_tilde(args[i + 1], home_dir);
+            cfg.beh = bd;
+            adv = 2;
+        } else {};
+        if (adv == 0 and arg == "--hold") {
+            var[mut] bh: app::BehaviorConfig = cfg.beh;
+            bh.hold = true;
+            cfg.beh = bh;
+            adv = 1;
+        } else {};
+        if (adv == 0 and arg == "--wait-for-single-instance-window-close") {
+            var[mut] bw: app::BehaviorConfig = cfg.beh;
+            bw.wait_for_si_close = true;
+            cfg.beh = bw;
+            adv = 1;
+        } else {};
+        if (adv == 0 and arg == "--grab-keyboard") {
+            var[mut] bg: app::BehaviorConfig = cfg.beh;
+            bg.grab_keyboard = true;
+            cfg.beh = bg;
+            adv = 1;
+        } else {};
+        if (adv == 0 and arg == "--dump-commands") {
+            var[mut] bdc: app::BehaviorConfig = cfg.beh;
+            bdc.dump_commands = true;
+            cfg.beh = bdc;
+            adv = 1;
+        } else {};
+        if (adv == 0 and arg == "--replay-commands" and i + 1 < n) {
+            var[mut] brc: app::BehaviorConfig = cfg.beh;
+            brc.replay_commands = expand_tilde(args[i + 1], home_dir);
+            cfg.beh = brc;
+            adv = 2;
+        } else {};
+        if (adv == 0 and arg == "--dump-bytes" and i + 1 < n) {
+            var[mut] bdb: app::BehaviorConfig = cfg.beh;
+            bdb.dump_bytes = expand_tilde(args[i + 1], home_dir);
+            cfg.beh = bdb;
+            adv = 2;
+        } else {};
+        if (adv == 0 and (arg == "--debug-rendering" or arg == "--debug-gl")) {
+            var[mut] bdr: app::BehaviorConfig = cfg.beh;
+            bdr.debug_rendering = true;
+            cfg.beh = bdr;
+            adv = 1;
+        } else {};
+        if (adv == 0 and (arg == "--debug-input" or arg == "--debug-keyboard")) {
+            var[mut] bdi: app::BehaviorConfig = cfg.beh;
+            bdi.debug_input = true;
+            cfg.beh = bdi;
+            adv = 1;
+        } else {};
+        if (adv == 0 and arg == "--debug-font-fallback") {
+            var[mut] bdf: app::BehaviorConfig = cfg.beh;
+            bdf.debug_font_fallback = true;
+            cfg.beh = bdf;
+            adv = 1;
+        } else {};
+        if (adv == 0 and arg == "--kms") {
+            cfg.kms_mode = true;
+            adv = 1;
+        } else {};
+        if (adv == 0 and arg == "--login") {
+            cfg.login_mode = true;
+            adv = 1;
+        } else {};
+        if (adv == 0 and arg == "--vt" and i + 1 < n) {
+            cfg.vt_num = std::strn::to_int(args[i + 1], 0);
+            adv = 2;
+        } else {};
+        if (adv == 0 and arg == "--quick-terminal") {
+            var[mut] q: app::QuickTermConfig = cfg.quick;
+            q.enabled = true;
+            cfg.quick = q;
+            overrides.push("quick_terminal=true");
+            adv = 1;
+        } else {};
+        if (adv == 0 and arg == "--panel") {
+            var[mut] q: app::QuickTermConfig = cfg.quick;
+            q.enabled = true;
+            q.panel = true;
+            q.layer = app::LAYER_TOP;
+            cfg.quick = q;
+            overrides.push("panel=true");
+            adv = 1;
+        } else {};
+        if (adv == 0 and arg == "--no-single-instance") {
+            var[mut] ins: app::InstanceConfig = cfg.instance;
+            ins.single_instance = false;
+            cfg.instance = ins;
+            overrides.push("single_instance=false");
+            adv = 1;
+        } else {};
+        if (adv == 0 and arg == "--systemd-scope") {
+            var[mut] ins: app::InstanceConfig = cfg.instance;
+            ins.systemd_scope = true;
+            cfg.instance = ins;
+            overrides.push("systemd_scope=true");
+            adv = 1;
+        } else {};
+        if (adv == 0 and std::strn::starts_with(arg, "--") and .len(arg) > 2) {
+            var raw_opt: str = std::strn::sub(arg, 2, .len(arg) - 2);
+            var eq: int = std::strn::find(raw_opt, "=");
+            var[mut] key: str = "";
+            var[mut] val: str = "";
+            if (eq > 0) {
+                key = normalize_key(std::strn::sub(raw_opt, 0, eq));
+                val = std::strn::sub(raw_opt, eq + 1, .len(raw_opt) - eq - 1);
+                adv = 1;
             } else {
-                if (arg == "--kms") {
-                    cfg.kms_mode = true;
-                    i = i + 1;
+                key = normalize_key(raw_opt);
+                if (i + 1 < n) {
+                    val = args[i + 1];
+                    adv = 2;
                 } else {
-                    if (arg == "--login") {
-                        cfg.login_mode = true;
-                        i = i + 1;
-                    } else {
-                        if (arg == "--vt" and i + 1 < n) {
-                            cfg.vt_num = std::strn::to_int(args[i + 1], 0);
-                            i = i + 2;
-                        } else {
-                            if (arg == "-d" and i + 1 < n) {
-                                var wd: str = expand_tilde(args[i + 1], home_dir);
-                                cfg.working_directory = wd;
-                                overrides.push("working_directory=" + wd);
-                                i = i + 2;
-                            } else {
-                                if (arg == "--quick-terminal") {
-                                    var[mut] q: app::QuickTermConfig = cfg.quick;
-                                    q.enabled = true;
-                                    cfg.quick = q;
-                                    overrides.push("quick_terminal=true");
-                                    i = i + 1;
-                                } else {
-                                    if (arg == "--panel") {
-                                        var[mut] q: app::QuickTermConfig = cfg.quick;
-                                        q.enabled = true;
-                                        q.panel = true;
-                                        q.layer = app::LAYER_TOP;
-                                        cfg.quick = q;
-                                        overrides.push("panel=true");
-                                        i = i + 1;
-                                    } else {
-                                        if (arg == "--single-instance") {
-                                            var[mut] ins: app::InstanceConfig = cfg.instance;
-                                            ins.single_instance = true;
-                                            cfg.instance = ins;
-                                            overrides.push("single_instance=true");
-                                            i = i + 1;
-                                        } else {
-                                            if (arg == "--no-single-instance") {
-                                                var[mut] ins: app::InstanceConfig = cfg.instance;
-                                                ins.single_instance = false;
-                                                cfg.instance = ins;
-                                                overrides.push("single_instance=false");
-                                                i = i + 1;
-                                            } else {
-                                                if (arg == "--systemd-scope") {
-                                                    var[mut] ins: app::InstanceConfig = cfg.instance;
-                                                    ins.systemd_scope = true;
-                                                    cfg.instance = ins;
-                                                    overrides.push("systemd_scope=true");
-                                                    i = i + 1;
-                                                } else {
-                                                    if (std::strn::starts_with(arg, "--") and .len(arg) > 2) {
-                                                        var raw_opt: str = std::strn::sub(arg, 2, .len(arg) - 2);
-                                                        var eq: int = std::strn::find(raw_opt, "=");
-                                                        var[mut] key: str = "";
-                                                        var[mut] val: str = "";
-                                                        var[mut] adv: int = 1;
-                                                        if (eq > 0) {
-                                                            key = normalize_key(std::strn::sub(raw_opt, 0, eq));
-                                                            val = std::strn::sub(raw_opt, eq + 1, .len(raw_opt) - eq - 1);
-                                                            adv = 1;
-                                                        } else {
-                                                            key = normalize_key(raw_opt);
-                                                            if (i + 1 < n) {
-                                                                val = args[i + 1];
-                                                                adv = 2;
-                                                            } else {
-                                                                return { cfg = cfg, overrides = overrides, ok = false, err = "missing value for " + arg };
-                                                            };
-                                                        };
-                                                        var r: UxKvResult = apply_kv_core(cfg, key, val, home_dir, false);
-                                                        if (not r.matched) {
-                                                            return { cfg = cfg, overrides = overrides, ok = false, err = "unknown option: " + arg };
-                                                        } else {};
-                                                        cfg = r.cfg;
-                                                        overrides.push(key + "=" + val);
-                                                        i = i + adv;
-                                                    } else {
-                                                        return { cfg = cfg, overrides = overrides, ok = false, err = "unknown option: " + arg };
-                                                    };
-                                                };
-                                            };
-                                        };
-                                    };
-                                };
-                            };
-                        };
-                    };
+                    return { cfg = cfg, overrides = overrides, ok = false, err = "missing value for " + arg };
                 };
             };
-        };
+            var r: UxKvResult = apply_kv_core(cfg, key, val, home_dir, false);
+            if (not r.matched) {
+                return { cfg = cfg, overrides = overrides, ok = false, err = "unknown option: " + arg };
+            } else {};
+            cfg = r.cfg;
+            overrides.push(key + "=" + val);
+        } else {};
+        if (adv == 0) {
+            if (not std::strn::starts_with(arg, "-")) {
+                var[mut] eargs: vec[str] = {};
+                var[mut] j: int = i;
+                loop (j < n) {
+                    eargs.push(args[j]);
+                    j = j + 1;
+                };
+                cfg.exec_args = eargs;
+                break;
+            } else {};
+            return { cfg = cfg, overrides = overrides, ok = false, err = "unknown option: " + arg };
+        } else {};
+        i = i + adv;
     };
     return { cfg = cfg, overrides = overrides, ok = true, err = "" };
 };
