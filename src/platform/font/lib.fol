@@ -12,10 +12,10 @@ con[exp] GLYPH_COLOR: int = 2;
 con[exp] MAX_LIGATURE_SPAN: int = 8;
 
 con MAX_FALLBACKS: int = 16;
-con MAX_FEATURES: int = 32;
+con MAX_FEATURES: int = 64;
 con MAX_VARIATIONS: int = 16;
-con MAX_SYMMAP: int = 64;
-con MAX_NARROW: int = 64;
+con MAX_SYMMAP: int = 256;
+con MAX_NARROW: int = 256;
 
 con FT_FACE_FLAG_SCALABLE: int = 1;
 con FT_FACE_FLAG_COLOR: int = 16384;
@@ -60,6 +60,7 @@ typ SymbolMapEntry: rec = {
 typ NarrowRange: rec = {
     lo: int,
     hi: int,
+    width_cells: int,
 };
 
 typ SelectedFace: rec = {
@@ -104,7 +105,14 @@ typ[exp] FontFace: rec = {
     adj_cell_h: int,
     adj_baseline: int,
     features: vec[hb::hb_feature_t],
+    scoped_features: vec[ScopedFeatureRule],
     variations_spec: str,
+    bold_font: str,
+    italic_font: str,
+    bold_italic_font: str,
+    force_ltr: bol,
+    size_pt_x10: int,
+    dpi: int,
     sym_map: vec[SymbolMapEntry],
     narrow_ranges: vec[NarrowRange],
     fb0: opt[ft::FtFace],
@@ -171,7 +179,14 @@ fun empty_font_face(): FontFace = {
         adj_cell_h = 0,
         adj_baseline = 0,
         features = {},
+        scoped_features = {},
         variations_spec = "",
+        bold_font = "auto",
+        italic_font = "auto",
+        bold_italic_font = "auto",
+        force_ltr = false,
+        size_pt_x10 = 150,
+        dpi = 96,
         sym_map = {},
         narrow_ranges = {},
         fb0 = nil,
@@ -251,7 +266,7 @@ pro[exp] open(family: str, px_size: int): FontFace = {
     f.family = fam;
     f.px_size = px_size;
 
-    var base_m: FcMatchPath = resolve_font_path(fam, FC_WEIGHT_REGULAR, FC_SLANT_ROMAN, 0);
+    var base_m: FcMatchPath = resolve_font_spec_path(fam, FC_WEIGHT_REGULAR, FC_SLANT_ROMAN);
     if (not base_m.ok) { return [mov]f; } else {};
     f.base_path = base_m.path;
     f.base_index = base_m.index;
@@ -328,7 +343,7 @@ pro[exp] set_family(f[mut, bor]: FontFace, family: str): int = {
     if (not f.ok) { return 0 - 1; } else {};
     var[mut] fam: str = family;
     if (.len(fam) == 0) { fam = "monospace"; } else {};
-    var m: FcMatchPath = resolve_font_path(fam, FC_WEIGHT_REGULAR, FC_SLANT_ROMAN, 0);
+    var m: FcMatchPath = resolve_font_spec_path(fam, FC_WEIGHT_REGULAR, FC_SLANT_ROMAN);
     if (not m.ok) { return 0 - 1; } else {};
 
     var px: int = f.px_size;
@@ -364,8 +379,63 @@ pro[exp] set_family(f[mut, bor]: FontFace, family: str): int = {
 
 pro[exp] set_features(f[mut, bor]: FontFace, features: str): non = {
     if (not f.ok) { return; } else {};
-    f.features = parse_features(features);
+    f.scoped_features = parse_scoped_features(features);
+    var[mut] global_spec: str = "";
+    var[mut] i: int = 0;
+    loop (i < .len(f.scoped_features)) {
+        if (.len(f.scoped_features[i].ps_name) == 0) {
+            if (.len(global_spec) > 0) { global_spec = global_spec + " "; } else {};
+            global_spec = global_spec + f.scoped_features[i].spec;
+        } else {};
+        i = i + 1;
+    };
+    f.features = parse_features(global_spec);
     return;
+};
+
+pro[exp] set_style_fonts(f[mut, bor]: FontFace, bold: str, italic: str, bold_italic: str): non = {
+    if (not f.ok) { return; } else {};
+    var[mut] b: str = bold;
+    var[mut] it: str = italic;
+    var[mut] bi: str = bold_italic;
+    if (.len(b) == 0) { b = "auto"; } else {};
+    if (.len(it) == 0) { it = "auto"; } else {};
+    if (.len(bi) == 0) { bi = "auto"; } else {};
+    if (b == f.bold_font and it == f.italic_font and bi == f.bold_italic_font) { return; } else {};
+    f.bold_font = b;
+    f.italic_font = it;
+    f.bold_italic_font = bi;
+    load_style_variants(f);
+    if (.len(f.variations_spec) > 0) { apply_hb_variations_all(f); } else {};
+    refresh_hb_ok(f);
+    return;
+};
+
+pro[exp] set_force_ltr(f[mut, bor]: FontFace, force_ltr: bol): non = {
+    f.force_ltr = force_ltr;
+    return;
+};
+
+pro[exp] set_size_pt(f[mut, bor]: FontFace, pt_x10: int, dpi: int): int = {
+    if (not f.ok or pt_x10 < 40 or pt_x10 > 2000) { return 0 - 1; } else {};
+    var eff_dpi: int = .max(48, .min(600, dpi));
+    var px: int = .max(8, .min(256, ((pt_x10 * eff_dpi) + 360) / 720));
+    f.size_pt_x10 = pt_x10;
+    f.dpi = eff_dpi;
+    var[mut] sized: bol = false;
+    when (f.face0) { on (base) { sized = apply_face_char_size([bor]base, pt_x10, eff_dpi); } * {} };
+    if (not sized) { return set_size(f, px); } else {};
+    f.px_size = px;
+    when (f.hb0) { on (hf) { sync_hb_font_handle([bor]hf, px); } * {} };
+    when (f.face1) { on (sf) { var ok1: bol = apply_face_char_size([bor]sf, pt_x10, eff_dpi); } * {} };
+    when (f.hb1) { on (hf) { sync_hb_font_handle([bor]hf, px); } * {} };
+    when (f.face2) { on (sf) { var ok2: bol = apply_face_char_size([bor]sf, pt_x10, eff_dpi); } * {} };
+    when (f.hb2) { on (hf) { sync_hb_font_handle([bor]hf, px); } * {} };
+    when (f.face3) { on (sf) { var ok3: bol = apply_face_char_size([bor]sf, pt_x10, eff_dpi); } * {} };
+    when (f.hb3) { on (hf) { sync_hb_font_handle([bor]hf, px); } * {} };
+    fb_resize_all(f, px);
+    update_font_metrics(f);
+    return 0;
 };
 
 pro[exp] set_variations(f[mut, bor]: FontFace, variations: str): non = {
@@ -378,7 +448,12 @@ pro[exp] set_variations(f[mut, bor]: FontFace, variations: str): non = {
 
 pro[exp] set_symbol_map(f[mut, bor]: FontFace, symbol_map: str, narrow_symbols: str): non = {
     if (not f.ok) { return; } else {};
-    f.sym_map = parse_symbol_map_entries(symbol_map);
+    var[mut] entries: vec[SymbolMapEntry] = parse_symbol_map_entries(symbol_map);
+    var nf: str = discover_nerd_font_family();
+    if (.len(nf) > 0 and .len(entries) < MAX_SYMMAP) {
+        entries.push({ lo = 0xE000, hi = 0xF8FF, family = nf });
+    } else {};
+    f.sym_map = entries;
     f.narrow_ranges = parse_narrow_ranges(narrow_symbols);
     clear_fallback_faces(f);
     return;
@@ -416,15 +491,21 @@ fun[exp] has_custom_features(f[bor]: FontFace): bol = {
     return f.ok and .len(f.features) > 0;
 };
 
-fun[exp] is_narrow_symbol(f[bor]: FontFace, cp: int): bol = {
-    if (not f.ok or cp < 0) { return false; } else {};
+fun[exp] narrow_symbol_width(f[bor]: FontFace, cp: int): int = {
+    if (not f.ok or cp < 0) { return 0; } else {};
     var n: int = .len(f.narrow_ranges);
     var[mut] i: int = 0;
     loop (i < n) {
-        if (cp >= f.narrow_ranges[i].lo and cp <= f.narrow_ranges[i].hi) { return true; } else {};
+        if (cp >= f.narrow_ranges[i].lo and cp <= f.narrow_ranges[i].hi) {
+            return .max(1, f.narrow_ranges[i].width_cells);
+        } else {};
         i = i + 1;
     };
-    return false;
+    return 0;
+};
+
+fun[exp] is_narrow_symbol(f[bor]: FontFace, cp: int): bol = {
+    return narrow_symbol_width(f, cp) == 1;
 };
 
 pro[exp] primary_has_cp(f[mut, bor]: FontFace, cp: int, style: int): int = {

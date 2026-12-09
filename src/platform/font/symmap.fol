@@ -95,6 +95,14 @@ pro apply_face_size(face[bor]: ft::FtFace, px: int): bol = {
     return false;
 };
 
+pro apply_face_char_size(face[bor]: ft::FtFace, pt_x10: int, dpi: int): bol = {
+    var pt266: int = (pt_x10 * 64) / 10;
+    var udpi: u32 = f_to_u32(dpi);
+    if (ft::FT_Set_Char_Size(face, 0, pt266, udpi, udpi) == 0) { return true; } else {};
+    var px: int = .max(8, ((pt_x10 * dpi) + 360) / 720);
+    return apply_face_size(face, px);
+};
+
 // Recompute cell width, height, and baseline from the base FreeType face.
 pro update_font_metrics(f[mut, bor]: FontFace): non = {
     var px: int = f.px_size;
@@ -190,8 +198,17 @@ pro load_style_variants(f[mut, bor]: FontFace): non = {
 
     var[mut] s: int = 1;
     loop (s < 4) {
-        var m: FcMatchPath = resolve_font_path(fam, weights[s], slants[s], 0);
-        if (m.ok and (m.path != bp or m.index != bi)) {
+        var[mut] explicit_spec: str = "auto";
+        if (s == 1) { explicit_spec = f.bold_font; } else {};
+        if (s == 2) { explicit_spec = f.italic_font; } else {};
+        if (s == 3) { explicit_spec = f.bold_italic_font; } else {};
+        var[mut] m: FcMatchPath = empty_fc_match();
+        if (.len(explicit_spec) > 0 and explicit_spec != "auto") {
+            m = resolve_font_spec_path(explicit_spec, weights[s], slants[s]);
+        } else {
+            m = resolve_font_spec_path(fam, weights[s], slants[s]);
+        };
+        if (m.ok and (m.path != bp or m.index != bi or (explicit_spec != "auto" and .len(explicit_spec) > 0))) {
             var[mut] vf_opt: opt[ft::FtFace] = nil;
             when (f.lib) { on (lib) { vf_opt = try_ft_new_face([bor]lib, m.path, m.index); } * {} };
             var[mut] sized: bol = false;
@@ -264,13 +281,13 @@ fun parse_cp_range(raw[bor]: vec[u8], start: int, end: int): NarrowRange = {
     if (dash >= 0) {
         var a: int = parse_cp_token(raw, start, dash);
         var b: int = parse_cp_token(raw, dash + 1, end);
-        if (a < 0 or b < 0) { return { lo = 0 - 1, hi = 0 - 1 }; } else {};
-        if (b < a) { return { lo = b, hi = a }; } else {};
-        return { lo = a, hi = b };
+        if (a < 0 or b < 0) { return { lo = 0 - 1, hi = 0 - 1, width_cells = 1 }; } else {};
+        if (b < a) { return { lo = b, hi = a, width_cells = 1 }; } else {};
+        return { lo = a, hi = b, width_cells = 1 };
     } else {};
     var single: int = parse_cp_token(raw, start, end);
-    if (single < 0) { return { lo = 0 - 1, hi = 0 - 1 }; } else {};
-    return { lo = single, hi = single };
+    if (single < 0) { return { lo = 0 - 1, hi = 0 - 1, width_cells = 1 }; } else {};
+    return { lo = single, hi = single, width_cells = 1 };
 };
 
 fun bytes_slice_str(raw[bor]: vec[u8], start: int, end: int): str = {
@@ -333,17 +350,26 @@ fun parse_narrow_ranges(narrow_symbols: str): vec[NarrowRange] = {
         var le: int = p;
         if (p < n) { p = p + 1; } else {};
         var[mut] eq: int = le;
+        var[mut] width_c: int = 1;
         var[mut] q: int = ls;
         loop (q < le and eq == le) {
-            if (f_u8_i(raw[q]) == 61) { eq = q; } else {};
+            if (f_u8_i(raw[q]) == 61 or f_u8_i(raw[q]) == 32) { eq = q; } else {};
             q = q + 1;
         };
+        if (eq < le) {
+            var tail_w: str = std::strn::trim(bytes_slice_str([bor]raw, eq + 1, le));
+            var parsed_w: int = std::strn::to_int(tail_w, 1);
+            if (parsed_w >= 1 and parsed_w <= 8) { width_c = parsed_w; } else {};
+        } else {};
         var[mut] rp: int = ls;
         loop (rp < eq and .len(out) < MAX_NARROW) {
             var rs: int = rp;
             loop (rp < eq and f_u8_i(raw[rp]) != 44) { rp = rp + 1; };
-            var rng: NarrowRange = parse_cp_range([bor]raw, rs, rp);
-            if (rng.lo >= 0) { out.push(rng); } else {};
+            var[mut] rng: NarrowRange = parse_cp_range([bor]raw, rs, rp);
+            if (rng.lo >= 0) {
+                rng.width_cells = width_c;
+                out.push(rng);
+            } else {};
             if (rp < eq) { rp = rp + 1; } else {};
         };
     };
