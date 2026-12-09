@@ -1,16 +1,27 @@
 {
-  description = "term FOL development shell";
+  description = "term GPU-accelerated terminal emulator in FOL";
+
+  nixConfig = {
+    extra-substituters = [ "https://cache.bresilla.com/bresilla" ];
+    extra-trusted-public-keys = [
+      "bresilla:zsecaZYIrjCJQS4AuGPmEVU5PRkiMmB/Mds3KaCzTvE="
+    ];
+  };
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs?rev=4c1018dae018162ec878d42fec712642d214fdfa";
     flake-utils.url = "github:numtide/flake-utils";
     nixgl.url = "github:nix-community/nixGL";
     fol.url = "github:fol-lang/fol?rev=248cf4532882080166322de1fc1a8d146a46e42b";
+    luna = {
+      url = "github:fol-libs/luna?rev=2e7d75a9921b50b01e9f171b851d6fa10fc1db6b";
+      flake = false;
+    };
   };
 
   outputs =
-    { nixpkgs, flake-utils, nixgl, fol, ... }:
-    flake-utils.lib.eachDefaultSystem (
+    { nixpkgs, flake-utils, nixgl, fol, luna, ... }:
+    flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" ] (
       system:
       let
         overlays = [
@@ -29,6 +40,133 @@
             allowUnfree = true;
             nvidia.acceptLicense = true;
           };
+        };
+
+        lib = pkgs.lib;
+        folPkg = fol.packages.${system}.default;
+        version = builtins.head (builtins.match
+          ''.*build\.meta\(\{[[:space:]]*name[[:space:]]*=[[:space:]]*"term",[[:space:]]*version[[:space:]]*=[[:space:]]*"([^"]+)".*''
+          (builtins.readFile ./build.fol));
+
+        src = lib.fileset.toSource {
+          root = ./.;
+          fileset = lib.fileset.unions [
+            ./build.fol
+            ./binds.fol
+            ./src
+            ./test
+            ./config
+            ./share
+            ./README.md
+            ./LICENSE
+          ];
+        };
+
+        runtimeLibs = with pkgs; [
+          libxkbcommon
+          freetype
+          fontconfig.lib
+          harfbuzz
+          libglvnd
+          libgbm
+          libdrm
+          seatd
+          udev
+          zlib
+          libjpeg_turbo
+        ];
+
+        buildLibs = with pkgs; [
+          libxkbcommon
+          freetype
+          fontconfig
+          harfbuzz
+          libglvnd
+          libgbm
+          libdrm
+          seatd
+          udev
+          zlib
+          libjpeg_turbo
+        ];
+
+        term = pkgs.stdenv.mkDerivation {
+          pname = "term";
+          inherit version src;
+
+          nativeBuildInputs = [
+            folPkg
+            pkgs.pkg-config
+            pkgs.patchelf
+            pkgs.ncurses
+          ];
+          buildInputs = buildLibs;
+
+          dontConfigure = true;
+
+          buildPhase = ''
+            runHook preBuild
+            export HOME="$TMPDIR/home"
+            mkdir -p "$HOME"
+            cp -r ${luna} "$TMPDIR/luna"
+            chmod -R u+w "$TMPDIR/luna"
+            awk -v target="$TMPDIR/luna" '
+              /alias = "luna",/ { in_luna = 1 }
+              in_luna && /source = "git",/ { sub(/source = "git",/, "source = \"loc\",") }
+              in_luna && /target = / { sub(/target = "[^"]*",/, "target = \"" target "\",") }
+              in_luna && /version = / { next }
+              in_luna && /\}\);/ { in_luna = 0 }
+              { print }
+            ' build.fol > build.fol.tmp
+            mv build.fol.tmp build.fol
+            tic -x -o share/terminfo share/terminfo/xterm-term.terminfo
+            fol code --profile release build
+            runHook postBuild
+          '';
+
+          doCheck = true;
+          checkPhase = ''
+            runHook preCheck
+            fol code test
+            runHook postCheck
+          '';
+
+          installPhase = ''
+            runHook preInstall
+            install -Dm755 .fol/install/bin/term "$out/bin/term"
+            install -Dm644 share/terminfo/x/xterm-term "$out/share/terminfo/x/xterm-term"
+            mkdir -p "$out/share/term"
+            cp -r config share/shell-integration "$out/share/term/"
+            runHook postInstall
+          '';
+
+          postFixup = ''
+            existingRpath="$(patchelf --print-rpath "$out/bin/term" || true)"
+            patchelf --set-rpath "/run/opengl-driver/lib:${lib.makeLibraryPath runtimeLibs}''${existingRpath:+:$existingRpath}" "$out/bin/term"
+          '';
+
+          doInstallCheck = true;
+          installCheckPhase = ''
+            runHook preInstallCheck
+            "$out/bin/term" --version | grep -q "${version}"
+            "$out/bin/term" --help > /dev/null
+            "$out/bin/term" +validate-config -c "$out/share/term/config/init.lua"
+            runHook postInstallCheck
+          '';
+
+          meta = {
+            description = "GPU-accelerated terminal emulator written in FOL";
+            homepage = "https://github.com/termworks/term";
+            license = lib.licenses.mit;
+            mainProgram = "term";
+            platforms = [ "x86_64-linux" "aarch64-linux" ];
+          };
+        };
+
+        termApp = {
+          type = "app";
+          program = "${term}/bin/term";
+          meta.description = "Run term";
         };
 
         nvidiaVersion = builtins.getEnv "NVIDIA_VERSION";
@@ -81,9 +219,19 @@
         ];
       in
       {
+        packages = {
+          inherit term;
+          default = term;
+        };
+        apps = {
+          term = termApp;
+          default = termApp;
+        };
+        checks = { inherit term; };
+
         devShells.default = pkgs.mkShell {
           packages = [
-            fol.packages.${system}.default
+            folPkg
             pkgs.git-cliff
             pkgs.clang
             pkgs.mold
