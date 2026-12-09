@@ -21,7 +21,7 @@
 
   outputs =
     { nixpkgs, flake-utils, nixgl, fol, luna, ... }:
-    flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" ] (
+    flake-utils.lib.eachSystem [ "x86_64-linux" ] (
       system:
       let
         overlays = [
@@ -159,7 +159,7 @@
             homepage = "https://github.com/termworks/term";
             license = lib.licenses.mit;
             mainProgram = "term";
-            platforms = [ "x86_64-linux" "aarch64-linux" ];
+            platforms = [ "x86_64-linux" ];
           };
         };
 
