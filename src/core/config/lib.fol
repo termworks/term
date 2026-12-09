@@ -1,6 +1,14 @@
+// Public Luna configuration loader, active-config Lua serializer, and diagnostics types.
+
 use std: pkg = {"std"};
 use app: loc = {"../app"};
 use input: loc = {"../input"};
+use luna: pkg = {"luna"};
+use lheap: pkg = {"luna/heap"};
+use lval: pkg = {"luna/value"};
+use lcmp: pkg = {"luna/compiler"};
+use lvm: pkg = {"luna/vm"};
+use lstd: pkg = {"luna/stdlib"};
 
 con[exp] DIAG_WARN: int = 1;
 con[exp] DIAG_ERROR: int = 2;
@@ -20,12 +28,17 @@ typ[exp] LoadResult: rec = {
     had_errors: bol,
 };
 
+typ[exp] SessionLoadResult: rec = {
+    load: LoadResult,
+    rt: LuaRuntime,
+};
+
 fun[exp] config_path_from(xdg_config: str, home: str): str = {
     if (.len(xdg_config) > 0) {
-        return std::path::join(std::path::join(xdg_config, "term"), "config");
+        return std::path::join(std::path::join(xdg_config, "term"), "init.lua");
     } else {};
     if (.len(home) > 0) {
-        return std::path::join(std::path::join(std::path::join(home, ".config"), "term"), "config");
+        return std::path::join(std::path::join(std::path::join(home, ".config"), "term"), "init.lua");
     } else {};
     return "";
 };
@@ -34,99 +47,32 @@ pro[exp] default_config_path(): str = {
     return config_path_from(std::os::env("XDG_CONFIG_HOME"), std::os::env("HOME"));
 };
 
-fun[exp] apply_text_validated(base: app::Config, contents: str, file_label: str, home_dir: str, validate: bol): LoadResult = {
-    var[mut] cfg: app::Config = base;
-    var[mut] diags: vec[ConfigDiag] = {};
-    var[mut] had_err: bol = false;
-    var lines: vec[str] = std::strn::lines(contents);
-    var nlines: int = .len(lines);
-    var[mut] sym_acc: str = "";
-    var[mut] saw_sym: bol = false;
-    var[mut] nar_acc: str = "";
-    var[mut] saw_nar: bol = false;
-    var[mut] i: int = 0;
-    loop (i < nlines) {
-        var kv: ParsedKv = parse_kv_line(lines[i]);
-        if (kv.valid) {
-            if (kv.key == "symbol_map") {
-                saw_sym = true;
-                if (kv.val == "none" or .len(kv.val) == 0) { sym_acc = ""; } else {
-                    if (.len(sym_acc) > 0) { sym_acc = sym_acc + "\n" + kv.val; } else { sym_acc = kv.val; };
-                };
-            } else {
-                if (kv.key == "narrow_symbols") {
-                    saw_nar = true;
-                    if (kv.val == "none" or .len(kv.val) == 0) { nar_acc = ""; } else {
-                        if (.len(nar_acc) > 0) { nar_acc = nar_acc + "\n" + kv.val; } else { nar_acc = kv.val; };
-                    };
-                } else {
-                    var res: UxKvResult = apply_kv_core(cfg, kv.key, kv.val, home_dir, validate);
-                    cfg = res.cfg;
-                    if (validate) {
-                        if (not res.matched) {
-                            diags.push({ level = DIAG_ERROR, file = file_label, line = i + 1, message = "unknown config key: " + kv.key });
-                            had_err = true;
-                        } else {
-                            if (not res.ok) {
-                                diags.push({ level = DIAG_ERROR, file = file_label, line = i + 1, message = res.err });
-                                had_err = true;
-                            } else {};
-                        };
-                    } else {};
-                };
-            };
-        } else {};
-        i = i + 1;
-    };
-    if (saw_sym) { cfg.symbol_map = sym_acc; } else {};
-    if (saw_nar) { cfg.narrow_symbols = nar_acc; } else {};
-    return { cfg = cfg, loaded_files = {}, watched_dirs = {}, diags = diags, had_errors = had_err };
+pro[exp] apply_lua_validated(base: app::Config, contents: str, file_label: str, home_dir: str, validate: bol): LoadResult = {
+    var sr: SessionLoadResult = eval_lua_session(base, "", contents, true, file_label, home_dir, validate, true, false);
+    return sr.load;
 };
 
-fun[exp] apply_text(base: app::Config, contents: str): app::Config = {
-    var res: LoadResult = apply_text_validated(base, contents, "<memory>", "", false);
+pro[exp] apply_lua_session(base: app::Config, contents: str, file_label: str, home_dir: str, validate: bol): SessionLoadResult = {
+    return eval_lua_session(base, "", contents, true, file_label, home_dir, validate, true, false);
+};
+
+pro[exp] apply_lua(base: app::Config, contents: str): app::Config = {
+    var res: LoadResult = apply_lua_validated(base, contents, "<memory>", "", false);
     return res.cfg;
 };
 
-pro[exp] load_config_full(base: app::Config, path: str, validate: bol): LoadResult = {
+pro[exp] load_config_session(base: app::Config, path: str, validate: bol, noplugin: bol, clean: bol): SessionLoadResult = {
     var home: str = std::os::env("HOME");
-    var[mut] st: IncludeState = {
-        cfg = base,
-        loaded_files = {},
-        watched_dirs = {},
-        diags = {},
-        had_errors = false,
-        active_stack = {},
-        home_dir = home,
-        validate = validate,
-    };
-    if (.len(path) > 0) {
-        var exp_p: str = expand_tilde(path, home);
-        st.record_watch_dir(std::path::parent(exp_p));
-        if (.file_exists(exp_p)) {
-            st.load_file_depth(exp_p, 0, false, exp_p, 0);
-        } else {};
-    } else {};
-    st.record_watch_dir(user_themes_dir());
-    if (validate and .len(st.cfg.theme_dark) > 0) {
-        var td: ThemeDef = resolve_theme(st.cfg.theme_dark);
-        if (not td.found) {
-            st.push_diag(DIAG_ERROR, path, 0, "unknown theme: " + st.cfg.theme_dark);
-        } else {};
-    } else {};
-    if (validate and .len(st.cfg.theme_light) > 0) {
-        var tl: ThemeDef = resolve_theme(st.cfg.theme_light);
-        if (not tl.found) {
-            st.push_diag(DIAG_ERROR, path, 0, "unknown light theme: " + st.cfg.theme_light);
-        } else {};
-    } else {};
-    return {
-        cfg = st.cfg,
-        loaded_files = st.loaded_files,
-        watched_dirs = st.watched_dirs,
-        diags = st.diags,
-        had_errors = st.had_errors,
-    };
+    return eval_lua_session(base, path, "", false, path, home, validate, noplugin, clean);
+};
+
+pro[exp] load_config_ex(base: app::Config, path: str, validate: bol, noplugin: bol, clean: bol): LoadResult = {
+    var sr: SessionLoadResult = load_config_session(base, path, validate, noplugin, clean);
+    return sr.load;
+};
+
+pro[exp] load_config_full(base: app::Config, path: str, validate: bol): LoadResult = {
+    return load_config_ex(base, path, validate, false, false);
 };
 
 pro[exp] load_config(base: app::Config, path: str): app::Config = {
@@ -139,71 +85,140 @@ fun bool_str(v: bol): str = {
     return "false";
 };
 
+fun lua_quote(s: str): str = {
+    var bs: vec[u8] = .str_bytes(s);
+    var n: int = .len(bs);
+    var[mut] out: str = "\"";
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var b: int = .widen(bs[i]);
+        if (b == 92) { out = out + "\\\\"; } else {
+            if (b == 34) { out = out + "\\\""; } else {
+                if (b == 10) { out = out + "\\n"; } else {
+                    if (b == 13) { out = out + "\\r"; } else {
+                        if (b == 9) { out = out + "\\t"; } else {
+                            out = out + .byte_to_str(b);
+                        };
+                    };
+                };
+            };
+        };
+        i = i + 1;
+    };
+    return out + "\"";
+};
+
+fun cursor_shape_name(s: int): str = {
+    if (s == 1) { return "underline"; } else {};
+    if (s == 2) { return "bar"; } else {};
+    return "block";
+};
+
+fun watcher_lua_method(kind: int): str = {
+    if (kind == app::WATCH_RESIZE) { return "resize"; } else {};
+    if (kind == app::WATCH_FOCUS) { return "focus"; } else {};
+    if (kind == app::WATCH_TITLE) { return "title"; } else {};
+    if (kind == app::WATCH_CMD_STARTSTOP) { return "cmd"; } else {};
+    if (kind == app::WATCH_SET_USER_VAR) { return "user_var"; } else {};
+    if (kind == app::WATCH_COLOR_SCHEME) { return "color_scheme"; } else {};
+    if (kind == app::WATCH_CLOSE) { return "close"; } else {};
+    return "resize";
+};
+
 fun[exp] format_active_config(cfg: app::Config): str = {
-    var[mut] out: str = "";
+    var[mut] out: str = "local term = require(\"term\")\n\n";
     if (.len(cfg.active_theme) > 0) {
-        out = out + "# active theme: " + cfg.active_theme + "\n";
+        out = out + "-- active theme: " + cfg.active_theme + "\n";
     } else {};
-    if (.len(cfg.theme) > 0) { out = out + "theme = " + cfg.theme + "\n"; } else {};
-    out = out + "title = " + cfg.title + "\n";
-    out = out + "class = " + cfg.app_class + "\n";
-    out = out + "width = " + std::fmt::int_to_str(cfg.width) + "\n";
-    out = out + "height = " + std::fmt::int_to_str(cfg.height) + "\n";
-    out = out + "padding = " + std::fmt::int_to_str(cfg.padding) + "\n";
-    out = out + "font = " + cfg.font_family + "\n";
-    out = out + "font_size = " + std::fmt::int_to_str(cfg.font_size) + "\n";
-    out = out + "opacity = " + std::fmt::int_to_str(cfg.opacity) + "\n";
-    out = out + "bg = " + format_hex_rgb(cfg.bg_rgb) + "\n";
-    out = out + "fg = " + format_hex_rgb(cfg.fg_rgb) + "\n";
-    out = out + "cursor = " + format_hex_rgb(cfg.cursor_rgb) + "\n";
-    if (cfg.cursor_text_rgb >= 0) { out = out + "cursor_text = " + format_hex_rgb(cfg.cursor_text_rgb) + "\n"; } else {};
-    if (cfg.sel_bg_rgb >= 0) { out = out + "selection_background = " + format_hex_rgb(cfg.sel_bg_rgb) + "\n"; } else {};
-    if (cfg.sel_fg_rgb >= 0) { out = out + "selection_foreground = " + format_hex_rgb(cfg.sel_fg_rgb) + "\n"; } else {};
-    out = out + "shell_integration = " + cfg.shell_integration + "\n";
-    out = out + "term = " + cfg.term_name + "\n";
-    out = out + "clipboard_paste_protection = " + bool_str(cfg.clipboard_paste_protection) + "\n";
-    out = out + "confirm_os_window_close = " + bool_str(cfg.confirm_os_window_close) + "\n";
-    out = out + "visual_bell_duration = " + std::fmt::int_to_str(cfg.visual_bell_duration) + "ms\n";
-    out = out + "cursor_trail = " + std::fmt::int_to_str(cfg.cursor_trail) + "\n";
-    out = out + "inactive_text_alpha = " + std::fmt::int_to_str(cfg.inactive_text_alpha) + "\n";
-    out = out + "cursor_opacity = " + std::fmt::int_to_str(cfg.cursor_opacity) + "\n";
-    out = out + "cursor_invert_fg_bg = " + bool_str(cfg.cursor_invert_fg_bg) + "\n";
-    if (.len(cfg.background_image) > 0) { out = out + "background_image = " + cfg.background_image + "\n"; } else {};
+    if (.len(cfg.theme) > 0) { out = out + "term.theme = " + lua_quote(cfg.theme) + "\n"; } else {};
+    out = out + "term.title = " + lua_quote(cfg.title) + "\n";
+    out = out + "term.class = " + lua_quote(cfg.app_class) + "\n";
+    out = out + "term.shell_integration = " + lua_quote(cfg.shell_integration) + "\n";
+    out = out + "term.term = " + lua_quote(cfg.term_name) + "\n";
+    out = out + "term.font.family = " + lua_quote(cfg.font_family) + "\n";
+    out = out + "term.font.size = " + std::fmt::int_to_str(cfg.font_size) + "\n";
+    out = out + "term.window.width = " + std::fmt::int_to_str(cfg.width) + "\n";
+    out = out + "term.window.height = " + std::fmt::int_to_str(cfg.height) + "\n";
+    out = out + "term.window.padding = " + std::fmt::int_to_str(cfg.padding) + "\n";
+    out = out + "term.window.opacity = " + std::fmt::int_to_str(cfg.opacity) + "\n";
+    out = out + "term.window.confirm_close = " + bool_str(cfg.confirm_os_window_close) + "\n";
+    out = out + "term.window.inactive_text_alpha = " + std::fmt::int_to_str(cfg.inactive_text_alpha) + "\n";
+    if (.len(cfg.background_image) > 0) { out = out + "term.window.background_image = " + lua_quote(cfg.background_image) + "\n"; } else {};
+    out = out + "term.colors.bg = " + lua_quote(format_hex_rgb(cfg.bg_rgb)) + "\n";
+    out = out + "term.colors.fg = " + lua_quote(format_hex_rgb(cfg.fg_rgb)) + "\n";
+    out = out + "term.colors.cursor = " + lua_quote(format_hex_rgb(cfg.cursor_rgb)) + "\n";
+    if (cfg.cursor_text_rgb >= 0) { out = out + "term.colors.cursor_text = " + lua_quote(format_hex_rgb(cfg.cursor_text_rgb)) + "\n"; } else {};
+    if (cfg.sel_bg_rgb >= 0) { out = out + "term.colors.selection_bg = " + lua_quote(format_hex_rgb(cfg.sel_bg_rgb)) + "\n"; } else {};
+    if (cfg.sel_fg_rgb >= 0) { out = out + "term.colors.selection_fg = " + lua_quote(format_hex_rgb(cfg.sel_fg_rgb)) + "\n"; } else {};
+    out = out + "term.cursor.shape = " + lua_quote(cursor_shape_name(cfg.cursor_shape)) + "\n";
+    out = out + "term.cursor.opacity = " + std::fmt::int_to_str(cfg.cursor_opacity) + "\n";
+    out = out + "term.cursor.invert_fg_bg = " + bool_str(cfg.cursor_invert_fg_bg) + "\n";
+    out = out + "term.cursor.trail = " + std::fmt::int_to_str(cfg.cursor_trail) + "\n";
+    out = out + "term.bell.visual_duration = " + std::fmt::int_to_str(cfg.visual_bell_duration) + "\n";
+    out = out + "term.clipboard.paste_protection = " + bool_str(cfg.clipboard_paste_protection) + "\n";
     var pal: vec[int] = cfg.palette;
     var[mut] pi: int = 0;
     loop (pi < .len(pal) and pi < 256) {
         if (pal[pi] >= 0) {
-            out = out + "palette = " + std::fmt::int_to_str(pi) + "=" + format_hex_rgb(pal[pi]) + "\n";
+            out = out + "term.colors.palette[" + std::fmt::int_to_str(pi) + "] = " + lua_quote(format_hex_rgb(pal[pi])) + "\n";
         } else {};
         pi = pi + 1;
     };
     var shaders: vec[str] = cfg.custom_shaders;
-    var[mut] si: int = 0;
-    loop (si < .len(shaders)) {
-        out = out + "custom_shader = " + shaders[si] + "\n";
-        si = si + 1;
-    };
+    if (.len(shaders) > 0) {
+        out = out + "term.window.shaders = { ";
+        var[mut] si: int = 0;
+        loop (si < .len(shaders)) {
+            if (si > 0) { out = out + ", "; } else {};
+            out = out + lua_quote(shaders[si]);
+            si = si + 1;
+        };
+        out = out + " }\n";
+    } else {};
     var kbs: vec[str] = cfg.keybind_specs;
     var[mut] ki: int = 0;
     loop (ki < .len(kbs)) {
-        out = out + "keybind = " + kbs[ki] + "\n";
+        var ks: str = kbs[ki];
+        if (ks == "clear") {
+            out = out + "term.clear_keys()\n";
+        } else {
+            var eq: int = std::strn::find(ks, "=");
+            if (eq > 0) {
+                var lhs: str = std::strn::sub(ks, 0, eq);
+                var rhs: str = std::strn::sub(ks, eq + 1, .len(ks) - eq - 1);
+                out = out + "term.keys[" + lua_quote(lhs) + "] = " + lua_quote(rhs) + "\n";
+            } else {};
+        };
         ki = ki + 1;
     };
     var mms: vec[str] = cfg.mouse_map_specs;
     var[mut] mi: int = 0;
     loop (mi < .len(mms)) {
-        out = out + "mouse_map = " + mms[mi] + "\n";
+        var ms: str = mms[mi];
+        var last_sp: int = 0 - 1;
+        var mbs: vec[u8] = .str_bytes(ms);
+        var[mut] bi: int = .len(mbs) - 1;
+        loop (bi >= 0) {
+            var mb: int = .widen(mbs[bi]);
+            if (mb == 32) { last_sp = bi; break; } else {};
+            bi = bi - 1;
+        };
+        if (last_sp > 0) {
+            var mlhs: str = std::strn::sub(ms, 0, last_sp);
+            var mrhs: str = std::strn::sub(ms, last_sp + 1, .len(ms) - last_sp - 1);
+            out = out + "term.mouse_maps[" + lua_quote(mlhs) + "] = " + lua_quote(mrhs) + "\n";
+        } else {};
         mi = mi + 1;
     };
-    out = out + "allow_remote_control = " + app::remote_control_name(cfg.ipc.allow_remote_control) + "\n";
-    if (.len(cfg.ipc.listen_on) > 0) { out = out + "listen_on = " + cfg.ipc.listen_on + "\n"; } else {};
-    out = out + "single_instance = " + bool_str(cfg.instance.single_instance) + "\n";
-    out = out + "systemd_scope = " + bool_str(cfg.instance.systemd_scope) + "\n";
-    if (cfg.quick.enabled) { out = out + "quick_terminal = true\n"; } else {};
+    out = out + "term.ipc.allow_remote_control = " + lua_quote(app::remote_control_name(cfg.ipc.allow_remote_control)) + "\n";
+    if (.len(cfg.ipc.listen_on) > 0) { out = out + "term.ipc.listen_on = " + lua_quote(cfg.ipc.listen_on) + "\n"; } else {};
+    out = out + "term.instance.single_instance = " + bool_str(cfg.instance.single_instance) + "\n";
+    out = out + "term.instance.systemd_scope = " + bool_str(cfg.instance.systemd_scope) + "\n";
+    if (cfg.quick.enabled) { out = out + "term.quick.enabled = true\n"; } else {};
     var ws: vec[app::WatcherRule] = cfg.watchers;
     var[mut] wi: int = 0;
     loop (wi < .len(ws)) {
-        out = out + "watcher = " + watcher_event_name(ws[wi].event_kind) + ":" + ws[wi].command + "\n";
+        out = out + "term.on." + watcher_lua_method(ws[wi].event_kind) + "(" + lua_quote(ws[wi].command) + ")\n";
         wi = wi + 1;
     };
     return out;

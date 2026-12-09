@@ -1,0 +1,457 @@
+// Top-level Lua config extraction, Neovim-style runtimepath plugin discovery, and session loader.
+
+pro (LuaExtractCtx[mut, bor])extract_themes_and_hooks(v[bor]: lheap::Vm, mod_tid: int): non = {
+    var ths_v: lval::Value = tbl_get(v, mod_tid, "themes");
+    when ([bor]ths_v) {
+        is (lval::Value::Table(ttid)) {
+            var[mut] cthemes: vec[app::CustomTheme] = self.cfg.custom_themes;
+            var[mut] tk: lval::Value = lval::Value::Nil;
+            loop (true) {
+                var np: lheap::NextPair = lheap::table_next(v, ttid, tk) || on(_) { empty_next_pair() };
+                if (not np.found) { break; } else {};
+                tk = np.key;
+                when (lval_str_opt(v, [bor]np.key)) {
+                    on (tname) {
+                        when ([bor]np.value) {
+                            is (lval::Value::Table(dtid)) {
+                                var td: ThemeDef = extract_theme_table_raw(v, dtid, tname);
+                                var ct: app::CustomTheme = {
+                                    name = td.name,
+                                    is_light = td.is_light,
+                                    bg_rgb = td.bg_rgb,
+                                    fg_rgb = td.fg_rgb,
+                                    cursor_rgb = td.cursor_rgb,
+                                    cursor_text_rgb = td.cursor_text_rgb,
+                                    sel_bg_rgb = td.sel_bg_rgb,
+                                    sel_fg_rgb = td.sel_fg_rgb,
+                                    palette = td.palette,
+                                };
+                                var[mut] replaced: bol = false;
+                                var[mut] ci: int = 0;
+                                loop (ci < .len(cthemes)) {
+                                    if (cthemes[ci].name == tname) {
+                                        cthemes[ci] = ct;
+                                        replaced = true;
+                                        break;
+                                    } else {};
+                                    ci = ci + 1;
+                                };
+                                if (not replaced) { cthemes.push(ct); } else {};
+                            }
+                            * { self.err("term.themes[\"" + tname + "\"] must be a table"); }
+                        };
+                    }
+                    * { self.err("term.themes keys must be strings"); }
+                };
+            };
+            self.cfg.custom_themes = cthemes;
+        }
+        * {}
+    };
+
+    // Verify `term.on` was not overwritten by assignment instead of registration calls.
+    var on_v: lval::Value = tbl_get(v, mod_tid, "on");
+    when ([bor]on_v) {
+        is (lval::Value::Table(otid)) {
+            var on_keys: vec[str] = { "resize", "focus", "title", "cmd", "cmd_startstop", "user_var", "color_scheme", "close" };
+            self.check_known_keys(v, otid, "term.on", [bor]on_keys);
+            var[mut] oi: int = 0;
+            loop (oi < .len(on_keys)) {
+                var ok_name: str = on_keys[oi];
+                var ov: lval::Value = tbl_get(v, otid, ok_name);
+                when ([bor]ov) {
+                    is (lval::Value::Native(_)) {}
+                    * { self.err("term.on." + ok_name + " is a registrar; call term.on." + ok_name + "(fn) instead of assigning"); }
+                };
+                oi = oi + 1;
+            };
+        }
+        * { self.err("term.on must not be reassigned"); }
+    };
+
+    // Extract registered event hooks (strings -> shell WatcherRule; callables -> LuaEventHook).
+    var reg: int = v.registry_table;
+    var hv: lval::Value = lheap::table_raw_get_cstr(v, reg, "_TERM_HOOKS");
+    when ([bor]hv) {
+        is (lval::Value::Table(htid)) {
+            var[mut] ws: vec[app::WatcherRule] = self.cfg.watchers;
+            var[mut] lhooks: vec[LuaEventHook] = self.hooks;
+            var[mut] ek: int = 1;
+            loop (ek <= 7) {
+                var lv: lval::Value = lheap::table_raw_get(v, htid, lval::Value::Int(ek));
+                when ([bor]lv) {
+                    is (lval::Value::Table(ltid)) {
+                        var n: int = lheap::table_raw_len(v, ltid);
+                        var[mut] i: int = 1;
+                        loop (i <= n) {
+                            var item: lval::Value = lheap::table_raw_get(v, ltid, lval::Value::Int(i));
+                            when ([bor]item) {
+                                is (lval::Value::Str(sid)) {
+                                    var cmd: str = expand_tilde(std::strn::trim(lheap::str_to_str(v, sid)), self.home_dir);
+                                    if (.len(cmd) > 0) { ws.push({ event_kind = ek, command = cmd }); } else {};
+                                }
+                                is (lval::Value::Nil) {}
+                                * {
+                                    lhooks.push({ event_kind = ek, callable = item });
+                                }
+                            };
+                            i = i + 1;
+                        };
+                    }
+                    * {}
+                };
+                ek = ek + 1;
+            };
+            self.cfg.watchers = ws;
+            self.hooks = lhooks;
+        }
+        * {}
+    };
+    return;
+};
+
+pro (LuaExtractCtx[mut, bor])extract_all_from_vm(v[bor]: lheap::Vm): non = {
+    var reg: int = v.registry_table;
+    var mod_v: lval::Value = lheap::table_raw_get_cstr(v, reg, "_TERM_MOD");
+    var[mut] mod_tid: int = 0 - 1;
+    when ([bor]mod_v) {
+        is (lval::Value::Table(tid)) { mod_tid = tid; }
+        * { return; }
+    };
+
+    var allowed: vec[str] = {
+        "title", "class", "app_class", "shell", "shell_integration", "term",
+        "working_directory", "theme", "width", "height", "padding", "opacity",
+        "chord_timeout_ms", "notify_on_command_finish",
+        "font", "colors", "cursor", "window", "bell", "selection", "clipboard",
+        "mouse", "hints", "scrollback", "ipc", "quick", "instance", "file_transfer",
+        "keys", "mouse_maps", "themes", "on", "clear_keys",
+        "version", "config_dir", "runtimepath",
+    };
+    self.check_known_keys(v, mod_tid, "term", [bor]allowed);
+
+    var ti_v: lval::Value = tbl_get(v, mod_tid, "title");
+    if (not lval::is_nil([bor]ti_v)) { when (lval_str_opt(v, [bor]ti_v)) { on (s) { if (.len(s) > 0) { self.cfg.title = s; } else {}; } * { self.err("term.title must be string"); } }; } else {};
+
+    var[mut] cl_v: lval::Value = tbl_get(v, mod_tid, "class");
+    if (lval::is_nil([bor]cl_v)) { cl_v = tbl_get(v, mod_tid, "app_class"); } else {};
+    if (not lval::is_nil([bor]cl_v)) { when (lval_str_opt(v, [bor]cl_v)) { on (s) { if (.len(s) > 0) { self.cfg.app_class = s; } else {}; } * { self.err("term.class must be string"); } }; } else {};
+
+    var sh_v: lval::Value = tbl_get(v, mod_tid, "shell");
+    if (not lval::is_nil([bor]sh_v)) { when (lval_str_opt(v, [bor]sh_v)) { on (s) { if (.len(s) > 0) { self.cfg.shell = s; } else {}; } * { self.err("term.shell must be string"); } }; } else {};
+
+    var si_v: lval::Value = tbl_get(v, mod_tid, "shell_integration");
+    if (not lval::is_nil([bor]si_v)) {
+        when ([bor]si_v) {
+            is (lval::Value::Bool(b)) { if (b) { self.cfg.shell_integration = "enabled"; } else { self.cfg.shell_integration = "disabled"; }; }
+            is (lval::Value::Str(sid)) { self.cfg.shell_integration = normalize_key(lheap::str_to_str(v, sid)); }
+            * { self.err("term.shell_integration must be string or boolean"); }
+        };
+    } else {};
+
+    var tn_v: lval::Value = tbl_get(v, mod_tid, "term");
+    if (not lval::is_nil([bor]tn_v)) { when (lval_str_opt(v, [bor]tn_v)) { on (s) { if (.len(s) > 0) { self.cfg.term_name = s; } else {}; } * { self.err("term.term must be string"); } }; } else {};
+
+    var wd_v: lval::Value = tbl_get(v, mod_tid, "working_directory");
+    if (not lval::is_nil([bor]wd_v)) { when (lval_str_opt(v, [bor]wd_v)) { on (s) { self.cfg.working_directory = expand_tilde(s, self.home_dir); } * { self.err("term.working_directory must be string"); } }; } else {};
+
+    var th_v: lval::Value = tbl_get(v, mod_tid, "theme");
+    if (not lval::is_nil([bor]th_v)) {
+        when ([bor]th_v) {
+            is (lval::Value::Str(sid)) {
+                var raw: str = lheap::str_to_str(v, sid);
+                self.cfg.theme = raw;
+                var sp: ThemeSpec = parse_theme_spec(raw);
+                self.cfg.theme_dark = sp.dark;
+                self.cfg.theme_light = sp.light;
+            }
+            is (lval::Value::Table(ttid)) {
+                var th_keys: vec[str] = { "dark", "light" };
+                self.check_known_keys(v, ttid, "term.theme", [bor]th_keys);
+                var dv: lval::Value = tbl_get(v, ttid, "dark");
+                var lv: lval::Value = tbl_get(v, ttid, "light");
+                var[mut] dname: str = "";
+                var[mut] lname: str = "";
+                if (not lval::is_nil([bor]dv)) { when (lval_str_opt(v, [bor]dv)) { on (s) { dname = s; } * { self.err("term.theme.dark must be string"); } }; } else {};
+                if (not lval::is_nil([bor]lv)) { when (lval_str_opt(v, [bor]lv)) { on (s) { lname = s; } * { self.err("term.theme.light must be string"); } }; } else {};
+                self.cfg.theme_dark = dname;
+                self.cfg.theme_light = lname;
+                if (.len(dname) > 0 and .len(lname) > 0) {
+                    self.cfg.theme = "dark:" + dname + ",light:" + lname;
+                } else {
+                    if (.len(dname) > 0) { self.cfg.theme = dname; } else { self.cfg.theme = lname; };
+                };
+            }
+            * { self.err("term.theme must be string or { dark = ..., light = ... }"); }
+        };
+    } else {};
+
+    var w_v: lval::Value = tbl_get(v, mod_tid, "width");
+    if (not lval::is_nil([bor]w_v)) { when (lval_int_opt([bor]w_v)) { on (n) { if (n < app::MIN_DIM or n > app::MAX_DIM) { self.err("invalid term.width"); } else { self.cfg.width = n; }; } * { self.err("term.width must be integer"); } }; } else {};
+
+    var h_v: lval::Value = tbl_get(v, mod_tid, "height");
+    if (not lval::is_nil([bor]h_v)) { when (lval_int_opt([bor]h_v)) { on (n) { if (n < app::MIN_DIM or n > app::MAX_DIM) { self.err("invalid term.height"); } else { self.cfg.height = n; }; } * { self.err("term.height must be integer"); } }; } else {};
+
+    var p_v: lval::Value = tbl_get(v, mod_tid, "padding");
+    if (not lval::is_nil([bor]p_v)) { when (lval_int_opt([bor]p_v)) { on (n) { if (n < 0 or n > 128) { self.err("term.padding must be 0..128"); } else { self.cfg.padding = n; }; } * { self.err("term.padding must be integer"); } }; } else {};
+
+    var op_v: lval::Value = tbl_get(v, mod_tid, "opacity");
+    if (not lval::is_nil([bor]op_v)) {
+        var op: int = lval_pct(v, [bor]op_v, 0, 100);
+        if (op < 0) { self.err("term.opacity must be 0..100 or 0.0..1.0"); } else { self.cfg.opacity = op; };
+    } else {};
+
+    var ct_v: lval::Value = tbl_get(v, mod_tid, "chord_timeout_ms");
+    if (not lval::is_nil([bor]ct_v)) { when (lval_int_opt([bor]ct_v)) { on (n) { if (n < 100 or n > 10000) { self.err("term.chord_timeout_ms must be 100..10000"); } else { self.cfg.chord_timeout_ms = n; }; } * { self.err("term.chord_timeout_ms must be integer"); } }; } else {};
+
+    var nf_v: lval::Value = tbl_get(v, mod_tid, "notify_on_command_finish");
+    if (not lval::is_nil([bor]nf_v)) {
+        var ms: int = lval_duration_ms(v, [bor]nf_v);
+        if (ms < 0) { self.err("invalid term.notify_on_command_finish"); } else { self.cfg.notify_on_command_finish = ms; };
+    } else {};
+
+    // Subsystem tables.
+    var font_v: lval::Value = tbl_get(v, mod_tid, "font");
+    when ([bor]font_v) { is (lval::Value::Table(tid)) { self.extract_font(v, tid); } * { if (not lval::is_nil([bor]font_v)) { self.err("term.font must be a table"); } else {}; } };
+
+    var colors_v: lval::Value = tbl_get(v, mod_tid, "colors");
+    when ([bor]colors_v) { is (lval::Value::Table(tid)) { self.extract_colors(v, tid); } * { if (not lval::is_nil([bor]colors_v)) { self.err("term.colors must be a table"); } else {}; } };
+
+    var cursor_v: lval::Value = tbl_get(v, mod_tid, "cursor");
+    when ([bor]cursor_v) { is (lval::Value::Table(tid)) { self.extract_cursor(v, tid); } * { if (not lval::is_nil([bor]cursor_v)) { self.err("term.cursor must be a table"); } else {}; } };
+
+    var win_v: lval::Value = tbl_get(v, mod_tid, "window");
+    when ([bor]win_v) { is (lval::Value::Table(tid)) { self.extract_window(v, tid); } * { if (not lval::is_nil([bor]win_v)) { self.err("term.window must be a table"); } else {}; } };
+
+    self.extract_interaction(v, mod_tid);
+    self.extract_system(v, mod_tid);
+    self.extract_keys_and_maps(v, mod_tid);
+    self.extract_themes_and_hooks(v, mod_tid);
+    return;
+};
+
+// Build Neovim-style ordered runtimepath: system, user, pack/*/start/*, shipped, then <root>/after.
+pro[exp] build_runtimepath(config_dir: str, noplugin: bol): vec[str] = {
+    var[mut] base_roots: vec[str] = {};
+    if (.is_dir("/etc/xdg/term")) { base_roots.push("/etc/xdg/term"); } else {};
+    if (.len(config_dir) > 0) {
+        var norm_cfg: str = normalize_path_str(config_dir);
+        if (not str_in_vec([bor]base_roots, norm_cfg)) { base_roots.push(norm_cfg); } else {};
+    } else {};
+    if (not noplugin and .len(config_dir) > 0) {
+        var pack_root: str = std::path::join(config_dir, "pack");
+        if (.is_dir(pack_root)) {
+            var groups: vec[str] = sort_strs(std::strn::lines(std::fs::dir_list(pack_root)));
+            var[mut] gi: int = 0;
+            loop (gi < .len(groups)) {
+                var graw: str = std::strn::trim(groups[gi]);
+                if (.len(graw) > 0) {
+                    var[mut] gname: str = graw;
+                    if (std::strn::ends_with(gname, "/") and .len(gname) > 1) { gname = std::strn::sub(gname, 0, .len(gname) - 1); } else {};
+                    var start_dir: str = std::path::join(std::path::join(pack_root, gname), "start");
+                    if (.is_dir(start_dir)) {
+                        var pkgs: vec[str] = sort_strs(std::strn::lines(std::fs::dir_list(start_dir)));
+                        var[mut] pi: int = 0;
+                        loop (pi < .len(pkgs)) {
+                            var praw: str = std::strn::trim(pkgs[pi]);
+                            if (.len(praw) > 0) {
+                                var[mut] pname: str = praw;
+                                if (std::strn::ends_with(pname, "/") and .len(pname) > 1) { pname = std::strn::sub(pname, 0, .len(pname) - 1); } else {};
+                                var pkg_path: str = normalize_path_str(std::path::join(start_dir, pname));
+                                if (.is_dir(pkg_path) and not str_in_vec([bor]base_roots, pkg_path)) {
+                                    base_roots.push(pkg_path);
+                                } else {};
+                            } else {};
+                            pi = pi + 1;
+                        };
+                    } else {};
+                } else {};
+                gi = gi + 1;
+            };
+        } else {};
+    } else {};
+    if (.is_dir("/usr/share/term/runtime")) {
+        if (not str_in_vec([bor]base_roots, "/usr/share/term/runtime")) {
+            base_roots.push("/usr/share/term/runtime");
+        } else {};
+    } else {};
+    var[mut] out: vec[str] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(base_roots)) { out.push(base_roots[i]); i = i + 1; };
+    i = 0;
+    loop (i < .len(base_roots)) {
+        var aft: str = std::path::join(base_roots[i], "after");
+        if (.is_dir(aft) and not str_in_vec([bor]out, aft)) { out.push(aft); } else {};
+        i = i + 1;
+    };
+    return out;
+};
+
+pro collect_required_files(v[bor]: lheap::Vm, loaded[mut, bor]: vec[str], watched[mut, bor]: vec[str]): non = {
+    var reg: int = v.registry_table;
+    var req_v: lval::Value = lheap::table_raw_get_cstr(v, reg, "_TERM_REQUIRED_FILES");
+    when ([bor]req_v) {
+        is (lval::Value::Table(rtid)) {
+            var n: int = lheap::table_raw_len(v, rtid);
+            var[mut] i: int = 1;
+            loop (i <= n) {
+                var fv: lval::Value = lheap::table_raw_get(v, rtid, lval::Value::Int(i));
+                when (lval_str_opt(v, [bor]fv)) {
+                    on (fp) {
+                        if (not str_in_vec([bor]loaded, fp)) { loaded.push(fp); } else {};
+                        var pdir: str = normalize_path_str(std::path::parent(fp));
+                        if (.len(pdir) > 0 and .is_dir(pdir) and not str_in_vec([bor]watched, pdir)) {
+                            watched.push(pdir);
+                        } else {};
+                    }
+                    * {}
+                };
+                i = i + 1;
+            };
+        }
+        * {}
+    };
+    return;
+};
+
+// Execute init.lua (fatal on raise) + plugin/**/*.lua & after/plugin/**/*.lua (error-isolated, source-only).
+pro eval_lua_session(
+    base: app::Config,
+    cfg_path: str,
+    inline_src: str,
+    has_inline: bol,
+    file_label: str,
+    home_dir: str,
+    validate: bol,
+    noplugin: bol,
+    clean: bol,
+): SessionLoadResult = {
+    if (clean) {
+        return {
+            load = { cfg = base, loaded_files = {}, watched_dirs = {}, diags = {}, had_errors = false },
+            rt = empty_lua_runtime(),
+        };
+    } else {};
+
+    var[mut] exp_p: str = "";
+    var[mut] cfg_dir: str = "";
+    if (.len(cfg_path) > 0) {
+        exp_p = normalize_path_str(expand_tilde(cfg_path, home_dir));
+        cfg_dir = std::path::parent(exp_p);
+    } else {};
+    var[mut] rtp: vec[str] = {};
+    if (not has_inline) {
+        rtp = build_runtimepath(cfg_dir, noplugin);
+    } else {};
+
+    var[mut] vm: lheap::Vm = init_term_vm(cfg_dir, [bor]rtp);
+    var[mut] loaded_files: vec[str] = {};
+    var[mut] watched_dirs: vec[str] = {};
+    var[mut] diags: vec[ConfigDiag] = {};
+    var[mut] had_fatal: bol = false;
+
+    if (.len(cfg_dir) > 0 and .is_dir(cfg_dir)) {
+        watched_dirs.push(normalize_path_str(cfg_dir));
+        var lua_d: str = std::path::join(cfg_dir, "lua");
+        if (.is_dir(lua_d)) { watched_dirs.push(normalize_path_str(lua_d)); } else {};
+    } else {};
+
+    // 1. Run inline source or init.lua (load-time error is fatal and names file:line).
+    if (has_inline) {
+        var bytes: vec[u8] = .str_bytes(inline_src);
+        var empty_v: vec[lval::Value] = {};
+        var _out: vec[lval::Value] = exec_lua_chunk_text([mut, bor]vm, [bor]bytes, "@" + file_label) || on(e) {
+            diags.push(lua_err_to_diag(e, file_label));
+            had_fatal = true;
+            empty_v
+        };
+    } else {
+        if (.len(exp_p) > 0 and .file_exists(exp_p)) {
+            loaded_files.push(exp_p);
+            var bytes: vec[u8] = .read_bytes(exp_p);
+            var empty_v: vec[lval::Value] = {};
+            var _out: vec[lval::Value] = exec_lua_chunk_text([mut, bor]vm, [bor]bytes, "@" + exp_p) || on(e) {
+                diags.push(lua_err_to_diag(e, exp_p));
+                had_fatal = true;
+                empty_v
+            };
+        } else {};
+    };
+
+    if (had_fatal) {
+        collect_required_files([bor]vm, [mut, bor]loaded_files, [mut, bor]watched_dirs);
+        return {
+            load = { cfg = base, loaded_files = loaded_files, watched_dirs = watched_dirs, diags = diags, had_errors = true },
+            rt = empty_lua_runtime(),
+        };
+    } else {};
+
+    // 2. Source plugin/**/*.lua across runtimepath roots (after/ comes last by build_runtimepath order).
+    var[mut] had_plugin_err: bol = false;
+    if (not has_inline and not noplugin) {
+        var[mut] ri: int = 0;
+        loop (ri < .len(rtp)) {
+            var pdir: str = std::path::join(rtp[ri], "plugin");
+            if (.is_dir(pdir)) {
+                var[mut] pfiles: vec[str] = {};
+                collect_lua_files_rec(pdir, 0, [mut, bor]pfiles, [mut, bor]watched_dirs);
+                var[mut] fi: int = 0;
+                loop (fi < .len(pfiles)) {
+                    var pf: str = pfiles[fi];
+                    loaded_files.push(pf);
+                    var pbytes: vec[u8] = .read_bytes(pf);
+                    var empty_v: vec[lval::Value] = {};
+                    var _pout: vec[lval::Value] = exec_lua_chunk_text([mut, bor]vm, [bor]pbytes, "@" + pf) || on(e) {
+                        var pd: ConfigDiag = lua_err_to_diag(e, pf);
+                        diags.push(pd);
+                        if (validate) { had_plugin_err = true; } else {
+                            std::io::write_err(pd.file + ":" + std::fmt::int_to_str(pd.line) + ": [plugin error] " + pd.message + "\n");
+                        };
+                        empty_v
+                    };
+                    fi = fi + 1;
+                };
+            } else {};
+            ri = ri + 1;
+        };
+    } else {};
+
+    collect_required_files([bor]vm, [mut, bor]loaded_files, [mut, bor]watched_dirs);
+    var tdir: str = user_themes_dir();
+    if (.len(tdir) > 0 and .is_dir(tdir) and not str_in_vec([bor]watched_dirs, normalize_path_str(tdir))) {
+        watched_dirs.push(normalize_path_str(tdir));
+    } else {};
+
+    var[mut] ext: LuaExtractCtx = {
+        cfg = base,
+        diags = diags,
+        had_errors = had_plugin_err,
+        home_dir = home_dir,
+        file_label = file_label,
+        validate = validate,
+        hooks = {},
+    };
+    if (.len(exp_p) > 0 and not has_inline) { ext.file_label = exp_p; } else {};
+    ext.extract_all_from_vm([bor]vm);
+
+    if (validate and .len(ext.cfg.theme_dark) > 0) {
+        var td: ThemeDef = resolve_theme_for_cfg(ext.cfg, ext.cfg.theme_dark);
+        if (not td.found) { ext.err("unknown theme: " + ext.cfg.theme_dark); } else {};
+    } else {};
+    if (validate and .len(ext.cfg.theme_light) > 0) {
+        var tl: ThemeDef = resolve_theme_for_cfg(ext.cfg, ext.cfg.theme_light);
+        if (not tl.found) { ext.err("unknown light theme: " + ext.cfg.theme_light); } else {};
+    } else {};
+
+    var rt: LuaRuntime = { active = .len(ext.hooks) > 0, vm = [mov]vm, hooks = ext.hooks };
+    return {
+        load = {
+            cfg = ext.cfg,
+            loaded_files = loaded_files,
+            watched_dirs = watched_dirs,
+            diags = ext.diags,
+            had_errors = ext.had_errors,
+        },
+        rt = [mov]rt,
+    };
+};

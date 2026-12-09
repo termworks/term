@@ -1,0 +1,389 @@
+// Typed Lua table extractors for top-level settings, font, colors, cursor, keys, mouse_maps, themes, and events.
+
+typ LuaExtractCtx: rec = {
+    cfg: app::Config,
+    diags: vec[ConfigDiag],
+    had_errors: bol,
+    home_dir: str,
+    file_label: str,
+    validate: bol,
+    hooks: vec[LuaEventHook],
+};
+
+pro (LuaExtractCtx[mut, bor])err(msg: str): non = {
+    var[mut] ds: vec[ConfigDiag] = self.diags;
+    ds.push({ level = DIAG_ERROR, file = self.file_label, line = 0, message = msg });
+    self.diags = ds;
+    self.had_errors = true;
+    return;
+};
+
+fun lval_str_opt(v[bor]: lheap::Vm, val[bor]: lval::Value): opt[str] = {
+    when (val) {
+        is (lval::Value::Str(sid)) { return lheap::str_to_str(v, sid); }
+        * { return nil; }
+    };
+};
+
+fun lval_int_opt(val[bor]: lval::Value): opt[int] = {
+    when (val) {
+        is (lval::Value::Int(n)) { return n; }
+        is (lval::Value::Float(f)) { return lval::flt_to_exact_int(f); }
+        * { return nil; }
+    };
+};
+
+fun lval_bool_opt(val[bor]: lval::Value): opt[bol] = {
+    when (val) {
+        is (lval::Value::Bool(b)) { return b; }
+        * { return nil; }
+    };
+};
+
+fun lval_pct(v[bor]: lheap::Vm, val[bor]: lval::Value, lo: int, hi: int): int = {
+    when (val) {
+        is (lval::Value::Int(n)) {
+            if (n == 1 and hi == 100 and lo <= 100) { return 100; } else {};
+            if (n >= lo and n <= hi) { return n; } else {};
+            return 0 - 1;
+        }
+        is (lval::Value::Float(f)) {
+            if (.is_nan(f) or .is_inf(f)) { return 0 - 1; } else {};
+            var[mut] scaled: flt = f;
+            if (f >= 0.0 and f <= 1.0) { scaled = f * 100.0; } else {};
+            var iv: int = .flt_to_int(.flt_floor_f(scaled + 0.5));
+            if (iv >= lo and iv <= hi) { return iv; } else {};
+            return 0 - 1;
+        }
+        is (lval::Value::Str(sid)) {
+            return parse_pct(lheap::str_to_str(v, sid), lo, hi, 0 - 1);
+        }
+        * { return 0 - 1; }
+    };
+};
+
+fun lval_scaled(v[bor]: lheap::Vm, val[bor]: lval::Value, scale: int, lo: int, hi: int): int = {
+    when (val) {
+        is (lval::Value::Int(n)) {
+            var[mut] out: int = n;
+            if (out >= 0 and out < lo and (out * scale) >= lo and (out * scale) <= hi) {
+                out = out * scale;
+            } else {};
+            if (out >= lo and out <= hi) { return out; } else {};
+            return 0 - 1;
+        }
+        is (lval::Value::Float(f)) {
+            if (.is_nan(f) or .is_inf(f)) { return 0 - 1; } else {};
+            var sf: flt = .int_to_flt(scale);
+            var iv: int = .flt_to_int(.flt_floor_f((f * sf) + 0.5));
+            if (iv >= lo and iv <= hi) { return iv; } else {};
+            return 0 - 1;
+        }
+        is (lval::Value::Str(sid)) {
+            return parse_scaled(lheap::str_to_str(v, sid), scale, lo, hi, 0 - 1);
+        }
+        * { return 0 - 1; }
+    };
+};
+
+fun lval_duration_ms(v[bor]: lheap::Vm, val[bor]: lval::Value): int = {
+    when (val) {
+        is (lval::Value::Int(n)) { if (n >= 0) { return n; } else { return 0 - 1; }; }
+        is (lval::Value::Float(f)) {
+            if (.is_nan(f) or .is_inf(f) or f < 0.0) { return 0 - 1; } else {};
+            return .flt_to_int(.flt_floor_f((f * 1000.0) + 0.5));
+        }
+        is (lval::Value::Bool(b)) { if (not b) { return 0; } else { return 0 - 1; }; }
+        is (lval::Value::Str(sid)) { return parse_duration_flex_ms(lheap::str_to_str(v, sid), 0 - 1); }
+        * { return 0 - 1; }
+    };
+};
+
+fun empty_next_pair(): lheap::NextPair = {
+    return { found = false, key = lval::Value::Nil, value = lval::Value::Nil };
+};
+
+// Verify every key in table `tid` is listed in `allowed`; report unknown keys in validation mode.
+pro (LuaExtractCtx[mut, bor])check_known_keys(v[bor]: lheap::Vm, tid: int, prefix: str, allowed[bor]: vec[str]): non = {
+    var[mut] key: lval::Value = lval::Value::Nil;
+    loop (true) {
+        var np: lheap::NextPair = lheap::table_next(v, tid, key) || on(_) { empty_next_pair() };
+        if (not np.found) { break; } else {};
+        key = np.key;
+        when ([bor]np.key) {
+            is (lval::Value::Str(sid)) {
+                var kname: str = lheap::str_to_str(v, sid);
+                if (not str_in_vec(allowed, kname)) {
+                    self.err("unknown config key: " + prefix + "." + kname);
+                } else {};
+            }
+            * {
+                self.err("non-string key in " + prefix);
+            }
+        };
+    };
+    return;
+};
+
+fun tbl_get(v[bor]: lheap::Vm, tid: int, name: str): lval::Value = {
+    return lheap::table_raw_get_cstr(v, tid, name);
+};
+
+pro (LuaExtractCtx[mut, bor])read_str_list(v[bor]: lheap::Vm, val[bor]: lval::Value, field: str, expand_paths: bol): vec[str] = {
+    var[mut] out: vec[str] = {};
+    when (val) {
+        is (lval::Value::Table(tid)) {
+            var n: int = lheap::table_raw_len(v, tid);
+            var[mut] i: int = 1;
+            loop (i <= n) {
+                var iv: lval::Value = lheap::table_raw_get(v, tid, lval::Value::Int(i));
+                when ([bor]iv) {
+                    is (lval::Value::Str(sid)) {
+                        var s: str = lheap::str_to_str(v, sid);
+                        if (expand_paths) { out.push(expand_tilde(s, self.home_dir)); } else { out.push(s); };
+                    }
+                    * { self.err(field + "[" + std::fmt::int_to_str(i) + "] must be a string"); }
+                };
+                i = i + 1;
+            };
+        }
+        * { self.err(field + " must be a table of strings"); }
+    };
+    return out;
+};
+
+pro (LuaExtractCtx[mut, bor])extract_symbol_table(v[bor]: lheap::Vm, tid: int, field: str): str = {
+    var[mut] acc: str = "";
+    var[mut] key: lval::Value = lval::Value::Nil;
+    loop (true) {
+        var np: lheap::NextPair = lheap::table_next(v, tid, key) || on(_) { empty_next_pair() };
+        if (not np.found) { break; } else {};
+        key = np.key;
+        var[mut] entry: str = "";
+        when ([bor]np.key) {
+            is (lval::Value::Int(_)) {
+                when ([bor]np.value) {
+                    is (lval::Value::Str(vsid)) { entry = lheap::str_to_str(v, vsid); }
+                    * { self.err(field + " entries must be strings"); }
+                };
+            }
+            is (lval::Value::Str(ksid)) {
+                var ks: str = lheap::str_to_str(v, ksid);
+                when ([bor]np.value) {
+                    is (lval::Value::Str(vsid)) { entry = ks + "=" + lheap::str_to_str(v, vsid); }
+                    is (lval::Value::Int(vn)) { entry = ks + "=" + std::fmt::int_to_str(vn); }
+                    * { self.err(field + "[\"" + ks + "\"] has invalid value"); }
+                };
+            }
+            * { self.err(field + " has invalid key"); }
+        };
+        if (.len(entry) > 0) {
+            if (.len(acc) > 0) { acc = acc + "\n" + entry; } else { acc = entry; };
+        } else {};
+    };
+    return acc;
+};
+
+pro (LuaExtractCtx[mut, bor])extract_font(v[bor]: lheap::Vm, tid: int): non = {
+    var allowed: vec[str] = {
+        "family", "size", "features", "variations", "variation", "disable_ligatures",
+        "adjust_cell_w", "adjust_cell_h", "adjust_baseline", "symbol_map", "narrow_symbols",
+    };
+    self.check_known_keys(v, tid, "term.font", [bor]allowed);
+
+    var fam_v: lval::Value = tbl_get(v, tid, "family");
+    if (not lval::is_nil([bor]fam_v)) {
+        when (lval_str_opt(v, [bor]fam_v)) {
+            on (s) { if (.len(s) > 0) { self.cfg.font_family = s; } else {}; }
+            * { self.err("term.font.family must be a string"); }
+        };
+    } else {};
+
+    var sz_v: lval::Value = tbl_get(v, tid, "size");
+    if (not lval::is_nil([bor]sz_v)) {
+        when (lval_int_opt([bor]sz_v)) {
+            on (n) {
+                if (n < 8 or n > 72) { self.err("term.font.size must be 8..72"); } else { self.cfg.font_size = n; };
+            }
+            * { self.err("term.font.size must be an integer"); }
+        };
+    } else {};
+
+    var feat_v: lval::Value = tbl_get(v, tid, "features");
+    if (not lval::is_nil([bor]feat_v)) {
+        when ([bor]feat_v) {
+            is (lval::Value::Bool(b)) { if (not b) { self.cfg.font_features = ""; } else { self.err("term.font.features must be string, table, or false"); }; }
+            is (lval::Value::Str(sid)) {
+                var fs: str = lheap::str_to_str(v, sid);
+                if (fs == "none") { self.cfg.font_features = ""; } else { self.cfg.font_features = fs; };
+            }
+            is (lval::Value::Table(_)) {
+                var flist: vec[str] = self.read_str_list(v, [bor]feat_v, "term.font.features", false);
+                var[mut] joined: str = "";
+                var[mut] i: int = 0;
+                loop (i < .len(flist)) {
+                    if (i > 0) { joined = joined + ","; } else {};
+                    joined = joined + flist[i];
+                    i = i + 1;
+                };
+                self.cfg.font_features = joined;
+            }
+            * { self.err("term.font.features must be string, table, or false"); }
+        };
+    } else {};
+
+    var[mut] var_v: lval::Value = tbl_get(v, tid, "variations");
+    if (lval::is_nil([bor]var_v)) { var_v = tbl_get(v, tid, "variation"); } else {};
+    if (not lval::is_nil([bor]var_v)) {
+        when ([bor]var_v) {
+            is (lval::Value::Bool(b)) { if (not b) { self.cfg.font_variation = ""; } else { self.err("term.font.variations must be string or false"); }; }
+            is (lval::Value::Str(sid)) {
+                var vs: str = lheap::str_to_str(v, sid);
+                if (vs == "none") { self.cfg.font_variation = ""; } else { self.cfg.font_variation = vs; };
+            }
+            * { self.err("term.font.variations must be a string or false"); }
+        };
+    } else {};
+
+    var lig_v: lval::Value = tbl_get(v, tid, "disable_ligatures");
+    if (not lval::is_nil([bor]lig_v)) {
+        when ([bor]lig_v) {
+            is (lval::Value::Bool(b)) {
+                if (b) { self.cfg.disable_ligatures = app::LIGATURES_ALWAYS; } else { self.cfg.disable_ligatures = app::LIGATURES_NEVER; };
+            }
+            is (lval::Value::Str(sid)) {
+                var dl: int = app::parse_disable_ligatures(normalize_key(lheap::str_to_str(v, sid)), 0 - 1);
+                if (dl < 0) { self.err("invalid term.font.disable_ligatures"); } else { self.cfg.disable_ligatures = dl; };
+            }
+            * { self.err("term.font.disable_ligatures must be string or boolean"); }
+        };
+    } else {};
+
+    var aw_v: lval::Value = tbl_get(v, tid, "adjust_cell_w");
+    if (not lval::is_nil([bor]aw_v)) {
+        when (lval_int_opt([bor]aw_v)) {
+            on (n) { if (n < (0 - 16) or n > 32) { self.err("term.font.adjust_cell_w out of range"); } else { self.cfg.adjust_cell_w = n; }; }
+            * { self.err("term.font.adjust_cell_w must be an integer"); }
+        };
+    } else {};
+
+    var ah_v: lval::Value = tbl_get(v, tid, "adjust_cell_h");
+    if (not lval::is_nil([bor]ah_v)) {
+        when (lval_int_opt([bor]ah_v)) {
+            on (n) { if (n < (0 - 16) or n > 32) { self.err("term.font.adjust_cell_h out of range"); } else { self.cfg.adjust_cell_h = n; }; }
+            * { self.err("term.font.adjust_cell_h must be an integer"); }
+        };
+    } else {};
+
+    var ab_v: lval::Value = tbl_get(v, tid, "adjust_baseline");
+    if (not lval::is_nil([bor]ab_v)) {
+        when (lval_int_opt([bor]ab_v)) {
+            on (n) { if (n < (0 - 16) or n > 16) { self.err("term.font.adjust_baseline out of range"); } else { self.cfg.adjust_baseline = n; }; }
+            * { self.err("term.font.adjust_baseline must be an integer"); }
+        };
+    } else {};
+
+    var sm_v: lval::Value = tbl_get(v, tid, "symbol_map");
+    if (not lval::is_nil([bor]sm_v)) {
+        when ([bor]sm_v) {
+            is (lval::Value::Bool(b)) { if (not b) { self.cfg.symbol_map = ""; } else { self.err("term.font.symbol_map must be table or false"); }; }
+            is (lval::Value::Table(stid)) {
+                var sm_s: str = self.extract_symbol_table(v, stid, "term.font.symbol_map");
+                if (.len(sm_s) > 0) { self.cfg.symbol_map = sm_s; } else {};
+            }
+            * { self.err("term.font.symbol_map must be table or false"); }
+        };
+    } else {};
+
+    var ns_v: lval::Value = tbl_get(v, tid, "narrow_symbols");
+    if (not lval::is_nil([bor]ns_v)) {
+        when ([bor]ns_v) {
+            is (lval::Value::Bool(b)) { if (not b) { self.cfg.narrow_symbols = ""; } else { self.err("term.font.narrow_symbols must be table or false"); }; }
+            is (lval::Value::Table(ntid)) {
+                var ns_s: str = self.extract_symbol_table(v, ntid, "term.font.narrow_symbols");
+                if (.len(ns_s) > 0) { self.cfg.narrow_symbols = ns_s; } else {};
+            }
+            * { self.err("term.font.narrow_symbols must be table or false"); }
+        };
+    } else {};
+    return;
+};
+
+pro (LuaExtractCtx[mut, bor])extract_keys_and_maps(v[bor]: lheap::Vm, mod_tid: int): non = {
+    var reg: int = v.registry_table;
+    var clr_v: lval::Value = lheap::table_raw_get_cstr(v, reg, "_TERM_KEYS_CLEARED");
+    if (lval::is_truthy([bor]clr_v)) {
+        var[mut] ks: vec[str] = self.cfg.keybind_specs;
+        ks.push("clear");
+        self.cfg.keybind_specs = ks;
+    } else {};
+
+    var keys_v: lval::Value = tbl_get(v, mod_tid, "keys");
+    if (not lval::is_nil([bor]keys_v)) {
+        when ([bor]keys_v) {
+            is (lval::Value::Table(ktid)) {
+                var[mut] ks: vec[str] = self.cfg.keybind_specs;
+                var[mut] kkey: lval::Value = lval::Value::Nil;
+                loop (true) {
+                    var np: lheap::NextPair = lheap::table_next(v, ktid, kkey) || on(_) { empty_next_pair() };
+                    if (not np.found) { break; } else {};
+                    kkey = np.key;
+                    when (lval_str_opt(v, [bor]np.key)) {
+                        on (lhs) {
+                            var[mut] rhs: str = "";
+                            var[mut] ok_rhs: bol = true;
+                            when ([bor]np.value) {
+                                is (lval::Value::Str(vsid)) { rhs = lheap::str_to_str(v, vsid); }
+                                is (lval::Value::Bool(b)) {
+                                    if (not b) { rhs = "unbind"; } else { ok_rhs = false; };
+                                }
+                                * { ok_rhs = false; }
+                            };
+                            if (not ok_rhs) {
+                                self.err("term.keys[\"" + lhs + "\"] must be action string or false");
+                            } else {
+                                var spec: str = lhs + "=" + rhs;
+                                var pr: input::KeybindParseResult = input::parse_keybind_line(spec);
+                                if (not pr.ok) { self.err(pr.err); } else { ks.push(spec); };
+                            };
+                        }
+                        * { self.err("term.keys keys must be strings"); }
+                    };
+                };
+                self.cfg.keybind_specs = ks;
+            }
+            * { self.err("term.keys must be a table"); }
+        };
+    } else {};
+
+    var mm_v: lval::Value = tbl_get(v, mod_tid, "mouse_maps");
+    if (not lval::is_nil([bor]mm_v)) {
+        when ([bor]mm_v) {
+            is (lval::Value::Table(mtid)) {
+                var[mut] ms: vec[str] = self.cfg.mouse_map_specs;
+                var[mut] mkey: lval::Value = lval::Value::Nil;
+                loop (true) {
+                    var np: lheap::NextPair = lheap::table_next(v, mtid, mkey) || on(_) { empty_next_pair() };
+                    if (not np.found) { break; } else {};
+                    mkey = np.key;
+                    when (lval_str_opt(v, [bor]np.key)) {
+                        on (lhs) {
+                            when (lval_str_opt(v, [bor]np.value)) {
+                                on (rhs) {
+                                    var spec: str = lhs + " " + rhs;
+                                    var mr: input::MouseMapParseResult = input::parse_mouse_map_line(spec);
+                                    if (not mr.ok) { self.err(mr.err); } else { ms.push(spec); };
+                                }
+                                * { self.err("term.mouse_maps[\"" + lhs + "\"] must be a string"); }
+                            };
+                        }
+                        * { self.err("term.mouse_maps keys must be strings"); }
+                    };
+                };
+                self.cfg.mouse_map_specs = ms;
+            }
+            * { self.err("term.mouse_maps must be a table"); }
+        };
+    } else {};
+    return;
+};

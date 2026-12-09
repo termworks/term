@@ -1,0 +1,419 @@
+// Embedded Luna host module ("term"), native event registrars, source-only require searcher, and live event dispatch.
+
+con NK_TERM: int = 100;
+
+con TERM_ON_RESIZE: int = 1;
+con TERM_ON_FOCUS: int = 2;
+con TERM_ON_TITLE: int = 3;
+con TERM_ON_CMD: int = 4;
+con TERM_ON_USER_VAR: int = 5;
+con TERM_ON_COLOR_SCHEME: int = 6;
+con TERM_ON_CLOSE: int = 7;
+con TERM_CLEAR_KEYS: int = 8;
+con TERM_SEARCH_LUA: int = 9;
+
+typ[exp] LuaEventHook: rec = {
+    event_kind: int,
+    callable: lval::Value,
+};
+
+typ[exp] LuaRuntime: rec = {
+    active: bol,
+    vm: lheap::Vm,
+    hooks: vec[LuaEventHook],
+};
+
+pro[exp] empty_lua_runtime(): LuaRuntime = {
+    return { active = false, vm = lheap::new_vm(), hooks = {} };
+};
+
+fun[exp] lua_runtime_has_hooks(rt[bor]: LuaRuntime): bol = {
+    return rt.active and .len(rt.hooks) > 0;
+};
+
+fun lua_replace_all(haystack: str, needle: str, repl: str): str = {
+    var nlen: int = .len(needle);
+    if (nlen == 0) { return haystack; } else {};
+    var hlen: int = .len(haystack);
+    var[mut] out: str = "";
+    var[mut] i: int = 0;
+    loop (i < hlen) {
+        if (i + nlen <= hlen and std::strn::sub(haystack, i, nlen) == needle) {
+            out = out + repl;
+            i = i + nlen;
+        } else {
+            out = out + std::strn::sub(haystack, i, 1);
+            i = i + 1;
+        };
+    };
+    return out;
+};
+
+pro term_find_lua_module(name: str, path_tpl: str): vec[str] = {
+    var mapped: str = lua_replace_all(name, ".", "/");
+    var templates: vec[str] = std::strn::split(path_tpl, ";");
+    var[mut] errs: str = "";
+    var[mut] i: int = 0;
+    loop (i < .len(templates)) {
+        var tpl: str = templates[i];
+        if (.len(tpl) > 0) {
+            var cand: str = lua_replace_all(tpl, "?", mapped);
+            if (.is_file(cand)) { return { cand, "" }; } else {};
+            errs = errs + "\n\tno file '" + cand + "'";
+        } else {};
+        i = i + 1;
+    };
+    return { "", errs };
+};
+
+pro record_required_file(v[mut, bor]: lheap::Vm, fpath: str): non = {
+    var reg: int = v.registry_table;
+    var req_v: lval::Value = lheap::table_raw_get_cstr([bor]v, reg, "_TERM_REQUIRED_FILES");
+    when ([bor]req_v) {
+        is (lval::Value::Table(rtid)) {
+            var n: int = lheap::table_raw_len([bor]v, rtid);
+            var sid: int = lheap::intern_str(v, normalize_path_str(fpath));
+            var _s: int = lheap::table_raw_set(v, rtid, lval::Value::Int(n + 1), lval::Value::Str(sid)) || on(_) { 0 };
+        }
+        * {}
+    };
+    return;
+};
+
+pro register_event_hook(v[mut, bor]: lheap::Vm, ev_kind: int, handler: lval::Value): bol = {
+    var[mut] valid: bol = false;
+    when ([bor]handler) {
+        is (lval::Value::Closure(_)) { valid = true; }
+        is (lval::Value::Native(_)) { valid = true; }
+        is (lval::Value::Str(_)) { valid = true; }
+        is (lval::Value::Table(_)) {
+            var cmm: lval::Value = lvm::get_meta_field([bor]v, [bor]handler, lval::MM_CALL);
+            if (not lval::is_nil([bor]cmm)) { valid = true; } else {};
+        }
+        * {}
+    };
+    if (not valid) { return false; } else {};
+    var reg: int = v.registry_table;
+    var hv: lval::Value = lheap::table_raw_get_cstr([bor]v, reg, "_TERM_HOOKS");
+    when ([bor]hv) {
+        is (lval::Value::Table(htid)) {
+            var lst_v: lval::Value = lheap::table_raw_get([bor]v, htid, lval::Value::Int(ev_kind));
+            when ([bor]lst_v) {
+                is (lval::Value::Table(ltid)) {
+                    var n: int = lheap::table_raw_len([bor]v, ltid);
+                    var _s: int = lheap::table_raw_set(v, ltid, lval::Value::Int(n + 1), handler) || on(_) { 0 };
+                    return true;
+                }
+                * {}
+            };
+        }
+        * {}
+    };
+    return false;
+};
+
+pro call_term_native(
+    v[mut, bor]: lheap::Vm,
+    tid: int,
+    native_id: int,
+    tag: int,
+    base: int,
+    argc: int,
+    ret_dest: int,
+): lvm::NativeOutcome = {
+    if (tag >= TERM_ON_RESIZE and tag <= TERM_ON_CLOSE) {
+        var h: lval::Value = lstd::arg_at([bor]v, tid, base, argc, 0);
+        if (not register_event_hook(v, tag, h)) {
+            var fname: str = v.callbacks[native_id].name;
+            return lstd::ret_err("term.on." + fname + " expects a function or command string");
+        } else {};
+        return lstd::ret_none();
+    } else {};
+    if (tag == TERM_CLEAR_KEYS) {
+        var reg: int = v.registry_table;
+        lheap::set_field_str(v, reg, "_TERM_KEYS_CLEARED", lval::Value::Bool(true));
+        var mod_v: lval::Value = lheap::table_raw_get_cstr([bor]v, reg, "_TERM_MOD");
+        when ([bor]mod_v) {
+            is (lval::Value::Table(mtid)) {
+                var kv: lval::Value = lheap::table_raw_get_cstr([bor]v, mtid, "keys");
+                when ([bor]kv) {
+                    is (lval::Value::Table(ktid)) {
+                        var _cl: int = lheap::table_clear(v, ktid) || on(_) { 0 };
+                    }
+                    * {}
+                };
+            }
+            * {}
+        };
+        return lstd::ret_none();
+    } else {};
+    if (tag == TERM_SEARCH_LUA) {
+        var name: str = lstd::check_str_arg(v, tid, base, argc, 0, "searcher_lua") || on(e) { return lstd::ret_err(e); };
+        var[mut] path_tpl: str = "";
+        var g_id: int = v.globals_table;
+        var pt_v: lval::Value = lheap::table_raw_get_cstr([bor]v, g_id, "package");
+        when ([bor]pt_v) {
+            is (lval::Value::Table(pt)) {
+                var pv: lval::Value = lheap::table_raw_get_cstr([bor]v, pt, "path");
+                when ([bor]pv) {
+                    is (lval::Value::Str(psid)) { path_tpl = lheap::str_to_str([bor]v, psid); }
+                    * {}
+                };
+            }
+            * {}
+        };
+        var found: vec[str] = term_find_lua_module(name, path_tpl);
+        if (.len(found[0]) == 0) {
+            var esid: int = lheap::intern_str(v, found[1]);
+            return lstd::ret_one(v, tid, ret_dest, lval::Value::Str(esid));
+        } else {};
+        var fpath: str = found[0];
+        var bytes: vec[u8] = .read_bytes(fpath);
+        // Load Lua modules strictly as text source ("t"); binary bytecode is rejected.
+        var cid: int = lcmp::load_chunk(v, [bor]bytes, "@" + fpath, "t", lval::Value::Table(g_id)) || on(e) {
+            return lstd::ret_err("error loading module '" + name + "' from file '" + fpath + "':\n\t" + e.msg);
+        };
+        record_required_file(v, fpath);
+        var fsid: int = lheap::intern_str(v, fpath);
+        return lstd::ret_two(v, tid, ret_dest, lval::Value::Closure(cid), lval::Value::Str(fsid));
+    } else {};
+    return lstd::ret_err("unknown term native callback");
+};
+
+pro set_sub_table(v[mut, bor]: lheap::Vm, parent: int, name: str, arr_hint: int, map_hint: int): int = {
+    var tid: int = lheap::table_new(v, arr_hint, map_hint);
+    lheap::set_field_str(v, parent, name, lval::Value::Table(tid));
+    return tid;
+};
+
+pro set_str_field(v[mut, bor]: lheap::Vm, tid: int, name: str, val: str): non = {
+    var sid: int = lheap::intern_str(v, val);
+    lheap::set_field_str(v, tid, name, lval::Value::Str(sid));
+    return;
+};
+
+pro dispatch_term_native(
+    v[mut, bor]: lheap::Vm,
+    tid: int,
+    native_id: int,
+    base: int,
+    argc: int,
+    ret_dest: int,
+    exp_ret: int,
+): lvm::NativeOutcome = {
+    if (v.callbacks[native_id].kind == NK_TERM) {
+        var tag: int = v.callbacks[native_id].tag;
+        return call_term_native(v, tid, native_id, tag, base, argc, ret_dest);
+    } else {};
+    return lstd::dispatch_stdlib(v, tid, native_id, base, argc, ret_dest, exp_ret);
+};
+
+// Build a fresh Lua 5.4 VM with the host `term` module parked in package.loaded and runtimepath on package.path.
+pro init_term_vm(config_dir: str, rtp[bor]: vec[str]): lheap::Vm = {
+    var[mut] v: lheap::Vm = lstd::new_full_vm();
+    var mod_tid: int = lheap::table_new([mut, bor]v, 0, 32);
+
+    // Pre-create subsystem tables so users assign fields directly (missing keys stay nil = unset).
+    var font_tid: int = set_sub_table([mut, bor]v, mod_tid, "font", 0, 12);
+    var _sm: int = set_sub_table([mut, bor]v, font_tid, "symbol_map", 0, 8);
+    var _ns: int = set_sub_table([mut, bor]v, font_tid, "narrow_symbols", 0, 8);
+
+    var colors_tid: int = set_sub_table([mut, bor]v, mod_tid, "colors", 0, 16);
+    var _pal: int = set_sub_table([mut, bor]v, colors_tid, "palette", 16, 16);
+
+    var _t1: int = set_sub_table([mut, bor]v, mod_tid, "cursor", 0, 10);
+    var _t2: int = set_sub_table([mut, bor]v, mod_tid, "window", 0, 18);
+    var _t3: int = set_sub_table([mut, bor]v, mod_tid, "bell", 0, 4);
+    var _t4: int = set_sub_table([mut, bor]v, mod_tid, "selection", 0, 6);
+    var _t5: int = set_sub_table([mut, bor]v, mod_tid, "clipboard", 0, 8);
+    var _t6: int = set_sub_table([mut, bor]v, mod_tid, "mouse", 0, 6);
+    var _t7: int = set_sub_table([mut, bor]v, mod_tid, "hints", 0, 6);
+    var _t8: int = set_sub_table([mut, bor]v, mod_tid, "scrollback", 0, 4);
+    var _t9: int = set_sub_table([mut, bor]v, mod_tid, "ipc", 0, 4);
+    var _t10: int = set_sub_table([mut, bor]v, mod_tid, "quick", 0, 12);
+    var _t11: int = set_sub_table([mut, bor]v, mod_tid, "instance", 0, 8);
+    var _t12: int = set_sub_table([mut, bor]v, mod_tid, "file_transfer", 0, 4);
+
+    // Keyed registrars (map form).
+    var _k1: int = set_sub_table([mut, bor]v, mod_tid, "keys", 0, 16);
+    var _k2: int = set_sub_table([mut, bor]v, mod_tid, "mouse_maps", 0, 8);
+    var _k3: int = set_sub_table([mut, bor]v, mod_tid, "themes", 0, 8);
+    var _ck: int = lheap::register_native([mut, bor]v, mod_tid, "clear_keys", NK_TERM, TERM_CLEAR_KEYS);
+
+    // Repeatable event registrars (list form).
+    var on_tid: int = set_sub_table([mut, bor]v, mod_tid, "on", 0, 10);
+    var _r1: int = lheap::register_native([mut, bor]v, on_tid, "resize", NK_TERM, TERM_ON_RESIZE);
+    var _r2: int = lheap::register_native([mut, bor]v, on_tid, "focus", NK_TERM, TERM_ON_FOCUS);
+    var _r3: int = lheap::register_native([mut, bor]v, on_tid, "title", NK_TERM, TERM_ON_TITLE);
+    var _r4: int = lheap::register_native([mut, bor]v, on_tid, "cmd", NK_TERM, TERM_ON_CMD);
+    var _r4b: int = lheap::register_native([mut, bor]v, on_tid, "cmd_startstop", NK_TERM, TERM_ON_CMD);
+    var _r5: int = lheap::register_native([mut, bor]v, on_tid, "user_var", NK_TERM, TERM_ON_USER_VAR);
+    var _r6: int = lheap::register_native([mut, bor]v, on_tid, "color_scheme", NK_TERM, TERM_ON_COLOR_SCHEME);
+    var _r7: int = lheap::register_native([mut, bor]v, on_tid, "close", NK_TERM, TERM_ON_CLOSE);
+
+    // Host metadata for config probing.
+    set_str_field([mut, bor]v, mod_tid, "version", app::VERSION);
+    set_str_field([mut, bor]v, mod_tid, "config_dir", config_dir);
+    var rtp_tid: int = set_sub_table([mut, bor]v, mod_tid, "runtimepath", .len(rtp), 0);
+    var[mut] pkg_path: str = "";
+    var[mut] ri: int = 0;
+    loop (ri < .len(rtp)) {
+        var root: str = rtp[ri];
+        var rsid: int = lheap::intern_str([mut, bor]v, root);
+        var _rs: int = lheap::table_raw_set([mut, bor]v, rtp_tid, lval::Value::Int(ri + 1), lval::Value::Str(rsid)) || on(_) { 0 };
+        var lua_dir: str = std::path::join(root, "lua");
+        if (.len(pkg_path) > 0) { pkg_path = pkg_path + ";"; } else {};
+        pkg_path = pkg_path + lua_dir + "/?.lua;" + lua_dir + "/?/init.lua";
+        ri = ri + 1;
+    };
+
+    // Internal registry anchors (kept alive by GC).
+    var hooks_tid: int = lheap::table_new([mut, bor]v, 8, 0);
+    var[mut] hi: int = 1;
+    loop (hi <= 7) {
+        var arr_tid: int = lheap::table_new([mut, bor]v, 4, 0);
+        var _hs: int = lheap::table_raw_set([mut, bor]v, hooks_tid, lval::Value::Int(hi), lval::Value::Table(arr_tid)) || on(_) { 0 };
+        hi = hi + 1;
+    };
+    var reg: int = v.registry_table;
+    lheap::set_field_str([mut, bor]v, reg, "_TERM_MOD", lval::Value::Table(mod_tid));
+    lheap::set_field_str([mut, bor]v, reg, "_TERM_HOOKS", lval::Value::Table(hooks_tid));
+    var _rf: int = set_sub_table([mut, bor]v, reg, "_TERM_REQUIRED_FILES", 8, 0);
+    lheap::set_field_str([mut, bor]v, reg, "_TERM_KEYS_CLEARED", lval::Value::Bool(false));
+
+    // Park `term` in package.loaded, set package.path from runtimepath, and install source-only searcher.
+    var g_id: int = v.globals_table;
+    var pkg_v: lval::Value = lheap::table_raw_get_cstr([bor]v, g_id, "package");
+    when ([bor]pkg_v) {
+        is (lval::Value::Table(pt)) {
+            var lv: lval::Value = lheap::table_raw_get_cstr([bor]v, pt, "loaded");
+            when ([bor]lv) {
+                is (lval::Value::Table(ltid)) {
+                    lheap::set_field_str([mut, bor]v, ltid, "term", lval::Value::Table(mod_tid));
+                }
+                * {}
+            };
+            var psid: int = lheap::intern_str([mut, bor]v, pkg_path);
+            lheap::set_field_str([mut, bor]v, pt, "path", lval::Value::Str(psid));
+            var sv: lval::Value = lheap::table_raw_get_cstr([bor]v, pt, "searchers");
+            when ([bor]sv) {
+                is (lval::Value::Table(stid)) {
+                    var snid: int = lheap::native_new([mut, bor]v, NK_TERM, TERM_SEARCH_LUA, "searcher_lua", {});
+                    var _ss: int = lheap::table_raw_set([mut, bor]v, stid, lval::Value::Int(2), lval::Value::Native(snid)) || on(_) { 0 };
+                }
+                * {}
+            };
+        }
+        * {}
+    };
+    return v;
+};
+
+// Compile and execute a Lua text chunk ("t" mode only; binary bytecode is refused).
+pro exec_lua_chunk_text(v[mut, bor]: lheap::Vm, src[bor]: vec[u8], chunk_name: str): vec[lval::Value] / lval::LuaErr = {
+    var g_id: int = v.globals_table;
+    var cid: int = lcmp::load_chunk(v, src, chunk_name, "t", lval::Value::Table(g_id)) || report;
+    var empty: vec[lval::Value] = {};
+    var out: vec[lval::Value] = lvm::run_closure(v, cid, [bor]empty, dispatch_term_native) || report;
+    return out;
+};
+
+// Convert a LuaErr into a ConfigDiag with file and line numbers preserved.
+fun lua_err_to_diag(err: lval::LuaErr, fallback_file: str): ConfigDiag = {
+    var[mut] file: str = fallback_file;
+    var[mut] line: int = err.line;
+    var[mut] msg: str = err.msg;
+    if (.len(err.chunk) > 0) {
+        if (std::strn::starts_with(err.chunk, "@") or std::strn::starts_with(err.chunk, "=")) {
+            file = std::strn::sub(err.chunk, 1, .len(err.chunk) - 1);
+        } else {
+            file = err.chunk;
+        };
+    } else {};
+    // Parse runtime "<file>:<line>: <msg>" prefix when err.line is 0.
+    if (line <= 0 and .len(msg) > 0) {
+        var c1: int = std::strn::find(msg, ":");
+        if (c1 > 0 and c1 + 1 < .len(msg)) {
+            var rest: str = std::strn::sub(msg, c1 + 1, .len(msg) - c1 - 1);
+            var c2: int = std::strn::find(rest, ":");
+            if (c2 > 0) {
+                var ln_s: str = std::strn::sub(rest, 0, c2);
+                var parsed_ln: int = std::strn::to_int(ln_s, 0);
+                if (parsed_ln > 0) {
+                    var parsed_f: str = std::strn::sub(msg, 0, c1);
+                    if (.len(parsed_f) > 0) { file = parsed_f; } else {};
+                    line = parsed_ln;
+                    msg = std::strn::trim(std::strn::sub(rest, c2 + 1, .len(rest) - c2 - 1));
+                } else {};
+            } else {};
+        } else {};
+    } else {};
+    return { level = DIAG_ERROR, file = file, line = line, message = msg };
+};
+
+// Fire live Lua event handlers for `event_kind` with one shared event table; errors are caught per handler.
+pro[exp] fire_lua_event(
+    rt[mut, bor]: LuaRuntime,
+    event_kind: int,
+    pid: int,
+    tab_id: int,
+    title: str,
+    cwd: str,
+    cols: int,
+    rows: int,
+    focused: bol,
+    cmd_state: str,
+    cmdline: str,
+    exit_code: str,
+    color_scheme: str,
+    uv_k: str,
+    uv_v: str,
+    listen_on: str,
+): vec[str] = {
+    var[mut] errs: vec[str] = {};
+    if (not rt.active or .len(rt.hooks) == 0) { return errs; } else {};
+    var hn: int = .len(rt.hooks);
+    var[mut] any_match: bol = false;
+    var[mut] ci: int = 0;
+    loop (ci < hn) {
+        if (rt.hooks[ci].event_kind == event_kind) { any_match = true; break; } else {};
+        ci = ci + 1;
+    };
+    if (not any_match) { return errs; } else {};
+
+    // Build the single event table passed to every matching handler.
+    var ev_tid: int = lheap::table_new([mut, bor]rt.vm, 0, 16);
+    var ev_name: str = watcher_event_name(event_kind);
+    set_str_field([mut, bor]rt.vm, ev_tid, "event", ev_name);
+    lheap::set_field_str([mut, bor]rt.vm, ev_tid, "pid", lval::Value::Int(pid));
+    lheap::set_field_str([mut, bor]rt.vm, ev_tid, "tab_id", lval::Value::Int(tab_id));
+    set_str_field([mut, bor]rt.vm, ev_tid, "title", title);
+    set_str_field([mut, bor]rt.vm, ev_tid, "cwd", cwd);
+    lheap::set_field_str([mut, bor]rt.vm, ev_tid, "cols", lval::Value::Int(cols));
+    lheap::set_field_str([mut, bor]rt.vm, ev_tid, "rows", lval::Value::Int(rows));
+    lheap::set_field_str([mut, bor]rt.vm, ev_tid, "focused", lval::Value::Bool(focused));
+    set_str_field([mut, bor]rt.vm, ev_tid, "cmd_state", cmd_state);
+    set_str_field([mut, bor]rt.vm, ev_tid, "cmdline", cmdline);
+    set_str_field([mut, bor]rt.vm, ev_tid, "exit_code", exit_code);
+    set_str_field([mut, bor]rt.vm, ev_tid, "color_scheme", color_scheme);
+    set_str_field([mut, bor]rt.vm, ev_tid, "key", uv_k);
+    set_str_field([mut, bor]rt.vm, ev_tid, "value", uv_v);
+    set_str_field([mut, bor]rt.vm, ev_tid, "listen_on", listen_on);
+
+    var call_args: vec[lval::Value] = { lval::Value::Table(ev_tid) };
+    var[mut] i: int = 0;
+    loop (i < hn) {
+        if (rt.hooks[i].event_kind == event_kind) {
+            var fn_val: lval::Value = rt.hooks[i].callable;
+            var empty_ret: vec[lval::Value] = {};
+            var _res: vec[lval::Value] = lvm::run_callable([mut, bor]rt.vm, fn_val, [bor]call_args, dispatch_term_native) || on(e) {
+                var d: ConfigDiag = lua_err_to_diag(e, "<event>");
+                var emsg: str = d.file + ":" + std::fmt::int_to_str(d.line) + ": " + d.message;
+                errs.push(emsg);
+                empty_ret
+            };
+        } else {};
+        i = i + 1;
+    };
+    return errs;
+};

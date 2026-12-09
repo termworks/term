@@ -1,4 +1,4 @@
-// Theme specification parsing, external theme files, and dark/light theme resolution.
+// Theme specification parsing, custom/Lua external themes, and dark/light theme resolution.
 
 typ[exp] ThemeDef: rec = {
     found: bol,
@@ -70,56 +70,47 @@ fun[exp] parse_theme_spec(raw: str): ThemeSpec = {
     return { dark = s, light = "" };
 };
 
-fun[exp] parse_theme_text(name: str, text: str): ThemeDef = {
-    var[mut] bg: int = app::DEFAULT_BG_RGB;
-    var[mut] fg: int = app::DEFAULT_FG_RGB;
-    var[mut] cur: int = app::DEFAULT_CURSOR_RGB;
-    var[mut] cur_txt: int = 0 - 1;
-    var[mut] sel_bg: int = 0 - 1;
-    var[mut] sel_fg: int = 0 - 1;
-    var[mut] pal: vec[int] = app::make_unset_palette();
-    var lines: vec[str] = std::strn::lines(text);
-    var n: int = .len(lines);
+// Load a Lua theme file (source-only "t" mode) that returns a theme table.
+pro[exp] parse_theme_lua(name: str, source: str, chunk_label: str): ThemeDef = {
+    var[mut] vm: lheap::Vm = lstd::new_core_vm();
+    var bytes: vec[u8] = .str_bytes(source);
+    var empty: vec[lval::Value] = {};
+    var res: vec[lval::Value] = exec_lua_chunk_text([mut, bor]vm, [bor]bytes, "@" + chunk_label) || on(_) { empty };
+    if (.len(res) >= 1) {
+        var rv: lval::Value = res[0];
+        when ([bor]rv) {
+            is (lval::Value::Table(tid)) {
+                return extract_theme_table_raw([bor]vm, tid, name);
+            }
+            * {}
+        };
+    } else {};
+    return lookup_builtin_theme("");
+};
+
+fun lookup_custom_theme(cfg: app::Config, name: str): ThemeDef = {
+    var cts: vec[app::CustomTheme] = cfg.custom_themes;
+    var n: int = .len(cts);
     var[mut] i: int = 0;
     loop (i < n) {
-        var kv: ParsedKv = parse_kv_line(lines[i]);
-        if (kv.valid) {
-            var k: str = kv.key;
-            var v: str = kv.val;
-            if (k == "background" or k == "bg") { bg = parse_hex_rgb(v, bg); } else {};
-            if (k == "foreground" or k == "fg") { fg = parse_hex_rgb(v, fg); } else {};
-            if (k == "cursor" or k == "cursor_color") { cur = parse_hex_rgb(v, cur); } else {};
-            if (k == "cursor_text" or k == "cursor_text_color") { cur_txt = parse_hex_rgb(v, cur_txt); } else {};
-            if (k == "selection_background") { sel_bg = parse_hex_rgb(v, sel_bg); } else {};
-            if (k == "selection_foreground") { sel_fg = parse_hex_rgb(v, sel_fg); } else {};
-            if (k == "palette") {
-                var eq: int = std::strn::find(v, "=");
-                if (eq > 0) {
-                    var idx: int = std::strn::to_int(std::strn::trim(std::strn::sub(v, 0, eq)), 0 - 1);
-                    var col: int = parse_hex_rgb(std::strn::sub(v, eq + 1, .len(v) - eq - 1), 0 - 1);
-                    if (idx >= 0 and idx < 256 and col >= 0) { pal[idx] = col; } else {};
-                } else {};
-            } else {};
-            if (std::strn::starts_with(k, "color") and .len(k) > 5) {
-                var idx: int = std::strn::to_int(std::strn::sub(k, 5, .len(k) - 5), 0 - 1);
-                var col: int = parse_hex_rgb(v, 0 - 1);
-                if (idx >= 0 and idx < 256 and col >= 0) { pal[idx] = col; } else {};
-            } else {};
+        var ct: app::CustomTheme = cts[i];
+        if (ct.name == name) {
+            return {
+                found = true,
+                name = ct.name,
+                is_light = ct.is_light,
+                bg_rgb = ct.bg_rgb,
+                fg_rgb = ct.fg_rgb,
+                cursor_rgb = ct.cursor_rgb,
+                cursor_text_rgb = ct.cursor_text_rgb,
+                sel_bg_rgb = ct.sel_bg_rgb,
+                sel_fg_rgb = ct.sel_fg_rgb,
+                palette = ct.palette,
+            };
         } else {};
         i = i + 1;
     };
-    return {
-        found = true,
-        name = name,
-        is_light = not app::is_dark_rgb(bg),
-        bg_rgb = bg,
-        fg_rgb = fg,
-        cursor_rgb = cur,
-        cursor_text_rgb = cur_txt,
-        sel_bg_rgb = sel_bg,
-        sel_fg_rgb = sel_fg,
-        palette = pal,
-    };
+    return lookup_builtin_theme("");
 };
 
 pro[exp] user_themes_dir(): str = {
@@ -144,13 +135,9 @@ pro[exp] resolve_theme_in_dirs(name: str, dirs[bor]: vec[str]): ThemeDef = {
     loop (i < dn) {
         var d: str = dirs[i];
         if (.len(d) > 0) {
-            var p1: str = std::path::join(d, trimmed);
-            if (.file_exists(p1)) {
-                return parse_theme_text(trimmed, std::fs::read_file(p1));
-            } else {};
-            var p2: str = std::path::join(d, trimmed + ".conf");
-            if (.file_exists(p2)) {
-                return parse_theme_text(trimmed, std::fs::read_file(p2));
+            var plua: str = std::path::join(d, trimmed + ".lua");
+            if (.file_exists(plua)) {
+                return parse_theme_lua(trimmed, std::fs::read_file(plua), plua);
             } else {};
         } else {};
         i = i + 1;
@@ -159,8 +146,19 @@ pro[exp] resolve_theme_in_dirs(name: str, dirs[bor]: vec[str]): ThemeDef = {
 };
 
 pro[exp] resolve_theme(name: str): ThemeDef = {
-    var dirs: vec[str] = { user_themes_dir(), "/etc/term/themes" };
+    var dirs: vec[str] = { user_themes_dir(), "/etc/xdg/term/themes", "/etc/term/themes" };
     return resolve_theme_in_dirs(name, [bor]dirs);
+};
+
+pro[exp] resolve_theme_for_cfg_in_dirs(cfg: app::Config, name: str, dirs[bor]: vec[str]): ThemeDef = {
+    var ct: ThemeDef = lookup_custom_theme(cfg, std::strn::trim(name));
+    if (ct.found) { return ct; } else {};
+    return resolve_theme_in_dirs(name, dirs);
+};
+
+pro[exp] resolve_theme_for_cfg(cfg: app::Config, name: str): ThemeDef = {
+    var dirs: vec[str] = { user_themes_dir(), "/etc/xdg/term/themes", "/etc/term/themes" };
+    return resolve_theme_for_cfg_in_dirs(cfg, name, [bor]dirs);
 };
 
 fun[exp] apply_theme_def(base: app::Config, th: ThemeDef): app::Config = {
@@ -218,18 +216,18 @@ pro[exp] apply_theme_for_scheme_in_dirs(base: app::Config, scheme: int, dirs[bor
         var empty_th: ThemeDef = lookup_builtin_theme("");
         return apply_theme_def(base, empty_th);
     } else {};
-    var th: ThemeDef = resolve_theme_in_dirs(chosen, dirs);
+    var th: ThemeDef = resolve_theme_for_cfg_in_dirs(base, chosen, dirs);
     return apply_theme_def(base, th);
 };
 
 pro[exp] apply_theme_for_scheme(base: app::Config, scheme: int): app::Config = {
-    var dirs: vec[str] = { user_themes_dir(), "/etc/term/themes" };
+    var dirs: vec[str] = { user_themes_dir(), "/etc/xdg/term/themes", "/etc/term/themes" };
     return apply_theme_for_scheme_in_dirs(base, scheme, [bor]dirs);
 };
 
 pro[exp] list_all_theme_names(): vec[str] = {
     var[mut] out: vec[str] = builtin_theme_names();
-    var dirs: vec[str] = { user_themes_dir(), "/etc/term/themes" };
+    var dirs: vec[str] = { user_themes_dir(), "/etc/xdg/term/themes", "/etc/term/themes" };
     var[mut] di: int = 0;
     loop (di < .len(dirs)) {
         var d: str = dirs[di];
@@ -239,11 +237,8 @@ pro[exp] list_all_theme_names(): vec[str] = {
             var[mut] ei: int = 0;
             loop (ei < .len(entries)) {
                 var e: str = std::strn::trim(entries[ei]);
-                if (.len(e) > 0 and not std::strn::ends_with(e, "/")) {
-                    var[mut] nm: str = e;
-                    if (std::strn::ends_with(nm, ".conf") and .len(nm) > 5) {
-                        nm = std::strn::sub(nm, 0, .len(nm) - 5);
-                    } else {};
+                if (.len(e) > 4 and not std::strn::ends_with(e, "/") and std::strn::ends_with(e, ".lua")) {
+                    var nm: str = std::strn::sub(e, 0, .len(e) - 4);
                     if (not str_in_vec([bor]out, nm)) { out.push(nm); } else {};
                 } else {};
                 ei = ei + 1;
