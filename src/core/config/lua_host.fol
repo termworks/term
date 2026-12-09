@@ -12,6 +12,8 @@ con TERM_ON_CLOSE: int = 7;
 con TERM_CLEAR_KEYS: int = 8;
 con TERM_SEARCH_LUA: int = 9;
 con TERM_CLEAR_MOUSE_MAPS: int = 10;
+con TERM_LIVE_CLIENT: int = 11;
+con TERM_LIVE_VERBS: int = 12;
 
 typ[exp] LuaEventHook: rec = {
     event_kind: int,
@@ -196,6 +198,24 @@ pro call_term_native(
         var fsid: int = lheap::intern_str(v, fpath);
         return lstd::ret_two(v, tid, ret_dest, lval::Value::Closure(cid), lval::Value::Str(fsid));
     } else {};
+    if (tag == TERM_LIVE_CLIENT) {
+        var sid: int = lheap::intern_str(v, lrpc::term_client_stub_lua());
+        return lstd::ret_one(v, tid, ret_dest, lval::Value::Str(sid));
+    } else {};
+    if (tag == TERM_LIVE_VERBS) {
+        var vt: int = lheap::table_new(v, 14, 0);
+        var vs: vec[str] = {
+            "verbs", "client", "version", "info", "colors", "layout", "title",
+            "text", "send_text", "user_var", "notify", "state", "action", "reload",
+        };
+        var[mut] vi: int = 0;
+        loop (vi < .len(vs)) {
+            var sid: int = lheap::intern_str(v, vs[vi]);
+            var _s: int = lheap::table_raw_set(v, vt, lval::Value::Int(vi + 1), lval::Value::Str(sid)) || on(_) { 0 };
+            vi = vi + 1;
+        };
+        return lstd::ret_one(v, tid, ret_dest, lval::Value::Table(vt));
+    } else {};
     return lstd::ret_err("unknown term native callback");
 };
 
@@ -211,7 +231,7 @@ pro set_str_field(v[mut, bor]: lheap::Vm, tid: int, name: str, val: str): non = 
     return;
 };
 
-pro dispatch_term_native(
+pro[exp] dispatch_term_native(
     v[mut, bor]: lheap::Vm,
     tid: int,
     native_id: int,
@@ -220,9 +240,16 @@ pro dispatch_term_native(
     ret_dest: int,
     exp_ret: int,
 ): lvm::NativeOutcome = {
-    if (v.callbacks[native_id].kind == NK_TERM) {
+    var k: int = v.callbacks[native_id].kind;
+    if (k == NK_TERM) {
         var tag: int = v.callbacks[native_id].tag;
         return call_term_native(v, tid, native_id, tag, base, argc, ret_dest);
+    } else {};
+    if (k == lapi::NK_LIVE) {
+        return lapi::dispatch_live_native(v, tid, native_id, base, argc, ret_dest, exp_ret);
+    } else {};
+    if (k == lrpc::NK_STREAM) {
+        return lrpc::dispatch_stream_native(v, tid, native_id, base, argc, ret_dest, exp_ret);
     } else {};
     return lstd::dispatch_stdlib(v, tid, native_id, base, argc, ret_dest, exp_ret);
 };
@@ -280,6 +307,10 @@ pro init_term_vm(config_dir: str, rtp[bor]: vec[str]): lheap::Vm = {
     // Host metadata for config probing.
     set_str_field([mut, bor]v, mod_tid, "version", app::VERSION);
     set_str_field([mut, bor]v, mod_tid, "config_dir", config_dir);
+    var live_tid: int = set_sub_table([mut, bor]v, mod_tid, "live", 0, 4);
+    var _lc: int = lheap::register_native([mut, bor]v, live_tid, "client", NK_TERM, TERM_LIVE_CLIENT);
+    var _lv: int = lheap::register_native([mut, bor]v, live_tid, "verbs", NK_TERM, TERM_LIVE_VERBS);
+    set_str_field([mut, bor]v, live_tid, "sock_path", "");
     var rtp_tid: int = set_sub_table([mut, bor]v, mod_tid, "runtimepath", .len(rtp), 0);
     var[mut] pkg_path: str = "";
     var[mut] ri: int = 0;
@@ -332,6 +363,9 @@ pro init_term_vm(config_dir: str, rtp[bor]: vec[str]): lheap::Vm = {
         }
         * {}
     };
+    // Mount cross-process __stream socket native and dynamic reactive live APIs.
+    lrpc::mount_stream_native([mut, bor]v);
+    lapi::mount_live_api([mut, bor]v, mod_tid);
     return v;
 };
 

@@ -1,0 +1,348 @@
+// Core NK_LIVE host native dispatcher, VM registry bridge, HostTx drainer, and registry sync.
+
+use std: pkg = {"std"};
+use lheap: pkg = {"luna/heap"};
+use lval: pkg = {"luna/value"};
+use lcmp: pkg = {"luna/compiler"};
+use lvm: pkg = {"luna/vm"};
+use lstd: pkg = {"luna/stdlib"};
+use layout: loc = {"../../app/layout"};
+use ui: loc = {"../../app/ui"};
+use proc: loc = {"../../proc"};
+use grid: loc = {"../../screen"};
+use shooks: loc = {"../../screen/hooks"};
+use tx: loc = {"../tx"};
+use ldata: loc = {"../data"};
+use lwatch: loc = {"../watch"};
+use lrules: loc = {"../rules"};
+use lhooks: loc = {"../hooks"};
+
+con[exp] NK_LIVE: int = 110;
+
+// Data / Color / FS / Sync-Exec native tags
+con[exp] LIVE_JSON_DECODE: int     = 1;
+con[exp] LIVE_JSON_ENCODE: int     = 2;
+con[exp] LIVE_TOML_DECODE: int     = 3;
+con[exp] LIVE_KV_DECODE: int       = 4;
+con[exp] LIVE_LUA_DATA_DECODE: int = 5;
+con[exp] LIVE_COLOR_PARSE: int     = 10;
+con[exp] LIVE_COLOR_MIX: int       = 11;
+con[exp] LIVE_COLOR_LIGHTEN: int   = 12;
+con[exp] LIVE_COLOR_DARKEN: int    = 13;
+con[exp] LIVE_COLOR_SATURATE: int  = 14;
+con[exp] LIVE_COLOR_ROTATE: int    = 15;
+con[exp] LIVE_COLOR_CONTRAST: int  = 16;
+con[exp] LIVE_COLOR_READABLE: int  = 17;
+con[exp] LIVE_COLOR_IS_DARK: int   = 18;
+con[exp] LIVE_FS_READ: int         = 20;
+con[exp] LIVE_FS_WRITE: int        = 21;
+con[exp] LIVE_FS_EXISTS: int       = 22;
+con[exp] LIVE_FS_IS_DIR: int       = 23;
+con[exp] LIVE_FS_STAT: int         = 24;
+con[exp] LIVE_FS_LS: int           = 25;
+con[exp] LIVE_FS_GLOB: int         = 26;
+con[exp] LIVE_FS_EXPAND: int       = 27;
+con[exp] LIVE_FS_REALPATH: int     = 28;
+con[exp] LIVE_FS_BASENAME: int     = 29;
+con[exp] LIVE_FS_DIRNAME: int      = 30;
+con[exp] LIVE_FS_JOIN: int         = 31;
+con[exp] LIVE_EXEC_SYNC: int       = 35;
+con[exp] LIVE_NOW_MS: int          = 36;
+con[exp] LIVE_PROC_ENVIRON: int    = 37;
+con[exp] LIVE_PROC_MEM: int        = 38;
+con[exp] LIVE_TX_PUSH: int         = 40;
+con[exp] LIVE_SCREEN_SEARCH: int   = 41;
+
+fun api_empty_next(): lheap::NextPair = {
+    return { found = false, key = lval::Value::Nil, value = lval::Value::Nil };
+};
+
+fun lval_str(v[bor]: lheap::Vm, val[bor]: lval::Value, fallback: str): str = {
+    when (val) {
+        is (lval::Value::Str(sid)) { return lheap::str_to_str(v, sid); }
+        is (lval::Value::Int(n)) { return std::fmt::int_to_str(n); }
+        * { return fallback; }
+    };
+};
+
+fun lval_int(val[bor]: lval::Value, fallback: int): int = {
+    when (val) {
+        is (lval::Value::Int(n)) { return n; }
+        is (lval::Value::Float(f)) {
+            if (.is_nan(f) or .is_inf(f)) { return fallback; } else {};
+            return .flt_to_int(f);
+        }
+        * { return fallback; }
+    };
+};
+
+fun lval_flt(val[bor]: lval::Value, fallback: flt): flt = {
+    when (val) {
+        is (lval::Value::Float(f)) { return f; }
+        is (lval::Value::Int(n)) { return .int_to_flt(n); }
+        * { return fallback; }
+    };
+};
+
+fun lval_bol(val[bor]: lval::Value, fallback: bol): bol = {
+    when (val) {
+        is (lval::Value::Bool(b)) { return b; }
+        * { return fallback; }
+    };
+};
+
+fun lval_tri(val[bor]: lval::Value): int = {
+    when (val) {
+        is (lval::Value::Bool(b)) { if (b) { return 1; } else { return 0; }; }
+        * { return -1; }
+    };
+};
+
+pro set_str(v[mut, bor]: lheap::Vm, tid: int, k: str, s: str): non = {
+    var sid: int = lheap::intern_str(v, s);
+    lheap::set_field_str(v, tid, k, lval::Value::Str(sid));
+    return;
+};
+
+pro new_sub(v[mut, bor]: lheap::Vm, parent: int, name: str, ah: int, mh: int): int = {
+    var t: int = lheap::table_new(v, ah, mh);
+    lheap::set_field_str(v, parent, name, lval::Value::Table(t));
+    return t;
+};
+
+// Mount NK_LIVE host natives, registry tables, and the pure-Lua reactive prelude onto `term`.
+pro[exp] mount_live_api(v[mut, bor]: lheap::Vm, mod_tid: int): non = {
+    var reg: int = v.registry_table;
+    var _q: int = new_sub(v, reg, "_TERM_TX_QUEUE", 16, 0);
+    var _sn: int = new_sub(v, reg, "_TERM_SNAP", 0, 32);
+    var _sc: int = new_sub(v, reg, "_TERM_SCREEN", 0, 16);
+    var _pr: int = new_sub(v, reg, "_TERM_PROC", 0, 16);
+    var _cb: int = new_sub(v, reg, "_TERM_CBS", 32, 0);
+    var _st: int = new_sub(v, reg, "_TERM_STATE_STORE", 0, 16);
+    var _ws: int = new_sub(v, reg, "_TERM_WATCH_SPECS", 16, 0);
+    var _ts: int = new_sub(v, reg, "_TERM_TIMER_SPECS", 16, 0);
+    var _rs: int = new_sub(v, reg, "_TERM_RULE_SPECS", 0, 16);
+    var _ps: int = new_sub(v, reg, "_TERM_PROTO_HOOKS", 16, 0);
+    var _ov: int = new_sub(v, reg, "_TERM_OVERLAY_SPECS", 0, 16);
+    var _kc: int = new_sub(v, reg, "_TERM_KEY_CLOSURES", 0, 16);
+    var _mc: int = new_sub(v, reg, "_TERM_MOUSE_CLOSURES", 0, 16);
+    var _ac: int = new_sub(v, reg, "_TERM_ACTIONS", 0, 16);
+    var _md: int = new_sub(v, reg, "_TERM_MODES", 0, 8);
+    lheap::set_field_str(v, reg, "_TERM_LIVE_MODE", lval::Value::Bool(false));
+    lheap::set_field_str(v, reg, "_TERM_DISPATCH_DEPTH", lval::Value::Int(0));
+
+    // Internal host bridge table exposed only to prelude via __term_host global (cleared by prelude).
+    var host_tid: int = lheap::table_new(v, 0, 40);
+    var _01: int = lheap::register_native(v, host_tid, "json_decode", NK_LIVE, LIVE_JSON_DECODE);
+    var _02: int = lheap::register_native(v, host_tid, "json_encode", NK_LIVE, LIVE_JSON_ENCODE);
+    var _03: int = lheap::register_native(v, host_tid, "toml_decode", NK_LIVE, LIVE_TOML_DECODE);
+    var _04: int = lheap::register_native(v, host_tid, "kv_decode", NK_LIVE, LIVE_KV_DECODE);
+    var _05: int = lheap::register_native(v, host_tid, "lua_data_decode", NK_LIVE, LIVE_LUA_DATA_DECODE);
+    var _10: int = lheap::register_native(v, host_tid, "color_parse", NK_LIVE, LIVE_COLOR_PARSE);
+    var _11: int = lheap::register_native(v, host_tid, "color_mix", NK_LIVE, LIVE_COLOR_MIX);
+    var _12: int = lheap::register_native(v, host_tid, "color_lighten", NK_LIVE, LIVE_COLOR_LIGHTEN);
+    var _13: int = lheap::register_native(v, host_tid, "color_darken", NK_LIVE, LIVE_COLOR_DARKEN);
+    var _14: int = lheap::register_native(v, host_tid, "color_saturate", NK_LIVE, LIVE_COLOR_SATURATE);
+    var _15: int = lheap::register_native(v, host_tid, "color_rotate", NK_LIVE, LIVE_COLOR_ROTATE);
+    var _16: int = lheap::register_native(v, host_tid, "color_contrast", NK_LIVE, LIVE_COLOR_CONTRAST);
+    var _17: int = lheap::register_native(v, host_tid, "color_readable_fg", NK_LIVE, LIVE_COLOR_READABLE);
+    var _18: int = lheap::register_native(v, host_tid, "color_is_dark", NK_LIVE, LIVE_COLOR_IS_DARK);
+    var _20: int = lheap::register_native(v, host_tid, "fs_read", NK_LIVE, LIVE_FS_READ);
+    var _21: int = lheap::register_native(v, host_tid, "fs_write", NK_LIVE, LIVE_FS_WRITE);
+    var _22: int = lheap::register_native(v, host_tid, "fs_exists", NK_LIVE, LIVE_FS_EXISTS);
+    var _23: int = lheap::register_native(v, host_tid, "fs_is_dir", NK_LIVE, LIVE_FS_IS_DIR);
+    var _24: int = lheap::register_native(v, host_tid, "fs_stat", NK_LIVE, LIVE_FS_STAT);
+    var _25: int = lheap::register_native(v, host_tid, "fs_ls", NK_LIVE, LIVE_FS_LS);
+    var _26: int = lheap::register_native(v, host_tid, "fs_glob", NK_LIVE, LIVE_FS_GLOB);
+    var _27: int = lheap::register_native(v, host_tid, "fs_expand", NK_LIVE, LIVE_FS_EXPAND);
+    var _28: int = lheap::register_native(v, host_tid, "fs_realpath", NK_LIVE, LIVE_FS_REALPATH);
+    var _29: int = lheap::register_native(v, host_tid, "fs_basename", NK_LIVE, LIVE_FS_BASENAME);
+    var _30: int = lheap::register_native(v, host_tid, "fs_dirname", NK_LIVE, LIVE_FS_DIRNAME);
+    var _31: int = lheap::register_native(v, host_tid, "fs_join", NK_LIVE, LIVE_FS_JOIN);
+    var _35: int = lheap::register_native(v, host_tid, "exec_sync", NK_LIVE, LIVE_EXEC_SYNC);
+    var _36: int = lheap::register_native(v, host_tid, "now_ms", NK_LIVE, LIVE_NOW_MS);
+    var _37: int = lheap::register_native(v, host_tid, "proc_environ", NK_LIVE, LIVE_PROC_ENVIRON);
+    var _38: int = lheap::register_native(v, host_tid, "proc_mem", NK_LIVE, LIVE_PROC_MEM);
+    var _40: int = lheap::register_native(v, host_tid, "tx_push", NK_LIVE, LIVE_TX_PUSH);
+    var _41: int = lheap::register_native(v, host_tid, "screen_search", NK_LIVE, LIVE_SCREEN_SEARCH);
+
+    lheap::set_field_str(v, host_tid, "reg", lval::Value::Table(reg));
+    lheap::set_field_str(v, host_tid, "mod", lval::Value::Table(mod_tid));
+    var g_id: int = v.globals_table;
+    lheap::set_field_str(v, g_id, "__term_host", lval::Value::Table(host_tid));
+
+    // Execute the pure-Lua ergonomic prelude (proxies, state, watch, timer, rules, screen, win, ui, kittens).
+    var psrc: str = live_api_prelude_src();
+    var pbytes: vec[u8] = .str_bytes(psrc);
+    var cid: int = lcmp::load_chunk(v, [bor]pbytes, "=@term_prelude.lua", "t", lval::Value::Table(g_id)) || on(_e) {
+        return;
+    };
+    var empty: vec[lval::Value] = {};
+    var _res: vec[lval::Value] = lvm::run_closure(v, cid, [bor]empty, dispatch_live_or_std) || on(_e) {
+        empty
+    };
+    lheap::set_field_str(v, g_id, "__term_host", lval::Value::Nil);
+    return;
+};
+
+pro[exp] dispatch_live_native(
+    v[mut, bor]: lheap::Vm,
+    tid: int,
+    native_id: int,
+    base: int,
+    argc: int,
+    ret_dest: int,
+    exp_ret: int,
+): lvm::NativeOutcome = {
+    var tag: int = v.callbacks[native_id].tag;
+    if (tag == LIVE_TX_PUSH) {
+        return call_tx_push(v, tid, base, argc, ret_dest);
+    } else {};
+    if (tag == LIVE_SCREEN_SEARCH) {
+        return call_screen_search(v, tid, base, argc, ret_dest);
+    } else {};
+    return call_data_native(v, tid, tag, base, argc, ret_dest);
+};
+
+pro dispatch_live_or_std(
+    v[mut, bor]: lheap::Vm,
+    tid: int,
+    native_id: int,
+    base: int,
+    argc: int,
+    ret_dest: int,
+    exp_ret: int,
+): lvm::NativeOutcome = {
+    if (v.callbacks[native_id].kind == NK_LIVE) {
+        return dispatch_live_native(v, tid, native_id, base, argc, ret_dest, exp_ret);
+    } else {};
+    return lstd::dispatch_stdlib(v, tid, native_id, base, argc, ret_dest, exp_ret);
+};
+
+// Push one structured HostOp entry onto registry._TERM_TX_QUEUE.
+pro call_tx_push(v[mut, bor]: lheap::Vm, tid: int, base: int, argc: int, ret_dest: int): lvm::NativeOutcome = {
+    var reg: int = v.registry_table;
+    var qv: lval::Value = lheap::table_raw_get_cstr([bor]v, reg, "_TERM_TX_QUEUE");
+    when ([bor]qv) {
+        is (lval::Value::Table(qtid)) {
+            var op_tid: int = lheap::table_new(v, 0, 12);
+            var a0: lval::Value = lstd::arg_at([bor]v, tid, base, argc, 0);
+            var a1: lval::Value = lstd::arg_at([bor]v, tid, base, argc, 1);
+            var a2: lval::Value = lstd::arg_at([bor]v, tid, base, argc, 2);
+            var a3: lval::Value = lstd::arg_at([bor]v, tid, base, argc, 3);
+            var a4: lval::Value = lstd::arg_at([bor]v, tid, base, argc, 4);
+            var a5: lval::Value = lstd::arg_at([bor]v, tid, base, argc, 5);
+            var a6: lval::Value = lstd::arg_at([bor]v, tid, base, argc, 6);
+            var a7: lval::Value = lstd::arg_at([bor]v, tid, base, argc, 7);
+            var a8: lval::Value = lstd::arg_at([bor]v, tid, base, argc, 8);
+            var a9: lval::Value = lstd::arg_at([bor]v, tid, base, argc, 9);
+            var a10: lval::Value = lstd::arg_at([bor]v, tid, base, argc, 10);
+            lheap::set_field_str(v, op_tid, "kind", a0);
+            lheap::set_field_str(v, op_tid, "key", a1);
+            lheap::set_field_str(v, op_tid, "val", a2);
+            lheap::set_field_str(v, op_tid, "val2", a3);
+            lheap::set_field_str(v, op_tid, "val3", a4);
+            lheap::set_field_str(v, op_tid, "i1", a5);
+            lheap::set_field_str(v, op_tid, "i2", a6);
+            lheap::set_field_str(v, op_tid, "i3", a7);
+            lheap::set_field_str(v, op_tid, "i4", a8);
+            lheap::set_field_str(v, op_tid, "flag", a9);
+            lheap::set_field_str(v, op_tid, "list", a10);
+            var n: int = lheap::table_raw_len([bor]v, qtid);
+            var _st: int = lheap::table_raw_set(v, qtid, lval::Value::Int(n + 1), lval::Value::Table(op_tid)) || on(_) { 0 };
+        }
+        * {}
+    };
+    return lstd::ret_none();
+};
+
+// Enable live __newindex proxies after init.lua + plugins finish loading.
+pro[exp] enable_live_mode(v[mut, bor]: lheap::Vm): non = {
+    var reg: int = v.registry_table;
+    lheap::set_field_str(v, reg, "_TERM_LIVE_MODE", lval::Value::Bool(true));
+    var fn_v: lval::Value = lheap::table_raw_get_cstr([bor]v, reg, "_TERM_INSTALL_PROXIES");
+    when ([bor]fn_v) {
+        is (lval::Value::Closure(_)) {
+            var empty: vec[lval::Value] = {};
+            var _r: vec[lval::Value] = lvm::run_callable(v, fn_v, [bor]empty, dispatch_live_or_std) || on(_e) { empty };
+        }
+        * {}
+    };
+    return;
+};
+
+// Drain registry._TERM_TX_QUEUE into a FOL HostTx with coalesced dirty flags.
+pro[exp] drain_tx_from_vm(v[mut, bor]: lheap::Vm): tx::HostTx = {
+    var[mut] out: tx::HostTx = tx::new_host_tx();
+    var reg: int = v.registry_table;
+    var qv: lval::Value = lheap::table_raw_get_cstr([bor]v, reg, "_TERM_TX_QUEUE");
+    when ([bor]qv) {
+        is (lval::Value::Table(qtid)) {
+            var n: int = lheap::table_raw_len([bor]v, qtid);
+            var[mut] i: int = 1;
+            loop (i <= n) {
+                var ov: lval::Value = lheap::table_raw_get([bor]v, qtid, lval::Value::Int(i));
+                when ([bor]ov) {
+                    is (lval::Value::Table(otid)) {
+                        var kv: lval::Value = lheap::table_raw_get_cstr([bor]v, otid, "kind");
+                        var kind: int = lval_int([bor]kv, 0);
+                        if (kind > 0) {
+                            var[mut] op: tx::HostOp = tx::empty_host_op(kind);
+                            var f_k: lval::Value = lheap::table_raw_get_cstr([bor]v, otid, "key");
+                            var f_v: lval::Value = lheap::table_raw_get_cstr([bor]v, otid, "val");
+                            var f_v2: lval::Value = lheap::table_raw_get_cstr([bor]v, otid, "val2");
+                            var f_v3: lval::Value = lheap::table_raw_get_cstr([bor]v, otid, "val3");
+                            var f_i1: lval::Value = lheap::table_raw_get_cstr([bor]v, otid, "i1");
+                            var f_i2: lval::Value = lheap::table_raw_get_cstr([bor]v, otid, "i2");
+                            var f_i3: lval::Value = lheap::table_raw_get_cstr([bor]v, otid, "i3");
+                            var f_i4: lval::Value = lheap::table_raw_get_cstr([bor]v, otid, "i4");
+                            var f_fl: lval::Value = lheap::table_raw_get_cstr([bor]v, otid, "flag");
+                            var f_ls: lval::Value = lheap::table_raw_get_cstr([bor]v, otid, "list");
+                            op.key = lval_str([bor]v, [bor]f_k, "");
+                            op.val = lval_str([bor]v, [bor]f_v, "");
+                            op.val2 = lval_str([bor]v, [bor]f_v2, "");
+                            op.val3 = lval_str([bor]v, [bor]f_v3, "");
+                            op.int1 = lval_int([bor]f_i1, 0);
+                            op.int2 = lval_int([bor]f_i2, 0);
+                            op.int3 = lval_int([bor]f_i3, 0);
+                            op.int4 = lval_int([bor]f_i4, 0);
+                            op.flag = lval_bol([bor]f_fl, false);
+                            when ([bor]f_ls) {
+                                is (lval::Value::Table(ltid)) {
+                                    var ln: int = lheap::table_raw_len([bor]v, ltid);
+                                    var[mut] sl: vec[str] = {};
+                                    var[mut] li: int = 1;
+                                    loop (li <= ln) {
+                                        var item_v: lval::Value = lheap::table_raw_get([bor]v, ltid, lval::Value::Int(li));
+                                        sl.push(lval_str([bor]v, [bor]item_v, ""));
+                                        li = li + 1;
+                                    };
+                                    op.str_list = sl;
+                                }
+                                * {}
+                            };
+                            var[mut] db: int = tx::DIRTY_REDRAW;
+                            if (kind == tx::OP_SET_KV) { db = tx::dirty_for_kv_key(op.key); } else {};
+                            if (kind == tx::OP_SET_PALETTE) { db = .bit_or(tx::DIRTY_COLORS, tx::DIRTY_REDRAW); } else {};
+                            if (kind == tx::OP_SET_LAYOUT) { db = .bit_or(tx::DIRTY_GRID, tx::DIRTY_REDRAW); } else {};
+                            if (kind == tx::OP_WIN_CMD) { db = .bit_or(tx::DIRTY_WAYLAND, tx::DIRTY_REDRAW); } else {};
+                            if (kind == tx::OP_UI_TOAST or kind == tx::OP_UI_OVERLAY or kind == tx::OP_UI_OVERLAY_DEL or kind == tx::OP_UI_MODAL) {
+                                db = .bit_or(tx::DIRTY_OVERLAYS, tx::DIRTY_REDRAW);
+                            } else {};
+                            if (kind == tx::OP_GPU_UNIFORM) { db = .bit_or(tx::DIRTY_SHADERS, tx::DIRTY_REDRAW); } else {};
+                            if (kind == tx::OP_KEY_SET) { db = tx::DIRTY_KEYS; } else {};
+                            if (kind == tx::OP_MOUSE_SET) { db = tx::DIRTY_MOUSE; } else {};
+                            if (kind == tx::OP_EVAL_RULES) { db = tx::DIRTY_RULES; } else {};
+                            out.push(op, db);
+                        } else {};
+                    }
+                    * {}
+                };
+                i = i + 1;
+            };
+            var _cl: int = lheap::table_clear(v, qtid) || on(_) { 0 };
+        }
+        * {}
+    };
+    return out;
+};

@@ -1,0 +1,194 @@
+// GPU and CPU rendering for Lua declarative overlays, floating toasts, and interactive modals.
+
+fun toast_accent_rgb(level: int): int = {
+    if (level == lui::TOAST_ERROR) { return 0xf7768e; } else {};
+    if (level == lui::TOAST_WARN) { return 0xe0af68; } else {};
+    return 0x7aa2f7;
+};
+
+fun mask_password_str(n: int): str = {
+    var[mut] out: str = "";
+    var[mut] i: int = 0;
+    loop (i < n) { out = out + "*"; i = i + 1; };
+    return out;
+};
+
+pro[exp] draw_lua_ui_gpu(
+    gpu[mut, bor]: pgpu::GpuRenderer,
+    face[mut, bor]: pfont::FontFace,
+    fb_w: int,
+    fb_h: int,
+    pad_left: int,
+    pad_top: int,
+    cw: int,
+    ch: int,
+    ui_st[bor]: lui::LuaUiState,
+): non = {
+    // 1. Declarative overlays (anchored pills, cell tooltips, inset bars).
+    var ovs: vec[lui::LuaOverlay] = ui_st.overlays;
+    var[mut] oi: int = 0;
+    loop (oi < .len(ovs)) {
+        var ov: lui::LuaOverlay = ovs[oi];
+        if (ov.visible and .len(ov.text) > 0) {
+            var r: lui::OverlayRect = lui::compute_overlay_rect(ov, fb_w, fb_h, pad_left, pad_top, cw, ch);
+            var alpha: int = .max(24, .min(255, (ov.opacity_pct * 255) / 100));
+            var rad: flt = .int_to_flt(.max(0, ov.radius_px));
+            pgpu::draw_rect_rounded_blend(gpu, r.x, r.y, r.w, r.h, ov.bg_rgb, alpha, rad);
+            if (ov.border_rgb >= 0) {
+                pgpu::draw_rect_blend(gpu, r.x, r.y, r.w, 1, ov.border_rgb, 200);
+                pgpu::draw_rect_blend(gpu, r.x, r.y + r.h - 1, r.w, 1, ov.border_rgb, 200);
+            } else {};
+            pgpu::draw_sized_text(gpu, face, r.x + cw, r.y, .max(cw, r.w - (cw * 2)), r.h, 1, 0, 0, 1, 0, ov.fg_rgb, 0, ov.text);
+        } else {};
+        oi = oi + 1;
+    };
+
+    // 2. Floating toast notification.
+    if (ui_st.toast.active and .len(ui_st.toast.text) > 0) {
+        var accent: int = toast_accent_rgb(ui_st.toast.level);
+        var tov: lui::LuaOverlay = {
+            id = "__toast",
+            kind = lui::OVERLAY_ANCHORED,
+            anchor = ui_st.toast.anchor,
+            col = 0,
+            row = 0,
+            offset_x = 0,
+            offset_y = 0,
+            text = ui_st.toast.text,
+            fg_rgb = 0xc0caf5,
+            bg_rgb = 0x1a1b26,
+            border_rgb = accent,
+            radius_px = 6,
+            opacity_pct = 94,
+            visible = true,
+        };
+        var tr: lui::OverlayRect = lui::compute_overlay_rect(tov, fb_w, fb_h, pad_left, pad_top, cw, ch);
+        pgpu::draw_rect_rounded_blend(gpu, tr.x, tr.y, tr.w, tr.h, 0x1a1b26, 240, 6.0);
+        pgpu::draw_rect_blend(gpu, tr.x, tr.y, 3, tr.h, accent, 255);
+        pgpu::draw_sized_text(gpu, face, tr.x + cw, tr.y, .max(cw, tr.w - (cw * 2)), tr.h, 1, 0, 0, 1, 0, 0xc0caf5, 0, ui_st.toast.text);
+    } else {};
+
+    // 3. Interactive Lua modal (confirm / choose / input).
+    var m: lui::LuaModal = ui_st.modal;
+    if (m.kind == lui::MODAL_NONE) { return; } else {};
+    pgpu::draw_rect_blend(gpu, 0, 0, fb_w, fb_h, 0x090a10, 130);
+
+    var card_w: int = .max(cw * 24, .min(fb_w - 32, cw * 56));
+    var[mut] vis_items: int = 0;
+    if (m.kind == lui::MODAL_CHOOSE) { vis_items = .min(10, .len(m.filtered)); } else {};
+    var card_h: int = (ch * (4 + vis_items)) + 20;
+    var cx: int = .max(8, (fb_w - card_w) / 2);
+    var cy: int = .max(8, (fb_h - card_h) / 3);
+    pgpu::draw_rect_rounded_blend(gpu, cx, cy, card_w, card_h, 0x1a1b26, 248, 8.0);
+    pgpu::draw_rect_blend(gpu, cx, cy, card_w, 2, 0x7aa2f7, 255);
+
+    var inner_x: int = cx + cw;
+    var inner_w: int = .max(cw, card_w - (cw * 2));
+    pgpu::draw_sized_text(gpu, face, inner_x, cy + 8, inner_w, ch, 1, 0, 0, 1, 0, 0x7aa2f7, grid::FLAG_BOLD, m.prompt);
+
+    if (m.kind == lui::MODAL_CONFIRM) {
+        pgpu::draw_sized_text(gpu, face, inner_x, cy + 8 + (ch * 2), inner_w, ch, 1, 0, 0, 1, 0, 0xc0caf5, 0, "[y/Enter] Confirm    [n/Esc] Cancel");
+        return;
+    } else {};
+
+    var[mut] shown_in: str = m.input_text;
+    if (m.password) { shown_in = mask_password_str(.len(m.input_text)); } else {};
+    var[mut] in_fg: int = 0xc0caf5;
+    if (.len(shown_in) == 0 and .len(m.placeholder) > 0) {
+        shown_in = m.placeholder;
+        in_fg = 0x565f89;
+    } else {};
+    var in_y: int = cy + 12 + ch;
+    pgpu::draw_rect_rounded_blend(gpu, inner_x - 4, in_y, inner_w + 8, ch + 4, 0x24283b, 255, 4.0);
+    pgpu::draw_sized_text(gpu, face, inner_x, in_y + 2, inner_w, ch, 1, 0, 0, 1, 0, in_fg, 0, "> " + shown_in);
+
+    if (m.kind == lui::MODAL_CHOOSE) {
+        var[mut] r: int = 0;
+        loop (r < vis_items) {
+            var idx: int = m.filtered[r];
+            var it: lui::ChooseItem = m.items[idx];
+            var iy: int = in_y + ch + 10 + (r * ch);
+            var[mut] row_fg: int = 0xc0caf5;
+            if (r == m.selected) {
+                pgpu::draw_rect_rounded_blend(gpu, inner_x - 4, iy, inner_w + 8, ch, 0x364a82, 235, 3.0);
+                row_fg = 0xffffff;
+            } else {};
+            var[mut] line: str = it.label;
+            if (.len(it.desc) > 0) { line = line + "  - " + it.desc; } else {};
+            pgpu::draw_sized_text(gpu, face, inner_x, iy, inner_w, ch, 1, 0, 0, 1, 0, row_fg, 0, line);
+            r = r + 1;
+        };
+    } else {};
+    return;
+};
+
+pro[exp] draw_lua_ui_mmap(
+    map: int,
+    stride: int,
+    fb_w: int,
+    fb_h: int,
+    pad_left: int,
+    pad_top: int,
+    cw: int,
+    ch: int,
+    ui_st[bor]: lui::LuaUiState,
+): non = {
+    var ovs: vec[lui::LuaOverlay] = ui_st.overlays;
+    var[mut] oi: int = 0;
+    loop (oi < .len(ovs)) {
+        var ov: lui::LuaOverlay = ovs[oi];
+        if (ov.visible and .len(ov.text) > 0) {
+            var r: lui::OverlayRect = lui::compute_overlay_rect(ov, fb_w, fb_h, pad_left, pad_top, cw, ch);
+            var _f: int = std::unix::mmap_fill_rect_u32(map, stride, r.x, r.y, r.w, r.h, app::rgb_to_xrgb(ov.bg_rgb));
+        } else {};
+        oi = oi + 1;
+    };
+    if (ui_st.toast.active and .len(ui_st.toast.text) > 0) {
+        var accent: int = toast_accent_rgb(ui_st.toast.level);
+        var tov: lui::LuaOverlay = {
+            id = "__toast", kind = lui::OVERLAY_ANCHORED, anchor = ui_st.toast.anchor,
+            col = 0, row = 0, offset_x = 0, offset_y = 0, text = ui_st.toast.text,
+            fg_rgb = 0xc0caf5, bg_rgb = 0x1a1b26, border_rgb = accent,
+            radius_px = 4, opacity_pct = 94, visible = true,
+        };
+        var tr: lui::OverlayRect = lui::compute_overlay_rect(tov, fb_w, fb_h, pad_left, pad_top, cw, ch);
+        var _f1: int = std::unix::mmap_fill_rect_u32(map, stride, tr.x, tr.y, tr.w, tr.h, app::rgb_to_xrgb(0x1a1b26));
+        var _f2: int = std::unix::mmap_fill_rect_u32(map, stride, tr.x, tr.y, 3, tr.h, app::rgb_to_xrgb(accent));
+    } else {};
+    return;
+};
+
+pro[exp] draw_lua_ui_kms(
+    kms[mut, bor]: pkms::KmsSession,
+    fb_w: int,
+    fb_h: int,
+    pad_left: int,
+    pad_top: int,
+    cw: int,
+    ch: int,
+    ui_st[bor]: lui::LuaUiState,
+): non = {
+    var ovs: vec[lui::LuaOverlay] = ui_st.overlays;
+    var[mut] oi: int = 0;
+    loop (oi < .len(ovs)) {
+        var ov: lui::LuaOverlay = ovs[oi];
+        if (ov.visible and .len(ov.text) > 0) {
+            var r: lui::OverlayRect = lui::compute_overlay_rect(ov, fb_w, fb_h, pad_left, pad_top, cw, ch);
+            pkms::fill_rect(kms, r.x, r.y, r.w, r.h, ov.bg_rgb);
+        } else {};
+        oi = oi + 1;
+    };
+    if (ui_st.toast.active and .len(ui_st.toast.text) > 0) {
+        var accent: int = toast_accent_rgb(ui_st.toast.level);
+        var tov: lui::LuaOverlay = {
+            id = "__toast", kind = lui::OVERLAY_ANCHORED, anchor = ui_st.toast.anchor,
+            col = 0, row = 0, offset_x = 0, offset_y = 0, text = ui_st.toast.text,
+            fg_rgb = 0xc0caf5, bg_rgb = 0x1a1b26, border_rgb = accent,
+            radius_px = 4, opacity_pct = 94, visible = true,
+        };
+        var tr: lui::OverlayRect = lui::compute_overlay_rect(tov, fb_w, fb_h, pad_left, pad_top, cw, ch);
+        pkms::fill_rect(kms, tr.x, tr.y, tr.w, tr.h, 0x1a1b26);
+        pkms::fill_rect(kms, tr.x, tr.y, 3, tr.h, accent);
+    } else {};
+    return;
+};

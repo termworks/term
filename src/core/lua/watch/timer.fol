@@ -1,0 +1,138 @@
+// Non-blocking timer registry (after, every, debounce) backed by a single timerfd.
+
+con[exp] MAX_TIMERS: int = 128;
+
+typ[exp] TimerEntry: rec = {
+    id: str,
+    callback_id: int,
+    due_ms: int,
+    interval_ms: int,
+    repeating: bol,
+    active: bol,
+};
+
+typ[exp] TimerRegistry: rec = {
+    entries: vec[TimerEntry],
+    next_id: int,
+};
+
+fun[exp] new_timer_registry(): TimerRegistry = {
+    return { entries = {}, next_id = 1 };
+};
+
+pro[exp] (TimerRegistry[mut, bor])schedule_after(cb_id: int, delay_ms: int, now_ms: int): str = {
+    var tid: str = "timer_" + std::fmt::int_to_str(self.next_id);
+    self.next_id = self.next_id + 1;
+    var[mut] lst: vec[TimerEntry] = self.entries;
+    if (.len(lst) < MAX_TIMERS) {
+        lst.push({
+            id = tid,
+            callback_id = cb_id,
+            due_ms = now_ms + .max(1, delay_ms),
+            interval_ms = 0,
+            repeating = false,
+            active = true,
+        });
+        self.entries = lst;
+    } else {};
+    return tid;
+};
+
+pro[exp] (TimerRegistry[mut, bor])schedule_every(cb_id: int, interval_ms: int, now_ms: int): str = {
+    var tid: str = "timer_" + std::fmt::int_to_str(self.next_id);
+    self.next_id = self.next_id + 1;
+    var iv: int = .max(10, interval_ms);
+    var[mut] lst: vec[TimerEntry] = self.entries;
+    if (.len(lst) < MAX_TIMERS) {
+        lst.push({
+            id = tid,
+            callback_id = cb_id,
+            due_ms = now_ms + iv,
+            interval_ms = iv,
+            repeating = true,
+            active = true,
+        });
+        self.entries = lst;
+    } else {};
+    return tid;
+};
+
+pro[exp] (TimerRegistry[mut, bor])schedule_debounce(id: str, cb_id: int, delay_ms: int, now_ms: int): str = {
+    var d: int = .max(1, delay_ms);
+    var[mut] lst: vec[TimerEntry] = self.entries;
+    var[mut] i: int = 0;
+    loop (i < .len(lst)) {
+        if (lst[i].id == id) {
+            lst[i] = {
+                id = id,
+                callback_id = cb_id,
+                due_ms = now_ms + d,
+                interval_ms = 0,
+                repeating = false,
+                active = true,
+            };
+            self.entries = lst;
+            return id;
+        } else {};
+        i = i + 1;
+    };
+    if (.len(lst) < MAX_TIMERS) {
+        lst.push({
+            id = id,
+            callback_id = cb_id,
+            due_ms = now_ms + d,
+            interval_ms = 0,
+            repeating = false,
+            active = true,
+        });
+        self.entries = lst;
+    } else {};
+    return id;
+};
+
+pro[exp] (TimerRegistry[mut, bor])cancel(id: str): bol = {
+    var[mut] out: vec[TimerEntry] = {};
+    var[mut] found: bol = false;
+    var[mut] i: int = 0;
+    loop (i < .len(self.entries)) {
+        if (self.entries[i].id == id) { found = true; } else { out.push(self.entries[i]); };
+        i = i + 1;
+    };
+    self.entries = out;
+    return found;
+};
+
+pro[exp] (TimerRegistry[mut, bor])collect_due(now_ms: int): vec[int] = {
+    var[mut] due_cbs: vec[int] = {};
+    var[mut] keep: vec[TimerEntry] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(self.entries)) {
+        var[mut] e: TimerEntry = self.entries[i];
+        if (e.active and now_ms >= e.due_ms) {
+            due_cbs.push(e.callback_id);
+            if (e.repeating and e.interval_ms > 0) {
+                e.due_ms = now_ms + e.interval_ms;
+                keep.push(e);
+            } else {};
+        } else {
+            if (e.active) { keep.push(e); } else {};
+        };
+        i = i + 1;
+    };
+    self.entries = keep;
+    return due_cbs;
+};
+
+fun[exp] (TimerRegistry[bor])nearest_ms(now_ms: int): int = {
+    var[mut] best: int = 0 - 1;
+    var[mut] i: int = 0;
+    loop (i < .len(self.entries)) {
+        var e: TimerEntry = self.entries[i];
+        if (e.active) {
+            var rem: int = .max(1, e.due_ms - now_ms);
+            if (best < 0 or rem < best) { best = rem; } else {};
+        } else {};
+        i = i + 1;
+    };
+    return best;
+};

@@ -1,0 +1,365 @@
+// Real-time file, directory, signal, command, and D-Bus watcher registry backed by Linux inotify.
+
+use std: pkg = {"std"};
+use ldata: loc = {"../data"};
+
+con[exp] WATCH_FILE: int   = 1;
+con[exp] WATCH_DIR: int    = 2;
+con[exp] WATCH_SIGNAL: int = 3;
+con[exp] WATCH_CMD: int    = 4;
+con[exp] WATCH_DBUS: int   = 5;
+
+con[exp] PARSE_RAW: int   = 0;
+con[exp] PARSE_JSON: int  = 1;
+con[exp] PARSE_LUA: int   = 2;
+con[exp] PARSE_TOML: int  = 3;
+con[exp] PARSE_KV: int    = 4;
+con[exp] PARSE_LINES: int = 5;
+con[exp] PARSE_AUTO: int  = 6;
+
+con[exp] MAX_WATCHES: int = 128;
+
+typ[exp] WatchSpec: rec = {
+    id: str,
+    kind: int,
+    callback_id: int,
+    path: str,
+    parent_dir: str,
+    base_name: str,
+    resolved_dir: str,
+    glob: str,
+    parse_mode: int,
+    debounce_ms: int,
+    dedupe: bol,
+    follow_symlinks: bol,
+    immediate: bol,
+    active: bol,
+    paused: bol,
+    last_hash: int,
+    has_hash: bol,
+    pending_since_ms: int,
+    pending_event: str,
+    pending_path: str,
+    triggers: int,
+    signal_num: int,
+    cmd_argv: vec[str],
+    interval_ms: int,
+    next_run_ms: int,
+    dbus_iface: str,
+    dbus_member: str,
+};
+
+typ[exp] WatchFire: rec = {
+    watch_id: str,
+    callback_id: int,
+    kind: int,
+    path: str,
+    event: str,
+    parse_mode: int,
+    exists: bol,
+    raw: str,
+};
+
+typ[exp] WatchRegistry: rec = {
+    ino_fd: int,
+    watched_dirs: vec[str],
+    watched_wds: vec[int],
+    entries: vec[WatchSpec],
+    next_id: int,
+};
+
+fun[exp] new_watch_registry(): WatchRegistry = {
+    return {
+        ino_fd = -1,
+        watched_dirs = {},
+        watched_wds = {},
+        entries = {},
+        next_id = 1,
+    };
+};
+
+fun[exp] parse_mode_from_str(name: str, path: str): int = {
+    var lo: str = std::strn::to_lower(name);
+    if (lo == "json") { return PARSE_JSON; } else {};
+    if (lo == "lua") { return PARSE_LUA; } else {};
+    if (lo == "toml") { return PARSE_TOML; } else {};
+    if (lo == "kv" or lo == "ini" or lo == "conf" or lo == "sh") { return PARSE_KV; } else {};
+    if (lo == "lines") { return PARSE_LINES; } else {};
+    if (lo == "auto") {
+        var ext: str = std::strn::to_lower(std::path::extension(path));
+        if (ext == "json") { return PARSE_JSON; } else {};
+        if (ext == "lua") { return PARSE_LUA; } else {};
+        if (ext == "toml") { return PARSE_TOML; } else {};
+        if (ext == "conf" or ext == "ini" or ext == "sh") { return PARSE_KV; } else {};
+        return PARSE_RAW;
+    } else {};
+    return PARSE_RAW;
+};
+
+pro[exp] (WatchRegistry[mut, bor])ensure_inotify(): int = {
+    if (self.ino_fd >= 0) { return self.ino_fd; } else {};
+    var fd: int = std::fs::inotify_open();
+    if (fd >= 0) {
+        var _nb: int = std::unix::set_nonblock(fd, true);
+        self.ino_fd = fd;
+    } else {};
+    return self.ino_fd;
+};
+
+pro[exp] (WatchRegistry[mut, bor])close(): non = {
+    if (self.ino_fd >= 0) {
+        var _cl: int = std::unix::close(self.ino_fd);
+        self.ino_fd = -1;
+    } else {};
+    self.watched_dirs = {};
+    self.watched_wds = {};
+    self.entries = {};
+    return;
+};
+
+pro (WatchRegistry[mut, bor])watch_dir_once(dir: str): non = {
+    if (.len(dir) == 0 or not .is_dir(dir)) { return; } else {};
+    var[mut] i: int = 0;
+    loop (i < .len(self.watched_dirs)) {
+        if (self.watched_dirs[i] == dir) { return; } else {};
+        i = i + 1;
+    };
+    var fd: int = self.ensure_inotify();
+    if (fd < 0) { return; } else {};
+    var mask: int = std::fs::IN_CLOSE_WRITE + std::fs::IN_MOVED_TO + std::fs::IN_CREATE
+    + std::fs::IN_DELETE + std::fs::IN_ATTRIB + std::fs::IN_MODIFY;
+    var wd: int = std::fs::inotify_watch(fd, dir, mask);
+    if (wd >= 0) {
+        var[mut] ds: vec[str] = self.watched_dirs;
+        var[mut] wds: vec[int] = self.watched_wds;
+        ds.push(dir);
+        wds.push(wd);
+        self.watched_dirs = ds;
+        self.watched_wds = wds;
+    } else {};
+    return;
+};
+
+pro[exp] (WatchRegistry[mut, bor])register_spec(spec_in: WatchSpec): str = {
+    var[mut] sp: WatchSpec = spec_in;
+    if (.len(sp.id) == 0) {
+        sp.id = "watch_" + std::fmt::int_to_str(self.next_id);
+        self.next_id = self.next_id + 1;
+    } else {};
+    if (sp.kind == WATCH_FILE) {
+        sp.path = ldata::expand_user_path(sp.path);
+        sp.parent_dir = std::path::parent(sp.path);
+        sp.base_name = std::path::file_name(sp.path);
+        self.watch_dir_once(sp.parent_dir);
+        if (sp.follow_symlinks and .file_exists(sp.path)) {
+            var rp: str = std::fs::resolve(sp.path);
+            if (.len(rp) > 0 and rp != sp.path) {
+                sp.resolved_dir = std::path::parent(rp);
+                self.watch_dir_once(sp.resolved_dir);
+            } else {};
+        } else {};
+    } else {
+        if (sp.kind == WATCH_DIR) {
+            sp.path = ldata::expand_user_path(sp.path);
+            sp.parent_dir = sp.path;
+            self.watch_dir_once(sp.path);
+        } else {};
+    };
+    var[mut] lst: vec[WatchSpec] = self.entries;
+    var[mut] i: int = 0;
+    loop (i < .len(lst)) {
+        if (lst[i].id == sp.id) {
+            lst[i] = sp;
+            self.entries = lst;
+            return sp.id;
+        } else {};
+        i = i + 1;
+    };
+    if (.len(lst) < MAX_WATCHES) {
+        lst.push(sp);
+        self.entries = lst;
+    } else {};
+    return sp.id;
+};
+
+pro[exp] (WatchRegistry[mut, bor])stop(id: str): bol = {
+    var[mut] out: vec[WatchSpec] = {};
+    var[mut] removed: bol = false;
+    var[mut] i: int = 0;
+    loop (i < .len(self.entries)) {
+        if (self.entries[i].id == id) {
+            removed = true;
+        } else {
+            out.push(self.entries[i]);
+        };
+        i = i + 1;
+    };
+    self.entries = out;
+    return removed;
+};
+
+pro[exp] (WatchRegistry[mut, bor])set_paused(id: str, paused: bol): bol = {
+    var[mut] lst: vec[WatchSpec] = self.entries;
+    var[mut] i: int = 0;
+    loop (i < .len(lst)) {
+        if (lst[i].id == id) {
+            var[mut] e: WatchSpec = lst[i];
+            e.paused = paused;
+            lst[i] = e;
+            self.entries = lst;
+            return true;
+        } else {};
+        i = i + 1;
+    };
+    return false;
+};
+
+// Drain inotify events and mark matching file/dir watches as pending with debounce timestamp.
+pro[exp] (WatchRegistry[mut, bor])drain_inotify(now_ms: int): int = {
+    if (self.ino_fd < 0) { return 0; } else {};
+    var names: vec[str] = std::fs::inotify_read(self.ino_fd);
+    if (.len(names) == 0) { return 0; } else {};
+    var[mut] marked: int = 0;
+    var[mut] lst: vec[WatchSpec] = self.entries;
+    var[mut] ni: int = 0;
+    loop (ni < .len(names)) {
+        var ev_name: str = names[ni];
+        var[mut] ei: int = 0;
+        loop (ei < .len(lst)) {
+            var[mut] e: WatchSpec = lst[ei];
+            if (e.active and not e.paused) {
+                if (e.kind == WATCH_FILE and (.len(ev_name) == 0 or ev_name == e.base_name)) {
+                    e.pending_since_ms = now_ms;
+                    e.pending_event = "modify";
+                    e.pending_path = e.path;
+                    lst[ei] = e;
+                    marked = marked + 1;
+                } else {
+                    if (e.kind == WATCH_DIR and (.len(e.glob) == 0 or ldata::glob_match(e.glob, ev_name))) {
+                        e.pending_since_ms = now_ms;
+                        e.pending_event = "modify";
+                        e.pending_path = std::path::join(e.path, ev_name);
+                        lst[ei] = e;
+                        marked = marked + 1;
+                    } else {};
+                };
+            } else {};
+            ei = ei + 1;
+        };
+        ni = ni + 1;
+    };
+    self.entries = lst;
+    return marked;
+};
+
+// Collect watches whose debounce window has elapsed (checking content-hash dedupe for files).
+pro[exp] (WatchRegistry[mut, bor])collect_ready(now_ms: int): vec[WatchFire] = {
+    var[mut] fires: vec[WatchFire] = {};
+    var[mut] lst: vec[WatchSpec] = self.entries;
+    var[mut] i: int = 0;
+    loop (i < .len(lst)) {
+        var[mut] e: WatchSpec = lst[i];
+        if (e.active and not e.paused and e.pending_since_ms > 0) {
+            if (now_ms - e.pending_since_ms >= e.debounce_ms) {
+                e.pending_since_ms = 0;
+                if (e.kind == WATCH_FILE) {
+                    var ex: bol = .file_exists(e.path);
+                    var[mut] raw: str = "";
+                    var[mut] fire_it: bol = true;
+                    if (ex) {
+                        raw = std::fs::read_file(e.path);
+                        var h: int = ldata::fnv64_hash_str(raw);
+                        if (e.dedupe and e.has_hash and h == e.last_hash) {
+                            fire_it = false;
+                        } else {
+                            e.last_hash = h;
+                            e.has_hash = true;
+                        };
+                    } else {
+                        e.has_hash = false;
+                        e.pending_event = "delete";
+                    };
+                    if (fire_it) {
+                        e.triggers = e.triggers + 1;
+                        fires.push({
+                            watch_id = e.id,
+                            callback_id = e.callback_id,
+                            kind = e.kind,
+                            path = e.path,
+                            event = e.pending_event,
+                            parse_mode = e.parse_mode,
+                            exists = ex,
+                            raw = raw,
+                        });
+                    } else {};
+                } else {
+                    e.triggers = e.triggers + 1;
+                    fires.push({
+                        watch_id = e.id,
+                        callback_id = e.callback_id,
+                        kind = e.kind,
+                        path = e.pending_path,
+                        event = e.pending_event,
+                        parse_mode = e.parse_mode,
+                        exists = .file_exists(e.pending_path),
+                        raw = "",
+                    });
+                };
+                lst[i] = e;
+            } else {};
+        } else {};
+        i = i + 1;
+    };
+    self.entries = lst;
+    return fires;
+};
+
+// Trigger a single file watch immediately (used for immediate = true and handle:trigger()).
+pro[exp] (WatchRegistry[mut, bor])fire_now(id: str, event_name: str): vec[WatchFire] = {
+    var[mut] fires: vec[WatchFire] = {};
+    var[mut] lst: vec[WatchSpec] = self.entries;
+    var[mut] i: int = 0;
+    loop (i < .len(lst)) {
+        var[mut] e: WatchSpec = lst[i];
+        if (e.id == id and e.active) {
+            var ex: bol = .file_exists(e.path);
+            var[mut] raw: str = "";
+            if (ex and e.kind == WATCH_FILE) {
+                raw = std::fs::read_file(e.path);
+                e.last_hash = ldata::fnv64_hash_str(raw);
+                e.has_hash = true;
+            } else {};
+            e.triggers = e.triggers + 1;
+            lst[i] = e;
+            fires.push({
+                watch_id = e.id,
+                callback_id = e.callback_id,
+                kind = e.kind,
+                path = e.path,
+                event = event_name,
+                parse_mode = e.parse_mode,
+                exists = ex,
+                raw = raw,
+            });
+            break;
+        } else {};
+        i = i + 1;
+    };
+    self.entries = lst;
+    return fires;
+};
+
+fun[exp] (WatchRegistry[bor])nearest_debounce_ms(now_ms: int): int = {
+    var[mut] best: int = 0 - 1;
+    var[mut] i: int = 0;
+    loop (i < .len(self.entries)) {
+        var e: WatchSpec = self.entries[i];
+        if (e.active and not e.paused and e.pending_since_ms > 0) {
+            var due: int = e.pending_since_ms + e.debounce_ms;
+            var rem: int = .max(1, due - now_ms);
+            if (best < 0 or rem < best) { best = rem; } else {};
+        } else {};
+        i = i + 1;
+    };
+    return best;
+};

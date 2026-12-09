@@ -1,0 +1,651 @@
+// Bidirectional sync between Luna VM registry tables and FOL Watch/Timer/Rule/ProtoHook/UI registries.
+
+// Call a stored callback closure by integer cb_id in registry._TERM_CBS.
+pro[exp] invoke_cb(
+    v[mut, bor]: lheap::Vm,
+    cb_id: int,
+    args[bor]: vec[lval::Value],
+): vec[lval::Value] = {
+    var empty: vec[lval::Value] = {};
+    if (cb_id <= 0) { return empty; } else {};
+    var reg: int = v.registry_table;
+    var cbv: lval::Value = lheap::table_raw_get_cstr([bor]v, reg, "_TERM_CBS");
+    when ([bor]cbv) {
+        is (lval::Value::Table(cbtid)) {
+            var fn_v: lval::Value = lheap::table_raw_get([bor]v, cbtid, lval::Value::Int(cb_id));
+            if (lval::is_nil([bor]fn_v)) { return empty; } else {};
+            var res: vec[lval::Value] = lvm::run_callable(v, fn_v, args, dispatch_live_or_std) || on(_e) {
+                empty
+            };
+            return res;
+        }
+        * {}
+    };
+    return empty;
+};
+
+// Fire repeatable extra hooks registered under registry._TERM_EXTRA_HOOKS[name] (supports interceptors).
+pro[exp] invoke_extra_hooks(
+    v[mut, bor]: lheap::Vm,
+    name: str,
+    ev_tid: int,
+    stop_on_handled: bol,
+): shooks::ProtoHookOutcome = {
+    var reg: int = v.registry_table;
+    var ehv: lval::Value = lheap::table_raw_get_cstr([bor]v, reg, "_TERM_EXTRA_HOOKS");
+    when ([bor]ehv) {
+        is (lval::Value::Table(ehtid)) {
+            var lst_v: lval::Value = lheap::table_raw_get_cstr([bor]v, ehtid, name);
+            when ([bor]lst_v) {
+                is (lval::Value::Table(ltid)) {
+                    var n: int = lheap::table_raw_len([bor]v, ltid);
+                    var call_args: vec[lval::Value] = { lval::Value::Table(ev_tid) };
+                    var[mut] i: int = 1;
+                    loop (i <= n) {
+                        var entry_v: lval::Value = lheap::table_raw_get([bor]v, ltid, lval::Value::Int(i));
+                        when ([bor]entry_v) {
+                            is (lval::Value::Table(etid)) {
+                                var fn_v: lval::Value = lheap::table_raw_get_cstr([bor]v, etid, "fn");
+                                var empty: vec[lval::Value] = {};
+                                var res: vec[lval::Value] = lvm::run_callable(v, fn_v, [bor]call_args, dispatch_live_or_std) || on(_e) { empty };
+                                if (stop_on_handled and .len(res) > 0) {
+                                    var out: shooks::ProtoHookOutcome = lhooks::interpret_interceptor_return([bor]v, [bor]res);
+                                    if (out.decision != shooks::OUTCOME_PASS) { return out; } else {};
+                                } else {};
+                            }
+                            * {}
+                        };
+                        i = i + 1;
+                    };
+                }
+                * {}
+            };
+        }
+        * {}
+    };
+    return shooks::pass_outcome();
+};
+
+// Invoke a registered custom action by name in registry._TERM_ACTIONS.
+pro[exp] invoke_custom_action(v[mut, bor]: lheap::Vm, name: str, arg: str): bol = {
+    var reg: int = v.registry_table;
+    var av: lval::Value = lheap::table_raw_get_cstr([bor]v, reg, "_TERM_ACTIONS");
+    when ([bor]av) {
+        is (lval::Value::Table(atid)) {
+            var ent: lval::Value = lheap::table_raw_get_cstr([bor]v, atid, name);
+            when ([bor]ent) {
+                is (lval::Value::Table(etid)) {
+                    var fn_v: lval::Value = lheap::table_raw_get_cstr([bor]v, etid, "fn");
+                    var asid: int = lheap::intern_str(v, arg);
+                    var args: vec[lval::Value] = { lval::Value::Str(asid) };
+                    var empty: vec[lval::Value] = {};
+                    var _r: vec[lval::Value] = lvm::run_callable(v, fn_v, [bor]args, dispatch_live_or_std) || on(_e) { empty };
+                    return true;
+                }
+                * {}
+            };
+        }
+        * {}
+    };
+    return false;
+};
+
+// Build a Lua event table for a captured ProtoHookEvent and run matching callbacks.
+pro[exp] dispatch_proto_hook(
+    v[mut, bor]: lheap::Vm,
+    reg_hooks[mut, bor]: lhooks::ProtoHookRegistry,
+    ev: shooks::ProtoHookEvent,
+    fg_proc: str,
+    now_ms: int,
+): shooks::ProtoHookOutcome = {
+    var cbs: vec[int] = reg_hooks.matching_callbacks(ev, fg_proc, now_ms);
+    if (.len(cbs) == 0) { return shooks::pass_outcome(); } else {};
+    var ev_t: int = lheap::table_new(v, 0, 18);
+    lheap::set_field_str(v, ev_t, "kind", lval::Value::Int(ev.kind));
+    lheap::set_field_str(v, ev_t, "code", lval::Value::Int(ev.code));
+    set_str(v, ev_t, "prefix", ev.prefix);
+    lheap::set_field_str(v, ev_t, "final_byte", lval::Value::Int(ev.final_byte));
+    set_str(v, ev_t, "raw", ev.raw);
+    set_str(v, ev_t, "body", ev.body);
+    set_str(v, ev_t, "terminator", ev.terminator);
+    lheap::set_field_str(v, ev_t, "col", lval::Value::Int(ev.col));
+    lheap::set_field_str(v, ev_t, "row", lval::Value::Int(ev.row));
+    lheap::set_field_str(v, ev_t, "abs_row", lval::Value::Int(ev.abs_row));
+    lheap::set_field_str(v, ev_t, "in_alt_screen", lval::Value::Bool(ev.in_alt_screen));
+    set_str(v, ev_t, "line_text", ev.line_text);
+    set_str(v, ev_t, "cwd", ev.cwd);
+    set_str(v, ev_t, "title", ev.title);
+    set_str(v, ev_t, "fg_proc", fg_proc);
+
+    var cell_t: int = lheap::table_new(v, 0, 6);
+    lheap::set_field_str(v, cell_t, "cp", lval::Value::Int(ev.cell_cp));
+    set_str(v, cell_t, "text", cp_to_utf8_str(ev.cell_cp));
+    set_str(v, cell_t, "fg", ldata::rgb_to_hex(ev.cell_fg));
+    set_str(v, cell_t, "bg", ldata::rgb_to_hex(ev.cell_bg));
+    lheap::set_field_str(v, cell_t, "flags", lval::Value::Int(ev.cell_flags));
+    lheap::set_field_str(v, ev_t, "cell", lval::Value::Table(cell_t));
+
+    var args: vec[lval::Value] = { lval::Value::Table(ev_t) };
+    var[mut] out: shooks::ProtoHookOutcome = shooks::pass_outcome();
+    var[mut] i: int = 0;
+    loop (i < .len(cbs)) {
+        var res: vec[lval::Value] = invoke_cb(v, cbs[i], [bor]args);
+        var o: shooks::ProtoHookOutcome = lhooks::interpret_interceptor_return([bor]v, [bor]res);
+        if (o.decision == shooks::OUTCOME_SWALLOW) { return o; } else {};
+        if (o.decision == shooks::OUTCOME_REWRITE) {
+            out = o;
+            if (.len(o.new_body) > 0) { set_str(v, ev_t, "body", o.new_body); } else {};
+        } else {};
+        i = i + 1;
+    };
+    return out;
+};
+
+// Fire a WatchFire event back into its stored Lua callback.
+pro[exp] dispatch_watch_fire(v[mut, bor]: lheap::Vm, wf: lwatch::WatchFire): non = {
+    var ev_t: int = lheap::table_new(v, 0, 8);
+    set_str(v, ev_t, "id", wf.watch_id);
+    set_str(v, ev_t, "path", wf.path);
+    set_str(v, ev_t, "event", wf.event);
+    lheap::set_field_str(v, ev_t, "exists", lval::Value::Bool(wf.exists));
+    if (wf.exists) { set_str(v, ev_t, "raw", wf.raw); } else {};
+    var args: vec[lval::Value] = { lval::Value::Table(ev_t) };
+    var _r: vec[lval::Value] = invoke_cb(v, wf.callback_id, [bor]args);
+    return;
+};
+
+// Sync Lua-registered watch specs, timers, proto hooks, and rules into FOL registries.
+pro[exp] sync_watches_from_vm(v[mut, bor]: lheap::Vm, wreg[mut, bor]: lwatch::WatchRegistry): non = {
+    var reg: int = v.registry_table;
+    var wv: lval::Value = lheap::table_raw_get_cstr([bor]v, reg, "_TERM_WATCH_SPECS");
+    when ([bor]wv) {
+        is (lval::Value::Table(wtid)) {
+            var n: int = lheap::table_raw_len([bor]v, wtid);
+            var[mut] i: int = 1;
+            loop (i <= n) {
+                var sv: lval::Value = lheap::table_raw_get([bor]v, wtid, lval::Value::Int(i));
+                when ([bor]sv) {
+                    is (lval::Value::Table(stid)) {
+                        var id_v: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "id");
+                        var act_v: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "active");
+                        var id: str = lval_str([bor]v, [bor]id_v, "");
+                        if (not lval_bol([bor]act_v, true)) {
+                            var _rm: bol = wreg.stop(id);
+                        } else {
+                            var k_v: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "kind");
+                            var cb_v: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "cb");
+                            var p_v: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "path");
+                            var g_v: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "glob");
+                            var pm_v: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "parse");
+                            var db_v: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "debounce_ms");
+                            var dd_v: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "dedupe");
+                            var fl_v: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "follow_symlinks");
+                            var im_v: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "immediate");
+                            var pa_v: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "paused");
+                            var iv_v: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "interval_ms");
+                            var path_s: str = lval_str([bor]v, [bor]p_v, "");
+                            var sp: lwatch::WatchSpec = {
+                                id = id,
+                                kind = lval_int([bor]k_v, lwatch::WATCH_FILE),
+                                callback_id = lval_int([bor]cb_v, 0),
+                                path = path_s,
+                                parent_dir = "",
+                                base_name = "",
+                                resolved_dir = "",
+                                glob = lval_str([bor]v, [bor]g_v, ""),
+                                parse_mode = lwatch::parse_mode_from_str(lval_str([bor]v, [bor]pm_v, "raw"), path_s),
+                                debounce_ms = lval_int([bor]db_v, 30),
+                                dedupe = lval_bol([bor]dd_v, true),
+                                follow_symlinks = lval_bol([bor]fl_v, true),
+                                immediate = lval_bol([bor]im_v, false),
+                                active = true,
+                                paused = lval_bol([bor]pa_v, false),
+                                last_hash = 0,
+                                has_hash = false,
+                                pending_since_ms = 0,
+                                pending_event = "",
+                                pending_path = "",
+                                triggers = 0,
+                                signal_num = 0,
+                                cmd_argv = {},
+                                interval_ms = lval_int([bor]iv_v, 0),
+                                next_run_ms = 0,
+                                dbus_iface = "",
+                                dbus_member = "",
+                            };
+                            var _rid: str = wreg.register_spec(sp);
+                        };
+                    }
+                    * {}
+                };
+                i = i + 1;
+            };
+        }
+        * {}
+    };
+    return;
+};
+
+pro[exp] sync_timers_from_vm(v[mut, bor]: lheap::Vm, treg[mut, bor]: lwatch::TimerRegistry, now_ms: int): non = {
+    var reg: int = v.registry_table;
+    var tv: lval::Value = lheap::table_raw_get_cstr([bor]v, reg, "_TERM_TIMER_SPECS");
+    when ([bor]tv) {
+        is (lval::Value::Table(ttid)) {
+            var n: int = lheap::table_raw_len([bor]v, ttid);
+            var[mut] i: int = 1;
+            loop (i <= n) {
+                var sv: lval::Value = lheap::table_raw_get([bor]v, ttid, lval::Value::Int(i));
+                when ([bor]sv) {
+                    is (lval::Value::Table(stid)) {
+                        var id_v: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "id");
+                        var cb_v: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "cb");
+                        var md_v: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "mode");
+                        var ms_v: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "ms");
+                        var id: str = lval_str([bor]v, [bor]id_v, "");
+                        var cb: int = lval_int([bor]cb_v, 0);
+                        var mode: str = lval_str([bor]v, [bor]md_v, "");
+                        var ms: int = lval_int([bor]ms_v, 100);
+                        if (mode == "after") { var _a: str = treg.schedule_after(cb, ms, now_ms); } else {};
+                        if (mode == "every") { var _e: str = treg.schedule_every(cb, ms, now_ms); } else {};
+                        if (mode == "debounce") { var _d: str = treg.schedule_debounce(id, cb, ms, now_ms); } else {};
+                        if (mode == "cancel") { var _c: bol = treg.cancel(id); } else {};
+                    }
+                    * {}
+                };
+                i = i + 1;
+            };
+            var _cl: int = lheap::table_clear(v, ttid) || on(_) { 0 };
+        }
+        * {}
+    };
+    return;
+};
+
+pro[exp] sync_proto_hooks_from_vm(v[bor]: lheap::Vm, hreg[mut, bor]: lhooks::ProtoHookRegistry): non = {
+    hreg.specs = {};
+    var reg: int = v.registry_table;
+    var pv: lval::Value = lheap::table_raw_get_cstr(v, reg, "_TERM_PROTO_HOOKS");
+    when ([bor]pv) {
+        is (lval::Value::Table(ptid)) {
+            var n: int = lheap::table_raw_len(v, ptid);
+            var[mut] i: int = 1;
+            loop (i <= n) {
+                var sv: lval::Value = lheap::table_raw_get(v, ptid, lval::Value::Int(i));
+                when ([bor]sv) {
+                    is (lval::Value::Table(stid)) {
+                        var k_v: lval::Value = lheap::table_raw_get_cstr(v, stid, "kind");
+                        var cb_v: lval::Value = lheap::table_raw_get_cstr(v, stid, "cb");
+                        var[mut] sp: lhooks::ProtoHookSpec = lhooks::empty_proto_hook_spec(lval_int([bor]k_v, 0), lval_int([bor]cb_v, 0));
+                        var f_id: lval::Value = lheap::table_raw_get_cstr(v, stid, "id");
+                        var f_pr: lval::Value = lheap::table_raw_get_cstr(v, stid, "priority");
+                        var f_cd: lval::Value = lheap::table_raw_get_cstr(v, stid, "code");
+                        var f_cds: lval::Value = lheap::table_raw_get_cstr(v, stid, "codes");
+                        var f_ma: lval::Value = lheap::table_raw_get_cstr(v, stid, "match_all");
+                        var f_pf: lval::Value = lheap::table_raw_get_cstr(v, stid, "prefix");
+                        var f_pt: lval::Value = lheap::table_raw_get_cstr(v, stid, "pattern");
+                        var f_fb: lval::Value = lheap::table_raw_get_cstr(v, stid, "final_byte");
+                        var f_r0: lval::Value = lheap::table_raw_get_cstr(v, stid, "row_min");
+                        var f_r1: lval::Value = lheap::table_raw_get_cstr(v, stid, "row_max");
+                        var f_c0: lval::Value = lheap::table_raw_get_cstr(v, stid, "col_min");
+                        var f_c1: lval::Value = lheap::table_raw_get_cstr(v, stid, "col_max");
+                        var f_af: lval::Value = lheap::table_raw_get_cstr(v, stid, "alt_filter");
+                        var f_fg: lval::Value = lheap::table_raw_get_cstr(v, stid, "fg_filter");
+                        var f_cl: lval::Value = lheap::table_raw_get_cstr(v, stid, "cooldown_ms");
+                        sp.id = lval_str(v, [bor]f_id, "");
+                        sp.priority = lval_int([bor]f_pr, 0);
+                        sp.code = lval_int([bor]f_cd, -1);
+                        sp.match_all = lval_bol([bor]f_ma, false);
+                        sp.prefix = lval_str(v, [bor]f_pf, "");
+                        sp.pattern = lval_str(v, [bor]f_pt, "");
+                        sp.final_byte = lval_int([bor]f_fb, -1);
+                        sp.row_min = lval_int([bor]f_r0, -1);
+                        sp.row_max = lval_int([bor]f_r1, -1);
+                        sp.col_min = lval_int([bor]f_c0, -1);
+                        sp.col_max = lval_int([bor]f_c1, -1);
+                        sp.alt_filter = lval_int([bor]f_af, -1);
+                        sp.fg_filter = lval_str(v, [bor]f_fg, "");
+                        sp.cooldown_ms = lval_int([bor]f_cl, 0);
+                        when ([bor]f_cds) {
+                            is (lval::Value::Table(ctid)) {
+                                var cn: int = lheap::table_raw_len(v, ctid);
+                                var[mut] cs: vec[int] = {};
+                                var[mut] ci: int = 1;
+                                loop (ci <= cn) {
+                                    var cv: lval::Value = lheap::table_raw_get(v, ctid, lval::Value::Int(ci));
+                                    cs.push(lval_int([bor]cv, -1));
+                                    ci = ci + 1;
+                                };
+                                sp.codes = cs;
+                            }
+                            * {}
+                        };
+                        var _rid: str = hreg.register(sp);
+                    }
+                    * {}
+                };
+                i = i + 1;
+            };
+        }
+        * {}
+    };
+    return;
+};
+
+fun lua_val_to_kv_flat(v[bor]: lheap::Vm, val[bor]: lval::Value): str = {
+    when (val) {
+        is (lval::Value::Str(sid)) { return lheap::str_to_str(v, sid); }
+        is (lval::Value::Int(n)) { return std::fmt::int_to_str(n); }
+        is (lval::Value::Float(f)) { return ldata::lval_to_json(v, val, 0); }
+        is (lval::Value::Bool(b)) { if (b) { return "true"; } else { return "false"; }; }
+        * { return ""; }
+    };
+};
+
+// Sync Lua term.rules[name] definitions into FOL RuleEngine (preserving active flags across resyncs).
+pro[exp] sync_rules_from_vm(v[mut, bor]: lheap::Vm, reng[mut, bor]: lrules::RuleEngine): non = {
+    var reg: int = v.registry_table;
+    var rv: lval::Value = lheap::table_raw_get_cstr([bor]v, reg, "_TERM_RULE_SPECS");
+    when ([bor]rv) {
+        is (lval::Value::Table(rtid)) {
+            var[mut] ek: lval::Value = lval::Value::Nil;
+            var[mut] guard: int = 0;
+            loop (guard < 128) {
+                var np: lheap::NextPair = lheap::table_next([bor]v, rtid, ek) || on(_) { api_empty_next() };
+                if (not np.found) { break; } else {};
+                ek = np.key;
+                var rname: str = lval_str([bor]v, [bor]np.key, "");
+                if (.len(rname) > 0) {
+                    when ([bor]np.value) {
+                        is (lval::Value::Nil) { var _rm: bol = reng.remove(rname); }
+                        is (lval::Value::Table(stid)) {
+                            var[mut] rule: lrules::ContextRule = lrules::empty_context_rule(rname);
+                            var pr_v: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "priority");
+                            rule.priority = lval_int([bor]pr_v, 0);
+                            var wh_v: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "when");
+                            when ([bor]wh_v) {
+                                is (lval::Value::Table(wtid)) {
+                                    var ws: lval::Value = lheap::table_raw_get_cstr([bor]v, wtid, "shell");
+                                    var wf: lval::Value = lheap::table_raw_get_cstr([bor]v, wtid, "fg");
+                                    var wc: lval::Value = lheap::table_raw_get_cstr([bor]v, wtid, "cwd");
+                                    var wt: lval::Value = lheap::table_raw_get_cstr([bor]v, wtid, "title");
+                                    var wm: lval::Value = lheap::table_raw_get_cstr([bor]v, wtid, "in_mux");
+                                    var wsh: lval::Value = lheap::table_raw_get_cstr([bor]v, wtid, "in_ssh");
+                                    var wa: lval::Value = lheap::table_raw_get_cstr([bor]v, wtid, "alt_screen");
+                                    var wp: lval::Value = lheap::table_raw_get_cstr([bor]v, wtid, "at_prompt");
+                                    var wfo: lval::Value = lheap::table_raw_get_cstr([bor]v, wtid, "focused");
+                                    rule.match_shell = lval_str([bor]v, [bor]ws, "");
+                                    rule.match_fg = lval_str([bor]v, [bor]wf, "");
+                                    rule.match_cwd = lval_str([bor]v, [bor]wc, "");
+                                    rule.match_title = lval_str([bor]v, [bor]wt, "");
+                                    rule.match_in_mux = lval_tri([bor]wm);
+                                    rule.match_in_ssh = lval_tri([bor]wsh);
+                                    rule.match_alt_screen = lval_tri([bor]wa);
+                                    rule.match_at_prompt = lval_tri([bor]wp);
+                                    rule.match_focused = lval_tri([bor]wfo);
+                                }
+                                is (lval::Value::Closure(_)) {
+                                    var store_fn: lval::Value = lheap::table_raw_get_cstr([bor]v, reg, "_TERM_STORE_CB");
+                                    var sargs: vec[lval::Value] = { wh_v };
+                                    var empty: vec[lval::Value] = {};
+                                    var sr: vec[lval::Value] = lvm::run_callable(v, store_fn, [bor]sargs, dispatch_live_or_std) || on(_e) { empty };
+                                    if (.len(sr) >= 1) { rule.when_cb_id = lval_int([bor]sr[0], 0); } else {};
+                                }
+                                * {}
+                            };
+                            var ap_v: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "apply");
+                            when ([bor]ap_v) {
+                                is (lval::Value::Table(atid)) {
+                                    var[mut] aks: vec[str] = {};
+                                    var[mut] avs: vec[str] = {};
+                                    var lay_v: lval::Value = lheap::table_raw_get_cstr([bor]v, atid, "layout");
+                                    when ([bor]lay_v) {
+                                        is (lval::Value::Table(ltid)) {
+                                            rule.has_layout = true;
+                                            var[mut] la: layout::LayoutAdjust = layout::default_layout_adjust();
+                                            var cd_v: lval::Value = lheap::table_raw_get_cstr([bor]v, ltid, "col_delta");
+                                            var rd_v: lval::Value = lheap::table_raw_get_cstr([bor]v, ltid, "row_delta");
+                                            var mc_v: lval::Value = lheap::table_raw_get_cstr([bor]v, ltid, "max_cols");
+                                            var mr_v: lval::Value = lheap::table_raw_get_cstr([bor]v, ltid, "max_rows");
+                                            la.col_delta = lval_int([bor]cd_v, 0);
+                                            la.row_delta = lval_int([bor]rd_v, 0);
+                                            la.max_cols = lval_int([bor]mc_v, 0);
+                                            la.max_rows = lval_int([bor]mr_v, 0);
+                                            var ic_v: lval::Value = lheap::table_raw_get_cstr([bor]v, ltid, "inset_cells");
+                                            when ([bor]ic_v) {
+                                                is (lval::Value::Table(ict)) {
+                                                    var t0: lval::Value = lheap::table_raw_get_cstr([bor]v, ict, "top");
+                                                    var r0: lval::Value = lheap::table_raw_get_cstr([bor]v, ict, "right");
+                                                    var b0: lval::Value = lheap::table_raw_get_cstr([bor]v, ict, "bottom");
+                                                    var l0: lval::Value = lheap::table_raw_get_cstr([bor]v, ict, "left");
+                                                    la.inset_cell_top = lval_int([bor]t0, 0);
+                                                    la.inset_cell_right = lval_int([bor]r0, 0);
+                                                    la.inset_cell_bottom = lval_int([bor]b0, 0);
+                                                    la.inset_cell_left = lval_int([bor]l0, 0);
+                                                }
+                                                * {}
+                                            };
+                                            rule.apply_layout = la;
+                                        }
+                                        * {}
+                                    };
+                                    var[mut] sk: lval::Value = lval::Value::Nil;
+                                    var[mut] sg: int = 0;
+                                    loop (sg < 64) {
+                                        var snp: lheap::NextPair = lheap::table_next([bor]v, atid, sk) || on(_) { api_empty_next() };
+                                        if (not snp.found) { break; } else {};
+                                        sk = snp.key;
+                                        var sname: str = lval_str([bor]v, [bor]snp.key, "");
+                                        if (sname != "layout") {
+                                            when ([bor]snp.value) {
+                                                is (lval::Value::Table(subt)) {
+                                                    var[mut] fk: lval::Value = lval::Value::Nil;
+                                                    var[mut] fg: int = 0;
+                                                    loop (fg < 64) {
+                                                        var fnp: lheap::NextPair = lheap::table_next([bor]v, subt, fk) || on(_) { api_empty_next() };
+                                                        if (not fnp.found) { break; } else {};
+                                                        fk = fnp.key;
+                                                        var fname: str = lval_str([bor]v, [bor]fnp.key, "");
+                                                        var fval: str = lua_val_to_kv_flat([bor]v, [bor]fnp.value);
+                                                        if (.len(fname) > 0 and .len(fval) > 0) {
+                                                            aks.push(map_rule_kv_key(sname, fname));
+                                                            avs.push(fval);
+                                                        } else {};
+                                                        fg = fg + 1;
+                                                    };
+                                                }
+                                                * {}
+                                            };
+                                        } else {};
+                                        sg = sg + 1;
+                                    };
+                                    rule.apply_keys = aks;
+                                    rule.apply_vals = avs;
+                                }
+                                * {}
+                            };
+                            reng.upsert(rule);
+                        }
+                        * {}
+                    };
+                } else {};
+                guard = guard + 1;
+            };
+        }
+        * {}
+    };
+    return;
+};
+
+fun map_rule_kv_key(sub: str, k: str): str = {
+    if (sub == "window") {
+        if (k == "opacity") { return "background_opacity"; } else {};
+        if (k == "padding" or k == "padding_width") { return "window_padding_width"; } else {};
+        if (k == "blur") { return "background_blur"; } else {};
+    } else {};
+    if (sub == "cursor") {
+        if (k == "shape") { return "cursor_shape"; } else {};
+        if (k == "trail") { return "cursor_trail"; } else {};
+        if (k == "trail_color") { return "cursor_trail_color"; } else {};
+        if (k == "blink_interval") { return "cursor_blink_interval"; } else {};
+    } else {};
+    if (sub == "scrollbar") {
+        if (k == "mode") { return "scrollbar"; } else {};
+        return "scrollbar_" + k;
+    } else {};
+    if (sub == "font") {
+        if (k == "size") { return "font_size"; } else {};
+        if (k == "family") { return "font_family"; } else {};
+    } else {};
+    if (sub == "colors") {
+        if (k == "bg") { return "background"; } else {};
+        if (k == "fg") { return "foreground"; } else {};
+    } else {};
+    return k;
+};
+
+// Evaluate Lua predicate closures on rules that use `when = function(ctx) ... end`.
+pro[exp] eval_rule_engine(
+    v[mut, bor]: lheap::Vm,
+    reng[mut, bor]: lrules::RuleEngine,
+    ctx: tx::RuleContext,
+): lrules::RuleEvalResult = {
+    var ctx_t: int = lheap::table_new(v, 0, 14);
+    var sh_t: int = lheap::table_new(v, 0, 2);
+    set_str(v, sh_t, "name", ctx.shell_name);
+    lheap::set_field_str(v, ctx_t, "shell", lval::Value::Table(sh_t));
+    set_str(v, ctx_t, "fg_name", ctx.fg_name);
+    set_str(v, ctx_t, "fg_cmdline", ctx.fg_cmdline);
+    set_str(v, ctx_t, "cwd", ctx.cwd);
+    set_str(v, ctx_t, "title", ctx.title);
+    lheap::set_field_str(v, ctx_t, "in_mux", lval::Value::Bool(ctx.in_mux));
+    set_str(v, ctx_t, "mux_name", ctx.mux_name);
+    lheap::set_field_str(v, ctx_t, "in_ssh", lval::Value::Bool(ctx.in_ssh));
+    lheap::set_field_str(v, ctx_t, "alt_screen", lval::Value::Bool(ctx.in_alt_screen));
+    lheap::set_field_str(v, ctx_t, "at_prompt", lval::Value::Bool(ctx.at_prompt));
+    lheap::set_field_str(v, ctx_t, "focused", lval::Value::Bool(ctx.focused));
+    lheap::set_field_str(v, ctx_t, "cols", lval::Value::Int(ctx.cols));
+    lheap::set_field_str(v, ctx_t, "rows", lval::Value::Int(ctx.rows));
+    var reg_t: int = v.registry_table;
+    var mod_v: lval::Value = lheap::table_raw_get_cstr([bor]v, reg_t, "_TERM_MOD");
+    when ([bor]mod_v) {
+        is (lval::Value::Table(mtid)) {
+            var pv: lval::Value = lheap::table_raw_get_cstr([bor]v, mtid, "proc");
+            lheap::set_field_str(v, ctx_t, "proc", pv);
+        }
+        * {}
+    };
+
+    var args: vec[lval::Value] = { lval::Value::Table(ctx_t) };
+    var[mut] preds: vec[int] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(reng.rules)) {
+        var r: lrules::ContextRule = reng.rules[i];
+        if (r.when_cb_id > 0) {
+            var res: vec[lval::Value] = invoke_cb(v, r.when_cb_id, [bor]args);
+            if (.len(res) >= 1 and lval_bol([bor]res[0], false)) {
+                preds.push(1);
+            } else {
+                preds.push(0);
+            };
+        } else {
+            preds.push(-1);
+        };
+        i = i + 1;
+    };
+    return reng.evaluate_with_preds(ctx, [bor]preds);
+};
+
+// Invoke a Lua closure bound directly via term.keys[lhs] = fn.
+pro[exp] invoke_key_closure(v[mut, bor]: lheap::Vm, lhs: str, ev_tid: int): bol = {
+    var reg: int = v.registry_table;
+    var kv: lval::Value = lheap::table_raw_get_cstr([bor]v, reg, "_TERM_KEY_CLOSURES");
+    when ([bor]kv) {
+        is (lval::Value::Table(ktid)) {
+            var fn_v: lval::Value = lheap::table_raw_get_cstr([bor]v, ktid, lhs);
+            if (lval::is_nil([bor]fn_v)) { return false; } else {};
+            var args: vec[lval::Value] = { lval::Value::Table(ev_tid) };
+            var empty: vec[lval::Value] = {};
+            var _r: vec[lval::Value] = lvm::run_callable(v, fn_v, [bor]args, dispatch_live_or_std) || on(_e) { empty };
+            return true;
+        }
+        * {}
+    };
+    return false;
+};
+
+// Invoke a Lua closure bound directly via term.mouse_maps[lhs] = fn.
+pro[exp] invoke_mouse_closure(v[mut, bor]: lheap::Vm, lhs: str, ev_tid: int): bol = {
+    var reg: int = v.registry_table;
+    var mv: lval::Value = lheap::table_raw_get_cstr([bor]v, reg, "_TERM_MOUSE_CLOSURES");
+    when ([bor]mv) {
+        is (lval::Value::Table(mtid)) {
+            var fn_v: lval::Value = lheap::table_raw_get_cstr([bor]v, mtid, lhs);
+            if (lval::is_nil([bor]fn_v)) { return false; } else {};
+            var args: vec[lval::Value] = { lval::Value::Table(ev_tid) };
+            var empty: vec[lval::Value] = {};
+            var _r: vec[lval::Value] = lvm::run_callable(v, fn_v, [bor]args, dispatch_live_or_std) || on(_e) { empty };
+            return true;
+        }
+        * {}
+    };
+    return false;
+};
+
+// Extract initial term.layout table values into a LayoutAdjust record.
+fun[exp] extract_layout_from_vm(v[bor]: lheap::Vm): layout::LayoutAdjust = {
+    var[mut] out: layout::LayoutAdjust = layout::default_layout_adjust();
+    var reg: int = v.registry_table;
+    var mod_v: lval::Value = lheap::table_raw_get_cstr(v, reg, "_TERM_MOD");
+    when ([bor]mod_v) {
+        is (lval::Value::Table(mtid)) {
+            var lv: lval::Value = lheap::table_raw_get_cstr(v, mtid, "layout");
+            when ([bor]lv) {
+                is (lval::Value::Table(ltid)) {
+                    var cd: lval::Value = lheap::table_raw_get_cstr(v, ltid, "col_delta");
+                    var rd: lval::Value = lheap::table_raw_get_cstr(v, ltid, "row_delta");
+                    var mnc: lval::Value = lheap::table_raw_get_cstr(v, ltid, "min_cols");
+                    var mxc: lval::Value = lheap::table_raw_get_cstr(v, ltid, "max_cols");
+                    var mnr: lval::Value = lheap::table_raw_get_cstr(v, ltid, "min_rows");
+                    var mxr: lval::Value = lheap::table_raw_get_cstr(v, ltid, "max_rows");
+                    out.col_delta = lval_int([bor]cd, 0);
+                    out.row_delta = lval_int([bor]rd, 0);
+                    out.min_cols = lval_int([bor]mnc, 2);
+                    out.max_cols = lval_int([bor]mxc, 0);
+                    out.min_rows = lval_int([bor]mnr, 1);
+                    out.max_rows = lval_int([bor]mxr, 0);
+                    var ic_v: lval::Value = lheap::table_raw_get_cstr(v, ltid, "inset_cells");
+                    when ([bor]ic_v) {
+                        is (lval::Value::Table(itid)) {
+                            var f_t: lval::Value = lheap::table_raw_get_cstr(v, itid, "top");
+                            var f_r: lval::Value = lheap::table_raw_get_cstr(v, itid, "right");
+                            var f_b: lval::Value = lheap::table_raw_get_cstr(v, itid, "bottom");
+                            var f_l: lval::Value = lheap::table_raw_get_cstr(v, itid, "left");
+                            out.inset_cell_top = lval_int([bor]f_t, 0);
+                            out.inset_cell_right = lval_int([bor]f_r, 0);
+                            out.inset_cell_bottom = lval_int([bor]f_b, 0);
+                            out.inset_cell_left = lval_int([bor]f_l, 0);
+                        }
+                        * {}
+                    };
+                    var ip_v: lval::Value = lheap::table_raw_get_cstr(v, ltid, "inset_px");
+                    when ([bor]ip_v) {
+                        is (lval::Value::Table(ptid)) {
+                            var f_t: lval::Value = lheap::table_raw_get_cstr(v, ptid, "top");
+                            var f_r: lval::Value = lheap::table_raw_get_cstr(v, ptid, "right");
+                            var f_b: lval::Value = lheap::table_raw_get_cstr(v, ptid, "bottom");
+                            var f_l: lval::Value = lheap::table_raw_get_cstr(v, ptid, "left");
+                            out.inset_px_top = lval_int([bor]f_t, 0);
+                            out.inset_px_right = lval_int([bor]f_r, 0);
+                            out.inset_px_bottom = lval_int([bor]f_b, 0);
+                            out.inset_px_left = lval_int([bor]f_l, 0);
+                        }
+                        * {}
+                    };
+                }
+                * {}
+            };
+        }
+        * {}
+    };
+    return out;
+};

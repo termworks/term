@@ -1,0 +1,481 @@
+// Embedded Lua 5.4 prelude wiring live proxies, state, batch, watch, timer, rules, screen, win, gpu, ui, and kittens.
+
+fun[exp] live_api_prelude_src(): str = {
+    return
+    "local H = __term_host\n" +
+    "local R = H.reg\n" +
+    "local M = H.mod\n" +
+    "local cb_seq = 0\n" +
+    "local function store_cb(fn)\n" +
+    "  cb_seq = cb_seq + 1\n" +
+    "  R._TERM_CBS[cb_seq] = fn\n" +
+    "  return cb_seq\n" +
+    "end\n" +
+    "R._TERM_STORE_CB = store_cb\n" +
+    "\n" +
+    "-- Data & FS & Color libraries\n" +
+    "M.json = { decode = H.json_decode, encode = H.json_encode }\n" +
+    "M.toml = { decode = H.toml_decode }\n" +
+    "M.kv = { decode = H.kv_decode }\n" +
+    "M.fs = {\n" +
+    "  read = H.fs_read, write = H.fs_write, exists = H.fs_exists, is_dir = H.fs_is_dir,\n" +
+    "  stat = H.fs_stat, ls = H.fs_ls, glob = H.fs_glob, expand = H.fs_expand,\n" +
+    "  realpath = H.fs_realpath, basename = H.fs_basename, dirname = H.fs_dirname, join = H.fs_join,\n" +
+    "}\n" +
+    "M.exec_sync = H.exec_sync\n" +
+    "M.color = {\n" +
+    "  parse = H.color_parse, mix = H.color_mix, lighten = H.color_lighten, darken = H.color_darken,\n" +
+    "  saturate = H.color_saturate, rotate = H.color_rotate, contrast = H.color_contrast,\n" +
+    "  readable_fg = H.color_readable_fg, is_dark = H.color_is_dark,\n" +
+    "  with_alpha = function(hex, a) return tostring(hex) .. '@' .. tostring(a) end,\n" +
+    "}\n" +
+    "function M.color.apply_wal(data, opts)\n" +
+    "  if type(data) ~= 'table' then return false end\n" +
+    "  opts = opts or {}\n" +
+    "  local sp = data.special or {}\n" +
+    "  if sp.background then M.colors.bg = sp.background end\n" +
+    "  if sp.foreground then M.colors.fg = sp.foreground end\n" +
+    "  if sp.cursor then M.colors.cursor = sp.cursor end\n" +
+    "  local cols = data.colors\n" +
+    "  if type(cols) == 'table' then\n" +
+    "    if cols[1] ~= nil then\n" +
+    "      for i = 1, #cols do M.colors.palette[i - 1] = cols[i] end\n" +
+    "    else\n" +
+    "      for i = 0, 255 do\n" +
+    "        local v = cols['color' .. i]\n" +
+    "        if v then M.colors.palette[i] = v end\n" +
+    "      end\n" +
+    "    end\n" +
+    "  end\n" +
+    "  if opts.derive_selection ~= false and sp.background and sp.cursor then\n" +
+    "    local sbg = M.color.mix(sp.background, sp.cursor, 0.35, 'oklab')\n" +
+    "    if sbg then\n" +
+    "      M.colors.selection_bg = sbg\n" +
+    "      if sp.foreground then M.colors.selection_fg = M.color.readable_fg(sbg, sp.background, sp.foreground) end\n" +
+    "    end\n" +
+    "  end\n" +
+    "  if opts.wallpaper and data.wallpaper then M.window.background_image = data.wallpaper end\n" +
+    "  return true\n" +
+    "end\n" +
+    "\n" +
+    "-- Reactive state store & batching\n" +
+    "local state_listeners = {}\n" +
+    "R._TERM_STATE_LISTENERS = state_listeners\n" +
+    "M.state = setmetatable({}, {\n" +
+    "  __index = R._TERM_STATE_STORE,\n" +
+    "  __newindex = function(_, k, v)\n" +
+    "    local old = R._TERM_STATE_STORE[k]\n" +
+    "    if old == v then return end\n" +
+    "    R._TERM_STATE_STORE[k] = v\n" +
+    "    local ev = { key = k, old = old, new = v }\n" +
+    "    local ls = state_listeners[k]\n" +
+    "    if ls then for _, fn in ipairs(ls) do pcall(fn, ev) end end\n" +
+    "    local any_ls = state_listeners['*']\n" +
+    "    if any_ls then for _, fn in ipairs(any_ls) do pcall(fn, ev) end end\n" +
+    "  end,\n" +
+    "})\n" +
+    "function M.batch(fn) if type(fn) == 'function' then fn() end end\n" +
+    "\n" +
+    "-- Layout dynamic insets table\n" +
+    "M.layout = {\n" +
+    "  inset_cells = { top = 0, right = 0, bottom = 0, left = 0 },\n" +
+    "  inset_px = { top = 0, right = 0, bottom = 0, left = 0 },\n" +
+    "  col_delta = 0, row_delta = 0, min_cols = 2, max_cols = 0, min_rows = 1, max_rows = 0,\n" +
+    "  cell_w_offset = 0, cell_h_offset = 0,\n" +
+    "}\n" +
+    "\n" +
+    "-- Extended repeatable event registrars + keyed off(id)\n" +
+    "local extra_on = {\n" +
+    "  'cwd', 'cmd_start', 'cmd_end', 'process', 'alt_screen', 'mode_change', 'selection',\n" +
+    "  'dpi_change', 'file_change', 'quit', 'before_reload', 'reload', 'tick', 'reset',\n" +
+    "  'key', 'mouse', 'paste', 'drop', 'bell', 'notify', 'open_url', 'title_format',\n" +
+    "  'spawn_env', 'grid_layout',\n" +
+    "}\n" +
+    "R._TERM_EXTRA_HOOKS = {}\n" +
+    "for _, ename in ipairs(extra_on) do\n" +
+    "  R._TERM_EXTRA_HOOKS[ename] = {}\n" +
+    "  M.on[ename] = function(a, b)\n" +
+    "    local opts, fn = {}, a\n" +
+    "    if type(a) == 'table' then opts = a; fn = b end\n" +
+    "    if type(fn) ~= 'function' then error('term.on.' .. ename .. ' expects a function') end\n" +
+    "    local id = opts.id or (ename .. '_' .. tostring(#R._TERM_EXTRA_HOOKS[ename] + 1))\n" +
+    "    local lst = R._TERM_EXTRA_HOOKS[ename]\n" +
+    "    for i, e in ipairs(lst) do if e.id == id then lst[i] = { id = id, fn = fn, opts = opts }; return id end end\n" +
+    "    lst[#lst + 1] = { id = id, fn = fn, opts = opts }\n" +
+    "    return id\n" +
+    "  end\n" +
+    "end\n" +
+    "M.on.state = function(k, fn)\n" +
+    "  if type(k) == 'function' then fn = k; k = '*' end\n" +
+    "  if not state_listeners[k] then state_listeners[k] = {} end\n" +
+    "  state_listeners[k][#state_listeners[k] + 1] = fn\n" +
+    "end\n" +
+    "\n" +
+    "-- Spatial protocol hook registrars (OSC=1, DCS=2, APC=4, CSI=8, OUTPUT=16, BELL=32)\n" +
+    "local function add_proto_hook(kind, opts, fn)\n" +
+    "  if type(opts) == 'function' then fn = opts; opts = {} end\n" +
+    "  opts = opts or {}\n" +
+    "  local cb = store_cb(fn)\n" +
+    "  local spec = {\n" +
+    "    id = opts.id or '', kind = kind, cb = cb, priority = opts.priority or 0,\n" +
+    "    code = (type(opts.code) == 'number') and opts.code or -1,\n" +
+    "    codes = (type(opts.code) == 'table') and opts.code or nil,\n" +
+    "    match_all = (opts.code == nil and opts.prefix == nil and opts.pattern == nil),\n" +
+    "    prefix = opts.prefix or '', pattern = opts.pattern or '',\n" +
+    "    final_byte = (type(opts.final) == 'string' and #opts.final > 0) and string.byte(opts.final, 1) or -1,\n" +
+    "    row_min = type(opts.row) == 'number' and opts.row or (type(opts.row) == 'table' and opts.row[1] or -1),\n" +
+    "    row_max = type(opts.row) == 'number' and opts.row or (type(opts.row) == 'table' and opts.row[2] or -1),\n" +
+    "    col_min = type(opts.col) == 'number' and opts.col or (type(opts.col) == 'table' and opts.col[1] or -1),\n" +
+    "    col_max = type(opts.col) == 'number' and opts.col or (type(opts.col) == 'table' and opts.col[2] or -1),\n" +
+    "    alt_filter = (opts.alt_screen == true) and 1 or ((opts.alt_screen == false) and 0 or -1),\n" +
+    "    fg_filter = opts.fg_proc or '', cooldown_ms = opts.cooldown_ms or 0,\n" +
+    "  }\n" +
+    "  R._TERM_PROTO_HOOKS[#R._TERM_PROTO_HOOKS + 1] = spec\n" +
+    "  return spec.id\n" +
+    "end\n" +
+    "M.on.osc = function(a, b) return add_proto_hook(1, a, b) end\n" +
+    "M.on.dcs = function(a, b) return add_proto_hook(2, a, b) end\n" +
+    "M.on.apc = function(a, b) return add_proto_hook(4, a, b) end\n" +
+    "M.on.csi = function(a, b) return add_proto_hook(8, a, b) end\n" +
+    "M.on.output = function(a, b)\n" +
+    "  if type(a) == 'string' then a = { pattern = a } end\n" +
+    "  return add_proto_hook(16, a, b)\n" +
+    "end\n" +
+    "M.osc = setmetatable({}, { __newindex = function(t, k, fn)\n" +
+    "  rawset(t, k, fn)\n" +
+    "  if type(fn) ~= 'function' then return end\n" +
+    "  if type(k) == 'number' then add_proto_hook(1, { id = 'osc_' .. k, code = k }, fn)\n" +
+    "  elseif type(k) == 'string' then\n" +
+    "    local c, p = k:match('^(%d+):(.*)$')\n" +
+    "    if c then add_proto_hook(1, { id = 'osc_' .. k, code = tonumber(c), prefix = p }, fn)\n" +
+    "    else add_proto_hook(1, { id = 'osc_' .. k, prefix = k }, fn) end\n" +
+    "  end\n" +
+    "end })\n" +
+    "M.dcs = setmetatable({}, { __newindex = function(t, k, fn)\n" +
+    "  rawset(t, k, fn)\n" +
+    "  if type(fn) == 'function' then add_proto_hook(2, { id = 'dcs_' .. tostring(k), prefix = tostring(k) }, fn) end\n" +
+    "end })\n" +
+    "M.apc = setmetatable({}, { __newindex = function(t, k, fn)\n" +
+    "  rawset(t, k, fn)\n" +
+    "  if type(fn) == 'function' then add_proto_hook(4, { id = 'apc_' .. tostring(k), prefix = tostring(k) }, fn) end\n" +
+    "end })\n" +
+    "function M.off(id)\n" +
+    "  for _, lst in pairs(R._TERM_EXTRA_HOOKS) do\n" +
+    "    for i = #lst, 1, -1 do if lst[i].id == id then table.remove(lst, i) end end\n" +
+    "  end\n" +
+    "  for i = #R._TERM_PROTO_HOOKS, 1, -1 do if R._TERM_PROTO_HOOKS[i].id == id then table.remove(R._TERM_PROTO_HOOKS, i) end end\n" +
+    "end\n" +
+    "\n" +
+    "-- Watchers & Timers\n" +
+    "local watch_seq = 0\n" +
+    "M.watch = {}\n" +
+    "local function make_watch(kind, path, opts, fn, def_parse, def_imm)\n" +
+    "  if type(opts) == 'function' then fn = opts; opts = {} end\n" +
+    "  opts = opts or {}\n" +
+    "  watch_seq = watch_seq + 1\n" +
+    "  local wid = opts.id or ('watch_' .. watch_seq)\n" +
+    "  local pmode = opts.parse or def_parse or 'raw'\n" +
+    "  local imm = (opts.immediate ~= nil) and opts.immediate or (def_imm == true)\n" +
+    "  local wrapped = function(ev)\n" +
+    "    if pmode ~= 'raw' and ev and ev.exists and ev.raw then\n" +
+    "      local pm = pmode\n" +
+    "      if pm == 'auto' then\n" +
+    "        if ev.path:match('%.json$') then pm = 'json'\n" +
+    "        elseif ev.path:match('%.lua$') then pm = 'lua'\n" +
+    "        elseif ev.path:match('%.toml$') then pm = 'toml'\n" +
+    "        elseif ev.path:match('%.conf$') or ev.path:match('%.ini$') or ev.path:match('%.sh$') then pm = 'kv' end\n" +
+    "      end\n" +
+    "      if pm == 'json' then local d, e = M.json.decode(ev.raw); ev.data = d; ev.parse_err = e\n" +
+    "      elseif pm == 'lua' then local d, e = H.lua_data_decode(ev.raw, '@' .. ev.path); ev.data = d; ev.parse_err = e\n" +
+    "      elseif pm == 'toml' then ev.data = M.toml.decode(ev.raw)\n" +
+    "      elseif pm == 'kv' then ev.data = M.kv.decode(ev.raw)\n" +
+    "      elseif pm == 'lines' then\n" +
+    "        local ls = {}\n" +
+    "        for ln in (ev.raw .. '\\n'):gmatch('([^\\r\\n]*)\\r?\\n') do ls[#ls + 1] = ln end\n" +
+    "        ev.data = ls\n" +
+    "      end\n" +
+    "    end\n" +
+    "    if def_parse ~= nil then return fn(ev.data, ev) else return fn(ev) end\n" +
+    "  end\n" +
+    "  local cb = store_cb(wrapped)\n" +
+    "  local spec = {\n" +
+    "    id = wid, kind = kind, cb = cb, path = path or '', glob = opts.glob or '',\n" +
+    "    parse = pmode, debounce_ms = opts.debounce_ms or 30,\n" +
+    "    dedupe = (opts.dedupe ~= false), follow_symlinks = (opts.follow_symlinks ~= false),\n" +
+    "    immediate = imm, active = true, paused = false,\n" +
+    "    signal = opts.signal or '', argv = opts.argv, interval_ms = opts.interval_ms or 0,\n" +
+    "    dbus_iface = opts.interface or '', dbus_member = opts.member or '',\n" +
+    "  }\n" +
+    "  R._TERM_WATCH_SPECS[#R._TERM_WATCH_SPECS + 1] = spec\n" +
+    "  if imm and kind == 1 then\n" +
+    "    local ep = H.fs_expand(path)\n" +
+    "    local ex = H.fs_exists(ep)\n" +
+    "    local raw = ex and H.fs_read(ep) or nil\n" +
+    "    pcall(wrapped, { path = ep, event = 'init', exists = ex, raw = raw })\n" +
+    "  end\n" +
+    "  local handle = {\n" +
+    "    id = wid,\n" +
+    "    stop = function() spec.active = false end,\n" +
+    "    pause = function() spec.paused = true end,\n" +
+    "    resume = function() spec.paused = false end,\n" +
+    "    trigger = function()\n" +
+    "      local ep = H.fs_expand(path)\n" +
+    "      local ex = H.fs_exists(ep)\n" +
+    "      local raw = ex and H.fs_read(ep) or nil\n" +
+    "      pcall(wrapped, { path = ep, event = 'manual', exists = ex, raw = raw })\n" +
+    "    end,\n" +
+    "  }\n" +
+    "  return handle\n" +
+    "end\n" +
+    "M.watch.file   = function(p, o, f) return make_watch(1, p, o, f, nil, false) end\n" +
+    "M.watch.json   = function(p, o, f) return make_watch(1, p, o, f, 'json', true) end\n" +
+    "M.watch.lua    = function(p, o, f) return make_watch(1, p, o, f, 'lua', true) end\n" +
+    "M.watch.toml   = function(p, o, f) return make_watch(1, p, o, f, 'toml', true) end\n" +
+    "M.watch.kv     = function(p, o, f) return make_watch(1, p, o, f, 'kv', true) end\n" +
+    "M.watch.lines  = function(p, o, f) return make_watch(1, p, o, f, 'lines', true) end\n" +
+    "M.watch.source = function(p, o, f) return make_watch(1, p, o, f, 'auto', true) end\n" +
+    "M.watch.dir    = function(p, o, f) return make_watch(2, p, o, f, nil, false) end\n" +
+    "M.watch.signal = function(sig, f) return make_watch(3, '', { signal = sig }, f, nil, false) end\n" +
+    "M.watch.command = function(argv, o, f) o = o or {}; o.argv = argv; return make_watch(4, '', o, f, nil, false) end\n" +
+    "M.watch.dbus   = function(o, f) return make_watch(5, '', o, f, nil, false) end\n" +
+    "M.watch.stop   = function(h) local id = type(h) == 'table' and h.id or h; for _, s in ipairs(R._TERM_WATCH_SPECS) do if s.id == id then s.active = false end end end\n" +
+    "M.watch.list   = function() local o = {}; for _, s in ipairs(R._TERM_WATCH_SPECS) do if s.active then o[#o+1] = { id = s.id, kind = s.kind, path = s.path, paused = s.paused } end end; return o end\n" +
+    "\n" +
+    "M.timer = {\n" +
+    "  after = function(ms, fn) local cb = store_cb(fn); local id = 't_' .. cb; R._TERM_TIMER_SPECS[#R._TERM_TIMER_SPECS+1] = { id = id, cb = cb, mode = 'after', ms = ms }; return id end,\n" +
+    "  every = function(ms, fn) local cb = store_cb(fn); local id = 't_' .. cb; R._TERM_TIMER_SPECS[#R._TERM_TIMER_SPECS+1] = { id = id, cb = cb, mode = 'every', ms = ms }; return id end,\n" +
+    "  debounce = function(id, ms, fn) local cb = store_cb(fn); R._TERM_TIMER_SPECS[#R._TERM_TIMER_SPECS+1] = { id = id, cb = cb, mode = 'debounce', ms = ms }; return id end,\n" +
+    "  cancel = function(id) R._TERM_TIMER_SPECS[#R._TERM_TIMER_SPECS+1] = { id = id, cb = 0, mode = 'cancel', ms = 0 } end,\n" +
+    "}\n" +
+    "\n" +
+    "-- Context rules, custom actions, modes, hints sources, open actions\n" +
+    "M.rules = setmetatable({}, { __newindex = function(t, name, spec)\n" +
+    "  rawset(t, name, spec)\n" +
+    "  R._TERM_RULE_SPECS[name] = spec\n" +
+    "  if R._TERM_LIVE_MODE then H.tx_push(17, name, '', '', '', 0, 0, 0, 0, false, nil) end\n" +
+    "end })\n" +
+    "M.actions = setmetatable({}, { __newindex = function(t, name, spec)\n" +
+    "  rawset(t, name, spec)\n" +
+    "  if type(spec) == 'function' then R._TERM_ACTIONS[name] = { desc = name, cb = store_cb(spec), fn = spec }\n" +
+    "  elseif type(spec) == 'table' and type(spec.run) == 'function' then R._TERM_ACTIONS[name] = { desc = spec.desc or name, cb = store_cb(spec.run), fn = spec.run }\n" +
+    "  else R._TERM_ACTIONS[name] = nil end\n" +
+    "end })\n" +
+    "M.modes = setmetatable({}, { __newindex = function(t, name, spec) rawset(t, name, spec); R._TERM_MODES[name] = spec end })\n" +
+    "if type(M.hints) == 'table' then M.hints.sources = M.hints.sources or {} end\n" +
+    "M.open_actions = M.open_actions or {}\n" +
+    "\n" +
+    "-- Live Screen, Proc, Win, GPU, Clipboard, Notify, Spawn, UI APIs\n" +
+    "M.screen = {\n" +
+    "  size = function() local s = R._TERM_SNAP; return { cols = s.cols, rows = s.rows, px_w = s.fb_w, px_h = s.fb_h, cell_w = s.cell_w, cell_h = s.cell_h, scrollback_rows = s.sb_rows, scrollback_cap = s.sb_cap, view_offset = s.view_offset, in_alt_screen = s.in_alt_screen } end,\n" +
+    "  cursor = function() local s = R._TERM_SNAP; return { col = s.cursor_col, row = s.cursor_row, abs_row = s.cursor_abs_row, visible = s.cursor_visible, shape = s.cursor_shape, extra_count = s.extra_cursors } end,\n" +
+    "  cell = function(c, r) local rows = R._TERM_SCREEN.cells; if not rows or not rows[r + 1] then return nil end; return rows[r + 1][c + 1] end,\n" +
+    "  line = function(r) local ls = R._TERM_SCREEN.lines; if not ls then return '' end; return ls[r + 1] or '' end,\n" +
+    "  region = function(c1, r1, c2, r2)\n" +
+    "    local out = {}; local ls = R._TERM_SCREEN.lines or {}\n" +
+    "    for r = r1, r2 do local ln = ls[r + 1] or ''; out[#out+1] = ln:sub(c1 + 1, c2 + 1) end\n" +
+    "    return table.concat(out, '\\n')\n" +
+    "  end,\n" +
+    "  text = function(o)\n" +
+    "    o = o or {}; local ext = o.extent or 'screen'\n" +
+    "    if ext == 'selection' then return R._TERM_SNAP.selection_text or '' end\n" +
+    "    if ext == 'last_cmd_output' or ext == 'last_non_empty_output' then return R._TERM_SCREEN.last_cmd_output or '' end\n" +
+    "    if ext == 'all' then return R._TERM_SCREEN.all_plain or '' end\n" +
+    "    if o.ansi then return R._TERM_SCREEN.screen_ansi or '' end\n" +
+    "    return R._TERM_SCREEN.screen_plain or ''\n" +
+    "  end,\n" +
+    "  selection = function() local s = R._TERM_SNAP; return { active = s.selection_active, text = s.selection_text or '' } end,\n" +
+    "  prompts = function() return R._TERM_SCREEN.prompts or {} end,\n" +
+    "  user_vars = function() return R._TERM_SCREEN.user_vars or {} end,\n" +
+    "  set_user_var = function(k, v) H.tx_push(14, 'user_var', tostring(k), tostring(v or ''), '', 0, 0, 0, 0, false, nil) end,\n" +
+    "  modes = function() local s = R._TERM_SNAP; return { alt_screen = s.in_alt_screen, bracketed_paste = s.mode_bracketed_paste, focus_events = s.mode_focus_events, mouse_mode = s.mode_mouse, kitty_kbd_flags = s.mode_kitty_kbd, sync_output = s.mode_sync_output, paste_events_5522 = s.mode_paste_5522 } end,\n" +
+    "  search = H.screen_search,\n" +
+    "  mark = function(slot, spec) H.tx_push(14, 'mark', type(spec)=='string' and spec or '', '', '', slot or 1, type(spec)=='table' and (spec.abs_row or 0) or 0, type(spec)=='table' and (spec.start_col or 0) or 0, type(spec)=='table' and (spec.end_col or 0) or 0, false, nil) end,\n" +
+    "  clear_marks = function(slot) H.tx_push(14, 'clear_marks', '', '', '', slot or 0, 0, 0, 0, false, nil) end,\n" +
+    "  scroll = function(d) H.tx_push(14, 'scroll', '', '', '', d or 0, 0, 0, 0, false, nil) end,\n" +
+    "  scroll_to = function(o) H.tx_push(14, 'scroll_to', '', '', '', o or 0, 0, 0, 0, false, nil) end,\n" +
+    "  scroll_to_prompt = function(d) H.tx_push(14, 'scroll_prompt', '', '', '', d or -1, 0, 0, 0, false, nil) end,\n" +
+    "  clear = function(w) H.tx_push(14, 'clear', w or 'screen', '', '', 0, 0, 0, 0, false, nil) end,\n" +
+    "  reset = function(hard) H.tx_push(14, 'reset', '', '', '', 0, 0, 0, 0, hard == true, nil) end,\n" +
+    "  write_pty = function(b) H.tx_push(4, '', tostring(b), '', '', 0, 0, 0, 0, false, nil) end,\n" +
+    "  send_text = function(s, o) local b = (type(o)=='table' and o.bracketed); H.tx_push(4, b and 'bracketed' or '', tostring(s), '', '', 0, 0, 0, 0, b == true, nil) end,\n" +
+    "  send_key = function(spec) H.tx_push(14, 'send_key', tostring(spec), '', '', 0, 0, 0, 0, false, nil) end,\n" +
+    "  inject_vt = function(b) H.tx_push(5, '', tostring(b), '', '', 0, 0, 0, 0, false, nil) end,\n" +
+    "}\n" +
+    "M.proc = {\n" +
+    "  shell = function() local p = R._TERM_PROC; return { pid = p.shell_pid, name = p.shell_name or '', exe = p.shell_exe or '' } end,\n" +
+    "  foreground = function() local p = R._TERM_PROC; return { pid = p.fg_pid, pgid = p.fg_pgid, name = p.fg_name or '', exe = p.fg_exe or '', cmdline = p.fg_cmdline or {}, cwd = p.fg_cwd or '', is_shell = p.fg_is_shell } end,\n" +
+    "  tree = function() return R._TERM_PROC.tree or {} end,\n" +
+    "  has_process = function(pat)\n" +
+    "    local lp = tostring(pat):lower()\n" +
+    "    for _, e in ipairs(R._TERM_PROC.tree or {}) do\n" +
+    "      if (e.name or ''):lower():find(lp, 1, true) or (e.exe or ''):lower():find(lp, 1, true) then return true end\n" +
+    "    end\n" +
+    "    return false\n" +
+    "  end,\n" +
+    "  in_multiplexer = function() return R._TERM_PROC.in_mux == true, R._TERM_PROC.mux_name end,\n" +
+    "  is_ssh = function() return R._TERM_PROC.in_ssh == true, R._TERM_PROC.ssh_target end,\n" +
+    "  cwd = function() return R._TERM_SNAP.cwd or R._TERM_PROC.fg_cwd or '' end,\n" +
+    "  environ = function(pid) return H.proc_environ(pid or R._TERM_PROC.fg_pid or 0) end,\n" +
+    "  memory_bytes = function() return H.proc_mem(R._TERM_PROC.shell_pid or 0) end,\n" +
+    "  at_prompt = function() return R._TERM_SNAP.at_prompt == true end,\n" +
+    "}\n" +
+    "M.win = {\n" +
+    "  title = function() return R._TERM_SNAP.title or '' end,\n" +
+    "  set_title = function(s, lock) H.tx_push(6, 'title', tostring(s), '', '', 0, 0, 0, 0, lock == true, nil) end,\n" +
+    "  cwd = function() return R._TERM_SNAP.cwd or '' end,\n" +
+    "  focused = function() return R._TERM_SNAP.focused == true end,\n" +
+    "  fullscreen = function() return R._TERM_SNAP.fullscreen == true end,\n" +
+    "  set_fullscreen = function(b) H.tx_push(6, 'fullscreen', '', '', '', 0, 0, 0, 0, b == true, nil) end,\n" +
+    "  maximized = function() return R._TERM_SNAP.maximized == true end,\n" +
+    "  set_maximized = function(b) H.tx_push(6, 'maximized', '', '', '', 0, 0, 0, 0, b == true, nil) end,\n" +
+    "  minimize = function() H.tx_push(6, 'minimize', '', '', '', 0, 0, 0, 0, true, nil) end,\n" +
+    "  set_opacity = function(v) local p = (v <= 1.0) and math.floor(v * 100 + 0.5) or math.floor(v); H.tx_push(6, 'opacity', '', '', '', p, 0, 0, 0, false, nil) end,\n" +
+    "  set_blur = function(v) H.tx_push(6, 'blur', '', '', '', type(v)=='number' and v or (v and 1 or 0), 0, 0, 0, v ~= false and v ~= 0, nil) end,\n" +
+    "  set_tag = function(t) H.tx_push(6, 'tag', tostring(t), '', '', 0, 0, 0, 0, false, nil) end,\n" +
+    "  set_icon = function(n) H.tx_push(6, 'icon', tostring(n), '', '', 0, 0, 0, 0, false, nil) end,\n" +
+    "  grab_keyboard = function(b) H.tx_push(6, 'grab_keyboard', '', '', '', 0, 0, 0, 0, b == true, nil) end,\n" +
+    "  inhibit_idle = function(b) H.tx_push(6, 'inhibit_idle', '', '', '', 0, 0, 0, 0, b == true, nil) end,\n" +
+    "  close = function(force) H.tx_push(6, 'close', '', '', '', 0, 0, 0, 0, force == true, nil) end,\n" +
+    "  geometry = function() local s = R._TERM_SNAP; return { w = s.fb_w, h = s.fb_h, cols = s.cols, rows = s.rows, cell_w = s.cell_w, cell_h = s.cell_h } end,\n" +
+    "  dpi = function() return R._TERM_SNAP.dpi or 96 end,\n" +
+    "  scale = function() return (R._TERM_SNAP.scale_120 or 120) / 120.0 end,\n" +
+    "  reload = function() H.tx_push(16, 'reload', '', '', '', 0, 0, 0, 0, false, nil) end,\n" +
+    "  apply_theme = function(n) H.tx_push(18, tostring(n), '', '', '', 0, 0, 0, 0, false, nil) end,\n" +
+    "}\n" +
+    "M.gpu = {\n" +
+    "  set_shader_uniform = function(n, v) H.tx_push(12, tostring(n), tostring(v), '', '', 0, 0, 0, 0, false, nil) end,\n" +
+    "  set_shaders = function(list) H.tx_push(1, 'custom_shader', type(list)=='table' and table.concat(list, ',') or tostring(list), '', '', 0, 0, 0, 0, false, nil) end,\n" +
+    "  reload_shaders = function() H.tx_push(12, '__reload__', '', '', '', 0, 0, 0, 0, false, nil) end,\n" +
+    "  set_bg_image = function(p) H.tx_push(1, 'background_image', tostring(p or ''), '', '', 0, 0, 0, 0, false, nil) end,\n" +
+    "  set_logo = function(p) H.tx_push(1, 'window_logo_path', tostring(p or ''), '', '', 0, 0, 0, 0, false, nil) end,\n" +
+    "  screenshot = function(p) H.tx_push(13, '', tostring(p or ''), '', '', 0, 0, 0, 0, false, nil) end,\n" +
+    "}\n" +
+    "if type(M.clipboard) == 'table' then\n" +
+    "  M.clipboard.get = function(loc) return (loc == 'primary') and (R._TERM_SNAP.primary_text or '') or (R._TERM_SNAP.clipboard_text or '') end\n" +
+    "  M.clipboard.set = function(txt, loc) H.tx_push(7, loc or 'clipboard', tostring(txt), '', '', 0, 0, 0, 0, false, nil) end\n" +
+    "  M.clipboard.clear = function(loc) H.tx_push(7, loc or 'clipboard', '', '', '', 0, 0, 0, 0, true, nil) end\n" +
+    "end\n" +
+    "M.notify = {\n" +
+    "  send = function(sp)\n" +
+    "    if type(sp) == 'string' then sp = { body = sp } end\n" +
+    "    local urg = (sp.urgency == 'critical' and 2) or (sp.urgency == 'low' and 0) or 1\n" +
+    "    local cb = (type(sp.on_click) == 'function') and store_cb(sp.on_click) or 0\n" +
+    "    H.tx_push(8, sp.id or '', sp.title or 'term', sp.body or '', sp.icon or '', urg, sp.timeout_ms or 5000, cb, 0, false, sp.buttons)\n" +
+    "  end,\n" +
+    "  close = function(id) H.tx_push(8, tostring(id), '', '', '', 0, 0, 0, 0, true, nil) end,\n" +
+    "}\n" +
+    "function M.spawn(argv, opts)\n" +
+    "  opts = opts or {}\n" +
+    "  if type(argv) == 'string' then argv = { '/bin/sh', '-c', argv } end\n" +
+    "  local cb = (type(opts.on_exit) == 'function') and store_cb(opts.on_exit) or 0\n" +
+    "  H.tx_push(15, '', opts.cwd or '', '', '', cb, 0, 0, 0, false, argv)\n" +
+    "  return cb\n" +
+    "end\n" +
+    "\n" +
+    "-- Interactive UI modals, toasts, and declarative overlays\n" +
+    "local anchor_map = { ['top-left']=0, top=1, ['top-right']=2, left=3, center=4, right=5, ['bottom-left']=6, bottom=7, ['bottom-right']=8 }\n" +
+    "M.ui = {\n" +
+    "  toast = function(txt, o)\n" +
+    "    o = o or {}\n" +
+    "    local lv = (o.level == 'error' and 2) or (o.level == 'warn' and 1) or 0\n" +
+    "    local anc = anchor_map[o.position or 'top-right'] or 2\n" +
+    "    H.tx_push(9, '', tostring(txt), '', '', lv, anc, o.duration_ms or 2500, 0, false, nil)\n" +
+    "  end,\n" +
+    "  confirm = function(prompt, o, cb)\n" +
+    "    if type(o) == 'function' then cb = o; o = {} end\n" +
+    "    local id = cb and store_cb(cb) or 0\n" +
+    "    H.tx_push(10, 'confirm', tostring(prompt), '', '', id, 0, 0, 0, false, nil)\n" +
+    "  end,\n" +
+    "  input = function(prompt, o, cb)\n" +
+    "    if type(o) == 'function' then cb = o; o = {} end; o = o or {}\n" +
+    "    local id = cb and store_cb(cb) or 0\n" +
+    "    H.tx_push(10, 'input', tostring(prompt), o.default or '', o.placeholder or '', id, 0, 0, 0, o.password == true, nil)\n" +
+    "  end,\n" +
+    "  choose = function(items, o, cb)\n" +
+    "    if type(o) == 'function' then cb = o; o = {} end; o = o or {}\n" +
+    "    local id = cb and store_cb(cb) or 0\n" +
+    "    local flat = {}\n" +
+    "    for _, it in ipairs(items or {}) do\n" +
+    "      if type(it) == 'string' then flat[#flat+1] = it .. '\\t\\t' .. it\n" +
+    "      else flat[#flat+1] = tostring(it.label or '') .. '\\t' .. tostring(it.desc or '') .. '\\t' .. tostring(it.value or it.label or '') end\n" +
+    "    end\n" +
+    "    H.tx_push(10, 'choose', o.prompt or 'Choose > ', '', '', id, 0, 0, 0, false, flat)\n" +
+    "  end,\n" +
+    "  overlays = setmetatable({}, { __newindex = function(t, id, spec)\n" +
+    "    rawset(t, id, spec)\n" +
+    "    R._TERM_OVERLAY_SPECS[id] = spec\n" +
+    "    if spec == nil then\n" +
+    "      H.tx_push(22, tostring(id), '', '', '', 0, 0, 0, 0, false, nil)\n" +
+    "    else\n" +
+    "      local kind = (spec.col ~= nil and spec.row ~= nil) and 1 or (spec.bar and 2 or 0)\n" +
+    "      local anc = anchor_map[spec.anchor or 'top-right'] or 2\n" +
+    "      local fg = spec.fg and (H.color_parse(spec.fg) or {}).rgb or 0xd8dee9\n" +
+    "      local bg = spec.bg and (H.color_parse(spec.bg) or {}).rgb or 0x1a1e28\n" +
+    "      H.tx_push(11, tostring(id), tostring(spec.text or ''), tostring(fg), tostring(bg), kind, anc, spec.col or 0, spec.row or 0, spec.visible ~= false, nil)\n" +
+    "    end\n" +
+    "  end }),\n" +
+    "}\n" +
+    "\n" +
+    "-- Live __newindex proxy installer called right after init.lua + plugin/ load finishes\n" +
+    "local sub_kv_map = {\n" +
+    "  colors = { fg='foreground', bg='background', cursor='cursor', cursor_text='cursor_text_color', selection_bg='selection_background', selection_fg='selection_foreground', url_color='url_color', mark1='mark1_background', mark2='mark2_background', mark3='mark3_background', mark1_fg='mark1_foreground', mark2_fg='mark2_foreground', mark3_fg='mark3_foreground', faint_opacity='dim_opacity', palette_generate='palette_generate', text_composition_strategy='text_composition_strategy', text_fg_override_threshold='text_fg_override_threshold' },\n" +
+    "  font = { family='font_family', size='font_size', bold='bold_font', italic='italic_font', bold_italic='bold_italic_font', force_ltr='force_ltr', disable_ligatures='disable_ligatures', undercurl_style='undercurl_style', underline_exclusion='underline_exclusion', box_drawing_scale='box_drawing_scale', modify_font='modify_font' },\n" +
+    "  cursor = { shape='cursor_shape', shape_unfocused='cursor_shape_unfocused', beam_thickness='cursor_beam_thickness', underline_thickness='cursor_underline_thickness', blink_interval='cursor_blink_interval', stop_blinking_after='cursor_stop_blinking_after', trail='cursor_trail', trail_color='cursor_trail_color', trail_start_threshold='cursor_trail_start_threshold' },\n" +
+    "  window = { opacity='background_opacity', blur='background_blur', padding='window_padding_width', padding_width='window_padding_width', placement_strategy='placement_strategy', hide_decorations='hide_window_decorations', background_image='background_image', background_image_layout='background_image_layout', background_image_linear='background_image_linear', background_image_opacity='background_image_opacity', background_tint='background_tint', background_tint_gaps='background_tint_gaps', inactive_text_alpha='inactive_text_alpha', progress_bar='progress_bar', grab_keyboard='grab_keyboard' },\n" +
+    "  scrollbar = { mode='scrollbar', width='scrollbar_width', hover_width='scrollbar_hover_width', handle_opacity='scrollbar_handle_opacity', radius='scrollbar_radius', gap='scrollbar_gap', min_handle_height='scrollbar_min_handle_height', hitbox_expansion='scrollbar_hitbox_expansion', track_opacity='scrollbar_track_opacity', track_hover_opacity='scrollbar_track_hover_opacity', handle_color='scrollbar_handle_color', track_color='scrollbar_track_color', interactive='scrollbar_interactive', jump_on_click='scrollbar_jump_on_click' },\n" +
+    "  logo = { path='window_logo_path', position='window_logo_position', alpha='window_logo_alpha', scale='window_logo_scale' },\n" +
+    "  scrollback = { lines='scrollback_lines', pager='scrollback_pager', pixel_scroll='pixel_scroll', momentum_scroll='momentum_scroll' },\n" +
+    "  bell = { audio='enable_audio_bell', visual_duration='visual_bell_duration', visual_color='visual_bell_color', command='command_on_bell', path='bell_path' },\n" +
+    "}\n" +
+    "local function proxy_sub(name, kmap)\n" +
+    "  local orig = M[name]\n" +
+    "  if type(orig) ~= 'table' then return end\n" +
+    "  local backing = {}\n" +
+    "  for k, v in pairs(orig) do backing[k] = v end\n" +
+    "  M[name] = setmetatable({}, {\n" +
+    "    __index = backing,\n" +
+    "    __newindex = function(_, k, v)\n" +
+    "      backing[k] = v\n" +
+    "      if R._TERM_LIVE_MODE then\n" +
+    "        local kv = (kmap and kmap[k]) or k\n" +
+    "        H.tx_push(1, kv, tostring(v), '', '', 0, 0, 0, 0, false, nil)\n" +
+    "      end\n" +
+    "    end,\n" +
+    "  })\n" +
+    "end\n" +
+    "R._TERM_INSTALL_PROXIES = function()\n" +
+    "  for sname, kmap in pairs(sub_kv_map) do proxy_sub(sname, kmap) end\n" +
+    "  -- Live palette[0..255] proxy\n" +
+    "  local pal_orig = M.colors.palette\n" +
+    "  if type(pal_orig) == 'table' then\n" +
+    "    local pb = {}\n" +
+    "    for k, v in pairs(pal_orig) do pb[k] = v end\n" +
+    "    M.colors.palette = setmetatable({}, {\n" +
+    "      __index = pb,\n" +
+    "      __newindex = function(_, idx, hex)\n" +
+    "        pb[idx] = hex\n" +
+    "        if R._TERM_LIVE_MODE and type(idx) == 'number' and idx >= 0 and idx <= 255 then\n" +
+    "          local parsed = H.color_parse(tostring(hex))\n" +
+    "          if parsed and parsed.rgb then H.tx_push(2, '', '', '', '', idx, parsed.rgb, 0, 0, false, nil) end\n" +
+    "        end\n" +
+    "      end,\n" +
+    "    })\n" +
+    "  end\n" +
+    "  -- Live layout proxy\n" +
+    "  local lb = {}\n" +
+    "  for k, v in pairs(M.layout) do lb[k] = v end\n" +
+    "  M.layout = setmetatable({}, {\n" +
+    "    __index = lb,\n" +
+    "    __newindex = function(_, k, v)\n" +
+    "      lb[k] = v\n" +
+    "      if R._TERM_LIVE_MODE then\n" +
+    "        if (k == 'inset_cells' or k == 'inset_px') and type(v) == 'table' then\n" +
+    "          H.tx_push(3, k, '', '', '', v.top or 0, v.right or 0, v.bottom or 0, v.left or 0, false, nil)\n" +
+    "        elseif type(v) == 'number' then\n" +
+    "          H.tx_push(3, k, '', '', '', v, 0, 0, 0, false, nil)\n" +
+    "        end\n" +
+    "      end\n" +
+    "    end,\n" +
+    "  })\n" +
+    "end\n";
+};

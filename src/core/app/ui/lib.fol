@@ -1,0 +1,228 @@
+// Declarative Lua UI overlays, floating toasts, and interactive confirm/choose/input modals.
+
+use std: pkg = {"std"};
+
+con[exp] MODAL_NONE: int = 0;
+con[exp] MODAL_CONFIRM: int = 1;
+con[exp] MODAL_CHOOSE: int = 2;
+con[exp] MODAL_INPUT: int = 3;
+
+con[exp] TOAST_INFO: int = 0;
+con[exp] TOAST_WARN: int = 1;
+con[exp] TOAST_ERROR: int = 2;
+
+con[exp] OVERLAY_ANCHORED: int = 0;
+con[exp] OVERLAY_CELL: int = 1;
+con[exp] OVERLAY_INSET_BAR: int = 2;
+
+con[exp] MAX_LUA_OVERLAYS: int = 64;
+
+typ[exp] LuaOverlay: rec = {
+    id: str,
+    kind: int,
+    anchor: int,
+    col: int,
+    row: int,
+    offset_x: int,
+    offset_y: int,
+    text: str,
+    fg_rgb: int,
+    bg_rgb: int,
+    border_rgb: int,
+    radius_px: int,
+    opacity_pct: int,
+    visible: bol,
+};
+
+typ[exp] LuaToast: rec = {
+    active: bol,
+    text: str,
+    level: int,
+    anchor: int,
+    expires_ms: int,
+};
+
+typ[exp] ChooseItem: rec = {
+    label: str,
+    desc: str,
+    value: str,
+};
+
+typ[exp] LuaModal: rec = {
+    kind: int,
+    callback_id: int,
+    prompt: str,
+    placeholder: str,
+    input_text: str,
+    password: bol,
+    items: vec[ChooseItem],
+    filtered: vec[int],
+    selected: int,
+};
+
+typ[exp] LuaUiState: rec = {
+    overlays: vec[LuaOverlay],
+    toast: LuaToast,
+    modal: LuaModal,
+};
+
+fun[exp] empty_lua_toast(): LuaToast = {
+    return { active = false, text = "", level = TOAST_INFO, anchor = 2, expires_ms = 0 };
+};
+
+fun[exp] empty_lua_modal(): LuaModal = {
+    return {
+        kind = MODAL_NONE,
+        callback_id = 0,
+        prompt = "",
+        placeholder = "",
+        input_text = "",
+        password = false,
+        items = {},
+        filtered = {},
+        selected = 0,
+    };
+};
+
+fun[exp] new_lua_ui_state(): LuaUiState = {
+    return {
+        overlays = {},
+        toast = empty_lua_toast(),
+        modal = empty_lua_modal(),
+    };
+};
+
+pro[exp] (LuaUiState[mut, bor])upsert_overlay(ov: LuaOverlay): non = {
+    var[mut] lst: vec[LuaOverlay] = self.overlays;
+    var[mut] i: int = 0;
+    loop (i < .len(lst)) {
+        if (lst[i].id == ov.id) {
+            lst[i] = ov;
+            self.overlays = lst;
+            return;
+        } else {};
+        i = i + 1;
+    };
+    if (.len(lst) < MAX_LUA_OVERLAYS) {
+        lst.push(ov);
+        self.overlays = lst;
+    } else {};
+    return;
+};
+
+pro[exp] (LuaUiState[mut, bor])remove_overlay(id: str): non = {
+    var[mut] out: vec[LuaOverlay] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(self.overlays)) {
+        if (self.overlays[i].id != id) { out.push(self.overlays[i]); } else {};
+        i = i + 1;
+    };
+    self.overlays = out;
+    return;
+};
+
+pro[exp] (LuaUiState[mut, bor])show_toast(text: str, level: int, anchor: int, now_ms: int, dur_ms: int): non = {
+    var d: int = .max(200, .min(30000, dur_ms));
+    self.toast = {
+        active = true,
+        text = text,
+        level = level,
+        anchor = anchor,
+        expires_ms = now_ms + d,
+    };
+    return;
+};
+
+pro[exp] (LuaUiState[mut, bor])tick_toast(now_ms: int): bol = {
+    if (self.toast.active and now_ms >= self.toast.expires_ms) {
+        self.toast = empty_lua_toast();
+        return true;
+    } else {};
+    return false;
+};
+
+fun fuzzy_contains_ci(hay: str, needle: str): bol = {
+    if (.len(needle) == 0) { return true; } else {};
+    var lh: str = std::strn::to_lower(hay);
+    var ln: str = std::strn::to_lower(needle);
+    if (std::strn::contains(lh, ln)) { return true; } else {};
+    var hb: vec[u8] = .str_bytes(lh);
+    var nb: vec[u8] = .str_bytes(ln);
+    var[mut] ni: int = 0;
+    var[mut] hi: int = 0;
+    loop (hi < .len(hb) and ni < .len(nb)) {
+        var hc: int = .widen(hb[hi]);
+        var nc: int = .widen(nb[ni]);
+        if (hc == nc) { ni = ni + 1; } else {};
+        hi = hi + 1;
+    };
+    return ni == .len(nb);
+};
+
+pro[exp] (LuaUiState[mut, bor])refilter_choose(): non = {
+    if (self.modal.kind != MODAL_CHOOSE) { return; } else {};
+    var[mut] m: LuaModal = self.modal;
+    var[mut] f: vec[int] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(m.items)) {
+        if (fuzzy_contains_ci(m.items[i].label + " " + m.items[i].desc, m.input_text)) {
+            f.push(i);
+        } else {};
+        i = i + 1;
+    };
+    m.filtered = f;
+    if (m.selected >= .len(f)) { m.selected = .max(0, .len(f) - 1); } else {};
+    self.modal = m;
+    return;
+};
+
+pro[exp] (LuaUiState[mut, bor])open_confirm(cb_id: int, prompt: str): non = {
+    self.modal = {
+        kind = MODAL_CONFIRM,
+        callback_id = cb_id,
+        prompt = prompt,
+        placeholder = "",
+        input_text = "",
+        password = false,
+        items = {},
+        filtered = {},
+        selected = 0,
+    };
+    return;
+};
+
+pro[exp] (LuaUiState[mut, bor])open_input(cb_id: int, prompt: str, default_val: str, placeholder: str, password: bol): non = {
+    self.modal = {
+        kind = MODAL_INPUT,
+        callback_id = cb_id,
+        prompt = prompt,
+        placeholder = placeholder,
+        input_text = default_val,
+        password = password,
+        items = {},
+        filtered = {},
+        selected = 0,
+    };
+    return;
+};
+
+pro[exp] (LuaUiState[mut, bor])open_choose(cb_id: int, prompt: str, items: vec[ChooseItem]): non = {
+    self.modal = {
+        kind = MODAL_CHOOSE,
+        callback_id = cb_id,
+        prompt = prompt,
+        placeholder = "Filter...",
+        input_text = "",
+        password = false,
+        items = items,
+        filtered = {},
+        selected = 0,
+    };
+    self.refilter_choose();
+    return;
+};
+
+pro[exp] (LuaUiState[mut, bor])close_modal(): non = {
+    self.modal = empty_lua_modal();
+    return;
+};

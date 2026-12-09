@@ -1,0 +1,213 @@
+// Reversible priority-ordered context rules engine (shell, fg process, mux, SSH, CWD, alt-screen).
+
+use std: pkg = {"std"};
+use layout: loc = {"../../app/layout"};
+use tx: loc = {"../tx"};
+use ldata: loc = {"../data"};
+
+con[exp] MAX_CONTEXT_RULES: int = 64;
+
+typ[exp] ContextRule: rec = {
+    name: str,
+    priority: int,
+    when_cb_id: int,
+    match_shell: str,
+    match_fg: str,
+    match_cwd: str,
+    match_title: str,
+    match_in_mux: int,
+    match_in_ssh: int,
+    match_alt_screen: int,
+    match_at_prompt: int,
+    match_focused: int,
+    apply_keys: vec[str],
+    apply_vals: vec[str],
+    has_layout: bol,
+    apply_layout: layout::LayoutAdjust,
+    on_enter_cb: int,
+    on_leave_cb: int,
+    active: bol,
+};
+
+typ[exp] RuleEvalResult: rec = {
+    changed: bol,
+    active_names: vec[str],
+    enter_cbs: vec[int],
+    leave_cbs: vec[int],
+    apply_keys: vec[str],
+    apply_vals: vec[str],
+    has_layout: bol,
+    effective_layout: layout::LayoutAdjust,
+};
+
+typ[exp] RuleEngine: rec = {
+    rules: vec[ContextRule],
+};
+
+fun[exp] new_rule_engine(): RuleEngine = {
+    return { rules = {} };
+};
+
+fun[exp] empty_context_rule(name: str): ContextRule = {
+    return {
+        name = name,
+        priority = 0,
+        when_cb_id = 0,
+        match_shell = "",
+        match_fg = "",
+        match_cwd = "",
+        match_title = "",
+        match_in_mux = -1,
+        match_in_ssh = -1,
+        match_alt_screen = -1,
+        match_at_prompt = -1,
+        match_focused = -1,
+        apply_keys = {},
+        apply_vals = {},
+        has_layout = false,
+        apply_layout = layout::default_layout_adjust(),
+        on_enter_cb = 0,
+        on_leave_cb = 0,
+        active = false,
+    };
+};
+
+fun str_matches_rule_pat(pat: str, val: str): bol = {
+    if (.len(pat) == 0) { return true; } else {};
+    var lp: str = std::strn::to_lower(pat);
+    var lv: str = std::strn::to_lower(val);
+    if (std::strn::contains(lp, "*") or std::strn::contains(lp, "?")) {
+        return ldata::glob_match(lp, lv);
+    } else {};
+    if (std::strn::starts_with(lp, "^") and std::strn::ends_with(lp, "$") and .len(lp) >= 2) {
+        return lv == std::strn::sub(lp, 1, .len(lp) - 2);
+    } else {};
+    if (std::strn::starts_with(lp, "^") and .len(lp) >= 2) {
+        return std::strn::starts_with(lv, std::strn::sub(lp, 1, .len(lp) - 1));
+    } else {};
+    return std::strn::contains(lv, lp);
+};
+
+fun[exp] rule_matches_declarative(r: ContextRule, ctx: tx::RuleContext): bol = {
+    if (not str_matches_rule_pat(r.match_shell, ctx.shell_name)) { return false; } else {};
+    if (not str_matches_rule_pat(r.match_fg, ctx.fg_name)) { return false; } else {};
+    if (not str_matches_rule_pat(r.match_cwd, ctx.cwd)) { return false; } else {};
+    if (not str_matches_rule_pat(r.match_title, ctx.title)) { return false; } else {};
+    if (r.match_in_mux == 1 and not ctx.in_mux) { return false; } else {};
+    if (r.match_in_mux == 0 and ctx.in_mux) { return false; } else {};
+    if (r.match_in_ssh == 1 and not ctx.in_ssh) { return false; } else {};
+    if (r.match_in_ssh == 0 and ctx.in_ssh) { return false; } else {};
+    if (r.match_alt_screen == 1 and not ctx.in_alt_screen) { return false; } else {};
+    if (r.match_alt_screen == 0 and ctx.in_alt_screen) { return false; } else {};
+    if (r.match_at_prompt == 1 and not ctx.at_prompt) { return false; } else {};
+    if (r.match_at_prompt == 0 and ctx.at_prompt) { return false; } else {};
+    if (r.match_focused == 1 and not ctx.focused) { return false; } else {};
+    if (r.match_focused == 0 and ctx.focused) { return false; } else {};
+    return true;
+};
+
+pro[exp] (RuleEngine[mut, bor])upsert(rule: ContextRule): non = {
+    var[mut] lst: vec[ContextRule] = self.rules;
+    var[mut] i: int = 0;
+    loop (i < .len(lst)) {
+        if (lst[i].name == rule.name) {
+            lst[i] = rule;
+            self.rules = sort_rules_by_priority(lst);
+            return;
+        } else {};
+        i = i + 1;
+    };
+    if (.len(lst) < MAX_CONTEXT_RULES) {
+        lst.push(rule);
+        self.rules = sort_rules_by_priority(lst);
+    } else {};
+    return;
+};
+
+pro[exp] (RuleEngine[mut, bor])remove(name: str): bol = {
+    var[mut] out: vec[ContextRule] = {};
+    var[mut] found: bol = false;
+    var[mut] i: int = 0;
+    loop (i < .len(self.rules)) {
+        if (self.rules[i].name == name) { found = true; } else { out.push(self.rules[i]); };
+        i = i + 1;
+    };
+    self.rules = out;
+    return found;
+};
+
+fun sort_rules_by_priority(src: vec[ContextRule]): vec[ContextRule] = {
+    var[mut] out: vec[ContextRule] = src;
+    var n: int = .len(out);
+    var[mut] i: int = 1;
+    loop (i < n) {
+        var cur: ContextRule = out[i];
+        var[mut] j: int = i - 1;
+        loop (j >= 0 and out[j].priority > cur.priority) {
+            out[j + 1] = out[j];
+            j = j - 1;
+        };
+        out[j + 1] = cur;
+        i = i + 1;
+    };
+    return out;
+};
+
+// Apply externally evaluated predicate flags (1 = matched, 0 = not matched, -1 = use declarative).
+pro[exp] (RuleEngine[mut, bor])evaluate_with_preds(ctx: tx::RuleContext, pred_results[bor]: vec[int]): RuleEvalResult = {
+    var[mut] lst: vec[ContextRule] = self.rules;
+    var[mut] changed: bol = false;
+    var[mut] active_names: vec[str] = {};
+    var[mut] enter_cbs: vec[int] = {};
+    var[mut] leave_cbs: vec[int] = {};
+    var[mut] out_keys: vec[str] = {};
+    var[mut] out_vals: vec[str] = {};
+    var[mut] has_lay: bol = false;
+    var[mut] eff_lay: layout::LayoutAdjust = layout::default_layout_adjust();
+
+    var[mut] i: int = 0;
+    loop (i < .len(lst)) {
+        var[mut] r: ContextRule = lst[i];
+        var[mut] matched: bol = false;
+        if (i < .len(pred_results) and pred_results[i] >= 0) {
+            matched = pred_results[i] == 1;
+        } else {
+            matched = rule_matches_declarative(r, ctx);
+        };
+        if (matched != r.active) {
+            changed = true;
+            if (matched) {
+                if (r.on_enter_cb > 0) { enter_cbs.push(r.on_enter_cb); } else {};
+            } else {
+                if (r.on_leave_cb > 0) { leave_cbs.push(r.on_leave_cb); } else {};
+            };
+            r.active = matched;
+            lst[i] = r;
+        } else {};
+        if (matched) {
+            active_names.push(r.name);
+            var[mut] ki: int = 0;
+            loop (ki < .len(r.apply_keys) and ki < .len(r.apply_vals)) {
+                out_keys.push(r.apply_keys[ki]);
+                out_vals.push(r.apply_vals[ki]);
+                ki = ki + 1;
+            };
+            if (r.has_layout) {
+                has_lay = true;
+                eff_lay = r.apply_layout;
+            } else {};
+        } else {};
+        i = i + 1;
+    };
+    self.rules = lst;
+    return {
+        changed = changed,
+        active_names = active_names,
+        enter_cbs = enter_cbs,
+        leave_cbs = leave_cbs,
+        apply_keys = out_keys,
+        apply_vals = out_vals,
+        has_layout = has_lay,
+        effective_layout = eff_lay,
+    };
+};

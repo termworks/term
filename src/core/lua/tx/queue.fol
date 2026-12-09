@@ -1,0 +1,153 @@
+// HostTx mutation builders and dirty-flag coalescing helpers.
+
+fun[exp] dirty_for_kv_key(key: str): int = {
+    if (std::strn::starts_with(key, "font") or std::strn::starts_with(key, "bold_font")
+        or std::strn::starts_with(key, "italic_font") or std::strn::starts_with(key, "modify_font")
+        or key == "adjust_cell_w" or key == "adjust_cell_h" or key == "adjust_baseline"
+        or key == "force_ltr" or key == "disable_ligatures" or key == "box_drawing_scale") {
+        return .bit_or(DIRTY_FONT, .bit_or(DIRTY_GRID, DIRTY_REDRAW));
+    } else {};
+    if (std::strn::starts_with(key, "window_padding") or key == "padding" or key == "placement_strategy"
+        or key == "window_padding_balance" or key == "window_padding_extend") {
+        return .bit_or(DIRTY_GRID, .bit_or(DIRTY_VISUALS, DIRTY_REDRAW));
+    } else {};
+    if (std::strn::starts_with(key, "custom_shader") or key == "shaders" or key == "shader_animation") {
+        return .bit_or(DIRTY_SHADERS, DIRTY_REDRAW);
+    } else {};
+    if (key == "opacity" or key == "background_opacity" or key == "background_blur"
+        or key == "hide_window_decorations" or key == "grab_keyboard" or key == "title") {
+        return .bit_or(DIRTY_WAYLAND, .bit_or(DIRTY_VISUALS, DIRTY_REDRAW));
+    } else {};
+    if (key == "fg" or key == "bg" or key == "foreground" or key == "background"
+        or std::strn::starts_with(key, "color") or std::strn::starts_with(key, "mark")
+        or std::strn::starts_with(key, "selection_") or std::strn::starts_with(key, "cursor")
+        or key == "transparent_background_colors" or key == "palette_generate") {
+        return .bit_or(DIRTY_COLORS, .bit_or(DIRTY_VISUALS, DIRTY_REDRAW));
+    } else {};
+    return .bit_or(DIRTY_VISUALS, DIRTY_REDRAW);
+};
+
+pro[exp] (HostTx[mut, bor])push(op: HostOp, dirty_bits: int): non = {
+    var[mut] ops: vec[HostOp] = self.ops;
+    ops.push(op);
+    self.ops = ops;
+    self.dirty = .bit_or(self.dirty, dirty_bits);
+    return;
+};
+
+pro[exp] (HostTx[mut, bor])clear(): non = {
+    self.ops = {};
+    self.dirty = DIRTY_NONE;
+    return;
+};
+
+pro[exp] (HostTx[mut, bor])push_kv(key: str, val: str): non = {
+    var[mut] op: HostOp = empty_host_op(OP_SET_KV);
+    op.key = key;
+    op.val = val;
+    self.push(op, dirty_for_kv_key(key));
+    return;
+};
+
+pro[exp] (HostTx[mut, bor])push_palette(idx: int, rgb: int): non = {
+    var[mut] op: HostOp = empty_host_op(OP_SET_PALETTE);
+    op.int1 = idx;
+    op.int2 = rgb;
+    self.push(op, .bit_or(DIRTY_COLORS, DIRTY_REDRAW));
+    return;
+};
+
+pro[exp] (HostTx[mut, bor])push_layout_field(field: str, v1: int, v2: int, v3: int, v4: int): non = {
+    var[mut] op: HostOp = empty_host_op(OP_SET_LAYOUT);
+    op.key = field;
+    op.int1 = v1;
+    op.int2 = v2;
+    op.int3 = v3;
+    op.int4 = v4;
+    self.push(op, .bit_or(DIRTY_GRID, DIRTY_REDRAW));
+    return;
+};
+
+pro[exp] (HostTx[mut, bor])push_pty(text: str): non = {
+    var[mut] op: HostOp = empty_host_op(OP_WRITE_PTY);
+    op.val = text;
+    self.push(op, DIRTY_NONE);
+    return;
+};
+
+pro[exp] (HostTx[mut, bor])push_inject_vt(text: str): non = {
+    var[mut] op: HostOp = empty_host_op(OP_INJECT_VT);
+    op.val = text;
+    self.push(op, DIRTY_REDRAW);
+    return;
+};
+
+pro[exp] (HostTx[mut, bor])push_win_cmd(cmd: str, sval: str, ival: int, bval: bol): non = {
+    var[mut] op: HostOp = empty_host_op(OP_WIN_CMD);
+    op.key = cmd;
+    op.val = sval;
+    op.int1 = ival;
+    op.flag = bval;
+    self.push(op, .bit_or(DIRTY_WAYLAND, DIRTY_REDRAW));
+    return;
+};
+
+pro[exp] (HostTx[mut, bor])push_toast(text: str, level: int, anchor: int, dur_ms: int): non = {
+    var[mut] op: HostOp = empty_host_op(OP_UI_TOAST);
+    op.val = text;
+    op.int1 = level;
+    op.int2 = anchor;
+    op.int3 = dur_ms;
+    self.push(op, .bit_or(DIRTY_OVERLAYS, DIRTY_REDRAW));
+    return;
+};
+
+pro[exp] (HostTx[mut, bor])push_overlay(id: str, kind: int, anchor: int, col: int, row: int, text: str, fg_rgb: int, bg_rgb: int): non = {
+    var[mut] op: HostOp = empty_host_op(OP_UI_OVERLAY);
+    op.key = id;
+    op.val = text;
+    op.int1 = kind;
+    op.int2 = anchor;
+    op.int3 = col;
+    op.int4 = row;
+    op.val2 = std::fmt::int_to_str(fg_rgb);
+    op.val3 = std::fmt::int_to_str(bg_rgb);
+    self.push(op, .bit_or(DIRTY_OVERLAYS, DIRTY_REDRAW));
+    return;
+};
+
+pro[exp] (HostTx[mut, bor])push_overlay_del(id: str): non = {
+    var[mut] op: HostOp = empty_host_op(OP_UI_OVERLAY_DEL);
+    op.key = id;
+    self.push(op, .bit_or(DIRTY_OVERLAYS, DIRTY_REDRAW));
+    return;
+};
+
+pro[exp] (HostTx[mut, bor])push_screen_cmd(cmd: str, sval: str, i1: int, i2: int, i3: int, flag: bol): non = {
+    var[mut] op: HostOp = empty_host_op(OP_SCREEN_CMD);
+    op.key = cmd;
+    op.val = sval;
+    op.int1 = i1;
+    op.int2 = i2;
+    op.int3 = i3;
+    op.flag = flag;
+    self.push(op, DIRTY_REDRAW);
+    return;
+};
+
+pro[exp] (HostTx[mut, bor])push_gpu_uniform(name: str, val_str: str): non = {
+    var[mut] op: HostOp = empty_host_op(OP_GPU_UNIFORM);
+    op.key = name;
+    op.val = val_str;
+    self.push(op, .bit_or(DIRTY_SHADERS, DIRTY_REDRAW));
+    return;
+};
+
+pro[exp] (HostTx[mut, bor])push_spawn_async(job_id: int, argv: vec[str], cwd: str): non = {
+    var[mut] op: HostOp = empty_host_op(OP_SPAWN_ASYNC);
+    op.int1 = job_id;
+    op.val = cwd;
+    op.str_list = argv;
+    self.push(op, DIRTY_NONE);
+    return;
+};

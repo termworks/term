@@ -1,0 +1,144 @@
+// __stream Unix domain socket native primitive for cross-process sibling Lua RPC.
+
+use std: pkg = {"std"};
+use lheap: pkg = {"luna/heap"};
+use lval: pkg = {"luna/value"};
+use lcmp: pkg = {"luna/compiler"};
+use lvm: pkg = {"luna/vm"};
+use lstd: pkg = {"luna/stdlib"};
+use ldata: loc = {"../data"};
+use tx: loc = {"../tx"};
+
+con[exp] NK_STREAM: int = 115;
+
+con[exp] STREAM_CONNECT: int = 1;
+con[exp] STREAM_SEND: int    = 2;
+con[exp] STREAM_RECV: int    = 3;
+con[exp] STREAM_CLOSE: int   = 4;
+con[exp] STREAM_CLIENT: int  = 5;
+
+pro[exp] mount_stream_native(v[mut, bor]: lheap::Vm): non = {
+    var g_id: int = v.globals_table;
+    var raw_tid: int = lheap::table_new(v, 0, 6);
+    var _c: int = lheap::register_native(v, raw_tid, "_connect", NK_STREAM, STREAM_CONNECT);
+    var _s: int = lheap::register_native(v, raw_tid, "_send", NK_STREAM, STREAM_SEND);
+    var _r: int = lheap::register_native(v, raw_tid, "_recv", NK_STREAM, STREAM_RECV);
+    var _x: int = lheap::register_native(v, raw_tid, "_close", NK_STREAM, STREAM_CLOSE);
+    lheap::set_field_str(v, g_id, "__stream_raw", lval::Value::Table(raw_tid));
+
+    var wrap_src: str =
+    "local R = __stream_raw\n" +
+    "__stream_raw = nil\n" +
+    "local H_MT = {\n" +
+    "  __index = {\n" +
+    "    send = function(self, bytes) if self._fd < 0 then return nil, 'closed' end; return R._send(self._fd, bytes) end,\n" +
+    "    recv = function(self, max_n, to_ms) if self._fd < 0 then return nil, 'closed' end; return R._recv(self._fd, max_n or 65536, to_ms or 1000) end,\n" +
+    "    close = function(self) if self._fd >= 0 then R._close(self._fd); self._fd = -1 end end,\n" +
+    "  }\n" +
+    "}\n" +
+    "__stream = {\n" +
+    "  connect = function(path)\n" +
+    "    local fd, err = R._connect(path)\n" +
+    "    if not fd then return nil, err end\n" +
+    "    return setmetatable({ _fd = fd }, H_MT)\n" +
+    "  end,\n" +
+    "}\n";
+    var wbytes: vec[u8] = .str_bytes(wrap_src);
+    var cid: int = lcmp::load_chunk(v, [bor]wbytes, "=@stream.lua", "t", lval::Value::Table(g_id)) || on(_e) { return; };
+    var empty: vec[lval::Value] = {};
+    var _res: vec[lval::Value] = lvm::run_closure(v, cid, [bor]empty, dispatch_stream_or_std) || on(_e) { empty };
+    return;
+};
+
+pro dispatch_stream_or_std(
+    v[mut, bor]: lheap::Vm,
+    tid: int,
+    native_id: int,
+    base: int,
+    argc: int,
+    ret_dest: int,
+    exp_ret: int,
+): lvm::NativeOutcome = {
+    if (v.callbacks[native_id].kind == NK_STREAM) {
+        return dispatch_stream_native(v, tid, native_id, base, argc, ret_dest, exp_ret);
+    } else {};
+    return lstd::dispatch_stdlib(v, tid, native_id, base, argc, ret_dest, exp_ret);
+};
+
+pro[exp] dispatch_stream_native(
+    v[mut, bor]: lheap::Vm,
+    tid: int,
+    native_id: int,
+    base: int,
+    argc: int,
+    ret_dest: int,
+    exp_ret: int,
+): lvm::NativeOutcome = {
+    var tag: int = v.callbacks[native_id].tag;
+    if (tag == STREAM_CONNECT) {
+        var path: str = lstd::check_str_arg(v, tid, base, argc, 0, "__stream.connect") || on(e) { return lstd::ret_err(e); };
+        var fd: int = std::unix::connect(path, std::unix::SOCK_STREAM);
+        if (fd < 0) {
+            var esid: int = lheap::intern_str(v, "connect failed: " + path);
+            return lstd::ret_two(v, tid, ret_dest, lval::Value::Nil, lval::Value::Str(esid));
+        } else {};
+        var _nb: int = std::unix::set_nonblock(fd, true);
+        return lstd::ret_one(v, tid, ret_dest, lval::Value::Int(fd));
+    } else {};
+    if (tag == STREAM_SEND) {
+        var fd: int = lstd::check_int_arg([bor]v, tid, base, argc, 0, "__stream.send") || on(e) { return lstd::ret_err(e); };
+        var data: str = lstd::check_str_arg(v, tid, base, argc, 1, "__stream.send") || on(e) { return lstd::ret_err(e); };
+        var bs: vec[u8] = .str_bytes(data);
+        var total: int = .len(bs);
+        var[mut] sent: int = 0;
+        var[mut] tries: int = 0;
+        loop (sent < total and tries < 32) {
+            var[mut] sl: vec[u8] = {};
+            var[mut] i: int = sent;
+            loop (i < total) { sl.push(bs[i]); i = i + 1; };
+            var n: int = std::unix::write(fd, sl);
+            if (n > 0) {
+                sent = sent + n;
+            } else {
+                var _p: vec[int] = std::unix::poll({ fd }, { std::unix::POLL_OUT }, 50);
+            };
+            tries = tries + 1;
+        };
+        if (sent < total) {
+            var esid: int = lheap::intern_str(v, "short write");
+            return lstd::ret_two(v, tid, ret_dest, lval::Value::Nil, lval::Value::Str(esid));
+        } else {};
+        return lstd::ret_one(v, tid, ret_dest, lval::Value::Int(sent));
+    } else {};
+    if (tag == STREAM_RECV) {
+        var fd: int = lstd::check_int_arg([bor]v, tid, base, argc, 0, "__stream.recv") || on(e) { return lstd::ret_err(e); };
+        var a1: lval::Value = lstd::arg_at([bor]v, tid, base, argc, 1);
+        var a2: lval::Value = lstd::arg_at([bor]v, tid, base, argc, 2);
+        var[mut] max_n: int = 65536;
+        when ([bor]a1) { is (lval::Value::Int(n)) { max_n = .max(1, .min(1048576, n)); } * {} };
+        var[mut] to_ms: int = 1000;
+        when ([bor]a2) { is (lval::Value::Int(n)) { to_ms = .max(1, .min(10000, n)); } * {} };
+        var ready: vec[int] = std::unix::poll({ fd }, { std::unix::POLL_IN }, to_ms);
+        if (.len(ready) == 0 or .bit_and(ready[0], std::unix::POLL_IN) == 0) {
+            var esid: int = lheap::intern_str(v, "timeout");
+            return lstd::ret_two(v, tid, ret_dest, lval::Value::Nil, lval::Value::Str(esid));
+        } else {};
+        var chunk: vec[u8] = std::unix::read(fd, max_n);
+        if (.len(chunk) == 0) {
+            var esid: int = lheap::intern_str(v, "eof");
+            return lstd::ret_two(v, tid, ret_dest, lval::Value::Nil, lval::Value::Str(esid));
+        } else {};
+        var sid: int = lheap::intern_str(v, .str_from_bytes(chunk));
+        return lstd::ret_one(v, tid, ret_dest, lval::Value::Str(sid));
+    } else {};
+    if (tag == STREAM_CLOSE) {
+        var fd: int = lstd::check_int_arg([bor]v, tid, base, argc, 0, "__stream.close") || on(e) { return lstd::ret_err(e); };
+        if (fd >= 0) { var _cl: int = std::unix::close(fd); } else {};
+        return lstd::ret_none();
+    } else {};
+    if (tag == STREAM_CLIENT) {
+        var sid: int = lheap::intern_str(v, term_client_stub_lua());
+        return lstd::ret_one(v, tid, ret_dest, lval::Value::Str(sid));
+    } else {};
+    return lstd::ret_err("unknown __stream native");
+};

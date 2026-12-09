@@ -1,0 +1,235 @@
+// Spatial OSC/DCS/APC/CSI/output/input/paste/bell/notify/open_url interceptor registry.
+
+use std: pkg = {"std"};
+use lheap: pkg = {"luna/heap"};
+use lval: pkg = {"luna/value"};
+use shooks: loc = {"../../screen/hooks"};
+use ldata: loc = {"../data"};
+
+con[exp] MAX_PROTO_HOOKS: int = 128;
+
+typ[exp] ProtoHookSpec: rec = {
+    id: str,
+    kind: int,
+    callback_id: int,
+    priority: int,
+    code: int,
+    codes: vec[int],
+    match_all: bol,
+    prefix: str,
+    pattern: str,
+    final_byte: int,
+    row_min: int,
+    row_max: int,
+    col_min: int,
+    col_max: int,
+    alt_filter: int,
+    fg_filter: str,
+    cooldown_ms: int,
+    last_fired_ms: int,
+};
+
+typ[exp] ProtoHookRegistry: rec = {
+    specs: vec[ProtoHookSpec],
+    next_id: int,
+};
+
+fun[exp] new_proto_hook_registry(): ProtoHookRegistry = {
+    return { specs = {}, next_id = 1 };
+};
+
+fun[exp] empty_proto_hook_spec(kind: int, cb_id: int): ProtoHookSpec = {
+    return {
+        id = "",
+        kind = kind,
+        callback_id = cb_id,
+        priority = 0,
+        code = -1,
+        codes = {},
+        match_all = false,
+        prefix = "",
+        pattern = "",
+        final_byte = -1,
+        row_min = -1,
+        row_max = -1,
+        col_min = -1,
+        col_max = -1,
+        alt_filter = -1,
+        fg_filter = "",
+        cooldown_ms = 0,
+        last_fired_ms = 0,
+    };
+};
+
+pro[exp] (ProtoHookRegistry[mut, bor])register(spec_in: ProtoHookSpec): str = {
+    var[mut] sp: ProtoHookSpec = spec_in;
+    if (.len(sp.id) == 0) {
+        sp.id = "hook_" + std::fmt::int_to_str(self.next_id);
+        self.next_id = self.next_id + 1;
+    } else {};
+    var[mut] lst: vec[ProtoHookSpec] = self.specs;
+    var[mut] i: int = 0;
+    loop (i < .len(lst)) {
+        if (lst[i].id == sp.id) {
+            lst[i] = sp;
+            self.specs = lst;
+            return sp.id;
+        } else {};
+        i = i + 1;
+    };
+    if (.len(lst) < MAX_PROTO_HOOKS) {
+        lst.push(sp);
+        self.specs = lst;
+    } else {};
+    return sp.id;
+};
+
+pro[exp] (ProtoHookRegistry[mut, bor])remove(id: str): bol = {
+    var[mut] out: vec[ProtoHookSpec] = {};
+    var[mut] removed: bol = false;
+    var[mut] i: int = 0;
+    loop (i < .len(self.specs)) {
+        if (self.specs[i].id == id) { removed = true; } else { out.push(self.specs[i]); };
+        i = i + 1;
+    };
+    self.specs = out;
+    return removed;
+};
+
+// Synchronize fast-path bitmask and code/final lists onto Screen.hooks.
+pro[exp] (ProtoHookRegistry[bor])sync_screen_hooks(sh[mut, bor]: shooks::ScreenHookState): non = {
+    var[mut] mask: int = shooks::HOOK_NONE;
+    var[mut] osc_codes: vec[int] = {};
+    var[mut] osc_all: bol = false;
+    var[mut] csi_finals: vec[int] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(self.specs)) {
+        var sp: ProtoHookSpec = self.specs[i];
+        mask = .bit_or(mask, sp.kind);
+        if (sp.kind == shooks::HOOK_OSC) {
+            if (sp.match_all) {
+                osc_all = true;
+            } else {
+                if (sp.code >= 0) { osc_codes.push(sp.code); } else {};
+                var[mut] ci: int = 0;
+                loop (ci < .len(sp.codes)) { osc_codes.push(sp.codes[ci]); ci = ci + 1; };
+            };
+        } else {};
+        if (sp.kind == shooks::HOOK_CSI and sp.final_byte >= 0) {
+            csi_finals.push(sp.final_byte);
+        } else {};
+        i = i + 1;
+    };
+    sh.mask = mask;
+    sh.osc_codes = osc_codes;
+    sh.osc_all = osc_all;
+    sh.csi_finals = csi_finals;
+    return;
+};
+
+fun spec_matches_code(sp: ProtoHookSpec, code: int): bol = {
+    if (sp.match_all) { return true; } else {};
+    if (sp.code >= 0 and sp.code == code) { return true; } else {};
+    var[mut] i: int = 0;
+    loop (i < .len(sp.codes)) {
+        if (sp.codes[i] == code) { return true; } else {};
+        i = i + 1;
+    };
+    return sp.code < 0 and .len(sp.codes) == 0;
+};
+
+fun[exp] spec_matches_event(sp: ProtoHookSpec, ev: shooks::ProtoHookEvent, fg_proc: str, now_ms: int): bol = {
+    if (sp.kind != ev.kind) { return false; } else {};
+    if (sp.cooldown_ms > 0 and sp.last_fired_ms > 0 and (now_ms - sp.last_fired_ms) < sp.cooldown_ms) {
+        return false;
+    } else {};
+    if (sp.kind == shooks::HOOK_OSC and not spec_matches_code(sp, ev.code)) { return false; } else {};
+    if (sp.kind == shooks::HOOK_CSI and sp.final_byte >= 0 and sp.final_byte != ev.final_byte) { return false; } else {};
+    if (.len(sp.prefix) > 0) {
+        if (not std::strn::starts_with(ev.body, sp.prefix) and not std::strn::starts_with(ev.prefix, sp.prefix)) {
+            return false;
+        } else {};
+    } else {};
+    if (.len(sp.pattern) > 0) {
+        var hay: str = ev.body;
+        if (not std::strn::contains(hay, sp.pattern) and not ldata::glob_match(sp.pattern, hay)) {
+            return false;
+        } else {};
+    } else {};
+    if (sp.row_min >= 0 and ev.row < sp.row_min) { return false; } else {};
+    if (sp.row_max >= 0 and ev.row > sp.row_max) { return false; } else {};
+    if (sp.col_min >= 0 and ev.col < sp.col_min) { return false; } else {};
+    if (sp.col_max >= 0 and ev.col > sp.col_max) { return false; } else {};
+    if (sp.alt_filter == 1 and not ev.in_alt_screen) { return false; } else {};
+    if (sp.alt_filter == 0 and ev.in_alt_screen) { return false; } else {};
+    if (.len(sp.fg_filter) > 0 and not std::strn::contains(std::strn::to_lower(fg_proc), std::strn::to_lower(sp.fg_filter))) {
+        return false;
+    } else {};
+    return true;
+};
+
+pro[exp] (ProtoHookRegistry[mut, bor])matching_callbacks(ev: shooks::ProtoHookEvent, fg_proc: str, now_ms: int): vec[int] = {
+    var[mut] cbs: vec[int] = {};
+    var[mut] lst: vec[ProtoHookSpec] = self.specs;
+    var[mut] i: int = 0;
+    loop (i < .len(lst)) {
+        var[mut] sp: ProtoHookSpec = lst[i];
+        if (spec_matches_event(sp, ev, fg_proc, now_ms)) {
+            sp.last_fired_ms = now_ms;
+            lst[i] = sp;
+            cbs.push(sp.callback_id);
+        } else {};
+        i = i + 1;
+    };
+    self.specs = lst;
+    return cbs;
+};
+
+// Interpret Rule 5 interceptor return value: nil -> PASS, false / {handled=true} -> SWALLOW, {body, reply} -> REWRITE.
+fun[exp] interpret_interceptor_return(v[bor]: lheap::Vm, res[bor]: vec[lval::Value]): shooks::ProtoHookOutcome = {
+    if (.len(res) == 0) { return shooks::pass_outcome(); } else {};
+    var r0: lval::Value = res[0];
+    when ([bor]r0) {
+        is (lval::Value::Nil) { return shooks::pass_outcome(); }
+        is (lval::Value::Bool(b)) {
+            if (not b) { return { decision = shooks::OUTCOME_SWALLOW, new_body = "", reply = "" }; } else {};
+            return shooks::pass_outcome();
+        }
+        is (lval::Value::Table(tid)) {
+            var[mut] handled: bol = false;
+            var[mut] has_body: bol = false;
+            var[mut] new_body: str = "";
+            var[mut] reply: str = "";
+            var hv: lval::Value = lheap::table_raw_get_cstr(v, tid, "handled");
+            when ([bor]hv) {
+                is (lval::Value::Bool(b)) { handled = b; }
+                * {}
+            };
+            var bv: lval::Value = lheap::table_raw_get_cstr(v, tid, "body");
+            when ([bor]bv) {
+                is (lval::Value::Str(sid)) { has_body = true; new_body = lheap::str_to_str(v, sid); }
+                * {}
+            };
+            var tv: lval::Value = lheap::table_raw_get_cstr(v, tid, "text");
+            if (not has_body) {
+                when ([bor]tv) {
+                    is (lval::Value::Str(sid)) { has_body = true; new_body = lheap::str_to_str(v, sid); }
+                    * {}
+                };
+            } else {};
+            var rv: lval::Value = lheap::table_raw_get_cstr(v, tid, "reply");
+            when ([bor]rv) {
+                is (lval::Value::Str(sid)) { reply = lheap::str_to_str(v, sid); }
+                * {}
+            };
+            if (handled) {
+                return { decision = shooks::OUTCOME_SWALLOW, new_body = new_body, reply = reply };
+            } else {};
+            if (has_body or .len(reply) > 0) {
+                return { decision = shooks::OUTCOME_REWRITE, new_body = new_body, reply = reply };
+            } else {};
+            return shooks::pass_outcome();
+        }
+        * { return shooks::pass_outcome(); }
+    };
+};

@@ -1,0 +1,294 @@
+// Pure-FOL Linux /proc and PTY foreground process tree inspector.
+
+use std: pkg = {"std"};
+
+typ[exp] ProcEntry: rec = {
+    pid: int,
+    ppid: int,
+    pgid: int,
+    name: str,
+    exe: str,
+    cmdline: vec[str],
+    cwd: str,
+    depth: int,
+};
+
+typ[exp] ProcSnapshot: rec = {
+    shell_pid: int,
+    shell_name: str,
+    shell_exe: str,
+    shell_cmdline: vec[str],
+    fg_pid: int,
+    fg_pgid: int,
+    fg_name: str,
+    fg_exe: str,
+    fg_cmdline: vec[str],
+    fg_cwd: str,
+    fg_is_shell: bol,
+    in_mux: bol,
+    mux_name: str,
+    in_ssh: bol,
+    ssh_target: str,
+    tree: vec[ProcEntry],
+};
+
+fun[exp] empty_proc_entry(): ProcEntry = {
+    return { pid = 0, ppid = 0, pgid = 0, name = "", exe = "", cmdline = {}, cwd = "", depth = 0 };
+};
+
+fun[exp] empty_proc_snapshot(): ProcSnapshot = {
+    return {
+        shell_pid = 0,
+        shell_name = "",
+        shell_exe = "",
+        shell_cmdline = {},
+        fg_pid = 0,
+        fg_pgid = 0,
+        fg_name = "",
+        fg_exe = "",
+        fg_cmdline = {},
+        fg_cwd = "",
+        fg_is_shell = true,
+        in_mux = false,
+        mux_name = "",
+        in_ssh = false,
+        ssh_target = "",
+        tree = {},
+    };
+};
+
+fun is_ascii_digits(s: str): bol = {
+    var bs: vec[u8] = .str_bytes(s);
+    var n: int = .len(bs);
+    if (n == 0) { return false; } else {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var b: int = .widen(bs[i]);
+        if (b < 48 or b > 57) { return false; } else {};
+        i = i + 1;
+    };
+    return true;
+};
+
+fun split_nul_bytes(raw[bor]: vec[u8]): vec[str] = {
+    var n: int = .len(raw);
+    var[mut] out: vec[str] = {};
+    var[mut] cur: vec[u8] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var b: int = .widen(raw[i]);
+        if (b == 0) {
+            if (.len(cur) > 0) {
+                out.push(.str_from_bytes(cur));
+                cur = {};
+            } else {};
+        } else {
+            cur.push(raw[i]);
+        };
+        i = i + 1;
+    };
+    if (.len(cur) > 0) { out.push(.str_from_bytes(cur)); } else {};
+    return out;
+};
+
+fun parse_stat_ppid_pgid(stat_text: str): vec[int] = {
+    var bs: vec[u8] = .str_bytes(stat_text);
+    var n: int = .len(bs);
+    var[mut] rp: int = n - 1;
+    loop (rp >= 0) {
+        var b: int = .widen(bs[rp]);
+        if (b == 41) { break; } else {};
+        rp = rp - 1;
+    };
+    if (rp < 0 or rp + 2 >= n) { return { 0, 0 }; } else {};
+    var tail: str = std::strn::trim(std::strn::sub(stat_text, rp + 2, n - rp - 2));
+    var parts: vec[str] = std::strn::split(tail, " ");
+    if (.len(parts) < 3) { return { 0, 0 }; } else {};
+    var ppid: int = std::strn::to_int(parts[1], 0);
+    var pgid: int = std::strn::to_int(parts[2], 0);
+    return { ppid, pgid };
+};
+
+pro[exp] read_comm(pid: int): str = {
+    if (pid <= 0) { return ""; } else {};
+    var p: str = "/proc/" + std::fmt::int_to_str(pid) + "/comm";
+    if (not .file_exists(p)) { return ""; } else {};
+    return std::strn::trim(std::fs::read_file(p));
+};
+
+pro[exp] read_cmdline(pid: int): vec[str] = {
+    if (pid <= 0) { return {}; } else {};
+    var p: str = "/proc/" + std::fmt::int_to_str(pid) + "/cmdline";
+    if (not .file_exists(p)) { return {}; } else {};
+    var raw: vec[u8] = .read_bytes(p);
+    return split_nul_bytes([bor]raw);
+};
+
+pro[exp] read_exe(pid: int): str = {
+    if (pid <= 0) { return ""; } else {};
+    var p: str = "/proc/" + std::fmt::int_to_str(pid) + "/exe";
+    var r: str = std::fs::resolve(p);
+    if (r == p) { return ""; } else {};
+    return r;
+};
+
+pro[exp] read_cwd(pid: int): str = {
+    if (pid <= 0) { return ""; } else {};
+    var p: str = "/proc/" + std::fmt::int_to_str(pid) + "/cwd";
+    var r: str = std::fs::resolve(p);
+    if (r == p) { return ""; } else {};
+    return r;
+};
+
+pro[exp] read_environ(pid: int): vec[str] = {
+    if (pid <= 0) { return {}; } else {};
+    var p: str = "/proc/" + std::fmt::int_to_str(pid) + "/environ";
+    if (not .file_exists(p)) { return {}; } else {};
+    var raw: vec[u8] = .read_bytes(p);
+    return split_nul_bytes([bor]raw);
+};
+
+pro[exp] read_rss_bytes(pid: int): int = {
+    if (pid <= 0) { return 0; } else {};
+    var p: str = "/proc/" + std::fmt::int_to_str(pid) + "/statm";
+    if (not .file_exists(p)) { return 0; } else {};
+    var txt: str = std::strn::trim(std::fs::read_file(p));
+    var parts: vec[str] = std::strn::split(txt, " ");
+    if (.len(parts) < 2) { return 0; } else {};
+    var pages: int = std::strn::to_int(parts[1], 0);
+    return pages * 4096;
+};
+
+pro[exp] read_proc_entry(pid: int, depth: int): ProcEntry = {
+    if (pid <= 0) { return empty_proc_entry(); } else {};
+    var sp: str = "/proc/" + std::fmt::int_to_str(pid) + "/stat";
+    var[mut] ppid: int = 0;
+    var[mut] pgid: int = 0;
+    if (.file_exists(sp)) {
+        var pair: vec[int] = parse_stat_ppid_pgid(std::fs::read_file(sp));
+        ppid = pair[0];
+        pgid = pair[1];
+    } else {};
+    return {
+        pid = pid,
+        ppid = ppid,
+        pgid = pgid,
+        name = read_comm(pid),
+        exe = read_exe(pid),
+        cmdline = read_cmdline(pid),
+        cwd = read_cwd(pid),
+        depth = depth,
+    };
+};
+
+// Walk direct and nested child processes under root_pid up to 64 entries.
+pro[exp] walk_process_tree(root_pid: int): vec[ProcEntry] = {
+    var[mut] out: vec[ProcEntry] = {};
+    if (root_pid <= 0) { return out; } else {};
+    var root: ProcEntry = read_proc_entry(root_pid, 0);
+    if (.len(root.name) == 0 and .len(root.cmdline) == 0) { return out; } else {};
+    out.push(root);
+    var listing: str = std::fs::dir_list("/proc");
+    var names: vec[str] = std::strn::lines(listing);
+    var[mut] all_pids: vec[int] = {};
+    var[mut] all_ppids: vec[int] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(names)) {
+        var nm: str = names[i];
+        if (is_ascii_digits(nm)) {
+            var p: int = std::strn::to_int(nm, 0);
+            if (p > 0 and p != root_pid) {
+                var stp: str = "/proc/" + nm + "/stat";
+                if (.file_exists(stp)) {
+                    var pair: vec[int] = parse_stat_ppid_pgid(std::fs::read_file(stp));
+                    all_pids.push(p);
+                    all_ppids.push(pair[0]);
+                } else {};
+            } else {};
+        } else {};
+        i = i + 1;
+    };
+    var[mut] q_idx: int = 0;
+    loop (q_idx < .len(out) and .len(out) < 64) {
+        var cur_pid: int = out[q_idx].pid;
+        var cur_d: int = out[q_idx].depth;
+        if (cur_d < 8) {
+            var[mut] j: int = 0;
+            loop (j < .len(all_pids) and .len(out) < 64) {
+                if (all_ppids[j] == cur_pid) {
+                    out.push(read_proc_entry(all_pids[j], cur_d + 1));
+                } else {};
+                j = j + 1;
+            };
+        } else {};
+        q_idx = q_idx + 1;
+    };
+    return out;
+};
+
+pro[exp] tree_memory_bytes(root_pid: int): int = {
+    var tree: vec[ProcEntry] = walk_process_tree(root_pid);
+    var[mut] total: int = 0;
+    var[mut] i: int = 0;
+    loop (i < .len(tree)) {
+        total = total + read_rss_bytes(tree[i].pid);
+        i = i + 1;
+    };
+    return total;
+};
+
+pro[exp] snapshot(pty_master: int, child_pid: int, osc_cwd: str): ProcSnapshot = {
+    var[mut] s: ProcSnapshot = empty_proc_snapshot();
+    if (child_pid <= 0) { return s; } else {};
+    var tree: vec[ProcEntry] = walk_process_tree(child_pid);
+    s.tree = tree;
+    var[mut] sh: ProcEntry = empty_proc_entry();
+    if (.len(tree) > 0) { sh = tree[0]; } else { sh = read_proc_entry(child_pid, 0); };
+    s.shell_pid = sh.pid;
+    s.shell_name = sh.name;
+    s.shell_exe = sh.exe;
+    s.shell_cmdline = sh.cmdline;
+
+    var[mut] fg_pgid: int = 0;
+    if (pty_master >= 0) {
+        fg_pgid = std::term::getpgrp(pty_master);
+    } else {};
+    if (fg_pgid <= 0) { fg_pgid = sh.pid; } else {};
+    s.fg_pgid = fg_pgid;
+
+    var[mut] fg: ProcEntry = sh;
+    var[mut] found_fg: bol = false;
+    var[mut] ti: int = .len(tree) - 1;
+    loop (ti >= 0) {
+        if (tree[ti].pgid == fg_pgid) {
+            fg = tree[ti];
+            found_fg = true;
+            break;
+        } else {};
+        ti = ti - 1;
+    };
+    if (not found_fg and fg_pgid != sh.pid) {
+        var direct: ProcEntry = read_proc_entry(fg_pgid, 1);
+        if (.len(direct.name) > 0) { fg = direct; } else {};
+    } else {};
+
+    s.fg_pid = fg.pid;
+    s.fg_name = fg.name;
+    s.fg_exe = fg.exe;
+    s.fg_cmdline = fg.cmdline;
+    s.fg_is_shell = (fg.pid == sh.pid);
+    if (.len(osc_cwd) > 0) { s.fg_cwd = osc_cwd; } else { s.fg_cwd = fg.cwd; };
+
+    var fg_env: vec[str] = read_environ(fg.pid);
+    var mux: str = detect_multiplexer([bor]tree, [bor]fg_env);
+    if (.len(mux) > 0) {
+        s.in_mux = true;
+        s.mux_name = mux;
+    } else {};
+    var ssh_t: str = detect_ssh([bor]tree, [bor]fg_env);
+    if (.len(ssh_t) > 0) {
+        s.in_ssh = true;
+        s.ssh_target = ssh_t;
+    } else {};
+    return s;
+};
