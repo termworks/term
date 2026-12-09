@@ -194,3 +194,52 @@ pro kms_pump_lua_live(
 
     return need_redraw;
 };
+
+fun kms_build_gesture_ctx(screen[bor]: grid::Screen, live[bor]: lrt::LuaLiveEngine): gest::GestureContext = {
+    return {
+        alt_screen = screen.in_alt,
+        in_mux = live.last_proc.in_mux,
+        has_selection = screen.sel_active,
+        fg_proc = live.last_proc.fg_name,
+        shell = live.last_proc.shell_name,
+        cwd = screen.cwd,
+    };
+};
+
+pro kms_exec_gesture_actions(
+    acts[bor]: vec[gest::GestureAction],
+    live[mut, bor]: lrt::LuaLiveEngine,
+    lua_rt[mut, bor]: config::LuaRuntime,
+    ctx[mut, bor]: KmsCtx,
+    xkb[mut, bor]: xkb_mod::XkbMap,
+    master: int,
+    cfg: app::Config,
+    now_ms: int,
+): bol = {
+    var[mut] dirty: bol = false;
+    var[mut] i: int = 0;
+    loop (i < .len(acts)) {
+        var a: gest::GestureAction = acts[i];
+        if (a.kind == gest::GACT_INVOKE_LUA or a.kind == gest::GACT_HOOK_EVENT) {
+            if (lua_rt.active) {
+                lapi::sync_held_and_layers_to_vm([mut, bor]lua_rt.vm, [bor]live.gestures, now_ms);
+                lapi::dispatch_gesture_action_lua([mut, bor]lua_rt.vm, a);
+                dirty = true;
+            } else {};
+        } else {
+            if (a.kind == gest::GACT_EMIT_KEY or a.kind == gest::GACT_REMAP_KEY) {
+                var enc: vec[int] = kms_encode_xkb_key(xkb, [bor]ctx.screen, a.evdev, a.mods, a.phase);
+                if (.len(enc) > 0) { write_all_pty(master, [bor]enc); dirty = true; } else {};
+            } else {
+                if (a.kind == gest::GACT_SEND_PTY and .len(a.param) > 0) {
+                    var pb_u8: vec[u8] = .str_bytes(a.param);
+                    var pb: vec[int] = kms_u8_to_ints([bor]pb_u8);
+                    write_all_pty(master, [bor]pb);
+                    dirty = true;
+                } else {};
+            };
+        };
+        i = i + 1;
+    };
+    return dirty;
+};

@@ -53,11 +53,14 @@ pro[exp] (LuaLiveEngine[mut, bor])reload_vm_only(rt[mut, bor]: config::LuaRuntim
     self.treg = lwatch::new_timer_registry();
     self.reng = lrules::new_rule_engine();
     self.hreg = lhooks::new_proto_hook_registry();
+    self.gestures = gest::new_gesture_engine();
+    self.pending_gacts = {};
     self.ui_st = lui::new_lua_ui_state();
     self.base_cfg = new_base;
     self.active = rt.active;
     if (rt.active) {
         self.layout_adj = lapi::extract_layout_from_vm([bor]rt.vm);
+        lapi::sync_gestures_from_vm([mut, bor]rt.vm, [mut, bor]self.gestures);
         self.sync_vm_only(rt, now_ms);
         return self.fire_immediate_vm(rt, now_ms);
     } else {};
@@ -105,6 +108,18 @@ pro[exp] (LuaLiveEngine[mut, bor])handle_fd_vm(
             ti = ti + 1;
         };
         var _tt: bol = self.ui_st.tick_toast(now_ms);
+        var gctx: gest::GestureContext = {
+            alt_screen = snap.in_alt_screen,
+            in_mux = snap.proc.in_mux,
+            has_selection = snap.selection_active,
+            fg_proc = snap.proc.fg_name,
+            shell = snap.proc.shell_name,
+            cwd = snap.cwd,
+        };
+        var gacts: vec[gest::GestureAction] = self.gestures.tick(now_ms, gctx);
+        if (.len(gacts) > 0) {
+            self.dispatch_gacts_vm(rt, [bor]gacts, now_ms);
+        } else {};
         var job_tx: tx::HostTx = self.poll_async_jobs_vm(rt, now_ms);
         var[mut] ji: int = 0;
         loop (ji < .len(job_tx.ops)) {
@@ -184,6 +199,71 @@ pro[exp] (LuaLiveEngine[mut, bor])handle_fd_vm(
                         } else {};
                         var txt_r: str = lapi::rpc_read_screen_text([bor]rt.vm, ext, snap.selection_text);
                         disp.reply_json = lrpc::wire_ok_single("\"" + std::json::escape(txt_r) + "\"");
+                    } else {};
+                    if (req.ok and req.call == "keys") {
+                        var hjson: str = self.gesture_status_json(now_ms);
+                        disp.reply_json = lrpc::wire_ok_single(hjson);
+                    } else {};
+                    if (req.ok and req.call == "layer") {
+                        if (.len(req.args_json) >= 1) {
+                            var lraw: str = std::strn::trim(req.args_json[0]);
+                            if (lraw == "null" or lraw == "\"\"") {
+                                var pl: vec[gest::GestureAction] = self.gestures.pop_layer();
+                                if (.len(pl) > 0) { self.dispatch_gacts_vm(rt, [bor]pl, now_ms); } else {};
+                            } else {
+                                var ldoc: std::jsondoc::Doc = std::jsondoc::parse(lraw);
+                                var lroot: int = ldoc.root;
+                                var[mut] lname: str = lraw;
+                                if (lroot >= 0) { lname = std::jsondoc::text_of([bor]ldoc, lroot); } else {};
+                                var pl2: vec[gest::GestureAction] = self.gestures.push_layer(lname, gest::LAYER_LOCKED, 0, 0, now_ms);
+                                if (.len(pl2) > 0) { self.dispatch_gacts_vm(rt, [bor]pl2, now_ms); } else {};
+                            };
+                        } else {};
+                        var aln: str = self.gestures.active_layer_name();
+                        disp.reply_json = lrpc::wire_ok_single("\"" + std::json::escape(aln) + "\"");
+                    } else {};
+                    if (req.ok and req.call == "send_key") {
+                        if (.len(req.args_json) >= 1) {
+                            var kdoc: std::jsondoc::Doc = std::jsondoc::parse(req.args_json[0]);
+                            var kroot: int = kdoc.root;
+                            var[mut] kspec: str = req.args_json[0];
+                            if (kroot >= 0) { kspec = std::jsondoc::text_of([bor]kdoc, kroot); } else {};
+                            var[mut] ph_s: str = "tap";
+                            if (.len(req.args_json) >= 2) {
+                                var pdoc2: std::jsondoc::Doc = std::jsondoc::parse(req.args_json[1]);
+                                var proot2: int = pdoc2.root;
+                                if (proot2 >= 0) { ph_s = std::jsondoc::text_of([bor]pdoc2, proot2); } else { ph_s = req.args_json[1]; };
+                            } else {};
+                            var gctx_sk: gest::GestureContext = {
+                                alt_screen = snap.in_alt_screen,
+                                in_mux = snap.proc.in_mux,
+                                has_selection = snap.selection_active,
+                                fg_proc = snap.proc.fg_name,
+                                shell = snap.proc.shell_name,
+                                cwd = snap.cwd,
+                            };
+                            var st_sk: input::KeyStroke = input::parse_key_stroke(kspec);
+                            var ev_sk: int = gest::stroke_evdev_of(st_sk);
+                            var[mut] cp_sk: int = 0;
+                            if (st_sk.match_kind == input::KEY_MATCH_CP) { cp_sk = st_sk.key_code; } else {};
+                            if (ev_sk > 0) {
+                                if (ph_s == "press" or ph_s == "tap") {
+                                    var pr_sk: gest::GestureStepOut = self.gestures.on_key_press(ev_sk, cp_sk, cp_sk, st_sk.mods, gctx_sk, now_ms);
+                                    if (.len(pr_sk.actions) > 0) { self.dispatch_gacts_vm(rt, [bor]pr_sk.actions, now_ms); } else {};
+                                } else {};
+                                if (ph_s == "release" or ph_s == "tap") {
+                                    var rl_sk: gest::GestureStepOut = self.gestures.on_key_release(ev_sk, cp_sk, cp_sk, st_sk.mods, gctx_sk, now_ms);
+                                    if (.len(rl_sk.actions) > 0) { self.dispatch_gacts_vm(rt, [bor]rl_sk.actions, now_ms); } else {};
+                                } else {};
+                                self.arm_next_timer(now_ms);
+                            } else {};
+                            if (rt.active) {
+                                var dtx_sk: tx::HostTx = lapi::drain_tx_from_vm([mut, bor]rt.vm);
+                                var[mut] ski: int = 0;
+                                loop (ski < .len(dtx_sk.ops)) { out.push(dtx_sk.ops[ski], dtx_sk.dirty); ski = ski + 1; };
+                            } else {};
+                        } else {};
+                        disp.reply_json = lrpc::wire_ok_single("true");
                     } else {};
                     var frame: vec[u8] = lrpc::encode_frame(disp.reply_json);
                     var _wn: int = std::unix::write(cl.fd, frame);

@@ -90,6 +90,7 @@ fun[exp] live_api_prelude_src(): str = {
     "  'dpi_change', 'file_change', 'quit', 'before_reload', 'reload', 'tick', 'reset',\n" +
     "  'key', 'mouse', 'paste', 'drop', 'bell', 'notify', 'open_url', 'title_format',\n" +
     "  'spawn_env', 'grid_layout',\n" +
+    "  'gesture_start', 'hold_progress', 'gesture_match', 'gesture_cancel', 'chord_pending', 'layer_change',\n" +
     "}\n" +
     "R._TERM_EXTRA_HOOKS = {}\n" +
     "for _, ename in ipairs(extra_on) do\n" +
@@ -271,6 +272,158 @@ fun[exp] live_api_prelude_src(): str = {
     "  else R._TERM_ACTIONS[name] = nil end\n" +
     "end })\n" +
     "M.modes = setmetatable({}, { __newindex = function(t, name, spec) rawset(t, name, spec); R._TERM_MODES[name] = spec end })\n" +
+    "local gest_seq = 0\n" +
+    "local function norm_act(v)\n" +
+    "  if type(v) == 'function' then return { cb = store_cb(v) }\n" +
+    "  elseif type(v) == 'string' then\n" +
+    "    if v == 'passthrough' then return { passthrough = true }\n" +
+    "    else return { action = v } end\n" +
+    "  elseif type(v) == 'table' then\n" +
+    "    return { action = v.action or '', remap = v.remap or '', layer = v.layer or '', mod = v.mod or '', momentary = v.momentary == true, oneshot = v.oneshot == true, cb = type(v.run)=='function' and store_cb(v.run) or 0, passthrough = v.passthrough == true }\n" +
+    "  end\n" +
+    "  return {}\n" +
+    "end\n" +
+    "local function norm_subkeys(tbl)\n" +
+    "  local out = {}\n" +
+    "  if type(tbl) ~= 'table' then return out end\n" +
+    "  for k, v in pairs(tbl) do\n" +
+    "    local a = norm_act(v)\n" +
+    "    out[#out + 1] = { key = tostring(k), action = a.action or '', remap = a.remap or '', cb = a.cb or 0, desc = (type(v)=='table' and v.desc) or tostring(k) }\n" +
+    "  end\n" +
+    "  return out\n" +
+    "end\n" +
+    "local function register_gesture(rec)\n" +
+    "  local lst = R._TERM_GESTURE_SPECS\n" +
+    "  for i = 1, #lst do if lst[i].id == rec.id then lst[i] = rec; if R._TERM_LIVE_MODE then H.tx_push(26, rec.id, '', '', '', 0, 0, 0, 0, false, nil) end; return rec.id end end\n" +
+    "  lst[#lst + 1] = rec\n" +
+    "  if R._TERM_LIVE_MODE then H.tx_push(26, rec.id, '', '', '', 0, 0, 0, 0, false, nil) end\n" +
+    "  return rec.id\n" +
+    "end\n" +
+    "if type(M.keys) == 'table' then\n" +
+    "  M.keys.bind = function(key, spec)\n" +
+    "    if type(spec) ~= 'table' then error('term.keys.bind expects a spec table') end\n" +
+    "    gest_seq = gest_seq + 1\n" +
+    "    local id = spec.id or ('gest_' .. gest_seq)\n" +
+    "    local taps_out = {}\n" +
+    "    if type(spec.taps) == 'table' then\n" +
+    "      for n, ts in pairs(spec.taps) do\n" +
+    "        if type(n) == 'number' then\n" +
+    "          if type(ts) == 'table' and (ts.tap ~= nil or ts.hold ~= nil or ts.hold_ms ~= nil or ts.run ~= nil) then\n" +
+    "            local ta = norm_act(ts.tap)\n" +
+    "            local ha = norm_act(ts.hold or ts.run)\n" +
+    "            taps_out[#taps_out + 1] = { n = n, tap = ta, hold_ms = ts.hold_ms or 0, fire_rel = (ts.fire == 'on_release'), hold = ha, arm = (ts.arm == true) }\n" +
+    "          else\n" +
+    "            taps_out[#taps_out + 1] = { n = n, tap = norm_act(ts), hold_ms = 0, fire_rel = false, hold = {}, arm = false }\n" +
+    "          end\n" +
+    "        end\n" +
+    "      end\n" +
+    "    else\n" +
+    "      local h = type(spec.hold) == 'table' and spec.hold or nil\n" +
+    "      local ha = h and norm_act(h.on_trigger or h.run or h.action or h) or norm_act(spec.hold)\n" +
+    "      local ta = norm_act(spec.tap)\n" +
+    "      local hms = (h and (h.ms or h.hold_ms)) or spec.hold_ms or 0\n" +
+    "      local arm = (h and (h.arm == true or type(h.keys) == 'table')) or (type(spec.keys) == 'table')\n" +
+    "      taps_out[#taps_out + 1] = { n = 1, tap = ta, hold_ms = hms, fire_rel = (h and h.fire == 'on_release') or false, hold = ha, arm = arm }\n" +
+    "      if spec.double_tap ~= nil then\n" +
+    "        taps_out[#taps_out + 1] = { n = 2, tap = norm_act(spec.double_tap), hold_ms = 0, fire_rel = false, hold = {}, arm = false }\n" +
+    "      end\n" +
+    "    end\n" +
+    "    local h = type(spec.hold) == 'table' and spec.hold or {}\n" +
+    "    local stages_in = spec.stages or h.stages or {}\n" +
+    "    local stages_out = {}\n" +
+    "    for _, st in ipairs(stages_in) do\n" +
+    "      local a = norm_act(st.run or st.action)\n" +
+    "      stages_out[#stages_out + 1] = { ms = st.ms or 0, label = st.label or '', arm = st.arm == true, action = a.action or '', cb = a.cb or 0 }\n" +
+    "    end\n" +
+    "    local rec = {\n" +
+    "      id = id, kind = 'bind', keys = { tostring(key) }, desc = spec.desc or '', layer = spec.layer or '',\n" +
+    "      flavor = spec.flavor or 'balanced', physical = spec.physical == true, defer = (spec.defer ~= false),\n" +
+    "      tap_window_ms = spec.tap_window_ms or 250, quick_tap_ms = spec.quick_tap_ms or 150, prior_idle_ms = spec.require_prior_idle_ms or 0,\n" +
+    "      progress_interval_ms = h.progress_interval_ms or spec.progress_interval_ms or 50,\n" +
+    "      multi_subkey = (h.multi ~= false), stage_highest_on_release = (h.stage_mode == 'highest_on_release' or spec.stage_mode == 'highest_on_release'),\n" +
+    "      fallback_swallow = (h.fallback ~= 'passthrough'), when_spec = type(spec.when)=='table' and spec.when or nil,\n" +
+    "      when_cb = type(spec.when)=='function' and store_cb(spec.when) or 0,\n" +
+    "      taps = taps_out, stages = stages_out, subkeys = norm_subkeys(h.keys or spec.keys),\n" +
+    "      on_press_cb = type(h.on_press or spec.on_press)=='function' and store_cb(h.on_press or spec.on_press) or 0,\n" +
+    "      on_arm_cb = type(h.on_arm or spec.on_arm)=='function' and store_cb(h.on_arm or spec.on_arm) or 0,\n" +
+    "      on_progress_cb = type(h.on_progress or spec.on_progress)=='function' and store_cb(h.on_progress or spec.on_progress) or 0,\n" +
+    "      on_trigger_cb = type(h.on_trigger or spec.on_trigger)=='function' and store_cb(h.on_trigger or spec.on_trigger) or 0,\n" +
+    "      on_release_cb = type(h.on_release or spec.on_release)=='function' and store_cb(h.on_release or spec.on_release) or 0,\n" +
+    "      on_cancel_cb = type(h.on_cancel or spec.on_cancel)=='function' and store_cb(h.on_cancel or spec.on_cancel) or 0,\n" +
+    "    }\n" +
+    "    return register_gesture(rec)\n" +
+    "  end\n" +
+    "  M.keys.combo = function(keys, spec)\n" +
+    "    if type(keys) ~= 'table' or #keys < 2 then error('term.keys.combo expects >= 2 keys') end\n" +
+    "    spec = spec or {}\n" +
+    "    gest_seq = gest_seq + 1\n" +
+    "    local id = spec.id or ('combo_' .. gest_seq)\n" +
+    "    local ks = {}\n" +
+    "    for i = 1, #keys do ks[i] = tostring(keys[i]) end\n" +
+    "    local ta = norm_act(spec.on_tap or spec.tap)\n" +
+    "    local ha = norm_act(spec.on_hold or spec.hold)\n" +
+    "    local rec = {\n" +
+    "      id = id, kind = 'combo', keys = ks, desc = spec.desc or '', layer = spec.layer or '',\n" +
+    "      flavor = 'balanced', physical = spec.physical == true, defer = true,\n" +
+    "      combo_window_ms = spec.window_ms or 40, prior_idle_ms = spec.require_prior_idle_ms or 0,\n" +
+    "      progress_interval_ms = spec.progress_interval_ms or 50, multi_subkey = (spec.multi ~= false),\n" +
+    "      fallback_swallow = true, when_spec = type(spec.when)=='table' and spec.when or nil,\n" +
+    "      when_cb = type(spec.when)=='function' and store_cb(spec.when) or 0,\n" +
+    "      taps = { { n = 1, tap = ta, hold_ms = spec.hold_ms or 0, fire_rel = (spec.fire == 'on_release'), hold = ha, arm = type(spec.keys)=='table' } },\n" +
+    "      stages = {}, subkeys = norm_subkeys(spec.keys),\n" +
+    "      on_press_cb = type(spec.on_press)=='function' and store_cb(spec.on_press) or 0,\n" +
+    "      on_arm_cb = type(spec.on_arm)=='function' and store_cb(spec.on_arm) or 0,\n" +
+    "      on_progress_cb = type(spec.on_progress)=='function' and store_cb(spec.on_progress) or 0,\n" +
+    "      on_trigger_cb = 0,\n" +
+    "      on_release_cb = type(spec.on_release)=='function' and store_cb(spec.on_release) or 0,\n" +
+    "      on_cancel_cb = type(spec.on_cancel)=='function' and store_cb(spec.on_cancel) or 0,\n" +
+    "    }\n" +
+    "    return register_gesture(rec)\n" +
+    "  end\n" +
+    "  M.keys.unbind = function(id)\n" +
+    "    local lst = R._TERM_GESTURE_SPECS\n" +
+    "    for i = #lst, 1, -1 do if lst[i].id == id then table.remove(lst, i) end end\n" +
+    "    if R._TERM_LIVE_MODE then H.tx_push(26, tostring(id), 'remove', '', '', 0, 0, 0, 0, false, nil) end\n" +
+    "  end\n" +
+    "  M.keys.list = function()\n" +
+    "    local o = {}\n" +
+    "    for _, g in ipairs(R._TERM_GESTURE_SPECS) do o[#o + 1] = { id = g.id, kind = g.kind, keys = g.keys, desc = g.desc, layer = g.layer } end\n" +
+    "    return o\n" +
+    "  end\n" +
+    "end\n" +
+    "M.layers = setmetatable({}, { __newindex = function(t, name, spec)\n" +
+    "  rawset(t, name, spec)\n" +
+    "  if type(spec) == 'table' then\n" +
+    "    local klist = {}\n" +
+    "    for k, v in pairs(spec.keys or {}) do\n" +
+    "      local a = norm_act(v)\n" +
+    "      klist[#klist + 1] = { key = tostring(k), action = a.action or '', remap = a.remap or '', cb = a.cb or 0, exit_layer = (type(v)=='table' and v.exit == true), desc = tostring(k) }\n" +
+    "    end\n" +
+    "    R._TERM_LAYERS[name] = { name = name, transparent = (spec.transparent ~= false), timeout_ms = spec.timeout_ms or 0, on_enter_cb = type(spec.on_enter)=='function' and store_cb(spec.on_enter) or 0, on_exit_cb = type(spec.on_exit)=='function' and store_cb(spec.on_exit) or 0, keys = klist }\n" +
+    "  else\n" +
+    "    R._TERM_LAYERS[name] = nil\n" +
+    "  end\n" +
+    "  if R._TERM_LIVE_MODE then H.tx_push(26, tostring(name), 'layer', '', '', 0, 0, 0, 0, false, nil) end\n" +
+    "end })\n" +
+    "M.input = {\n" +
+    "  held_keys = function() return R._TERM_HELD_KEYS or {} end,\n" +
+    "  active_layers = function() return R._TERM_ACTIVE_LAYERS or {} end,\n" +
+    "  push_layer = function(name, o)\n" +
+    "    o = o or {}\n" +
+    "    local kind = (o.oneshot and 2) or (o.momentary and 1) or 0\n" +
+    "    H.tx_push(23, 'push', tostring(name), '', '', kind, o.timeout_ms or 0, 0, 0, false, nil)\n" +
+    "  end,\n" +
+    "  pop_layer = function() H.tx_push(23, 'pop', '', '', '', 0, 0, 0, 0, false, nil) end,\n" +
+    "  clear_layers = function() H.tx_push(23, 'clear', '', '', '', 0, 0, 0, 0, false, nil) end,\n" +
+    "  send_key = function(spec, phase) H.tx_push(25, tostring(spec), tostring(phase or 'tap'), '', '', 0, 0, 0, 0, false, nil) end,\n" +
+    "  record_start = function(name) H.tx_push(24, 'start', tostring(name or 'default'), '', '', 0, 0, 0, 0, false, nil) end,\n" +
+    "  record_stop = function() H.tx_push(24, 'stop', '', '', '', 0, 0, 0, 0, false, nil) end,\n" +
+    "  play_macro = function(name, o)\n" +
+    "    o = o or {}\n" +
+    "    local sp = math.floor((o.speed or 1.0) * 100 + 0.5)\n" +
+    "    H.tx_push(24, 'play', tostring(name or 'default'), '', '', sp, 0, 0, 0, o.instant == true, nil)\n" +
+    "  end,\n" +
+    "}\n" +
     "if type(M.hints) == 'table' then M.hints.sources = M.hints.sources or {} end\n" +
     "M.open_actions = M.open_actions or {}\n" +
     "\n" +

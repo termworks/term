@@ -10,6 +10,8 @@ typ[exp] TextInterceptOut: rec = {
 typ[exp] KeyInterceptOut: rec = {
     vetoed: bol,
     reply: str,
+    remap_evdev: int,
+    remap_mods: int,
 };
 
 typ[exp] NotifyInterceptOut: rec = {
@@ -121,25 +123,104 @@ pro[exp] intercept_paste(v[mut, bor]: lheap::Vm, raw_text: str, bracketed: bol, 
     return { vetoed = false, rewritten = rewr, text = cur };
 };
 
-// Intercept key press before normal keybind/PTY dispatch.
-pro[exp] intercept_key(v[mut, bor]: lheap::Vm, evdev: int, mods: int, utf32: int, pressed: bol): KeyInterceptOut = {
-    if (not has_extra_hooks([bor]v, "key")) { return { vetoed = false, reply = "" }; } else {};
-    var ev_t: int = lheap::table_new(v, 0, 8);
+// Intercept key stream (press, repeat, or release) with held_keys, held_ms, layer, and remap support.
+pro[exp] intercept_key_stream(
+    v[mut, bor]: lheap::Vm,
+    evdev: int,
+    unshifted: int,
+    mods: int,
+    utf32: int,
+    phase: int,
+    held_ms: int,
+    now_ms: int,
+    active_layer: str,
+): KeyInterceptOut = {
+    var none_out: KeyInterceptOut = { vetoed = false, reply = "", remap_evdev = 0, remap_mods = 0 };
+    if (not has_extra_hooks([bor]v, "key")) { return none_out; } else {};
+    var ev_t: int = lheap::table_new(v, 0, 16);
     lheap::set_field_str(v, ev_t, "evdev", lval::Value::Int(evdev));
+    set_str(v, ev_t, "key", inp::evdev_to_key_name(evdev));
     lheap::set_field_str(v, ev_t, "mods", lval::Value::Int(mods));
+    lheap::set_field_str(v, ev_t, "ctrl", lval::Value::Bool(inp::has_ctrl(mods)));
+    lheap::set_field_str(v, ev_t, "shift", lval::Value::Bool(inp::has_shift(mods)));
+    lheap::set_field_str(v, ev_t, "alt", lval::Value::Bool(inp::has_alt(mods)));
+    lheap::set_field_str(v, ev_t, "super", lval::Value::Bool(inp::has_super(mods)));
     lheap::set_field_str(v, ev_t, "codepoint", lval::Value::Int(utf32));
-    lheap::set_field_str(v, ev_t, "pressed", lval::Value::Bool(pressed));
+    lheap::set_field_str(v, ev_t, "unshifted", lval::Value::Int(unshifted));
+    lheap::set_field_str(v, ev_t, "pressed", lval::Value::Bool(phase != inp::KEY_EV_RELEASE));
+    var[mut] ph_s: str = "press";
+    if (phase == inp::KEY_EV_REPEAT) { ph_s = "repeat"; } else {};
+    if (phase == inp::KEY_EV_RELEASE) { ph_s = "release"; } else {};
+    set_str(v, ev_t, "phase", ph_s);
+    lheap::set_field_str(v, ev_t, "held_ms", lval::Value::Int(held_ms));
+    lheap::set_field_str(v, ev_t, "time_ms", lval::Value::Int(now_ms));
+    set_str(v, ev_t, "layer", active_layer);
+    var reg: int = v.registry_table;
+    var hkv: lval::Value = lheap::table_raw_get_cstr([bor]v, reg, "_TERM_HELD_KEYS");
+    lheap::set_field_str(v, ev_t, "held_keys", hkv);
     if (utf32 > 0) { set_str(v, ev_t, "text", cp_to_utf8_str(utf32)); } else { set_str(v, ev_t, "text", ""); };
-    var out: shooks::ProtoHookOutcome = invoke_extra_hooks(v, "key", ev_t, true);
-    if (out.decision == shooks::OUTCOME_SWALLOW) {
-        return { vetoed = true, reply = out.reply };
-    } else {};
-    if (out.decision == shooks::OUTCOME_REWRITE and (.len(out.reply) > 0 or .len(out.new_body) > 0)) {
-        var[mut] rep: str = out.reply;
-        if (.len(rep) == 0) { rep = out.new_body; } else {};
-        return { vetoed = true, reply = rep };
-    } else {};
-    return { vetoed = false, reply = "" };
+
+    // Run hooks directly so we can inspect `{ remap = "..." }` as well as swallow/reply.
+    var ehv: lval::Value = lheap::table_raw_get_cstr([bor]v, reg, "_TERM_EXTRA_HOOKS");
+    when ([bor]ehv) {
+        is (lval::Value::Table(ehtid)) {
+            var lst_v: lval::Value = lheap::table_raw_get_cstr([bor]v, ehtid, "key");
+            when ([bor]lst_v) {
+                is (lval::Value::Table(ltid)) {
+                    var n: int = lheap::table_raw_len([bor]v, ltid);
+                    var call_args: vec[lval::Value] = { lval::Value::Table(ev_t) };
+                    var[mut] i: int = 1;
+                    loop (i <= n) {
+                        var entry_v: lval::Value = lheap::table_raw_get([bor]v, ltid, lval::Value::Int(i));
+                        when ([bor]entry_v) {
+                            is (lval::Value::Table(etid)) {
+                                var fn_v: lval::Value = lheap::table_raw_get_cstr([bor]v, etid, "fn");
+                                var empty: vec[lval::Value] = {};
+                                var res: vec[lval::Value] = lvm::run_callable(v, fn_v, [bor]call_args, dispatch_live_or_std) || on(_e) { empty };
+                                if (.len(res) > 0) {
+                                    when ([bor]res[0]) {
+                                        is (lval::Value::Table(rtid)) {
+                                            var rmv: lval::Value = lheap::table_raw_get_cstr([bor]v, rtid, "remap");
+                                            var rms: str = lval_str([bor]v, [bor]rmv, "");
+                                            if (.len(rms) > 0) {
+                                                var rst: inp::KeyStroke = inp::parse_key_stroke(rms);
+                                                var rev: int = gest::stroke_evdev_of(rst);
+                                                if (rev > 0) {
+                                                    return { vetoed = false, reply = "", remap_evdev = rev, remap_mods = rst.mods };
+                                                } else {};
+                                            } else {};
+                                        }
+                                        * {}
+                                    };
+                                    var o: shooks::ProtoHookOutcome = lhooks::interpret_interceptor_return([bor]v, [bor]res);
+                                    if (o.decision == shooks::OUTCOME_SWALLOW) {
+                                        return { vetoed = true, reply = o.reply, remap_evdev = 0, remap_mods = 0 };
+                                    } else {};
+                                    if (o.decision == shooks::OUTCOME_REWRITE and (.len(o.reply) > 0 or .len(o.new_body) > 0)) {
+                                        var[mut] rep: str = o.reply;
+                                        if (.len(rep) == 0) { rep = o.new_body; } else {};
+                                        return { vetoed = true, reply = rep, remap_evdev = 0, remap_mods = 0 };
+                                    } else {};
+                                } else {};
+                            }
+                            * {}
+                        };
+                        i = i + 1;
+                    };
+                }
+                * {}
+            };
+        }
+        * {}
+    };
+    return none_out;
+};
+
+// Backwards-compatible press/release wrapper for existing callers/tests.
+pro[exp] intercept_key(v[mut, bor]: lheap::Vm, evdev: int, mods: int, utf32: int, pressed: bol): KeyInterceptOut = {
+    var[mut] ph: int = inp::KEY_EV_PRESS;
+    if (not pressed) { ph = inp::KEY_EV_RELEASE; } else {};
+    return intercept_key_stream(v, evdev, utf32, mods, utf32, ph, 0, 0, "");
 };
 
 // Intercept mouse button press/release before default mouse handling.

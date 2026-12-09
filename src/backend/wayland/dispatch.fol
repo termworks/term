@@ -273,11 +273,14 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                                 } else {
                                     var unsh: int = xkb.key_level(a, 0);
                                     var now_ms: int = std::time::now_ms();
+                                    var[mut] key_ev: int = a;
+                                    var[mut] key_mods: int = lua_live.gestures.effective_mods(b);
                                     var[mut] consumed: bol = false;
+                                    var[mut] suppress_rep: bol = false;
                                     if (self.watchers.lua_rt.active and .len(self.st.kb_state.active_table) > 0) {
-                                        var lu32: int = xkb.key_utf32(a, b);
+                                        var lu32: int = xkb.key_utf32(key_ev, key_mods);
                                         var mname: str = self.st.kb_state.active_table;
-                                        var mout: lapi::ModeKeyOut = lapi::dispatch_lua_mode_key([mut, bor]self.watchers.lua_rt.vm, mname, a, b, lu32);
+                                        var mout: lapi::ModeKeyOut = lapi::dispatch_lua_mode_key([mut, bor]self.watchers.lua_rt.vm, mname, key_ev, key_mods, lu32);
                                         if (mout.handled) {
                                             consumed = true;
                                             if (mout.exit_mode) { self.st.deactivate_kb_table(); } else {};
@@ -285,21 +288,44 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                                         } else {};
                                     } else {};
                                     if (not consumed and self.watchers.lua_rt.active) {
-                                        var ku32: int = xkb.key_utf32(a, b);
-                                        var kout: lapi::KeyInterceptOut = lapi::intercept_key([mut, bor]self.watchers.lua_rt.vm, a, b, ku32, true);
-                                        if (kout.vetoed) {
-                                            consumed = true;
-                                            if (.len(kout.reply) > 0) {
-                                                var kr_u8: vec[u8] = .str_bytes(kout.reply);
-                                                var kr: vec[int] = wl_u8_to_ints([bor]kr_u8);
-                                                write_all_pty(master, [bor]kr);
-                                            } else {};
-                                            self.st.set_pending_lua_tx(true);
+                                        var ku32: int = xkb.key_utf32(key_ev, key_mods);
+                                        if (lapi::has_extra_hooks([bor]self.watchers.lua_rt.vm, "key")) {
+                                            lapi::sync_held_and_layers_to_vm([mut, bor]self.watchers.lua_rt.vm, [bor]lua_live.gestures, now_ms);
+                                            var cur_ly: str = lua_live.gestures.active_layer_name();
+                                            var kout: lapi::KeyInterceptOut = lapi::intercept_key_stream([mut, bor]self.watchers.lua_rt.vm, key_ev, unsh, key_mods, ku32, input::KEY_EV_PRESS, 0, now_ms, cur_ly);
+                                            if (kout.vetoed) {
+                                                consumed = true;
+                                                if (.len(kout.reply) > 0) {
+                                                    var kr_u8: vec[u8] = .str_bytes(kout.reply);
+                                                    var kr: vec[int] = wl_u8_to_ints([bor]kr_u8);
+                                                    write_all_pty(master, [bor]kr);
+                                                } else {};
+                                                self.st.set_pending_lua_tx(true);
+                                            } else {
+                                                if (kout.remap_evdev > 0) {
+                                                    key_ev = kout.remap_evdev;
+                                                    key_mods = kout.remap_mods;
+                                                    unsh = xkb.key_level(key_ev, 0);
+                                                    self.st.set_pending_lua_tx(true);
+                                                } else {};
+                                            };
                                         } else {};
                                     } else {};
                                     if (not consumed) {
+                                        var gu32: int = xkb.key_utf32(key_ev, key_mods);
+                                        var gctx: gest::GestureContext = self.build_gesture_ctx([bor]lua_live);
+                                        var gstep: gest::GestureStepOut = lua_live.gestures.on_key_press(key_ev, unsh, gu32, key_mods, gctx, now_ms);
+                                        if (gstep.suppress_repeat) { suppress_rep = true; } else {};
+                                        if (.len(gstep.actions) > 0) {
+                                            self.exec_gesture_actions([bor]gstep.actions, lua_live, xkb, master, cfg, base_font_size, base_opacity, allow_zoom_search, now_ms);
+                                        } else {};
+                                        if (gstep.consumed) { consumed = true; } else {};
+                                        lua_live.arm_next_timer(now_ms);
+                                        key_mods = lua_live.gestures.effective_mods(b);
+                                    } else {};
+                                    if (not consumed) {
                                         var kbm: input::KeybindMatch = self.st.kb_state.match_key(
-                                            [bor]self.kb_table, a, unsh, b, now_ms, cfg.chord_timeout_ms,
+                                            [bor]self.kb_table, key_ev, unsh, key_mods, now_ms, cfg.chord_timeout_ms,
                                         );
                                         if (kbm.kind == input::KB_MATCH_PENDING) {
                                             consumed = true;
@@ -317,10 +343,10 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                                         };
                                     } else {};
                                     if (not consumed) {
-                                        var encoded: vec[int] = encode_xkb_key(xkb, [bor]self.screen, a, b, input::KEY_EV_PRESS);
+                                        var encoded: vec[int] = encode_xkb_key(xkb, [bor]self.screen, key_ev, key_mods, input::KEY_EV_PRESS);
                                         if (.len(encoded) > 0) {
                                             if (self.screen.inspector.active) {
-                                                self.screen.inspector_log_key(a, b, [bor]encoded);
+                                                self.screen.inspector_log_key(key_ev, key_mods, [bor]encoded);
                                             } else {};
                                             if (cfg.selection_clear_on_typing and self.screen.sel_active) {
                                                 self.screen.clear_selection();
@@ -330,10 +356,12 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                                             } else {};
                                             self.st.set_last_typing_ms(now_ms);
                                             write_all_pty(master, [bor]encoded);
-                                            self.st.set_repeat(a, b);
-                                            if (repeat_fd >= 0 and self.client.repeat_rate > 0) {
-                                                var interval: int = .max(1, 1000 / self.client.repeat_rate);
-                                                var arm_r: int = std::unix::timerfd_arm(repeat_fd, self.client.repeat_delay, interval);
+                                            if (not suppress_rep) {
+                                                self.st.set_repeat(key_ev, key_mods);
+                                                if (repeat_fd >= 0 and self.client.repeat_rate > 0) {
+                                                    var interval: int = .max(1, 1000 / self.client.repeat_rate);
+                                                    var arm_r: int = std::unix::timerfd_arm(repeat_fd, self.client.repeat_delay, interval);
+                                                } else {};
                                             } else {};
                                             self.st.set_blink(true);
                                             if (blink_fd >= 0) {
@@ -350,61 +378,123 @@ pro (WaylandCtx[mut, bor])dispatch_events(
             };
         } else {
             if (kind == wayland::EV_KEY_RELEASE) {
+                var rel_now: int = std::time::now_ms();
+                var rel_held_ms: int = lua_live.gestures.held_duration_ms(a, rel_now);
+                var rel_unsh: int = xkb.key_level(a, 0);
+                var rel_u32: int = xkb.key_utf32(a, b);
                 if (a == self.st.repeat_key) {
                     self.st.set_repeat(0, 0);
                     if (repeat_fd >= 0) { var disarm: int = std::unix::timerfd_arm(repeat_fd, 0, 0); } else {};
                 } else {};
-                if (self.screen.kitty_kbd_flags > 0 and not self.screen.search_active and not self.screen.hints.active and not self.screen.palette.active and self.screen.banner_kind == app::BANNER_NONE) {
+                var[mut] rel_cons: bol = false;
+                if (self.watchers.lua_rt.active and lapi::has_extra_hooks([bor]self.watchers.lua_rt.vm, "key")) {
+                    lapi::sync_held_and_layers_to_vm([mut, bor]self.watchers.lua_rt.vm, [bor]lua_live.gestures, rel_now);
+                    var rly: str = lua_live.gestures.active_layer_name();
+                    var rkout: lapi::KeyInterceptOut = lapi::intercept_key_stream([mut, bor]self.watchers.lua_rt.vm, a, rel_unsh, b, rel_u32, input::KEY_EV_RELEASE, rel_held_ms, rel_now, rly);
+                    if (rkout.vetoed) {
+                        rel_cons = true;
+                        self.st.set_pending_lua_tx(true);
+                    } else {};
+                } else {};
+                var gctx_r: gest::GestureContext = self.build_gesture_ctx([bor]lua_live);
+                var grstep: gest::GestureStepOut = lua_live.gestures.on_key_release(a, rel_unsh, rel_u32, b, gctx_r, rel_now);
+                if (.len(grstep.actions) > 0) {
+                    self.exec_gesture_actions([bor]grstep.actions, lua_live, xkb, master, cfg, base_font_size, base_opacity, allow_zoom_search, rel_now);
+                } else {};
+                if (grstep.consumed) { rel_cons = true; } else {};
+                lua_live.arm_next_timer(rel_now);
+                if (not rel_cons and self.screen.kitty_kbd_flags > 0 and not self.screen.search_active and not self.screen.hints.active and not self.screen.palette.active and self.screen.banner_kind == app::BANNER_NONE) {
                     var rel: vec[int] = encode_xkb_key(xkb, [bor]self.screen, a, b, input::KEY_EV_RELEASE);
                     if (.len(rel) > 0) { write_all_pty(master, [bor]rel); } else {};
                 } else {};
             } else {
                 if (kind == wayland::EV_MOUSE_BUTTON) {
-                    self.handle_mouse_button(master, cfg, a, b == 1);
+                    var[mut] mb_cons: bol = false;
+                    if (b == 1 and .len(lua_live.gestures.active_holds) > 0) {
+                        var[mut] pcode: int = 0;
+                        if (a == 272) { pcode = gest::PTR_BTN_LEFT; } else {};
+                        if (a == 273) { pcode = gest::PTR_BTN_RIGHT; } else {};
+                        if (a == 274) { pcode = gest::PTR_BTN_MIDDLE; } else {};
+                        if (pcode > 0) {
+                            var pnow: int = std::time::now_ms();
+                            var pstep: gest::GestureStepOut = lua_live.gestures.on_pointer(pcode, self.client.mods, pnow);
+                            if (pstep.consumed) {
+                                mb_cons = true;
+                                self.exec_gesture_actions([bor]pstep.actions, lua_live, xkb, master, cfg, base_font_size, base_opacity, allow_zoom_search, pnow);
+                            } else {};
+                        } else {};
+                    } else {};
+                    if (not mb_cons) { self.handle_mouse_button(master, cfg, a, b == 1); } else {};
                 } else {
                     if (kind == wayland::EV_MOUSE_MOTION) {
                         self.handle_mouse_motion(master, cfg, a, b);
                     } else {
                         if (kind == wayland::EV_MOUSE_WHEEL) {
-                            self.st.set_pointer_hidden_typing(false);
-                            var w_off: int = self.st.tab_bar_rows;
-                            var pr: app::PadRect = app::compute_padding(
-                                self.client.width, self.client.height, cfg.padding, cfg.cell_w, cfg.cell_h,
-                                self.screen.cols, self.screen.rows + w_off, cfg.window_padding_balance,
-                            );
-                            var px: int = self.client.pointer_x;
-                            var py: int = self.client.pointer_y;
-                            var mods: int = self.client.mods;
-                            var sd: int = handle_wheel(master, [bor]self.screen, cfg, pr.left, pr.top + (w_off * cfg.cell_h), px, py, a, b, mods);
-                            if (sd != 0) {
-                                self.screen.scroll_view(sd);
-                                self.st.set_full_upload(true);
-                                self.client.mark_dirty();
+                            var[mut] wh_cons: bol = false;
+                            if (.len(lua_live.gestures.active_holds) > 0) {
+                                var[mut] wcode: int = gest::PTR_WHEEL_DOWN;
+                                if (a < 0) { wcode = gest::PTR_WHEEL_UP; } else {};
+                                var wnow: int = std::time::now_ms();
+                                var wstep: gest::GestureStepOut = lua_live.gestures.on_pointer(wcode, self.client.mods, wnow);
+                                if (wstep.consumed) {
+                                    wh_cons = true;
+                                    self.exec_gesture_actions([bor]wstep.actions, lua_live, xkb, master, cfg, base_font_size, base_opacity, allow_zoom_search, wnow);
+                                } else {};
+                            } else {};
+                            if (not wh_cons) {
+                                self.st.set_pointer_hidden_typing(false);
+                                var w_off: int = self.st.tab_bar_rows;
+                                var pr: app::PadRect = app::compute_padding(
+                                    self.client.width, self.client.height, cfg.padding, cfg.cell_w, cfg.cell_h,
+                                    self.screen.cols, self.screen.rows + w_off, cfg.window_padding_balance,
+                                );
+                                var px: int = self.client.pointer_x;
+                                var py: int = self.client.pointer_y;
+                                var mods: int = self.client.mods;
+                                var sd: int = handle_wheel(master, [bor]self.screen, cfg, pr.left, pr.top + (w_off * cfg.cell_h), px, py, a, b, mods);
+                                if (sd != 0) {
+                                    self.screen.scroll_view(sd);
+                                    self.st.set_full_upload(true);
+                                    self.client.mark_dirty();
+                                } else {};
                             } else {};
                         } else {
                             if (kind == wayland::EV_MOUSE_WHEEL_120) {
-                                self.st.set_pointer_hidden_typing(false);
-                                var next_acc: int = self.st.wheel_accum_120 + a;
-                                var[mut] rem: int = next_acc;
-                                var w_off120: int = self.st.tab_bar_rows;
-                                var pr120: app::PadRect = app::compute_padding(
-                                    self.client.width, self.client.height, cfg.padding, cfg.cell_w, cfg.cell_h,
-                                    self.screen.cols, self.screen.rows + w_off120, cfg.window_padding_balance,
-                                );
-                                var px120: int = self.client.pointer_x;
-                                var py120: int = self.client.pointer_y;
-                                var mods120: int = self.client.mods;
-                                loop (rem >= 120 or rem <= 0 - 120) {
-                                    var[mut] step_d: int = 120;
-                                    if (rem < 0) { step_d = 0 - 120; rem = rem + 120; } else { rem = rem - 120; };
-                                    var sd120: int = handle_wheel(master, [bor]self.screen, cfg, pr120.left, pr120.top + (w_off120 * cfg.cell_h), px120, py120, step_d, b, mods120);
-                                    if (sd120 != 0) {
-                                        self.screen.scroll_view(sd120);
-                                        self.st.set_full_upload(true);
-                                        self.client.mark_dirty();
+                                var[mut] wh120_cons: bol = false;
+                                if (.len(lua_live.gestures.active_holds) > 0 and (a >= 120 or a <= 0 - 120)) {
+                                    var[mut] wcode2: int = gest::PTR_WHEEL_DOWN;
+                                    if (a < 0) { wcode2 = gest::PTR_WHEEL_UP; } else {};
+                                    var wnow2: int = std::time::now_ms();
+                                    var wstep2: gest::GestureStepOut = lua_live.gestures.on_pointer(wcode2, self.client.mods, wnow2);
+                                    if (wstep2.consumed) {
+                                        wh120_cons = true;
+                                        self.exec_gesture_actions([bor]wstep2.actions, lua_live, xkb, master, cfg, base_font_size, base_opacity, allow_zoom_search, wnow2);
                                     } else {};
-                                };
-                                self.st.set_wheel_accum_120(rem);
+                                } else {};
+                                if (not wh120_cons) {
+                                    self.st.set_pointer_hidden_typing(false);
+                                    var next_acc: int = self.st.wheel_accum_120 + a;
+                                    var[mut] rem: int = next_acc;
+                                    var w_off120: int = self.st.tab_bar_rows;
+                                    var pr120: app::PadRect = app::compute_padding(
+                                        self.client.width, self.client.height, cfg.padding, cfg.cell_w, cfg.cell_h,
+                                        self.screen.cols, self.screen.rows + w_off120, cfg.window_padding_balance,
+                                    );
+                                    var px120: int = self.client.pointer_x;
+                                    var py120: int = self.client.pointer_y;
+                                    var mods120: int = self.client.mods;
+                                    loop (rem >= 120 or rem <= 0 - 120) {
+                                        var[mut] step_d: int = 120;
+                                        if (rem < 0) { step_d = 0 - 120; rem = rem + 120; } else { rem = rem - 120; };
+                                        var sd120: int = handle_wheel(master, [bor]self.screen, cfg, pr120.left, pr120.top + (w_off120 * cfg.cell_h), px120, py120, step_d, b, mods120);
+                                        if (sd120 != 0) {
+                                            self.screen.scroll_view(sd120);
+                                            self.st.set_full_upload(true);
+                                            self.client.mark_dirty();
+                                        } else {};
+                                    };
+                                    self.st.set_wheel_accum_120(rem);
+                                } else {};
                             } else {
                                 if (kind == wayland::EV_MOUSE_WHEEL_STOP) {
                                     self.st.set_wheel_accum_120(0);
@@ -433,7 +523,18 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                                         } else {
                                             if (kind == wayland::EV_MOUSE_LEAVE) {
                                                 self.handle_mouse_leave(master, cfg);
-                                            } else {};
+                                            } else {
+                                                if (kind == wayland::EV_FOCUS_OUT) {
+                                                    self.st.set_repeat(0, 0);
+                                                    if (repeat_fd >= 0) { var dis_f: int = std::unix::timerfd_arm(repeat_fd, 0, 0); } else {};
+                                                    var fnow: int = std::time::now_ms();
+                                                    var facts: vec[gest::GestureAction] = lua_live.gestures.reset_on_focus_loss(fnow);
+                                                    if (.len(facts) > 0) {
+                                                        self.exec_gesture_actions([bor]facts, lua_live, xkb, master, cfg, base_font_size, base_opacity, allow_zoom_search, fnow);
+                                                    } else {};
+                                                    lua_live.arm_next_timer(fnow);
+                                                } else {};
+                                            };
                                         };
                                     };
                                 };

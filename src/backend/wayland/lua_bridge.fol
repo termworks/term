@@ -262,6 +262,9 @@ pro (WaylandCtx[mut, bor])apply_lua_effects(
     } else {};
     if (eff.keys_changed or eff.mouse_changed) {
         self.reload_input_tables(cfg);
+        if (eff.keys_changed) {
+            live.sync_gestures_vm([mut, bor]self.watchers.lua_rt);
+        } else {};
     } else {};
     if (eff.grid_changed) {
         var pcfg: app::Config = cfg_for_phys(cfg, self.client.effective_scale_120());
@@ -432,4 +435,85 @@ pro (WaylandCtx[mut, bor])pump_lua_live(
     } else {};
 
     return total_eff;
+};
+
+fun (WaylandCtx[bor])build_gesture_ctx(live[bor]: lrt::LuaLiveEngine): gest::GestureContext = {
+    return {
+        alt_screen = self.screen.in_alt,
+        in_mux = live.last_proc.in_mux,
+        has_selection = self.screen.sel_active,
+        fg_proc = live.last_proc.fg_name,
+        shell = live.last_proc.shell_name,
+        cwd = self.screen.cwd,
+    };
+};
+
+pro (WaylandCtx[mut, bor])exec_gesture_actions(
+    acts[bor]: vec[gest::GestureAction],
+    live[mut, bor]: lrt::LuaLiveEngine,
+    xkb[mut, bor]: xkb_mod::XkbMap,
+    master: int,
+    cfg: app::Config,
+    base_font_size: int,
+    base_opacity: int,
+    allow_zoom_search: bol,
+    now_ms: int,
+): non = {
+    if (.len(acts) == 0) { return; } else {};
+    var[mut] had_lua: bol = false;
+    var[mut] i: int = 0;
+    loop (i < .len(acts)) {
+        var a: gest::GestureAction = acts[i];
+        if (a.kind == gest::GACT_INVOKE_LUA or a.kind == gest::GACT_HOOK_EVENT) {
+            if (self.watchers.lua_rt.active) {
+                lapi::sync_held_and_layers_to_vm([mut, bor]self.watchers.lua_rt.vm, [bor]live.gestures, now_ms);
+                lapi::dispatch_gesture_action_lua([mut, bor]self.watchers.lua_rt.vm, a);
+                had_lua = true;
+            } else {};
+        } else {
+            if (a.kind == gest::GACT_EMIT_KEY or a.kind == gest::GACT_REMAP_KEY) {
+                var enc: vec[int] = encode_xkb_key(xkb, [bor]self.screen, a.evdev, a.mods, a.phase);
+                if (.len(enc) > 0) {
+                    write_all_pty(master, [bor]enc);
+                    self.client.mark_dirty();
+                } else {};
+            } else {
+                if (a.kind == gest::GACT_SEND_PTY and .len(a.param) > 0) {
+                    var pb_u8: vec[u8] = .str_bytes(a.param);
+                    var pb: vec[int] = wl_u8_to_ints([bor]pb_u8);
+                    write_all_pty(master, [bor]pb);
+                    self.client.mark_dirty();
+                } else {
+                    if (a.kind == gest::GACT_RUN_ACTION and a.action > 0) {
+                        var km: input::KeybindMatch = {
+                            kind = input::KB_MATCH_ACTION,
+                            action = a.action,
+                            param = a.param,
+                            param_int = a.param_int,
+                            flags = 0,
+                        };
+                        var _ok: bol = self.execute_action(km, master, cfg, base_font_size, base_opacity, allow_zoom_search);
+                    } else {};
+                };
+            };
+        };
+        i = i + 1;
+    };
+    if (had_lua) { self.st.set_pending_lua_tx(true); } else {};
+    return;
+};
+
+pro (WaylandCtx[mut, bor])drain_pending_gesture_actions(
+    live[mut, bor]: lrt::LuaLiveEngine,
+    xkb[mut, bor]: xkb_mod::XkbMap,
+    master: int,
+    cfg: app::Config,
+    base_font_size: int,
+    base_opacity: int,
+    allow_zoom_search: bol,
+): non = {
+    if (.len(live.pending_gacts) == 0) { return; } else {};
+    var gacts: vec[gest::GestureAction] = live.take_pending_gacts();
+    self.exec_gesture_actions([bor]gacts, live, xkb, master, cfg, base_font_size, base_opacity, allow_zoom_search, std::time::now_ms());
+    return;
 };
