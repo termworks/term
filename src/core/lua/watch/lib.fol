@@ -169,6 +169,13 @@ pro[exp] (WatchRegistry[mut, bor])register_spec(spec_in: WatchSpec): str = {
     var[mut] i: int = 0;
     loop (i < .len(lst)) {
         if (lst[i].id == sp.id) {
+            sp.last_hash = lst[i].last_hash;
+            sp.has_hash = lst[i].has_hash;
+            sp.pending_since_ms = lst[i].pending_since_ms;
+            sp.pending_event = lst[i].pending_event;
+            sp.pending_path = lst[i].pending_path;
+            sp.triggers = lst[i].triggers;
+            sp.next_run_ms = lst[i].next_run_ms;
             lst[i] = sp;
             self.entries = lst;
             return sp.id;
@@ -383,15 +390,141 @@ pro[exp] (WatchRegistry[mut, bor])fire_now(id: str, event_name: str): vec[WatchF
     return fires;
 };
 
+fun[exp] (WatchRegistry[bor])has_signal_watch(signo: int): bol = {
+    var[mut] i: int = 0;
+    loop (i < .len(self.entries)) {
+        var e: WatchSpec = self.entries[i];
+        if (e.active and not e.paused and e.kind == WATCH_SIGNAL and (e.signal_num == signo or e.signal_num == 0)) {
+            return true;
+        } else {};
+        i = i + 1;
+    };
+    return false;
+};
+
+pro[exp] (WatchRegistry[mut, bor])collect_signal(signo: int): vec[WatchFire] = {
+    var[mut] fires: vec[WatchFire] = {};
+    var[mut] lst: vec[WatchSpec] = self.entries;
+    var[mut] i: int = 0;
+    loop (i < .len(lst)) {
+        var[mut] e: WatchSpec = lst[i];
+        if (e.active and not e.paused and e.kind == WATCH_SIGNAL and (e.signal_num == signo or e.signal_num == 0)) {
+            e.triggers = e.triggers + 1;
+            lst[i] = e;
+            fires.push({
+                watch_id = e.id,
+                callback_id = e.callback_id,
+                kind = e.kind,
+                path = "",
+                event = "signal",
+                parse_mode = PARSE_RAW,
+                exists = true,
+                raw = std::fmt::int_to_str(signo),
+            });
+        } else {};
+        i = i + 1;
+    };
+    self.entries = lst;
+    return fires;
+};
+
+pro[exp] (WatchRegistry[mut, bor])collect_dbus(iface: str, member: str, body: str): vec[WatchFire] = {
+    var[mut] fires: vec[WatchFire] = {};
+    var[mut] lst: vec[WatchSpec] = self.entries;
+    var[mut] i: int = 0;
+    loop (i < .len(lst)) {
+        var[mut] e: WatchSpec = lst[i];
+        if (e.active and not e.paused and e.kind == WATCH_DBUS) {
+            var ok_i: bol = (.len(e.dbus_iface) == 0) or (e.dbus_iface == iface);
+            var ok_m: bol = (.len(e.dbus_member) == 0) or (e.dbus_member == member);
+            if (ok_i and ok_m) {
+                e.triggers = e.triggers + 1;
+                lst[i] = e;
+                fires.push({
+                    watch_id = e.id,
+                    callback_id = e.callback_id,
+                    kind = e.kind,
+                    path = iface + "." + member,
+                    event = "dbus",
+                    parse_mode = PARSE_RAW,
+                    exists = true,
+                    raw = body,
+                });
+            } else {};
+        } else {};
+        i = i + 1;
+    };
+    self.entries = lst;
+    return fires;
+};
+
+pro[exp] (WatchRegistry[mut, bor])collect_due_commands(now_ms: int): vec[WatchSpec] = {
+    var[mut] due: vec[WatchSpec] = {};
+    var[mut] lst: vec[WatchSpec] = self.entries;
+    var[mut] i: int = 0;
+    loop (i < .len(lst)) {
+        var[mut] e: WatchSpec = lst[i];
+        if (e.active and not e.paused and e.kind == WATCH_CMD and .len(e.cmd_argv) > 0) {
+            var iv: int = .max(100, e.interval_ms);
+            if (e.next_run_ms == 0) {
+                if (e.immediate) {
+                    e.next_run_ms = now_ms + iv;
+                    lst[i] = e;
+                    due.push(e);
+                } else {
+                    e.next_run_ms = now_ms + iv;
+                    lst[i] = e;
+                };
+            } else {
+                if (now_ms >= e.next_run_ms) {
+                    e.next_run_ms = now_ms + iv;
+                    lst[i] = e;
+                    due.push(e);
+                } else {};
+            };
+        } else {};
+        i = i + 1;
+    };
+    self.entries = lst;
+    return due;
+};
+
+pro[exp] (WatchRegistry[mut, bor])check_cmd_dedupe(id: str, raw: str): bol = {
+    var h: int = ldata::fnv64_hash_str(raw);
+    var[mut] lst: vec[WatchSpec] = self.entries;
+    var[mut] i: int = 0;
+    loop (i < .len(lst)) {
+        var[mut] e: WatchSpec = lst[i];
+        if (e.id == id) {
+            if (e.dedupe and e.has_hash and e.last_hash == h) { return false; } else {};
+            e.last_hash = h;
+            e.has_hash = true;
+            e.triggers = e.triggers + 1;
+            lst[i] = e;
+            self.entries = lst;
+            return true;
+        } else {};
+        i = i + 1;
+    };
+    return true;
+};
+
 fun[exp] (WatchRegistry[bor])nearest_debounce_ms(now_ms: int): int = {
     var[mut] best: int = 0 - 1;
     var[mut] i: int = 0;
     loop (i < .len(self.entries)) {
         var e: WatchSpec = self.entries[i];
-        if (e.active and not e.paused and e.pending_since_ms > 0) {
-            var due: int = e.pending_since_ms + e.debounce_ms;
-            var rem: int = .max(1, due - now_ms);
-            if (best < 0 or rem < best) { best = rem; } else {};
+        if (e.active and not e.paused) {
+            if (e.pending_since_ms > 0) {
+                var due: int = e.pending_since_ms + e.debounce_ms;
+                var rem: int = .max(1, due - now_ms);
+                if (best < 0 or rem < best) { best = rem; } else {};
+            } else {};
+            if (e.kind == WATCH_CMD and .len(e.cmd_argv) > 0) {
+                var[mut] rem_c: int = 1;
+                if (e.next_run_ms > 0) { rem_c = .max(1, e.next_run_ms - now_ms); } else {};
+                if (best < 0 or rem_c < best) { best = rem_c; } else {};
+            } else {};
         } else {};
         i = i + 1;
     };

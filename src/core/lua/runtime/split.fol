@@ -7,13 +7,17 @@ typ[exp] RuleTickOut: rec = {
     folded_layout: layout::LayoutAdjust,
     kv_keys: vec[str],
     kv_vals: vec[str],
+    key_specs: vec[str],
     tx_out: tx::HostTx,
 };
 
 typ[exp] HookTurnOut: rec = {
     tx_out: tx::HostTx,
     pty_replies: vec[str],
-    rewritten_oscs: vec[str],
+    deferred_oscs: vec[str],
+    deferred_dcs: vec[str],
+    deferred_apcs: vec[str],
+    deferred_csis: vec[str],
 };
 
 pro[exp] (LuaLiveEngine[mut, bor])sync_screen_mask(screen[mut, bor]: grid::Screen): non = {
@@ -101,9 +105,20 @@ pro[exp] (LuaLiveEngine[mut, bor])handle_fd_vm(
             ti = ti + 1;
         };
         var _tt: bol = self.ui_st.tick_toast(now_ms);
+        var job_tx: tx::HostTx = self.poll_async_jobs_vm(rt, now_ms);
+        var[mut] ji: int = 0;
+        loop (ji < .len(job_tx.ops)) {
+            out.push(job_tx.ops[ji], job_tx.dirty);
+            ji = ji + 1;
+        };
         if (rt.active) {
             self.sync_vm_only(rt, now_ms);
-            out = lapi::drain_tx_from_vm([mut, bor]rt.vm);
+            var drained: tx::HostTx = lapi::drain_tx_from_vm([mut, bor]rt.vm);
+            var[mut] di: int = 0;
+            loop (di < .len(drained.ops)) {
+                out.push(drained.ops[di], drained.dirty);
+                di = di + 1;
+            };
         } else {};
         self.arm_next_timer(now_ms);
         return out;
@@ -141,7 +156,35 @@ pro[exp] (LuaLiveEngine[mut, bor])handle_fd_vm(
                     cl.buf = rest_b;
 
                     var req: lrpc::RpcRequest = lrpc::parse_rpc_request(.str_from_bytes(body_b));
-                    var disp: lrpc::LiveRpcDispatchOut = lrpc::dispatch_live_verb(req, snap, app::VERSION);
+                    var[mut] disp: lrpc::LiveRpcDispatchOut = lrpc::dispatch_live_verb(req, snap, app::VERSION);
+                    if (req.ok and rt.active and req.call == "state") {
+                        var[mut] sk: str = "";
+                        if (.len(req.args_json) >= 1) {
+                            var sdoc: std::jsondoc::Doc = std::jsondoc::parse(req.args_json[0]);
+                            var sroot: int = sdoc.root;
+                            if (sroot >= 0) { sk = std::jsondoc::text_of([bor]sdoc, sroot); } else { sk = req.args_json[0]; };
+                        } else {};
+                        var has_v: bol = .len(req.args_json) >= 2;
+                        var[mut] vj: str = "null";
+                        if (has_v) { vj = req.args_json[1]; } else {};
+                        var res_j: str = lapi::rpc_handle_state([mut, bor]rt.vm, sk, has_v, vj);
+                        disp.reply_json = lrpc::wire_ok_single(res_j);
+                    } else {};
+                    if (req.ok and rt.active and req.call == "text") {
+                        var[mut] ext: str = "screen";
+                        if (.len(req.args_json) >= 1) {
+                            var tdoc: std::jsondoc::Doc = std::jsondoc::parse(req.args_json[0]);
+                            var troot: int = tdoc.root;
+                            if (troot >= 0 and std::jsondoc::kind_of([bor]tdoc, troot) == std::jsondoc::OBJ) {
+                                var ei: int = std::jsondoc::field([bor]tdoc, troot, "extent");
+                                if (ei >= 0) { ext = std::jsondoc::text_of([bor]tdoc, ei); } else {};
+                            } else {
+                                if (troot >= 0) { ext = std::jsondoc::text_of([bor]tdoc, troot); } else {};
+                            };
+                        } else {};
+                        var txt_r: str = lapi::rpc_read_screen_text([bor]rt.vm, ext, snap.selection_text);
+                        disp.reply_json = lrpc::wire_ok_single("\"" + std::json::escape(txt_r) + "\"");
+                    } else {};
                     var frame: vec[u8] = lrpc::encode_frame(disp.reply_json);
                     var _wn: int = std::unix::write(cl.fd, frame);
                     var[mut] oi: int = 0;
@@ -174,14 +217,31 @@ pro[exp] (LuaLiveEngine[mut, bor])process_screen_hooks_vm(
     title: str,
     cwd_ch: bol,
     alt_ch: bol,
+    mode_ch: bol,
     rst: bol,
     rst_hard: bol,
     now_ms: int,
 ): HookTurnOut = {
     var[mut] replies: vec[str] = {};
-    var[mut] rewrites: vec[str] = {};
+    var[mut] def_oscs: vec[str] = {};
+    var[mut] def_dcs: vec[str] = {};
+    var[mut] def_apcs: vec[str] = {};
+    var[mut] def_csis: vec[str] = {};
     if (not rt.active) {
-        return { tx_out = tx::new_host_tx(), pty_replies = replies, rewritten_oscs = rewrites };
+        var[mut] fi: int = 0;
+        loop (fi < .len(pevs)) {
+            var fp: shooks::ProtoHookEvent = pevs[fi];
+            if (fp.kind == shooks::HOOK_OSC) { def_oscs.push(fp.raw); } else {};
+            if (fp.kind == shooks::HOOK_DCS) { def_dcs.push(fp.raw); } else {};
+            if (fp.kind == shooks::HOOK_APC) { def_apcs.push(fp.raw); } else {};
+            if (fp.kind == shooks::HOOK_CSI) { def_csis.push(fp.raw); } else {};
+            fi = fi + 1;
+        };
+        return {
+            tx_out = tx::new_host_tx(), pty_replies = replies,
+            deferred_oscs = def_oscs, deferred_dcs = def_dcs,
+            deferred_apcs = def_apcs, deferred_csis = def_csis,
+        };
     } else {};
     var fg_name: str = self.last_proc.fg_name;
     var[mut] pi: int = 0;
@@ -189,8 +249,35 @@ pro[exp] (LuaLiveEngine[mut, bor])process_screen_hooks_vm(
         var pev: shooks::ProtoHookEvent = pevs[pi];
         var out: shooks::ProtoHookOutcome = lapi::dispatch_proto_hook([mut, bor]rt.vm, [mut, bor]self.hreg, pev, fg_name, now_ms);
         if (.len(out.reply) > 0) { replies.push(out.reply); } else {};
-        if (out.decision == shooks::OUTCOME_REWRITE and pev.kind == shooks::HOOK_OSC and .len(out.new_body) > 0) {
-            rewrites.push(std::fmt::int_to_str(pev.code) + ";" + out.new_body);
+        if (out.decision != shooks::OUTCOME_SWALLOW) {
+            if (pev.kind == shooks::HOOK_OSC) {
+                if (out.decision == shooks::OUTCOME_REWRITE and .len(out.new_body) > 0) {
+                    def_oscs.push(std::fmt::int_to_str(pev.code) + ";" + out.new_body);
+                } else {
+                    def_oscs.push(pev.raw);
+                };
+            } else {};
+            if (pev.kind == shooks::HOOK_DCS) {
+                if (out.decision == shooks::OUTCOME_REWRITE and .len(out.new_body) > 0) {
+                    def_dcs.push(out.new_body);
+                } else {
+                    def_dcs.push(pev.raw);
+                };
+            } else {};
+            if (pev.kind == shooks::HOOK_APC) {
+                if (out.decision == shooks::OUTCOME_REWRITE and .len(out.new_body) > 0) {
+                    def_apcs.push(out.new_body);
+                } else {
+                    def_apcs.push(pev.raw);
+                };
+            } else {};
+            if (pev.kind == shooks::HOOK_CSI) {
+                if (out.decision == shooks::OUTCOME_REWRITE and .len(out.new_body) > 0) {
+                    def_csis.push(out.new_body);
+                } else {
+                    def_csis.push(pev.raw);
+                };
+            } else {};
         } else {};
         pi = pi + 1;
     };
@@ -231,6 +318,11 @@ pro[exp] (LuaLiveEngine[mut, bor])process_screen_hooks_vm(
         lheap::set_field_str([mut, bor]rt.vm, ev_t, "alt_screen", lval::Value::Bool(in_alt));
         var _o: shooks::ProtoHookOutcome = lapi::invoke_extra_hooks([mut, bor]rt.vm, "alt_screen", ev_t, false);
     } else {};
+    if (mode_ch) {
+        var ev_t: int = lheap::table_new([mut, bor]rt.vm, 0, 4);
+        lheap::set_field_str([mut, bor]rt.vm, ev_t, "alt_screen", lval::Value::Bool(in_alt));
+        var _o: shooks::ProtoHookOutcome = lapi::invoke_extra_hooks([mut, bor]rt.vm, "mode_change", ev_t, false);
+    } else {};
     if (rst) {
         var ev_t: int = lheap::table_new([mut, bor]rt.vm, 0, 4);
         lheap::set_field_str([mut, bor]rt.vm, ev_t, "hard", lval::Value::Bool(rst_hard));
@@ -238,7 +330,11 @@ pro[exp] (LuaLiveEngine[mut, bor])process_screen_hooks_vm(
     } else {};
     self.sync_vm_only(rt, now_ms);
     var txo: tx::HostTx = lapi::drain_tx_from_vm([mut, bor]rt.vm);
-    return { tx_out = txo, pty_replies = replies, rewritten_oscs = rewrites };
+    return {
+        tx_out = txo, pty_replies = replies,
+        deferred_oscs = def_oscs, deferred_dcs = def_dcs,
+        deferred_apcs = def_apcs, deferred_csis = def_csis,
+    };
 };
 
 pro[exp] (LuaLiveEngine[mut, bor])tick_rules_vm(
@@ -262,6 +358,7 @@ pro[exp] (LuaLiveEngine[mut, bor])tick_rules_vm(
         folded_layout = self.layout_adj,
         kv_keys = {},
         kv_vals = {},
+        key_specs = {},
         tx_out = tx::new_host_tx(),
     };
     if (not rt.active) { return empty_out; } else {};
@@ -323,6 +420,7 @@ pro[exp] (LuaLiveEngine[mut, bor])tick_rules_vm(
             out.folded_layout = res.effective_layout;
             out.kv_keys = res.apply_keys;
             out.kv_vals = res.apply_vals;
+            out.key_specs = res.apply_key_specs;
             self.layout_adj = lapi::extract_layout_from_vm([bor]rt.vm);
             if (res.has_layout) {
                 self.layout_adj = res.effective_layout;
@@ -360,9 +458,11 @@ pro[exp] (LuaLiveEngine[mut, bor])apply_rule_tick(
             cfg.fg_rgb = self.base_cfg.fg_rgb;
             cfg.cursor_rgb = self.base_cfg.cursor_rgb;
             cfg.cursor_shape = self.base_cfg.cursor_shape;
+            cfg.keybind_specs = self.base_cfg.keybind_specs;
             eff.cfg_changed = true;
             eff.colors_changed = true;
             eff.grid_changed = true;
+            eff.keys_changed = true;
             eff.redraw = true;
         } else {};
         if (rt_out.has_layout) {
@@ -374,6 +474,13 @@ pro[exp] (LuaLiveEngine[mut, bor])apply_rule_tick(
             apply_live_kv(rt_out.kv_keys[ki], rt_out.kv_vals[ki], cfg, [mut, bor]eff);
             ki = ki + 1;
         };
+        if (.len(rt_out.key_specs) > 0) {
+            var[mut] ks: vec[str] = cfg.keybind_specs;
+            var[mut] ksi: int = 0;
+            loop (ksi < .len(rt_out.key_specs)) { ks.push(rt_out.key_specs[ksi]); ksi = ksi + 1; };
+            cfg.keybind_specs = ks;
+            eff.keys_changed = true;
+        } else {};
     } else {};
     if (.len(rt_out.tx_out.ops) > 0) {
         eff.merge(self.apply_tx([bor]rt_out.tx_out, cfg, screen, now_ms));

@@ -1,0 +1,244 @@
+// Non-blocking async term.spawn job runner, watch.command poller, watch.signal, and watch.dbus dispatch.
+
+con MAX_ASYNC_JOBS: int = 32;
+
+fun sh_quote_arg(s: str): str = {
+    var parts: vec[str] = std::strn::split(s, "'");
+    var[mut] out: str = "'";
+    var[mut] i: int = 0;
+    loop (i < .len(parts)) {
+        if (i > 0) { out = out + "'\\''"; } else {};
+        out = out + parts[i];
+        i = i + 1;
+    };
+    return out + "'";
+};
+
+// Spawn an async child with stdout/stderr captured into temporary files for non-blocking streaming.
+pro[exp] (LuaLiveEngine[mut, bor])spawn_async_job(
+    prog: str,
+    args[bor]: vec[str],
+    cwd: str,
+    out_cb: int,
+    err_cb: int,
+    exit_cb: int,
+    watch_id: str,
+    watch_cb: int,
+    watch_dedupe: bol,
+): int = {
+    if (.len(prog) == 0) { return -1; } else {};
+    var need_capture: bol = (out_cb > 0) or (err_cb > 0) or (exit_cb > 0) or (watch_cb > 0);
+    if (not need_capture) {
+        return std::os::spawn(prog, args);
+    } else {};
+    if (.len(self.async_jobs) >= MAX_ASYNC_JOBS) { return -1; } else {};
+
+    var seq: int = self.job_seq;
+    self.job_seq = seq + 1;
+    var tag: str = std::fmt::int_to_str(self.pid) + "-" + std::fmt::int_to_str(seq) + "-" + std::fmt::int_to_str(std::time::now_ms());
+    var out_p: str = "/tmp/term-job-" + tag + ".out";
+    var err_p: str = "/tmp/term-job-" + tag + ".err";
+    var[mut] cmd: str = "";
+    if (.len(cwd) > 0) {
+        cmd = "cd " + sh_quote_arg(ldata::expand_user_path(cwd)) + " && ";
+    } else {};
+    cmd = cmd + sh_quote_arg(prog);
+    var[mut] i: int = 0;
+    loop (i < .len(args)) {
+        cmd = cmd + " " + sh_quote_arg(args[i]);
+        i = i + 1;
+    };
+    cmd = cmd + " 1>" + sh_quote_arg(out_p) + " 2>" + sh_quote_arg(err_p);
+
+    var pid: int = std::os::spawn("/bin/sh", { "-c", cmd });
+    if (pid < 0) { return -1; } else {};
+    var[mut] jobs: vec[AsyncJob] = self.async_jobs;
+    jobs.push({
+        pid = pid,
+        out_path = out_p,
+        err_path = err_p,
+        out_pos = 0,
+        err_pos = 0,
+        on_stdout_cb = out_cb,
+        on_stderr_cb = err_cb,
+        on_exit_cb = exit_cb,
+        watch_id = watch_id,
+        watch_cb = watch_cb,
+        watch_dedupe = watch_dedupe,
+    });
+    self.async_jobs = jobs;
+    self.arm_next_timer(std::time::now_ms());
+    return pid;
+};
+
+// Spawn all pending jobs recorded in BridgeEffects.
+pro[exp] (LuaLiveEngine[mut, bor])launch_effect_spawns(eff[bor]: BridgeEffects): non = {
+    var[mut] i: int = 0;
+    loop (i < .len(eff.spawn_progs)) {
+        var prog: str = eff.spawn_progs[i];
+        var sargs: vec[str] = eff.spawn_args[i];
+        var[mut] cwd: str = "";
+        if (i < .len(eff.spawn_cwds)) { cwd = eff.spawn_cwds[i]; } else {};
+        var[mut] ecb: int = 0;
+        if (i < .len(eff.spawn_exit_cbs)) { ecb = eff.spawn_exit_cbs[i]; } else {};
+        var[mut] ocb: int = 0;
+        if (i < .len(eff.spawn_stdout_cbs)) { ocb = eff.spawn_stdout_cbs[i]; } else {};
+        var[mut] rcb: int = 0;
+        if (i < .len(eff.spawn_stderr_cbs)) { rcb = eff.spawn_stderr_cbs[i]; } else {};
+        var _p: int = self.spawn_async_job(prog, [bor]sargs, cwd, ocb, rcb, ecb, "", 0, false);
+        i = i + 1;
+    };
+    return;
+};
+
+// Poll running async spawn jobs & due watch.command entries, delivering stdout/stderr/exit callbacks to Lua.
+pro[exp] (LuaLiveEngine[mut, bor])poll_async_jobs_vm(
+    rt[mut, bor]: config::LuaRuntime,
+    now_ms: int,
+): tx::HostTx = {
+    // 1. Schedule any due watch.command jobs.
+    var due_cmds: vec[lwatch::WatchSpec] = self.wreg.collect_due_commands(now_ms);
+    var[mut] di: int = 0;
+    loop (di < .len(due_cmds)) {
+        var cw: lwatch::WatchSpec = due_cmds[di];
+        if (.len(cw.cmd_argv) >= 1) {
+            var prog: str = cw.cmd_argv[0];
+            var[mut] cargs: vec[str] = {};
+            var[mut] ai: int = 1;
+            loop (ai < .len(cw.cmd_argv)) { cargs.push(cw.cmd_argv[ai]); ai = ai + 1; };
+            var _jp: int = self.spawn_async_job(prog, [bor]cargs, "", 0, 0, 0, cw.id, cw.callback_id, cw.dedupe);
+        } else {};
+        di = di + 1;
+    };
+
+    if (.len(self.async_jobs) == 0) { return tx::new_host_tx(); } else {};
+
+    var[mut] kept: vec[AsyncJob] = {};
+    var[mut] jobs: vec[AsyncJob] = self.async_jobs;
+    var[mut] i: int = 0;
+    loop (i < .len(jobs)) {
+        var[mut] job: AsyncJob = jobs[i];
+        var still_up: bol = std::os::child_running(job.pid);
+
+        if (rt.active and job.on_stdout_cb > 0 and .file_exists(job.out_path)) {
+            var cur_o: str = std::fs::read_file(job.out_path);
+            if (.len(cur_o) > job.out_pos) {
+                var chunk: str = std::strn::sub(cur_o, job.out_pos, .len(cur_o) - job.out_pos);
+                job.out_pos = .len(cur_o);
+                var sid: int = lheap::intern_str([mut, bor]rt.vm, chunk);
+                var args: vec[lval::Value] = { lval::Value::Str(sid) };
+                var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, job.on_stdout_cb, [bor]args);
+            } else {};
+        } else {};
+        if (rt.active and job.on_stderr_cb > 0 and .file_exists(job.err_path)) {
+            var cur_e: str = std::fs::read_file(job.err_path);
+            if (.len(cur_e) > job.err_pos) {
+                var chunk: str = std::strn::sub(cur_e, job.err_pos, .len(cur_e) - job.err_pos);
+                job.err_pos = .len(cur_e);
+                var sid: int = lheap::intern_str([mut, bor]rt.vm, chunk);
+                var args: vec[lval::Value] = { lval::Value::Str(sid) };
+                var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, job.on_stderr_cb, [bor]args);
+            } else {};
+        } else {};
+
+        if (still_up) {
+            kept.push(job);
+        } else {
+            var code: int = std::os::await_child(job.pid);
+            var[mut] full_out: str = "";
+            var[mut] full_err: str = "";
+            if (.file_exists(job.out_path)) {
+                full_out = std::fs::read_file(job.out_path);
+                var _rm1: int = std::os::shell("rm -f '" + job.out_path + "'");
+            } else {};
+            if (.file_exists(job.err_path)) {
+                full_err = std::fs::read_file(job.err_path);
+                var _rm2: int = std::os::shell("rm -f '" + job.err_path + "'");
+            } else {};
+            if (rt.active) {
+                if (job.on_stdout_cb > 0 and .len(full_out) > job.out_pos) {
+                    var rem_o: str = std::strn::sub(full_out, job.out_pos, .len(full_out) - job.out_pos);
+                    var sid: int = lheap::intern_str([mut, bor]rt.vm, rem_o);
+                    var oargs: vec[lval::Value] = { lval::Value::Str(sid) };
+                    var _r0: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, job.on_stdout_cb, [bor]oargs);
+                } else {};
+                if (job.on_stderr_cb > 0 and .len(full_err) > job.err_pos) {
+                    var rem_e: str = std::strn::sub(full_err, job.err_pos, .len(full_err) - job.err_pos);
+                    var sid: int = lheap::intern_str([mut, bor]rt.vm, rem_e);
+                    var eargs: vec[lval::Value] = { lval::Value::Str(sid) };
+                    var _r1: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, job.on_stderr_cb, [bor]eargs);
+                } else {};
+                if (job.on_exit_cb > 0) {
+                    var s_out: int = lheap::intern_str([mut, bor]rt.vm, full_out);
+                    var s_err: int = lheap::intern_str([mut, bor]rt.vm, full_err);
+                    var args: vec[lval::Value] = { lval::Value::Int(code), lval::Value::Str(s_out), lval::Value::Str(s_err) };
+                    var _r2: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, job.on_exit_cb, [bor]args);
+                } else {};
+                if (job.watch_cb > 0) {
+                    var fire_it: bol = (not job.watch_dedupe) or self.wreg.check_cmd_dedupe(job.watch_id, full_out);
+                    if (fire_it) {
+                        var ev_t: int = lheap::table_new([mut, bor]rt.vm, 0, 8);
+                        var si: int = lheap::intern_str([mut, bor]rt.vm, job.watch_id);
+                        var se: int = lheap::intern_str([mut, bor]rt.vm, "command");
+                        var so: int = lheap::intern_str([mut, bor]rt.vm, full_out);
+                        var sr: int = lheap::intern_str([mut, bor]rt.vm, full_err);
+                        lheap::set_field_str([mut, bor]rt.vm, ev_t, "id", lval::Value::Str(si));
+                        lheap::set_field_str([mut, bor]rt.vm, ev_t, "event", lval::Value::Str(se));
+                        lheap::set_field_str([mut, bor]rt.vm, ev_t, "code", lval::Value::Int(code));
+                        lheap::set_field_str([mut, bor]rt.vm, ev_t, "stdout", lval::Value::Str(so));
+                        lheap::set_field_str([mut, bor]rt.vm, ev_t, "stderr", lval::Value::Str(sr));
+                        lheap::set_field_str([mut, bor]rt.vm, ev_t, "raw", lval::Value::Str(so));
+                        lheap::set_field_str([mut, bor]rt.vm, ev_t, "exists", lval::Value::Bool(true));
+                        var wargs: vec[lval::Value] = { lval::Value::Table(ev_t) };
+                        var _rw: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, job.watch_cb, [bor]wargs);
+                    } else {};
+                } else {};
+            } else {};
+        };
+        i = i + 1;
+    };
+    self.async_jobs = kept;
+    if (rt.active) {
+        self.sync_vm_only(rt, now_ms);
+        return lapi::drain_tx_from_vm([mut, bor]rt.vm);
+    } else {};
+    return tx::new_host_tx();
+};
+
+// Dispatch a received POSIX signal (SIGUSR1/SIGUSR2/SIGHUP) to Lua term.watch.signal callbacks.
+pro[exp] (LuaLiveEngine[mut, bor])handle_signal_vm(
+    signo: int,
+    rt[mut, bor]: config::LuaRuntime,
+    now_ms: int,
+): tx::HostTx = {
+    if (not rt.active) { return tx::new_host_tx(); } else {};
+    var fires: vec[lwatch::WatchFire] = self.wreg.collect_signal(signo);
+    if (.len(fires) == 0) { return tx::new_host_tx(); } else {};
+    var[mut] i: int = 0;
+    loop (i < .len(fires)) {
+        lapi::dispatch_watch_fire([mut, bor]rt.vm, fires[i]);
+        i = i + 1;
+    };
+    self.sync_vm_only(rt, now_ms);
+    return lapi::drain_tx_from_vm([mut, bor]rt.vm);
+};
+
+// Dispatch a received D-Bus signal into Lua term.watch.dbus callbacks.
+pro[exp] (LuaLiveEngine[mut, bor])handle_dbus_signal_vm(
+    iface: str,
+    member: str,
+    body: str,
+    rt[mut, bor]: config::LuaRuntime,
+    now_ms: int,
+): tx::HostTx = {
+    if (not rt.active) { return tx::new_host_tx(); } else {};
+    var fires: vec[lwatch::WatchFire] = self.wreg.collect_dbus(iface, member, body);
+    if (.len(fires) == 0) { return tx::new_host_tx(); } else {};
+    var[mut] i: int = 0;
+    loop (i < .len(fires)) {
+        lapi::dispatch_watch_fire([mut, bor]rt.vm, fires[i]);
+        i = i + 1;
+    };
+    self.sync_vm_only(rt, now_ms);
+    return lapi::drain_tx_from_vm([mut, bor]rt.vm);
+};

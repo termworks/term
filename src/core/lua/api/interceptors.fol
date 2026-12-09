@@ -1,0 +1,752 @@
+// Host interceptors (paste, key, mouse, drop, open_url, bell, notify, title_format, grid_layout, spawn_env)
+// plus Lua modal tables (term.modes), custom hint sources (term.hints.sources), open_actions, and dynamic overlays.
+
+typ[exp] TextInterceptOut: rec = {
+    vetoed: bol,
+    rewritten: bol,
+    text: str,
+};
+
+typ[exp] KeyInterceptOut: rec = {
+    vetoed: bol,
+    reply: str,
+};
+
+typ[exp] NotifyInterceptOut: rec = {
+    vetoed: bol,
+    title: str,
+    body: str,
+};
+
+typ[exp] GridLayoutOverride: rec = {
+    overridden: bol,
+    cols: int,
+    rows: int,
+    pad_left: int,
+    pad_top: int,
+    pad_right: int,
+    pad_bottom: int,
+};
+
+typ[exp] ModeKeyOut: rec = {
+    handled: bol,
+    exit_mode: bol,
+};
+
+typ[exp] LuaHintItem: rec = {
+    row: int,
+    col0: int,
+    col1: int,
+    text: str,
+};
+
+fun has_extra_hooks(v[bor]: lheap::Vm, name: str): bol = {
+    var reg: int = v.registry_table;
+    var ehv: lval::Value = lheap::table_raw_get_cstr(v, reg, "_TERM_EXTRA_HOOKS");
+    when ([bor]ehv) {
+        is (lval::Value::Table(ehtid)) {
+            var lv: lval::Value = lheap::table_raw_get_cstr(v, ehtid, name);
+            when ([bor]lv) {
+                is (lval::Value::Table(ltid)) {
+                    return lheap::table_raw_len(v, ltid) > 0;
+                }
+                * {}
+            };
+        }
+        * {}
+    };
+    return false;
+};
+
+// Intercept clipboard/selection paste before writing to PTY.
+pro[exp] intercept_paste(v[mut, bor]: lheap::Vm, raw_text: str, bracketed: bol, source: str): TextInterceptOut = {
+    if (not has_extra_hooks([bor]v, "paste")) {
+        return { vetoed = false, rewritten = false, text = raw_text };
+    } else {};
+    var ev_t: int = lheap::table_new(v, 0, 6);
+    set_str(v, ev_t, "text", raw_text);
+    lheap::set_field_str(v, ev_t, "bracketed", lval::Value::Bool(bracketed));
+    set_str(v, ev_t, "source", source);
+    var reg: int = v.registry_table;
+    var ehv: lval::Value = lheap::table_raw_get_cstr([bor]v, reg, "_TERM_EXTRA_HOOKS");
+    var[mut] cur: str = raw_text;
+    var[mut] rewr: bol = false;
+    when ([bor]ehv) {
+        is (lval::Value::Table(ehtid)) {
+            var lv: lval::Value = lheap::table_raw_get_cstr([bor]v, ehtid, "paste");
+            when ([bor]lv) {
+                is (lval::Value::Table(ltid)) {
+                    var n: int = lheap::table_raw_len([bor]v, ltid);
+                    var[mut] i: int = 1;
+                    loop (i <= n) {
+                        var ent: lval::Value = lheap::table_raw_get([bor]v, ltid, lval::Value::Int(i));
+                        when ([bor]ent) {
+                            is (lval::Value::Table(etid)) {
+                                var fn_v: lval::Value = lheap::table_raw_get_cstr([bor]v, etid, "fn");
+                                var args: vec[lval::Value] = { lval::Value::Table(ev_t) };
+                                var empty: vec[lval::Value] = {};
+                                var res: vec[lval::Value] = lvm::run_callable(v, fn_v, [bor]args, dispatch_live_or_std) || on(_e) { empty };
+                                if (.len(res) > 0) {
+                                    var r0: lval::Value = res[0];
+                                    when ([bor]r0) {
+                                        is (lval::Value::Str(sid)) {
+                                            cur = lheap::str_to_str([bor]v, sid);
+                                            rewr = true;
+                                            set_str(v, ev_t, "text", cur);
+                                        }
+                                        * {
+                                            var out: shooks::ProtoHookOutcome = lhooks::interpret_interceptor_return([bor]v, [bor]res);
+                                            if (out.decision == shooks::OUTCOME_SWALLOW) {
+                                                return { vetoed = true, rewritten = rewr, text = cur };
+                                            } else {};
+                                            if (out.decision == shooks::OUTCOME_REWRITE) {
+                                                cur = out.new_body;
+                                                rewr = true;
+                                                set_str(v, ev_t, "text", cur);
+                                            } else {};
+                                        }
+                                    };
+                                } else {};
+                            }
+                            * {}
+                        };
+                        i = i + 1;
+                    };
+                }
+                * {}
+            };
+        }
+        * {}
+    };
+    return { vetoed = false, rewritten = rewr, text = cur };
+};
+
+// Intercept key press before normal keybind/PTY dispatch.
+pro[exp] intercept_key(v[mut, bor]: lheap::Vm, evdev: int, mods: int, utf32: int, pressed: bol): KeyInterceptOut = {
+    if (not has_extra_hooks([bor]v, "key")) { return { vetoed = false, reply = "" }; } else {};
+    var ev_t: int = lheap::table_new(v, 0, 8);
+    lheap::set_field_str(v, ev_t, "evdev", lval::Value::Int(evdev));
+    lheap::set_field_str(v, ev_t, "mods", lval::Value::Int(mods));
+    lheap::set_field_str(v, ev_t, "codepoint", lval::Value::Int(utf32));
+    lheap::set_field_str(v, ev_t, "pressed", lval::Value::Bool(pressed));
+    if (utf32 > 0) { set_str(v, ev_t, "text", cp_to_utf8_str(utf32)); } else { set_str(v, ev_t, "text", ""); };
+    var out: shooks::ProtoHookOutcome = invoke_extra_hooks(v, "key", ev_t, true);
+    if (out.decision == shooks::OUTCOME_SWALLOW) {
+        return { vetoed = true, reply = out.reply };
+    } else {};
+    if (out.decision == shooks::OUTCOME_REWRITE and (.len(out.reply) > 0 or .len(out.new_body) > 0)) {
+        var[mut] rep: str = out.reply;
+        if (.len(rep) == 0) { rep = out.new_body; } else {};
+        return { vetoed = true, reply = rep };
+    } else {};
+    return { vetoed = false, reply = "" };
+};
+
+// Intercept mouse button press/release before default mouse handling.
+pro[exp] intercept_mouse(v[mut, bor]: lheap::Vm, button: int, col: int, row: int, mods: int, pressed: bol, clicks: int): bol = {
+    if (not has_extra_hooks([bor]v, "mouse")) { return false; } else {};
+    var ev_t: int = lheap::table_new(v, 0, 8);
+    lheap::set_field_str(v, ev_t, "button", lval::Value::Int(button));
+    lheap::set_field_str(v, ev_t, "col", lval::Value::Int(col));
+    lheap::set_field_str(v, ev_t, "row", lval::Value::Int(row));
+    lheap::set_field_str(v, ev_t, "mods", lval::Value::Int(mods));
+    lheap::set_field_str(v, ev_t, "pressed", lval::Value::Bool(pressed));
+    lheap::set_field_str(v, ev_t, "clicks", lval::Value::Int(clicks));
+    var out: shooks::ProtoHookOutcome = invoke_extra_hooks(v, "mouse", ev_t, true);
+    return out.decision == shooks::OUTCOME_SWALLOW;
+};
+
+// Intercept drag-and-drop payload.
+pro[exp] intercept_drop(v[mut, bor]: lheap::Vm, text: str, col: int, row: int): TextInterceptOut = {
+    if (not has_extra_hooks([bor]v, "drop")) { return { vetoed = false, rewritten = false, text = text }; } else {};
+    var ev_t: int = lheap::table_new(v, 0, 6);
+    set_str(v, ev_t, "text", text);
+    lheap::set_field_str(v, ev_t, "col", lval::Value::Int(col));
+    lheap::set_field_str(v, ev_t, "row", lval::Value::Int(row));
+    var out: shooks::ProtoHookOutcome = invoke_extra_hooks(v, "drop", ev_t, true);
+    if (out.decision == shooks::OUTCOME_SWALLOW) { return { vetoed = true, rewritten = false, text = text }; } else {};
+    if (out.decision == shooks::OUTCOME_REWRITE and .len(out.new_body) > 0) {
+        return { vetoed = false, rewritten = true, text = out.new_body };
+    } else {};
+    return { vetoed = false, rewritten = false, text = text };
+};
+
+// Check term.open_actions custom matchers and term.on.open_url interceptors.
+pro[exp] intercept_open_url(v[mut, bor]: lheap::Vm, url: str, cwd: str): TextInterceptOut = {
+    var reg: int = v.registry_table;
+    var mv: lval::Value = lheap::table_raw_get_cstr([bor]v, reg, "_TERM_MOD");
+    when ([bor]mv) {
+        is (lval::Value::Table(mtid)) {
+            var oav: lval::Value = lheap::table_raw_get_cstr([bor]v, mtid, "open_actions");
+            when ([bor]oav) {
+                is (lval::Value::Table(oatid)) {
+                    var[mut] k: lval::Value = lval::Value::Nil;
+                    var[mut] steps: int = 0;
+                    loop (steps < 64) {
+                        var nxt: lheap::NextPair = lheap::table_next([bor]v, oatid, k) || on(_) { api_empty_next() };
+                        if (not nxt.found) { break; } else {};
+                        k = nxt.key;
+                        when ([bor]nxt.value) {
+                            is (lval::Value::Table(stid)) {
+                                var pv: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "protocol");
+                                var ev: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "ext");
+                                var patv: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "pattern");
+                                var proto: str = lval_str([bor]v, [bor]pv, "");
+                                var ext: str = lval_str([bor]v, [bor]ev, "");
+                                var pat: str = lval_str([bor]v, [bor]patv, "");
+                                var[mut] ok_m: bol = true;
+                                if (.len(proto) > 0 and not std::strn::starts_with(url, proto + "://")) { ok_m = false; } else {};
+                                if (.len(ext) > 0 and not std::strn::ends_with(std::strn::to_lower(url), "." + std::strn::to_lower(ext))) { ok_m = false; } else {};
+                                if (.len(pat) > 0 and not std::strn::contains(url, pat) and not ldata::glob_match(pat, url)) { ok_m = false; } else {};
+                                if (ok_m) {
+                                    var act_v: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "action");
+                                    if (not lval::is_nil([bor]act_v)) {
+                                        var uev: int = lheap::table_new(v, 0, 4);
+                                        set_str(v, uev, "url", url);
+                                        set_str(v, uev, "cwd", cwd);
+                                        var usid: int = lheap::intern_str(v, url);
+                                        var cargs: vec[lval::Value] = { lval::Value::Str(usid), lval::Value::Table(uev) };
+                                        var empty: vec[lval::Value] = {};
+                                        var res: vec[lval::Value] = lvm::run_callable(v, act_v, [bor]cargs, dispatch_live_or_std) || on(_e) { empty };
+                                        if (.len(res) == 0) {
+                                            return { vetoed = true, rewritten = false, text = url };
+                                        } else {
+                                            var o: shooks::ProtoHookOutcome = lhooks::interpret_interceptor_return([bor]v, [bor]res);
+                                            if (o.decision == shooks::OUTCOME_SWALLOW or lval_bol([bor]res[0], true)) {
+                                                return { vetoed = true, rewritten = false, text = url };
+                                            } else {};
+                                        };
+                                    } else {};
+                                } else {};
+                            }
+                            * {}
+                        };
+                        steps = steps + 1;
+                    };
+                }
+                * {}
+            };
+        }
+        * {}
+    };
+
+    if (not has_extra_hooks([bor]v, "open_url")) { return { vetoed = false, rewritten = false, text = url }; } else {};
+    var ev_t: int = lheap::table_new(v, 0, 4);
+    set_str(v, ev_t, "url", url);
+    set_str(v, ev_t, "cwd", cwd);
+    var out: shooks::ProtoHookOutcome = invoke_extra_hooks(v, "open_url", ev_t, true);
+    if (out.decision == shooks::OUTCOME_SWALLOW) { return { vetoed = true, rewritten = false, text = url }; } else {};
+    if (out.decision == shooks::OUTCOME_REWRITE and .len(out.new_body) > 0) {
+        return { vetoed = false, rewritten = true, text = out.new_body };
+    } else {};
+    return { vetoed = false, rewritten = false, text = url };
+};
+
+// Intercept terminal BEL before audio/visual/alert bell actions.
+pro[exp] intercept_bell(v[mut, bor]: lheap::Vm, focused: bol, cwd: str, title: str): bol = {
+    if (not has_extra_hooks([bor]v, "bell")) { return false; } else {};
+    var ev_t: int = lheap::table_new(v, 0, 4);
+    lheap::set_field_str(v, ev_t, "focused", lval::Value::Bool(focused));
+    set_str(v, ev_t, "cwd", cwd);
+    set_str(v, ev_t, "title", title);
+    var out: shooks::ProtoHookOutcome = invoke_extra_hooks(v, "bell", ev_t, true);
+    return out.decision == shooks::OUTCOME_SWALLOW;
+};
+
+// Intercept OSC 9 / 99 / 777 desktop notification before D-Bus dispatch.
+pro[exp] intercept_notify(v[mut, bor]: lheap::Vm, title: str, body: str, urgency: int, id: str): NotifyInterceptOut = {
+    if (not has_extra_hooks([bor]v, "notify")) {
+        return { vetoed = false, title = title, body = body };
+    } else {};
+    var ev_t: int = lheap::table_new(v, 0, 6);
+    set_str(v, ev_t, "title", title);
+    set_str(v, ev_t, "body", body);
+    lheap::set_field_str(v, ev_t, "urgency", lval::Value::Int(urgency));
+    set_str(v, ev_t, "id", id);
+    var out: shooks::ProtoHookOutcome = invoke_extra_hooks(v, "notify", ev_t, true);
+    if (out.decision == shooks::OUTCOME_SWALLOW) { return { vetoed = true, title = title, body = body }; } else {};
+    var[mut] nb: str = body;
+    if (out.decision == shooks::OUTCOME_REWRITE and .len(out.new_body) > 0) { nb = out.new_body; } else {};
+    return { vetoed = false, title = title, body = nb };
+};
+
+// Format window title through term.on.title_format hooks.
+pro[exp] intercept_title_format(v[mut, bor]: lheap::Vm, raw_title: str, cwd: str, cols: int, rows: int): str = {
+    if (not has_extra_hooks([bor]v, "title_format")) { return raw_title; } else {};
+    var reg: int = v.registry_table;
+    var ehv: lval::Value = lheap::table_raw_get_cstr([bor]v, reg, "_TERM_EXTRA_HOOKS");
+    var[mut] cur: str = raw_title;
+    when ([bor]ehv) {
+        is (lval::Value::Table(ehtid)) {
+            var lv: lval::Value = lheap::table_raw_get_cstr([bor]v, ehtid, "title_format");
+            when ([bor]lv) {
+                is (lval::Value::Table(ltid)) {
+                    var n: int = lheap::table_raw_len([bor]v, ltid);
+                    var[mut] i: int = 1;
+                    loop (i <= n) {
+                        var ent: lval::Value = lheap::table_raw_get([bor]v, ltid, lval::Value::Int(i));
+                        when ([bor]ent) {
+                            is (lval::Value::Table(etid)) {
+                                var fn_v: lval::Value = lheap::table_raw_get_cstr([bor]v, etid, "fn");
+                                var ev_t: int = lheap::table_new(v, 0, 6);
+                                set_str(v, ev_t, "title", cur);
+                                set_str(v, ev_t, "cwd", cwd);
+                                lheap::set_field_str(v, ev_t, "cols", lval::Value::Int(cols));
+                                lheap::set_field_str(v, ev_t, "rows", lval::Value::Int(rows));
+                                var args: vec[lval::Value] = { lval::Value::Table(ev_t) };
+                                var empty: vec[lval::Value] = {};
+                                var res: vec[lval::Value] = lvm::run_callable(v, fn_v, [bor]args, dispatch_live_or_std) || on(_e) { empty };
+                                if (.len(res) > 0) {
+                                    when ([bor]res[0]) {
+                                        is (lval::Value::Str(sid)) { cur = lheap::str_to_str([bor]v, sid); }
+                                        is (lval::Value::Table(rtid)) {
+                                            var tv: lval::Value = lheap::table_raw_get_cstr([bor]v, rtid, "title");
+                                            var ts: str = lval_str([bor]v, [bor]tv, "");
+                                            if (.len(ts) > 0) { cur = ts; } else {};
+                                        }
+                                        * {}
+                                    };
+                                } else {};
+                            }
+                            * {}
+                        };
+                        i = i + 1;
+                    };
+                }
+                * {}
+            };
+        }
+        * {}
+    };
+    return cur;
+};
+
+// Allow term.on.grid_layout hooks to customize final grid cols/rows and pixel padding.
+pro[exp] intercept_grid_layout(
+    v[mut, bor]: lheap::Vm,
+    fb_w: int,
+    fb_h: int,
+    cell_w: int,
+    cell_h: int,
+    cols: int,
+    rows: int,
+    pad_l: int,
+    pad_t: int,
+    pad_r: int,
+    pad_b: int,
+): GridLayoutOverride = {
+    var base_out: GridLayoutOverride = {
+        overridden = false, cols = cols, rows = rows,
+        pad_left = pad_l, pad_top = pad_t, pad_right = pad_r, pad_bottom = pad_b,
+    };
+    if (not has_extra_hooks([bor]v, "grid_layout")) { return base_out; } else {};
+    var reg: int = v.registry_table;
+    var ehv: lval::Value = lheap::table_raw_get_cstr([bor]v, reg, "_TERM_EXTRA_HOOKS");
+    var[mut] out: GridLayoutOverride = base_out;
+    when ([bor]ehv) {
+        is (lval::Value::Table(ehtid)) {
+            var lv: lval::Value = lheap::table_raw_get_cstr([bor]v, ehtid, "grid_layout");
+            when ([bor]lv) {
+                is (lval::Value::Table(ltid)) {
+                    var n: int = lheap::table_raw_len([bor]v, ltid);
+                    var[mut] i: int = 1;
+                    loop (i <= n) {
+                        var ent: lval::Value = lheap::table_raw_get([bor]v, ltid, lval::Value::Int(i));
+                        when ([bor]ent) {
+                            is (lval::Value::Table(etid)) {
+                                var fn_v: lval::Value = lheap::table_raw_get_cstr([bor]v, etid, "fn");
+                                var ev_t: int = lheap::table_new(v, 0, 12);
+                                lheap::set_field_str(v, ev_t, "fb_w", lval::Value::Int(fb_w));
+                                lheap::set_field_str(v, ev_t, "fb_h", lval::Value::Int(fb_h));
+                                lheap::set_field_str(v, ev_t, "cell_w", lval::Value::Int(cell_w));
+                                lheap::set_field_str(v, ev_t, "cell_h", lval::Value::Int(cell_h));
+                                lheap::set_field_str(v, ev_t, "cols", lval::Value::Int(out.cols));
+                                lheap::set_field_str(v, ev_t, "rows", lval::Value::Int(out.rows));
+                                lheap::set_field_str(v, ev_t, "pad_left", lval::Value::Int(out.pad_left));
+                                lheap::set_field_str(v, ev_t, "pad_top", lval::Value::Int(out.pad_top));
+                                lheap::set_field_str(v, ev_t, "pad_right", lval::Value::Int(out.pad_right));
+                                lheap::set_field_str(v, ev_t, "pad_bottom", lval::Value::Int(out.pad_bottom));
+                                var args: vec[lval::Value] = { lval::Value::Table(ev_t) };
+                                var empty: vec[lval::Value] = {};
+                                var res: vec[lval::Value] = lvm::run_callable(v, fn_v, [bor]args, dispatch_live_or_std) || on(_e) { empty };
+                                if (.len(res) > 0) {
+                                    when ([bor]res[0]) {
+                                        is (lval::Value::Table(rtid)) {
+                                            out.overridden = true;
+                                            out.cols = .max(2, lval_int([bor]lheap::table_raw_get_cstr([bor]v, rtid, "cols"), out.cols));
+                                            out.rows = .max(1, lval_int([bor]lheap::table_raw_get_cstr([bor]v, rtid, "rows"), out.rows));
+                                            out.pad_left = .max(0, lval_int([bor]lheap::table_raw_get_cstr([bor]v, rtid, "pad_left"), out.pad_left));
+                                            out.pad_top = .max(0, lval_int([bor]lheap::table_raw_get_cstr([bor]v, rtid, "pad_top"), out.pad_top));
+                                            out.pad_right = .max(0, lval_int([bor]lheap::table_raw_get_cstr([bor]v, rtid, "pad_right"), out.pad_right));
+                                            out.pad_bottom = .max(0, lval_int([bor]lheap::table_raw_get_cstr([bor]v, rtid, "pad_bottom"), out.pad_bottom));
+                                        }
+                                        * {}
+                                    };
+                                } else {};
+                            }
+                            * {}
+                        };
+                        i = i + 1;
+                    };
+                }
+                * {}
+            };
+        }
+        * {}
+    };
+    return out;
+};
+
+// Allow term.on.spawn_env hooks to add or override child process environment variables.
+pro[exp] intercept_spawn_env(v[mut, bor]: lheap::Vm, env_in[bor]: vec[str]): vec[str] = {
+    if (not has_extra_hooks([bor]v, "spawn_env")) { return env_in; } else {};
+    var env_t: int = lheap::table_new(v, 0, .len(env_in) + 8);
+    var[mut] ei: int = 0;
+    loop (ei < .len(env_in)) {
+        var entry: str = env_in[ei];
+        var eq: int = std::strn::find(entry, "=");
+        if (eq > 0) {
+            set_str(v, env_t, std::strn::sub(entry, 0, eq), std::strn::sub(entry, eq + 1, .len(entry) - eq - 1));
+        } else {};
+        ei = ei + 1;
+    };
+    var _o: shooks::ProtoHookOutcome = invoke_extra_hooks(v, "spawn_env", env_t, false);
+    var[mut] out: vec[str] = {};
+    var[mut] k: lval::Value = lval::Value::Nil;
+    var[mut] steps: int = 0;
+    loop (steps < 512) {
+        var nxt: lheap::NextPair = lheap::table_next([bor]v, env_t, k) || on(_) { api_empty_next() };
+        if (not nxt.found) { break; } else {};
+        k = nxt.key;
+        var ks: str = lval_str([bor]v, [bor]k, "");
+        if (.len(ks) > 0 and not lval::is_nil([bor]nxt.value)) {
+            out.push(ks + "=" + lua_val_to_kv_flat([bor]v, [bor]nxt.value));
+        } else {};
+        steps = steps + 1;
+    };
+    return out;
+};
+
+// Fire a lightweight lifecycle/notification hook (before_reload, reload, dpi_change, selection, tick, quit).
+pro[exp] fire_lifecycle_hook(v[mut, bor]: lheap::Vm, name: str, s_key: str, s_val: str, i_key: str, i_val: int): non = {
+    if (not has_extra_hooks([bor]v, name)) { return; } else {};
+    var ev_t: int = lheap::table_new(v, 0, 4);
+    if (.len(s_key) > 0) { set_str(v, ev_t, s_key, s_val); } else {};
+    if (.len(i_key) > 0) { lheap::set_field_str(v, ev_t, i_key, lval::Value::Int(i_val)); } else {};
+    var _o: shooks::ProtoHookOutcome = invoke_extra_hooks(v, name, ev_t, false);
+    return;
+};
+
+// Dispatch a key press into an active Lua modal table registered under term.modes[name].
+pro[exp] dispatch_lua_mode_key(
+    v[mut, bor]: lheap::Vm,
+    mode_name: str,
+    evdev: int,
+    mods: int,
+    utf32: int,
+): ModeKeyOut = {
+    if (.len(mode_name) == 0) { return { handled = false, exit_mode = false }; } else {};
+    var reg: int = v.registry_table;
+    var mv: lval::Value = lheap::table_raw_get_cstr([bor]v, reg, "_TERM_MODES");
+    when ([bor]mv) {
+        is (lval::Value::Table(mtid)) {
+            var spec_v: lval::Value = lheap::table_raw_get_cstr([bor]v, mtid, mode_name);
+            when ([bor]spec_v) {
+                is (lval::Value::Table(stid)) {
+                    var[mut] key_name: str = "";
+                    if (utf32 >= 32 and utf32 < 127) { key_name = cp_to_utf8_str(utf32); } else {};
+                    if (evdev == 1) { key_name = "escape"; } else {};
+                    if (evdev == 28) { key_name = "enter"; } else {};
+                    if (evdev == 15) { key_name = "tab"; } else {};
+                    if (evdev == 14) { key_name = "backspace"; } else {};
+                    var[mut] full_spec: str = "";
+                    if (.bit_and(mods, 2) != 0) { full_spec = full_spec + "ctrl+"; } else {};
+                    if (.bit_and(mods, 4) != 0) { full_spec = full_spec + "alt+"; } else {};
+                    if (.bit_and(mods, 1) != 0 and .len(key_name) > 1) { full_spec = full_spec + "shift+"; } else {};
+                    full_spec = full_spec + key_name;
+
+                    var ev_t: int = lheap::table_new(v, 0, 6);
+                    lheap::set_field_str(v, ev_t, "evdev", lval::Value::Int(evdev));
+                    lheap::set_field_str(v, ev_t, "mods", lval::Value::Int(mods));
+                    lheap::set_field_str(v, ev_t, "codepoint", lval::Value::Int(utf32));
+                    set_str(v, ev_t, "key", full_spec);
+                    var args: vec[lval::Value] = { lval::Value::Table(ev_t) };
+                    var empty: vec[lval::Value] = {};
+
+                    var kv: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "keys");
+                    when ([bor]kv) {
+                        is (lval::Value::Table(ktid)) {
+                            var[mut] fn_v: lval::Value = lheap::table_raw_get_cstr([bor]v, ktid, full_spec);
+                            if (lval::is_nil([bor]fn_v) and full_spec == "escape") {
+                                fn_v = lheap::table_raw_get_cstr([bor]v, ktid, "esc");
+                            } else {};
+                            if (not lval::is_nil([bor]fn_v)) {
+                                var res: vec[lval::Value] = lvm::run_callable(v, fn_v, [bor]args, dispatch_live_or_std) || on(_e) { empty };
+                                var ex: bol = (.len(res) > 0 and lval_str([bor]v, [bor]res[0], "") == "exit");
+                                return { handled = true, exit_mode = ex };
+                            } else {};
+                        }
+                        * {}
+                    };
+                    var ok_v: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "on_key");
+                    if (not lval::is_nil([bor]ok_v)) {
+                        var res: vec[lval::Value] = lvm::run_callable(v, ok_v, [bor]args, dispatch_live_or_std) || on(_e) { empty };
+                        if (.len(res) > 0) {
+                            var ex: bol = lval_str([bor]v, [bor]res[0], "") == "exit";
+                            return { handled = true, exit_mode = ex };
+                        } else {};
+                    } else {};
+                    if (evdev == 1) { return { handled = true, exit_mode = true }; } else {};
+                    return { handled = true, exit_mode = false };
+                }
+                * {}
+            };
+        }
+        * {}
+    };
+    return { handled = false, exit_mode = false };
+};
+
+// Evaluate custom term.hints.sources[name] provider returning row/col spans.
+pro[exp] collect_lua_hint_matches(v[mut, bor]: lheap::Vm, source_name: str, lines[bor]: vec[str]): vec[LuaHintItem] = {
+    var[mut] out: vec[LuaHintItem] = {};
+    if (.len(source_name) == 0) { return out; } else {};
+    var reg: int = v.registry_table;
+    var mv: lval::Value = lheap::table_raw_get_cstr([bor]v, reg, "_TERM_MOD");
+    when ([bor]mv) {
+        is (lval::Value::Table(mtid)) {
+            var hv: lval::Value = lheap::table_raw_get_cstr([bor]v, mtid, "hints");
+            when ([bor]hv) {
+                is (lval::Value::Table(htid)) {
+                    var sv: lval::Value = lheap::table_raw_get_cstr([bor]v, htid, "sources");
+                    when ([bor]sv) {
+                        is (lval::Value::Table(stid)) {
+                            var src_v: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, source_name);
+                            when ([bor]src_v) {
+                                is (lval::Value::Table(etid)) {
+                                    var fn_v: lval::Value = lheap::table_raw_get_cstr([bor]v, etid, "match");
+                                    if (not lval::is_nil([bor]fn_v)) {
+                                        var lt: int = lheap::table_new(v, .len(lines), 0);
+                                        var[mut] li: int = 0;
+                                        loop (li < .len(lines)) {
+                                            var lsid: int = lheap::intern_str(v, lines[li]);
+                                            var _s: int = lheap::table_raw_set(v, lt, lval::Value::Int(li + 1), lval::Value::Str(lsid)) || on(_) { 0 };
+                                            li = li + 1;
+                                        };
+                                        var args: vec[lval::Value] = { lval::Value::Table(lt) };
+                                        var empty: vec[lval::Value] = {};
+                                        var res: vec[lval::Value] = lvm::run_callable(v, fn_v, [bor]args, dispatch_live_or_std) || on(_e) { empty };
+                                        if (.len(res) > 0) {
+                                            when ([bor]res[0]) {
+                                                is (lval::Value::Table(rtid)) {
+                                                    var rn: int = lheap::table_raw_len([bor]v, rtid);
+                                                    var[mut] ri: int = 1;
+                                                    loop (ri <= rn) {
+                                                        var iv: lval::Value = lheap::table_raw_get([bor]v, rtid, lval::Value::Int(ri));
+                                                        when ([bor]iv) {
+                                                            is (lval::Value::Table(itid)) {
+                                                                var f_r: lval::Value = lheap::table_raw_get_cstr([bor]v, itid, "row");
+                                                                var f_c0: lval::Value = lheap::table_raw_get_cstr([bor]v, itid, "col0");
+                                                                var f_c1: lval::Value = lheap::table_raw_get_cstr([bor]v, itid, "col1");
+                                                                var f_tx: lval::Value = lheap::table_raw_get_cstr([bor]v, itid, "text");
+                                                                out.push({
+                                                                    row = lval_int([bor]f_r, 0),
+                                                                    col0 = lval_int([bor]f_c0, 0),
+                                                                    col1 = lval_int([bor]f_c1, 0),
+                                                                    text = lval_str([bor]v, [bor]f_tx, ""),
+                                                                });
+                                                            }
+                                                            * {}
+                                                        };
+                                                        ri = ri + 1;
+                                                    };
+                                                }
+                                                * {}
+                                            };
+                                        } else {};
+                                    } else {
+                                        var pat_v: lval::Value = lheap::table_raw_get_cstr([bor]v, etid, "pattern");
+                                        var pat_s: str = lval_str([bor]v, [bor]pat_v, "");
+                                        if (.len(pat_s) > 0) {
+                                            var rx: grid::RegexProg = grid::regex_compile(pat_s, false);
+                                            if (rx.valid) {
+                                                var[mut] r: int = 0;
+                                                loop (r < .len(lines)) {
+                                                    var lbs: vec[u8] = .str_bytes(lines[r]);
+                                                    var[mut] li: vec[int] = {};
+                                                    var[mut] bi: int = 0;
+                                                    loop (bi < .len(lbs)) { var b: int = .widen(lbs[bi]); li.push(b); bi = bi + 1; };
+                                                    var hits: vec[int] = grid::regex_find_all([bor]rx, [bor]li, 32);
+                                                    var[mut] hi: int = 0;
+                                                    loop (hi + 1 < .len(hits)) {
+                                                        var pos: int = hits[hi];
+                                                        var mlen: int = hits[hi + 1];
+                                                        out.push({ row = r, col0 = pos, col1 = pos + mlen - 1, text = std::strn::sub(lines[r], pos, mlen) });
+                                                        hi = hi + 2;
+                                                    };
+                                                    r = r + 1;
+                                                };
+                                            } else {};
+                                        } else {};
+                                    };
+                                }
+                                * {}
+                            };
+                        }
+                        * {}
+                    };
+                }
+                * {}
+            };
+        }
+        * {}
+    };
+    return out;
+};
+
+// Re-evaluate dynamic overlay.render(snap) functions registered in term.ui.overlays.
+pro[exp] refresh_dynamic_overlays(v[mut, bor]: lheap::Vm, ui_st[mut, bor]: ui::LuaUiState): bol = {
+    var reg: int = v.registry_table;
+    var ov: lval::Value = lheap::table_raw_get_cstr([bor]v, reg, "_TERM_OVERLAY_SPECS");
+    var snap_v: lval::Value = lheap::table_raw_get_cstr([bor]v, reg, "_TERM_SNAP");
+    var[mut] changed: bol = false;
+    when ([bor]ov) {
+        is (lval::Value::Table(otid)) {
+            var[mut] k: lval::Value = lval::Value::Nil;
+            var[mut] steps: int = 0;
+            loop (steps < 64) {
+                var nxt: lheap::NextPair = lheap::table_next([bor]v, otid, k) || on(_) { api_empty_next() };
+                if (not nxt.found) { break; } else {};
+                k = nxt.key;
+                var id_s: str = lval_str([bor]v, [bor]k, "");
+                when ([bor]nxt.value) {
+                    is (lval::Value::Table(stid)) {
+                        var rfn: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "render");
+                        if (not lval::is_nil([bor]rfn)) {
+                            var args: vec[lval::Value] = { snap_v };
+                            var empty: vec[lval::Value] = {};
+                            var res: vec[lval::Value] = lvm::run_callable(v, rfn, [bor]args, dispatch_live_or_std) || on(_e) { empty };
+                            if (.len(res) > 0) {
+                                var[mut] new_txt: str = "";
+                                var[mut] vis: bol = true;
+                                when ([bor]res[0]) {
+                                    is (lval::Value::Nil) { vis = false; }
+                                    is (lval::Value::Bool(b)) { vis = b; }
+                                    is (lval::Value::Str(sid)) { new_txt = lheap::str_to_str([bor]v, sid); }
+                                    is (lval::Value::Table(rtid)) {
+                                        var f_nt: lval::Value = lheap::table_raw_get_cstr([bor]v, rtid, "text");
+                                        var f_vi: lval::Value = lheap::table_raw_get_cstr([bor]v, rtid, "visible");
+                                        new_txt = lval_str([bor]v, [bor]f_nt, "");
+                                        vis = lval_bol([bor]f_vi, true);
+                                    }
+                                    * {}
+                                };
+                                var[mut] oi: int = 0;
+                                loop (oi < .len(ui_st.overlays)) {
+                                    if (ui_st.overlays[oi].id == id_s) {
+                                        if (ui_st.overlays[oi].text != new_txt or ui_st.overlays[oi].visible != vis) {
+                                            var[mut] cur_ov: ui::LuaOverlay = ui_st.overlays[oi];
+                                            cur_ov.text = new_txt;
+                                            cur_ov.visible = vis;
+                                            ui_st.upsert_overlay(cur_ov);
+                                            changed = true;
+                                        } else {};
+                                        break;
+                                    } else {};
+                                    oi = oi + 1;
+                                };
+                            } else {};
+                        } else {};
+                    }
+                    * {}
+                };
+                steps = steps + 1;
+            };
+        }
+        * {}
+    };
+    return changed;
+};
+
+// Read or write term.state[key] for term.live RPC 'state' verb (fires term.on.state listeners on write).
+pro[exp] rpc_handle_state(v[mut, bor]: lheap::Vm, key: str, has_val: bol, val_json: str): str = {
+    var reg: int = v.registry_table;
+    var sv: lval::Value = lheap::table_raw_get_cstr([bor]v, reg, "_TERM_STATE_STORE");
+    when ([bor]sv) {
+        is (lval::Value::Table(stid)) {
+            if (.len(key) == 0) {
+                return ldata::lval_to_json([bor]v, [bor]sv, 0);
+            } else {};
+            if (has_val) {
+                var parsed: ldata::JsonDecodeResult = ldata::json_decode_to_lval(v, val_json);
+                var old_v: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, key);
+                var new_v: lval::Value = parsed.val;
+                lheap::set_field_str(v, stid, key, new_v);
+                var lsv: lval::Value = lheap::table_raw_get_cstr([bor]v, reg, "_TERM_STATE_LISTENERS");
+                when ([bor]lsv) {
+                    is (lval::Value::Table(ltid)) {
+                        var ev_t: int = lheap::table_new(v, 0, 4);
+                        set_str(v, ev_t, "key", key);
+                        lheap::set_field_str(v, ev_t, "old", old_v);
+                        lheap::set_field_str(v, ev_t, "new", new_v);
+                        var cargs: vec[lval::Value] = { lval::Value::Table(ev_t) };
+                        var empty: vec[lval::Value] = {};
+                        var kv_l: lval::Value = lheap::table_raw_get_cstr([bor]v, ltid, key);
+                        when ([bor]kv_l) {
+                            is (lval::Value::Table(kl)) {
+                                var kn: int = lheap::table_raw_len([bor]v, kl);
+                                var[mut] ki: int = 1;
+                                loop (ki <= kn) {
+                                    var fn_v: lval::Value = lheap::table_raw_get([bor]v, kl, lval::Value::Int(ki));
+                                    var _r: vec[lval::Value] = lvm::run_callable(v, fn_v, [bor]cargs, dispatch_live_or_std) || on(_e) { empty };
+                                    ki = ki + 1;
+                                };
+                            }
+                            * {}
+                        };
+                        var any_l: lval::Value = lheap::table_raw_get_cstr([bor]v, ltid, "*");
+                        when ([bor]any_l) {
+                            is (lval::Value::Table(al)) {
+                                var an: int = lheap::table_raw_len([bor]v, al);
+                                var[mut] ai: int = 1;
+                                loop (ai <= an) {
+                                    var fn_v: lval::Value = lheap::table_raw_get([bor]v, al, lval::Value::Int(ai));
+                                    var _r: vec[lval::Value] = lvm::run_callable(v, fn_v, [bor]cargs, dispatch_live_or_std) || on(_e) { empty };
+                                    ai = ai + 1;
+                                };
+                            }
+                            * {}
+                        };
+                    }
+                    * {}
+                };
+                return ldata::lval_to_json([bor]v, [bor]new_v, 0);
+            } else {
+                var cur_v: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, key);
+                return ldata::lval_to_json([bor]v, [bor]cur_v, 0);
+            };
+        }
+        * {}
+    };
+    return "null";
+};
+
+// Read requested text extent ('screen', 'all', 'selection', 'last_cmd_output') from synced VM screen table.
+fun[exp] rpc_read_screen_text(v[bor]: lheap::Vm, extent: str, sel_fallback: str): str = {
+    if (extent == "selection") { return sel_fallback; } else {};
+    var reg: int = v.registry_table;
+    var sv: lval::Value = lheap::table_raw_get_cstr(v, reg, "_TERM_SCREEN");
+    when ([bor]sv) {
+        is (lval::Value::Table(stid)) {
+            if (extent == "all") {
+                return lval_str(v, [bor]lheap::table_raw_get_cstr(v, stid, "all_plain"), sel_fallback);
+            } else {};
+            if (extent == "last_cmd_output" or extent == "last_non_empty_output") {
+                return lval_str(v, [bor]lheap::table_raw_get_cstr(v, stid, "last_cmd_output"), "");
+            } else {};
+            return lval_str(v, [bor]lheap::table_raw_get_cstr(v, stid, "screen_plain"), sel_fallback);
+        }
+        * {}
+    };
+    return sel_fallback;
+};

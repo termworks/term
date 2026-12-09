@@ -52,9 +52,30 @@ typ[exp] BridgeEffects: rec = {
     notify_urgency: int,
     spawn_progs: vec[str],
     spawn_args: vec[vec[str]],
+    spawn_cwds: vec[str],
+    spawn_exit_cbs: vec[int],
+    spawn_stdout_cbs: vec[int],
+    spawn_stderr_cbs: vec[int],
     run_actions: vec[str],
     run_action_args: vec[str],
+    shader_uniform_names: vec[str],
+    shader_uniform_vals: vec[str],
+    shader_reload_req: bol,
     screenshot_path: str,
+};
+
+typ[exp] AsyncJob: rec = {
+    pid: int,
+    out_path: str,
+    err_path: str,
+    out_pos: int,
+    err_pos: int,
+    on_stdout_cb: int,
+    on_stderr_cb: int,
+    on_exit_cb: int,
+    watch_id: str,
+    watch_cb: int,
+    watch_dedupe: bol,
 };
 
 typ[exp] LuaLiveEngine: rec = {
@@ -65,10 +86,13 @@ typ[exp] LuaLiveEngine: rec = {
     ui_st: lui::LuaUiState,
     layout_adj: layout::LayoutAdjust,
     rpc_srv: lrpc::LiveRpcServer,
+    async_jobs: vec[AsyncJob],
+    job_seq: int,
     last_proc: proc::ProcSnapshot,
     base_cfg: app::Config,
     timer_fd: int,
     last_proc_ms: int,
+    last_tick_ms: int,
     pid: int,
     active: bol,
 };
@@ -107,8 +131,15 @@ fun[exp] empty_bridge_effects(): BridgeEffects = {
         notify_urgency = 1,
         spawn_progs = {},
         spawn_args = {},
+        spawn_cwds = {},
+        spawn_exit_cbs = {},
+        spawn_stdout_cbs = {},
+        spawn_stderr_cbs = {},
         run_actions = {},
         run_action_args = {},
+        shader_uniform_names = {},
+        shader_uniform_vals = {},
+        shader_reload_req = false,
         screenshot_path = "",
     };
 };
@@ -152,6 +183,10 @@ pro[exp] (BridgeEffects[mut, bor])merge(other: BridgeEffects): non = {
     loop (i < .len(other.spawn_progs)) {
         self.spawn_progs.push(other.spawn_progs[i]);
         self.spawn_args.push(other.spawn_args[i]);
+        if (i < .len(other.spawn_cwds)) { self.spawn_cwds.push(other.spawn_cwds[i]); } else { self.spawn_cwds.push(""); };
+        if (i < .len(other.spawn_exit_cbs)) { self.spawn_exit_cbs.push(other.spawn_exit_cbs[i]); } else { self.spawn_exit_cbs.push(0); };
+        if (i < .len(other.spawn_stdout_cbs)) { self.spawn_stdout_cbs.push(other.spawn_stdout_cbs[i]); } else { self.spawn_stdout_cbs.push(0); };
+        if (i < .len(other.spawn_stderr_cbs)) { self.spawn_stderr_cbs.push(other.spawn_stderr_cbs[i]); } else { self.spawn_stderr_cbs.push(0); };
         i = i + 1;
     };
     i = 0;
@@ -160,6 +195,13 @@ pro[exp] (BridgeEffects[mut, bor])merge(other: BridgeEffects): non = {
         self.run_action_args.push(other.run_action_args[i]);
         i = i + 1;
     };
+    i = 0;
+    loop (i < .len(other.shader_uniform_names) and i < .len(other.shader_uniform_vals)) {
+        self.shader_uniform_names.push(other.shader_uniform_names[i]);
+        self.shader_uniform_vals.push(other.shader_uniform_vals[i]);
+        i = i + 1;
+    };
+    if (other.shader_reload_req) { self.shader_reload_req = true; } else {};
     if (.len(other.screenshot_path) > 0) { self.screenshot_path = other.screenshot_path; } else {};
     return;
 };
@@ -202,10 +244,13 @@ pro[exp] init_live_engine(
         ui_st = lui::new_lua_ui_state(),
         layout_adj = ladj,
         rpc_srv = [mov]rpc_srv,
+        async_jobs = {},
+        job_seq = 1,
         last_proc = proc::empty_proc_snapshot(),
         base_cfg = base_cfg,
         timer_fd = tfd,
         last_proc_ms = 0,
+        last_tick_ms = 0,
         pid = pid,
         active = rt.active,
     };
@@ -216,6 +261,18 @@ pro[exp] init_live_engine(
 pro[exp] (LuaLiveEngine[mut, bor])close(): non = {
     self.wreg.close();
     self.rpc_srv.close();
+    var[mut] ji: int = 0;
+    loop (ji < .len(self.async_jobs)) {
+        var aj: AsyncJob = self.async_jobs[ji];
+        if (.len(aj.out_path) > 0 and .file_exists(aj.out_path)) {
+            var _r1: int = std::os::shell("rm -f '" + aj.out_path + "'");
+        } else {};
+        if (.len(aj.err_path) > 0 and .file_exists(aj.err_path)) {
+            var _r2: int = std::os::shell("rm -f '" + aj.err_path + "'");
+        } else {};
+        ji = ji + 1;
+    };
+    self.async_jobs = {};
     if (self.timer_fd >= 0) {
         var _cl: int = std::unix::close(self.timer_fd);
         self.timer_fd = -1;

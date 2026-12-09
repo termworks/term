@@ -183,7 +183,34 @@ pro[exp] sync_watches_from_vm(v[mut, bor]: lheap::Vm, wreg[mut, bor]: lwatch::Wa
                             var im_v: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "immediate");
                             var pa_v: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "paused");
                             var iv_v: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "interval_ms");
+                            var sg_v: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "signal");
+                            var av_v: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "argv");
+                            var di_v: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "dbus_iface");
+                            var dm_v: lval::Value = lheap::table_raw_get_cstr([bor]v, stid, "dbus_member");
                             var path_s: str = lval_str([bor]v, [bor]p_v, "");
+                            var sig_s: str = std::strn::to_upper(lval_str([bor]v, [bor]sg_v, ""));
+                            var[mut] sig_n: int = lval_int([bor]sg_v, 0);
+                            if (sig_s == "SIGUSR1" or sig_s == "USR1") { sig_n = std::os::SIGUSR1; } else {};
+                            if (sig_s == "SIGUSR2" or sig_s == "USR2") { sig_n = std::os::SIGUSR2; } else {};
+                            if (sig_s == "SIGHUP" or sig_s == "HUP") { sig_n = std::os::SIGHUP; } else {};
+                            var[mut] cargv: vec[str] = {};
+                            when ([bor]av_v) {
+                                is (lval::Value::Str(asid)) {
+                                    cargv.push("/bin/sh");
+                                    cargv.push("-c");
+                                    cargv.push(lheap::str_to_str([bor]v, asid));
+                                }
+                                is (lval::Value::Table(atid)) {
+                                    var an: int = lheap::table_raw_len([bor]v, atid);
+                                    var[mut] ai: int = 1;
+                                    loop (ai <= an) {
+                                        var aev: lval::Value = lheap::table_raw_get([bor]v, atid, lval::Value::Int(ai));
+                                        cargv.push(lval_str([bor]v, [bor]aev, ""));
+                                        ai = ai + 1;
+                                    };
+                                }
+                                * {}
+                            };
                             var sp: lwatch::WatchSpec = {
                                 id = id,
                                 kind = lval_int([bor]k_v, lwatch::WATCH_FILE),
@@ -206,12 +233,12 @@ pro[exp] sync_watches_from_vm(v[mut, bor]: lheap::Vm, wreg[mut, bor]: lwatch::Wa
                                 pending_event = "",
                                 pending_path = "",
                                 triggers = 0,
-                                signal_num = 0,
-                                cmd_argv = {},
-                                interval_ms = lval_int([bor]iv_v, 0),
+                                signal_num = sig_n,
+                                cmd_argv = cargv,
+                                interval_ms = lval_int([bor]iv_v, 1000),
                                 next_run_ms = 0,
-                                dbus_iface = "",
-                                dbus_member = "",
+                                dbus_iface = lval_str([bor]v, [bor]di_v, ""),
+                                dbus_member = lval_str([bor]v, [bor]dm_v, ""),
                             };
                             var _rid: str = wreg.register_spec(sp);
                         };
@@ -401,6 +428,7 @@ pro[exp] sync_rules_from_vm(v[mut, bor]: lheap::Vm, reng[mut, bor]: lrules::Rule
                                 is (lval::Value::Table(atid)) {
                                     var[mut] aks: vec[str] = {};
                                     var[mut] avs: vec[str] = {};
+                                    var[mut] kspecs: vec[str] = {};
                                     var lay_v: lval::Value = lheap::table_raw_get_cstr([bor]v, atid, "layout");
                                     when ([bor]lay_v) {
                                         is (lval::Value::Table(ltid)) {
@@ -439,7 +467,27 @@ pro[exp] sync_rules_from_vm(v[mut, bor]: lheap::Vm, reng[mut, bor]: lrules::Rule
                                         if (not snp.found) { break; } else {};
                                         sk = snp.key;
                                         var sname: str = lval_str([bor]v, [bor]snp.key, "");
-                                        if (sname != "layout") {
+                                        if (sname == "keys") {
+                                            when ([bor]snp.value) {
+                                                is (lval::Value::Table(ktab)) {
+                                                    var[mut] kk: lval::Value = lval::Value::Nil;
+                                                    var[mut] kg: int = 0;
+                                                    loop (kg < 64) {
+                                                        var knp: lheap::NextPair = lheap::table_next([bor]v, ktab, kk) || on(_) { api_empty_next() };
+                                                        if (not knp.found) { break; } else {};
+                                                        kk = knp.key;
+                                                        var klhs: str = lval_str([bor]v, [bor]knp.key, "");
+                                                        var krhs: str = lua_val_to_kv_flat([bor]v, [bor]knp.value);
+                                                        if (.len(klhs) > 0 and .len(krhs) > 0) {
+                                                            kspecs.push(klhs + "=" + krhs);
+                                                        } else {};
+                                                        kg = kg + 1;
+                                                    };
+                                                }
+                                                * {}
+                                            };
+                                        } else {};
+                                        if (sname != "layout" and sname != "keys") {
                                             when ([bor]snp.value) {
                                                 is (lval::Value::Table(subt)) {
                                                     var[mut] fk: lval::Value = lval::Value::Nil;
@@ -470,6 +518,7 @@ pro[exp] sync_rules_from_vm(v[mut, bor]: lheap::Vm, reng[mut, bor]: lrules::Rule
                                     };
                                     rule.apply_keys = aks;
                                     rule.apply_vals = avs;
+                                    rule.apply_key_specs = kspecs;
                                 }
                                 * {}
                             };

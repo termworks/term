@@ -176,6 +176,43 @@ fun str_to_ints_rt(s: str): vec[int] = {
     return out;
 };
 
+fun ints_to_str_rt(bs[bor]: vec[int]): str = {
+    var[mut] out: vec[u8] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(bs)) {
+        var b: u8 = .narrow(.bit_and(bs[i], 255)) || 0;
+        out.push(b);
+        i = i + 1;
+    };
+    return .str_from_bytes(out);
+};
+
+fun encode_send_key_spec(spec: str, screen[bor]: grid::Screen): str = {
+    var s: str = std::strn::trim(spec);
+    if (.len(s) == 0) { return ""; } else {};
+    var pr: input::KeybindParseResult = input::parse_keybind_line(s + "=reset");
+    if (not pr.ok or .len(pr.bind.steps) == 0) { return ""; } else {};
+    var st: input::KeyStroke = pr.bind.steps[0];
+    var[mut] evdev: int = st.evdev_fallback;
+    var[mut] cp: int = 0;
+    if (st.match_kind == input::KEY_MATCH_EVDEV) {
+        evdev = st.key_code;
+        cp = input::evdev_to_ascii(evdev, input::has_shift(st.mods));
+    } else {
+        cp = st.key_code;
+        if (evdev <= 0) { evdev = 0; } else {};
+    };
+    var unsh: int = cp;
+    var shft: int = cp;
+    var enc: vec[int] = input::encode_key_full(
+        evdev, cp, unsh, shft, unsh, cp, st.mods, input::KEY_EV_PRESS,
+        screen.app_cursor_keys, screen.app_keypad, screen.kitty_kbd_flags,
+        screen.modify_other_keys, screen.backarrow_bs, screen.lnm,
+    );
+    if (.len(enc) == 0) { return ""; } else {};
+    return ints_to_str_rt([bor]enc);
+};
+
 // Apply all queued HostOps in a single atomic transaction onto engine, Config, and Screen.
 pro[exp] (LuaLiveEngine[mut, bor])apply_tx(
     tx_in[bor]: tx::HostTx,
@@ -324,6 +361,8 @@ pro[exp] (LuaLiveEngine[mut, bor])apply_tx(
         } else {};
         if (k == tx::OP_SCREEN_CMD) {
             if (op.key == "scroll") { screen.scroll_view(op.int1); eff.redraw = true; } else {};
+            if (op.key == "scroll_to") { screen.scroll_view(op.int1 - screen.view_offset); eff.redraw = true; } else {};
+            if (op.key == "scroll_prompt") { screen.jump_prompt(op.int1); eff.redraw = true; } else {};
             if (op.key == "scroll_to_top") { screen.scroll_view(screen.sb_rows); eff.redraw = true; } else {};
             if (op.key == "scroll_to_bottom") { screen.scroll_view(0 - screen.view_offset); eff.redraw = true; } else {};
             if (op.key == "reset") { screen.full_reset(); eff.redraw = true; } else {};
@@ -335,6 +374,15 @@ pro[exp] (LuaLiveEngine[mut, bor])apply_tx(
             if (op.key == "mark") { var _mk: bol = screen.toggle_marker(op.int1, op.val, true); eff.redraw = true; } else {};
             if (op.key == "clear_marks") { screen.clear_markers(op.int1); eff.redraw = true; } else {};
             if (op.key == "selection_clear") { screen.clear_selection(); eff.redraw = true; } else {};
+            if (op.key == "set_selection") {
+                screen.start_selection(op.int1, op.int2, 1, op.flag);
+                screen.update_sel_end(op.int3, op.int4);
+                eff.redraw = true;
+            } else {};
+            if (op.key == "send_key") {
+                var kseq: str = encode_send_key_spec(op.val, [bor]screen);
+                if (.len(kseq) > 0) { eff.pty_writes.push(kseq); } else {};
+            } else {};
             if (op.key == "user_var") {
                 var uv_raw: str = "1337;SetUserVar=" + op.val + "=" + op.val2;
                 screen.dispatch_osc_raw(uv_raw);
@@ -347,12 +395,25 @@ pro[exp] (LuaLiveEngine[mut, bor])apply_tx(
                 var[mut] si: int = 1;
                 loop (si < .len(op.str_list)) { sargs.push(op.str_list[si]); si = si + 1; };
                 eff.spawn_args.push(sargs);
+                eff.spawn_cwds.push(op.val);
+                eff.spawn_exit_cbs.push(op.int1);
+                eff.spawn_stdout_cbs.push(op.int2);
+                eff.spawn_stderr_cbs.push(op.int3);
             } else {};
         } else {};
         if (k == tx::OP_APPLY_THEME) {
             apply_live_kv("theme", op.val, cfg, [mut, bor]eff);
         } else {};
-        if (k == tx::OP_GPU_UNIFORM) { eff.shaders_changed = true; eff.redraw = true; } else {};
+        if (k == tx::OP_GPU_UNIFORM) {
+            if (op.key == "__reload__") {
+                eff.shader_reload_req = true;
+            } else {
+                eff.shader_uniform_names.push(op.key);
+                eff.shader_uniform_vals.push(op.val);
+            };
+            eff.shaders_changed = true;
+            eff.redraw = true;
+        } else {};
         if (k == tx::OP_GPU_SCREENSHOT) { eff.screenshot_path = op.val; } else {};
         if (k == tx::OP_KEY_SET) {
             var[mut] ks: vec[str] = cfg.keybind_specs;

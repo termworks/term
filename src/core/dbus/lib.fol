@@ -5,8 +5,15 @@ use std: pkg = {"std"};
 con[exp] DBUS_EV_COLOR_SCHEME: int = 1;
 con[exp] DBUS_EV_ACTIVATED: int = 2;
 con[exp] DBUS_EV_NOTIFY_CB: int = 4;
+con[exp] DBUS_EV_SIGNAL: int = 8;
 
 con DBUS_NOTIFY_CAP: int = 64;
+
+typ[exp] DbusSignalEvent: rec = {
+    iface: str,
+    member: str,
+    body: str,
+};
 
 typ[exp] NotifySlot: rec = {
     id_str: str,
@@ -31,6 +38,8 @@ typ[exp] DbusClient: rec = {
     supports_body_markup: bol,
     last_activation_token: str,
     pending_cbs: vec[NotifyCbEvent],
+    pending_signals: vec[DbusSignalEvent],
+    extra_matches: vec[str],
     slots: vec[NotifySlot],
 };
 
@@ -99,7 +108,7 @@ fun inert_dbus_client(): DbusClient = {
         fd = 0 - 1, next_serial = 1, rx = {},
         color_scheme = 0, color_scheme_changed = false, activated = false,
         supports_body_markup = false, last_activation_token = "",
-        pending_cbs = {}, slots = {},
+        pending_cbs = {}, pending_signals = {}, extra_matches = {}, slots = {},
     };
 };
 
@@ -205,6 +214,11 @@ pro (DbusClient[mut, bor])handle_signal(msg: DbusMsg): non = {
         } else {};
         return;
     } else {};
+    if (msg.msg_type == DBUS_MSG_SIGNAL and .len(msg.iface) > 0 and .len(self.pending_signals) < 32) {
+        var[mut] sr: DbusReader = dbus_reader(msg.body);
+        var sbody: str = sr.read_string();
+        self.pending_signals.push({ iface = msg.iface, member = msg.member, body = sbody });
+    } else {};
     if (msg.iface == "org.freedesktop.Notifications" and msg.member == "ActivationToken") {
         var[mut] r: DbusReader = dbus_reader(msg.body);
         var nid: int = r.read_u32();
@@ -298,6 +312,26 @@ pro (DbusClient[mut, bor])wait_reply(want_serial: int, timeout_ms: int): DbusMsg
         };
     };
     return empty_dbus_msg(0);
+};
+
+pro[exp] (DbusClient[mut, bor])add_signal_match(iface: str, member: str): non = {
+    if (self.fd < 0 or .len(iface) == 0) { return; } else {};
+    var[mut] rule: str = "type='signal',interface='" + iface + "'";
+    if (.len(member) > 0) { rule = rule + ",member='" + member + "'"; } else {};
+    var[mut] i: int = 0;
+    loop (i < .len(self.extra_matches)) {
+        if (self.extra_matches[i] == rule) { return; } else {};
+        i = i + 1;
+    };
+    self.extra_matches.push(rule);
+    self.add_match(rule);
+    return;
+};
+
+pro[exp] (DbusClient[mut, bor])take_signals(): vec[DbusSignalEvent] = {
+    var out: vec[DbusSignalEvent] = self.pending_signals;
+    self.pending_signals = {};
+    return out;
 };
 
 pro (DbusClient[mut, bor])add_match(rule: str): non = {
@@ -407,6 +441,7 @@ pro[exp] (DbusClient[mut, bor])poll_events(): int = {
     if (self.color_scheme_changed) { self.color_scheme_changed = false; mask = .bit_or(mask, DBUS_EV_COLOR_SCHEME); } else {};
     if (self.activated) { self.activated = false; mask = .bit_or(mask, DBUS_EV_ACTIVATED); } else {};
     if (.len(self.pending_cbs) > 0) { mask = .bit_or(mask, DBUS_EV_NOTIFY_CB); } else {};
+    if (.len(self.pending_signals) > 0) { mask = .bit_or(mask, DBUS_EV_SIGNAL); } else {};
     return mask;
 };
 
