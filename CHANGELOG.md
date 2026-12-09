@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.2.0] - 2026-12-09
+
+### <!-- 0 -->⛰️  Features
+
+- Full Kitty options and CLI parity
+- FontSpec, RTL, metrics, and sprites
+- Shaders, decorations, logo, scrollbar
+- Add 13 Wayland protocols and scroll
+- OSC 72 DnD, multi-cursor, VT fixes
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Wire-compat OSC 5522, 5113, 99, 21
+
+### <!-- 3 -->📚 Documentation
+
+- Add kitty 0.49.1 feature inventory
+
+### <!-- 6 -->🧪 Testing
+
+- Add Kitty parity tests and update inventory
+
 ## [0.1.0] - 2026-12-09
 
 ### <!-- 0 -->⛰️  Features
