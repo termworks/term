@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1] - 2026-12-09
+
+### Build
+
+- Limit flake to x86_64-linux
+- Add term package, app, and check
+
 ## [0.3.0] - 2026-12-09
 
 ### <!-- 0 -->⛰️  Features

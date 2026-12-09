@@ -16,7 +16,7 @@ local VERSION = (function()
     local v = text:match('version%s*=%s*"([^"]+)"')
     if v then return v end
   end
-  return "0.3.0"
+  return "0.3.1"
 end)()
 local PREFIX = os.getenv("PREFIX") or (os.getenv("HOME") .. "/.local")
 local PROFILE = os.getenv("PROFILE") or "release"
