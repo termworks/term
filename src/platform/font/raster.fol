@@ -160,8 +160,8 @@ pro downscale_mono_centered(
 
     var[mut] pad_x: int = 0;
     var[mut] pad_y: int = 0;
-    if (out_w >= 10) { pad_x = 1; } else {};
-    if (out_h >= 12) { pad_y = 1; } else {};
+    if (out_w >= 16) { pad_x = 1; } else {};
+    if (out_h >= 16) { pad_y = 1; } else {};
     var[mut] dw: int = out_w - (pad_x * 2);
     var[mut] dh: int = out_h - (pad_y * 2);
     if (bw * dh > bh * dw) {
@@ -278,8 +278,44 @@ pro load_render_glyph(face[bor]: ft::FtFace, gidx: int, load_flags: i32): bol = 
     return ft::FT_Render_Glyph([bor]slot, FT_RENDER_MODE_NORMAL) == 0;
 };
 
+// Re-render an oversized scalable outline natively at a smaller pixel size to fit out_w x out_h.
+pro try_vector_fit_glyph(
+    face[bor]: ft::FtFace,
+    gidx: int,
+    lflags: i32,
+    base_px: int,
+    bw: int,
+    bh: int,
+    out_w: int,
+    out_h: int,
+): bol = {
+    if (not f_ft_is_scalable(face) or base_px <= 6 or bw <= 0 or bh <= 0) { return false; } else {};
+    var sx: flt = .int_to_flt(out_w) / .int_to_flt(bw);
+    var sy: flt = .int_to_flt(out_h) / .int_to_flt(bh);
+    var sc: flt = f_fmin(sx, sy);
+    var[mut] tpx: int = .flt_to_int((.int_to_flt(base_px) * sc) + 0.01);
+    if (tpx < 6) { tpx = 6; } else {};
+    if (tpx >= base_px) { tpx = base_px - 1; } else {};
+    if (not apply_face_size(face, tpx)) { return false; } else {};
+    if (not load_render_glyph(face, gidx, lflags)) {
+        var _r0: bol = apply_face_size(face, base_px);
+        return false;
+    } else {};
+    var gs1: ft::FtGlyphSlot = ft::FtFace_glyph(face);
+    var bm1: ft::FtBitmap = ft::FtGlyphSlot_bitmap([bor]gs1);
+    var bw1: int = .widen(ft::FtBitmap_width([bor]bm1));
+    var bh1: int = .widen(ft::FtBitmap_rows([bor]bm1));
+    if ((bw1 > out_w or bh1 > out_h) and tpx > 6) {
+        if (apply_face_size(face, tpx - 1)) {
+            var _ok2: bol = load_render_glyph(face, gidx, lflags);
+        } else {};
+    } else {};
+    return true;
+};
+
 pro rasterize_cell_on_face(
     face[bor]: ft::FtFace,
+    base_px: int,
     baseline: int,
     sel: SelectedFace,
     out_w: int,
@@ -307,10 +343,10 @@ pro rasterize_cell_on_face(
         if (not rendered) { return empty; } else {};
     } else {};
 
-    var slot: ft::FtGlyphSlot = ft::FtFace_glyph(face);
-    var bm: ft::FtBitmap = ft::FtGlyphSlot_bitmap([bor]slot);
-    var bw: int = .widen(ft::FtBitmap_width([bor]bm));
-    var bh: int = .widen(ft::FtBitmap_rows([bor]bm));
+    var[mut] slot: ft::FtGlyphSlot = ft::FtFace_glyph(face);
+    var[mut] bm: ft::FtBitmap = ft::FtGlyphSlot_bitmap([bor]slot);
+    var[mut] bw: int = .widen(ft::FtBitmap_width([bor]bm));
+    var[mut] bh: int = .widen(ft::FtBitmap_rows([bor]bm));
     var mode: int = f_u8_i(ft::FtBitmap_pixel_mode([bor]bm));
 
     if (mode == FT_PIXEL_MODE_BGRA and bw > 0 and bh > 0) {
@@ -327,25 +363,35 @@ pro rasterize_cell_on_face(
     var[mut] out_mono: vec[u8] = f_zero_u8(out_w * out_h);
     if (bw <= 0 or bh <= 0) { return { kind = GLYPH_MONO, mono = out_mono, rgba = {} }; } else {};
 
+    var should_fit: bol = pua_normalize or sel.is_fallback or (bw > out_w + 1) or (bh > out_h + 2);
+    if (should_fit and (bw > out_w or bh > out_h)) {
+        var resized: bol = try_vector_fit_glyph(face, sel.gidx, lflags, base_px, bw, bh, out_w, out_h);
+        if (resized) {
+            slot = ft::FtFace_glyph(face);
+            bm = ft::FtGlyphSlot_bitmap([bor]slot);
+            bw = .widen(ft::FtBitmap_width([bor]bm));
+            bh = .widen(ft::FtBitmap_rows([bor]bm));
+        } else {};
+        if (bw > out_w or bh > out_h) {
+            downscale_mono_centered([bor]bm, [mut, bor]out_mono, out_w, out_h);
+        } else {
+            var sl: int = (out_w - bw) / 2;
+            var st: int = (out_h - bh) / 2;
+            composite_mono_bitmap(baseline, [bor]bm, sl, st, sel.syn_bold, sel.syn_italic, [mut, bor]out_mono, out_w, out_h);
+        };
+        if (resized) { var _rest: bol = apply_face_size(face, base_px); } else {};
+        return { kind = GLYPH_MONO, mono = out_mono, rgba = {} };
+    } else {};
+
     var[mut] left: int = .widen(ft::FtGlyphSlot_bitmap_left([bor]slot));
     var btop: int = .widen(ft::FtGlyphSlot_bitmap_top([bor]slot));
     var[mut] top: int = baseline - btop;
-    if (pua_normalize) {
-        if (bw > out_w or bh > out_h) {
-            downscale_mono_centered([bor]bm, [mut, bor]out_mono, out_w, out_h);
-            return { kind = GLYPH_MONO, mono = out_mono, rgba = {} };
-        } else {};
-        if (left < 0 or left + bw > out_w or top < 0 or top + bh > out_h) {
-            left = (out_w - bw) / 2;
-            top = (out_h - bh) / 2;
-        } else {};
+    if (pua_normalize or sel.is_fallback) {
+        if (left < 0 or left + bw > out_w) { left = (out_w - bw) / 2; } else {};
+        if (top < 0 or top + bh > out_h) { top = (out_h - bh) / 2; } else {};
     } else {
-        if (sel.is_fallback) {
-            if ((left < 0 or left + bw > out_w) and bw <= out_w) { left = (out_w - bw) / 2; } else {};
-            if ((top < 0 or top + bh > out_h) and bh <= out_h) { top = (out_h - bh) / 2; } else {};
-        } else {
-            if (left < 0 and left + bw <= out_w) { left = 0; } else {};
-        };
+        if (left < 0 and bw <= out_w) { left = 0; } else {};
+        if (left + bw > out_w and bw <= out_w) { left = out_w - bw; } else {};
     };
     composite_mono_bitmap(baseline, [bor]bm, left, top, sel.syn_bold, sel.syn_italic, [mut, bor]out_mono, out_w, out_h);
     return { kind = GLYPH_MONO, mono = out_mono, rgba = {} };
