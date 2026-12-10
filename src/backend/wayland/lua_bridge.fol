@@ -122,6 +122,36 @@ pro sync_dbus_watches(db[mut, bor]: dbus::DbusClient, live[bor]: lrt::LuaLiveEng
     return;
 };
 
+fun compute_init_grid_cfg(w: int, h: int, pcfg: app::Config): app::Grid = {
+    var pt: int = pcfg.padding;
+    var pr: int = pcfg.padding;
+    var pb: int = pcfg.padding;
+    var pl: int = pcfg.padding;
+    if (pcfg.vis.pad_edges_set) {
+        pt = pcfg.vis.pad_top;
+        pr = pcfg.vis.pad_right;
+        pb = pcfg.vis.pad_bottom;
+        pl = pcfg.vis.pad_left;
+    } else {};
+    var ag: layout::AdjustedGrid = layout::compute_grid_adjusted(
+        w, h, pt, pr, pb, pl, pcfg.cell_w, pcfg.cell_h,
+        pcfg.vis.placement_strategy, layout::identity_adjust(),
+    );
+    return { cols = ag.cols, rows = ag.rows };
+};
+
+pro (WaylandCtx[mut, bor])send_inband_resize(master: int): non = {
+    if (not self.screen.inband_resize) { return; } else {};
+    var ib_u8: vec[u8] = .str_bytes(
+        .byte_to_str(27) + "[48;" + std::fmt::int_to_str(self.screen.rows) + ";"
+        + std::fmt::int_to_str(self.screen.cols) + ";" + std::fmt::int_to_str(self.screen.px_h) + ";"
+        + std::fmt::int_to_str(self.screen.px_w) + "t",
+    );
+    var ib: vec[int] = wl_u8_to_ints([bor]ib_u8);
+    write_all_pty(master, [bor]ib);
+    return;
+};
+
 pro (WaylandCtx[mut, bor])apply_lua_grid_resize(
     master: int,
     cfg: app::Config,
@@ -133,17 +163,15 @@ pro (WaylandCtx[mut, bor])apply_lua_grid_resize(
     var[mut] eff_rows: int = ag.rows;
     if (with_tabs) { eff_rows = .max(1, ag.rows - self.tabs.bar_rows()); } else {};
     if (ag.cols == self.screen.cols and eff_rows == self.screen.rows) { return; } else {};
+    var px_w: int = ag.cols * cfg.cell_w;
+    var px_h: int = eff_rows * cfg.cell_h;
     self.screen.resize(ag.cols, eff_rows);
-    self.screen.set_pixel_size(ag.cols * cfg.cell_w, eff_rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
-    var _rz: int = std::term::pty_resize(master, ag.cols, eff_rows, self.client.width, self.client.height);
+    self.screen.set_pixel_size(px_w, px_h, cfg.cell_w, cfg.cell_h);
+    var _rz: int = std::term::pty_resize(master, ag.cols, eff_rows, px_w, px_h);
     if (with_tabs) {
-        self.tabs.resize_all_bg(ag.cols, eff_rows, self.client.width, self.client.height, cfg.cell_w, cfg.cell_h);
+        self.tabs.resize_all_bg(ag.cols, eff_rows, px_w, px_h, cfg.cell_w, cfg.cell_h);
     } else {};
-    if (self.screen.inband_resize) {
-        var ib_u8: vec[u8] = .str_bytes(.byte_to_str(27) + "[48;" + std::fmt::int_to_str(eff_rows) + ";" + std::fmt::int_to_str(ag.cols) + ";" + std::fmt::int_to_str(self.client.height) + ";" + std::fmt::int_to_str(self.client.width) + "t");
-        var ib: vec[int] = wl_u8_to_ints([bor]ib_u8);
-        write_all_pty(master, [bor]ib);
-    } else {};
+    self.send_inband_resize(master);
     self.st.set_full_upload(true);
     self.client.mark_dirty();
     return;

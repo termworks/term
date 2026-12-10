@@ -49,8 +49,8 @@ pro wayland_gpu_loop(
     var init_pcfg: app::Config = cfg_for_phys(cfg, init_es);
     client.clear_scale_changed();
     client.clear_resized();
-    var g: app::Grid = app::compute_grid_sized(client.width, client.height, init_pcfg.padding, cfg.cell_w, cfg.cell_h);
-    var pty_fds: vec[int] = std::term::pty_open(g.cols, g.rows, client.width, client.height);
+    var g: app::Grid = compute_init_grid_cfg(client.width, client.height, init_pcfg);
+    var pty_fds: vec[int] = std::term::pty_open(g.cols, g.rows, g.cols * cfg.cell_w, g.rows * cfg.cell_h);
     if (.len(pty_fds) < 2 or pty_fds[0] < 0 or pty_fds[1] < 0) {
         client.close();
         std::io::write_err("term: failed to open PTY\n");
@@ -148,15 +148,13 @@ pro wayland_gpu_loop(
                     var spcfg: app::Config = cfg_for_phys(cfg, es);
                     var sg: layout::AdjustedGrid = ctx.compute_adjusted_grid_lua(spcfg, lua_live.layout_adj);
                     var s_rows: int = .max(1, sg.rows - ctx.tabs.bar_rows());
+                    var s_px_w: int = sg.cols * cfg.cell_w;
+                    var s_px_h: int = s_rows * cfg.cell_h;
                     ctx.screen.resize(sg.cols, s_rows);
-                    ctx.screen.set_pixel_size(sg.cols * cfg.cell_w, s_rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
-                    var rzs: int = std::term::pty_resize(master, sg.cols, s_rows, ctx.client.width, ctx.client.height);
-                    ctx.tabs.resize_all_bg(sg.cols, s_rows, ctx.client.width, ctx.client.height, cfg.cell_w, cfg.cell_h);
-                    if (ctx.screen.inband_resize) {
-                        var ibs_u8: vec[u8] = .str_bytes(.byte_to_str(27) + "[48;" + std::fmt::int_to_str(s_rows) + ";" + std::fmt::int_to_str(sg.cols) + ";" + std::fmt::int_to_str(ctx.client.height) + ";" + std::fmt::int_to_str(ctx.client.width) + "t");
-                        var ibs: vec[int] = wl_u8_to_ints([bor]ibs_u8);
-                        write_all_pty(master, [bor]ibs);
-                    } else {};
+                    ctx.screen.set_pixel_size(s_px_w, s_px_h, cfg.cell_w, cfg.cell_h);
+                    var rzs: int = std::term::pty_resize(master, sg.cols, s_rows, s_px_w, s_px_h);
+                    ctx.tabs.resize_all_bg(sg.cols, s_rows, s_px_w, s_px_h, cfg.cell_w, cfg.cell_h);
+                    ctx.send_inband_resize(master);
                 } else {};
                 ctx.st.set_full_upload(true);
                 ctx.client.mark_dirty();
@@ -181,17 +179,15 @@ pro wayland_gpu_loop(
                 var r_pcfg: app::Config = cfg_for_phys(cfg, ctx.client.effective_scale_120());
                 var ng: layout::AdjustedGrid = ctx.compute_adjusted_grid_lua(r_pcfg, lua_live.layout_adj);
                 var eff_rows: int = .max(1, ng.rows - ctx.tabs.bar_rows());
+                var r_px_w: int = ng.cols * cfg.cell_w;
+                var r_px_h: int = eff_rows * cfg.cell_h;
                 ctx.screen.resize(ng.cols, eff_rows);
-                ctx.screen.set_pixel_size(ng.cols * cfg.cell_w, eff_rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
-                var rz: int = std::term::pty_resize(master, ng.cols, eff_rows, ctx.client.width, ctx.client.height);
-                ctx.tabs.resize_all_bg(ng.cols, eff_rows, ctx.client.width, ctx.client.height, cfg.cell_w, cfg.cell_h);
+                ctx.screen.set_pixel_size(r_px_w, r_px_h, cfg.cell_w, cfg.cell_h);
+                var rz: int = std::term::pty_resize(master, ng.cols, eff_rows, r_px_w, r_px_h);
+                ctx.tabs.resize_all_bg(ng.cols, eff_rows, r_px_w, r_px_h, cfg.cell_w, cfg.cell_h);
                 ctx.watchers.fire(cfg, app::WATCH_RESIZE, ctx.tabs.active_id(), ctx.screen.title, ctx.screen.cwd, ng.cols, eff_rows, ctx.client.focused, "", "", "", "", "", "");
                 if (ctx.watchers.has_lua_hooks()) { ctx.st.set_pending_lua_tx(true); } else {};
-                if (ctx.screen.inband_resize) {
-                    var ib_u8: vec[u8] = .str_bytes(.byte_to_str(27) + "[48;" + std::fmt::int_to_str(eff_rows) + ";" + std::fmt::int_to_str(ng.cols) + ";" + std::fmt::int_to_str(ctx.client.height) + ";" + std::fmt::int_to_str(ctx.client.width) + "t");
-                    var ib: vec[int] = wl_u8_to_ints([bor]ib_u8);
-                    write_all_pty(master, [bor]ib);
-                } else {};
+                ctx.send_inband_resize(master);
                 ctx.st.set_full_upload(true);
                 ctx.client.mark_dirty();
             } else {
@@ -285,10 +281,13 @@ pro wayland_gpu_loop(
                 pcfg = cfg_for_phys(cfg, res);
                 var rg: layout::AdjustedGrid = ctx.compute_adjusted_grid_lua(pcfg, lua_live.layout_adj);
                 var r_rows: int = .max(1, rg.rows - ctx.tabs.bar_rows());
+                var rel_px_w: int = rg.cols * cfg.cell_w;
+                var rel_px_h: int = r_rows * cfg.cell_h;
                 ctx.screen.resize(rg.cols, r_rows);
-                ctx.screen.set_pixel_size(rg.cols * cfg.cell_w, r_rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
-                var rzp: int = std::term::pty_resize(master, rg.cols, r_rows, ctx.client.width, ctx.client.height);
-                ctx.tabs.resize_all_bg(rg.cols, r_rows, ctx.client.width, ctx.client.height, cfg.cell_w, cfg.cell_h);
+                ctx.screen.set_pixel_size(rel_px_w, rel_px_h, cfg.cell_w, cfg.cell_h);
+                var rzp: int = std::term::pty_resize(master, rg.cols, r_rows, rel_px_w, rel_px_h);
+                ctx.tabs.resize_all_bg(rg.cols, r_rows, rel_px_w, rel_px_h, cfg.cell_w, cfg.cell_h);
+                ctx.send_inband_resize(master);
                 ctx.st.set_full_upload(true);
                 ctx.client.mark_dirty();
             } else {};
@@ -306,10 +305,13 @@ pro wayland_gpu_loop(
                 pcfg = cfg_for_phys(cfg, zes);
                 var zg: layout::AdjustedGrid = ctx.compute_adjusted_grid_lua(pcfg, lua_live.layout_adj);
                 var z_rows: int = .max(1, zg.rows - ctx.tabs.bar_rows());
+                var z_px_w: int = zg.cols * cfg.cell_w;
+                var z_px_h: int = z_rows * cfg.cell_h;
                 ctx.screen.resize(zg.cols, z_rows);
-                ctx.screen.set_pixel_size(zg.cols * cfg.cell_w, z_rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
-                var rzz: int = std::term::pty_resize(master, zg.cols, z_rows, ctx.client.width, ctx.client.height);
-                ctx.tabs.resize_all_bg(zg.cols, z_rows, ctx.client.width, ctx.client.height, cfg.cell_w, cfg.cell_h);
+                ctx.screen.set_pixel_size(z_px_w, z_px_h, cfg.cell_w, cfg.cell_h);
+                var rzz: int = std::term::pty_resize(master, zg.cols, z_rows, z_px_w, z_px_h);
+                ctx.tabs.resize_all_bg(zg.cols, z_rows, z_px_w, z_px_h, cfg.cell_w, cfg.cell_h);
+                ctx.send_inband_resize(master);
                 ctx.st.set_full_upload(true);
                 ctx.client.mark_dirty();
             } else {};
@@ -353,29 +355,31 @@ pro wayland_gpu_loop(
         if (.len(gops) > 0) { render::sync_kitty_media([mut, bor]store, gpu, [bor]gops); } else {};
 
         var gpu_anim: bol = pgpu::needs_anim(gpu) != 0;
-        var needs_draw: bol = (ctx.client.dirty or ctx.screen.has_dirty() or gpu_anim or ctx.st.bell_flash_start_ms > 0) and not ctx.screen.sync_output;
-        if (not ctx.client.closed and needs_draw and not ctx.client.frame_pending) {
+        var needs_draw: bol = (ctx.client.dirty or ctx.client.configure_pending or ctx.screen.has_dirty() or gpu_anim or ctx.st.bell_flash_start_ms > 0) and not ctx.screen.sync_output;
+        if (not ctx.client.closed and needs_draw and (not ctx.client.frame_pending or ctx.client.configure_pending)) {
             var slot: int = ctx.client.next_dmabuf_slot();
-            var dw: int = ctx.client.width;
-            var dh: int = ctx.client.height;
-            var dfoc: bol = ctx.client.focused;
-            var dblk: bol = ctx.st.blink_on;
-            var dfup: bol = ctx.st.full_upload;
-            var des: int = ctx.client.effective_scale_120();
-            var sbh: bol = ctx.st.sb_hover;
-            var sbd: bol = ctx.st.sb_dragging;
-            var bms: int = ctx.st.bell_flash_start_ms;
-            var t_titles: vec[str] = ctx.tabs.tab_titles();
-            var t_bells: vec[int] = ctx.tabs.tab_bells();
-            var act_tab: int = ctx.tabs.active_idx;
-            render::draw_screen_gpu_tabs_ui(gpu, [bor]store, face, slot, dw, dh, pcfg, [bor]ctx.screen, dfoc, dblk, dfup, des, sbh, sbd, bms, [bor]t_titles, [bor]t_bells, act_tab, [bor]lua_live.ui_st);
-            ctx.st.set_full_upload(false);
-            if (not ctx.client.present_dmabuf(slot)) {
-                code = 1;
-                ctx.client.mark_closed();
-            } else {
-                ctx.screen.clear_dirty();
-            };
+            if (slot >= 0) {
+                var dw: int = ctx.client.width;
+                var dh: int = ctx.client.height;
+                var dfoc: bol = ctx.client.focused;
+                var dblk: bol = ctx.st.blink_on;
+                var dfup: bol = ctx.st.full_upload;
+                var des: int = ctx.client.effective_scale_120();
+                var sbh: bol = ctx.st.sb_hover;
+                var sbd: bol = ctx.st.sb_dragging;
+                var bms: int = ctx.st.bell_flash_start_ms;
+                var t_titles: vec[str] = ctx.tabs.tab_titles();
+                var t_bells: vec[int] = ctx.tabs.tab_bells();
+                var act_tab: int = ctx.tabs.active_idx;
+                render::draw_screen_gpu_tabs_ui(gpu, [bor]store, face, slot, dw, dh, pcfg, [bor]ctx.screen, dfoc, dblk, dfup, des, sbh, sbd, bms, [bor]t_titles, [bor]t_bells, act_tab, [bor]lua_live.ui_st);
+                ctx.st.set_full_upload(false);
+                if (not ctx.client.present_dmabuf(slot)) {
+                    code = 1;
+                    ctx.client.mark_closed();
+                } else {
+                    ctx.screen.clear_dirty();
+                };
+            } else {};
         } else {};
 
         if (not ctx.client.closed) {
@@ -428,7 +432,8 @@ pro wayland_gpu_loop(
                             loop (reads < 64) {
                                 var data: vec[u8] = std::unix::read(master, 65536);
                                 if (.len(data) == 0) {
-                                    if (std::os::error_kind() != std::os::ERR_WOULD_BLOCK) {
+                                    var ek: int = std::os::error_kind();
+                                    if (ek != std::os::ERR_WOULD_BLOCK and ek != std::os::ERR_INTERRUPTED) {
                                         if (ctx.tabs.count() > 1) { ctx.st.set_tab_op(TAB_OP_CLOSE, 0); } else { ctx.client.mark_closed(); };
                                     } else {};
                                     reads = 64;

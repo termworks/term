@@ -190,13 +190,27 @@ pro[exp] (Client[mut, bor])bind_dmabuf_pair(
     return true;
 };
 
+pro (Client[mut, bor])flush_pending_ack(): non = {
+    if (self.pending_cfg_serial != 0 and self.xdg_surface_id != 0) {
+        var[mut] ack: WireBuf = wire_buf();
+        ack.u32(self.pending_cfg_serial);
+        var _sa: int = send_msg(self.sock, self.xdg_surface_id, 4, [bor]ack.bytes);
+        self.pending_cfg_serial = 0;
+    } else {};
+    if (self.pending_layer_serial != 0 and self.layer_surface_id != 0) {
+        var[mut] lack: WireBuf = wire_buf();
+        lack.u32(self.pending_layer_serial);
+        var _sla: int = send_msg(self.sock, self.layer_surface_id, 6, [bor]lack.bytes);
+        self.pending_layer_serial = 0;
+    } else {};
+    self.configure_pending = false;
+    return;
+};
+
 pro[exp] (Client[mut, bor])next_dmabuf_slot(): int = {
     if (not self.dmabuf_busy0) { self.active_slot = 0; return 0; } else {};
     if (not self.dmabuf_busy1) { self.active_slot = 1; return 1; } else {};
-    var rt: bol = self.roundtrip();
-    if (not self.dmabuf_busy1) { self.active_slot = 1; return 1; } else {};
-    self.active_slot = 0;
-    return 0;
+    return 0 - 1;
 };
 
 pro[exp] (Client[mut, bor])present_dmabuf(slot: int): bol = {
@@ -209,6 +223,7 @@ pro[exp] (Client[mut, bor])present_dmabuf(slot: int): bol = {
     };
     if (buf_id == 0) { return false; } else {};
 
+    self.flush_pending_ack();
     var[mut] att: WireBuf = wire_buf();
     att.u32(buf_id);
     att.u32(0);
@@ -289,7 +304,7 @@ pro[exp] connect_window(cfg: app::Config): Client = {
         applied_vp_w = 0, applied_vp_h = 0, applied_buf_scale = 1,
         pending_w = 0, pending_h = 0,
         scale_120 = 120, scale_changed = false,
-        configured = false, resized = false, closed = true, close_requested = false, focused = true, dirty = true,
+        configured = false, configure_pending = false, pending_cfg_serial = 0, pending_layer_serial = 0, resized = false, closed = true, close_requested = false, focused = true, dirty = true,
         mods = 0, last_serial = 0, repeat_rate = 25, repeat_delay = 400,
         pointer_x = 0, pointer_y = 0, pointer_logical_x = 0, pointer_logical_y = 0,
         keymap_fd = 0 - 1, keymap_size = 0,
@@ -393,18 +408,21 @@ pro[exp] connect_window(cfg: app::Config): Client = {
         if (.len(ready) == 0) { c.closed = true; } else { var d: int = c.drain_socket(); };
         tries = tries + 1;
     };
+    if (c.configured and not c.closed) {
+        var _rt_init: bol = c.roundtrip();
+    } else {};
     var nb: int = std::unix::set_nonblock(c.sock, true);
     return c;
 };
 
 pro[exp] (Client[mut, bor])acquire_backbuffer(): int = {
-    var[mut] slot: int = 0;
-    if (self.buf0_busy) {
-        if (not self.buf1_busy) { slot = 1; } else {
-            var rt: bol = self.roundtrip();
-            if (self.buf0_busy and not self.buf1_busy) { slot = 1; } else {};
-        };
-    } else {};
+    var[mut] slot: int = 0 - 1;
+    if (not self.buf0_busy) {
+        slot = 0;
+    } else {
+        if (not self.buf1_busy) { slot = 1; } else {};
+    };
+    if (slot < 0) { return 0; } else {};
     if (not self.ensure_slot(slot, self.width, self.height)) { return 0 - 1; } else {};
     self.active_slot = slot;
     if (slot == 1) { return self.map1; } else {};
@@ -415,6 +433,7 @@ pro[exp] (Client[mut, bor])present(): bol = {
     var[mut] buf_id: int = self.buf0_id;
     if (self.active_slot == 1) { buf_id = self.buf1_id; self.buf1_busy = true; } else { self.buf0_busy = true; };
 
+    self.flush_pending_ack();
     var[mut] att: WireBuf = wire_buf();
     att.u32(buf_id); att.u32(0); att.u32(0);
     if (send_msg(self.sock, self.surface_id, 1, [bor]att.bytes) < 0) { return false; } else {};

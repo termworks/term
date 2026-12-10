@@ -68,7 +68,8 @@ pro wayland_loop_no_face(
             var ng: app::Grid = app::compute_grid_sized(ctx.client.width, ctx.client.height, cfg.padding, cfg.cell_w, cfg.cell_h);
             ctx.screen.resize(ng.cols, ng.rows);
             ctx.screen.set_pixel_size(ng.cols * cfg.cell_w, ng.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
-            var rz: int = std::term::pty_resize(master, ng.cols, ng.rows, ctx.client.width, ctx.client.height);
+            var rz: int = std::term::pty_resize(master, ng.cols, ng.rows, ng.cols * cfg.cell_w, ng.rows * cfg.cell_h);
+            ctx.send_inband_resize(master);
             ctx.client.mark_dirty();
         } else {};
         var evs: vec[int] = ctx.client.take_events();
@@ -92,16 +93,23 @@ pro wayland_loop_no_face(
         ctx.sync_ime(master, cfg);
         var gops: vec[kitty::KittyGfxOp] = ctx.screen.take_gfx_ops();
         if (.len(gops) > 0) { render::sync_kitty_media_cpu([mut, bor]store, [bor]gops); } else {};
-        if (not ctx.client.closed and (ctx.client.dirty or ctx.screen.has_dirty()) and not ctx.screen.sync_output) {
+        if (ctx.screen.cur_col != ctx.st.prev_cur_col or ctx.screen.cur_row != ctx.st.prev_cur_row) {
+            ctx.screen.mark_row(ctx.st.prev_cur_row);
+            ctx.screen.mark_row(ctx.screen.cur_row);
+            ctx.st.set_cur(ctx.screen.cur_col, ctx.screen.cur_row);
+        } else {};
+        if (not ctx.client.closed and (ctx.client.dirty or ctx.client.configure_pending or ctx.screen.has_dirty()) and not ctx.screen.sync_output and (not ctx.client.frame_pending or ctx.client.configure_pending)) {
             var map: int = ctx.client.acquire_backbuffer();
-            if (map <= 0) {
+            if (map < 0) {
                 ctx.client.mark_closed();
             } else {
-                var dw: int = ctx.client.width;
-                var dh: int = ctx.client.height;
-                var dfoc: bol = ctx.client.focused;
-                render::draw_screen_mmap(map, dw, dw, dh, cfg, [bor]ctx.screen, [bor]atlas, dfoc, true);
-                if (not ctx.client.present()) { ctx.client.mark_closed(); } else { ctx.screen.clear_dirty(); };
+                if (map > 0) {
+                    var dw: int = ctx.client.width;
+                    var dh: int = ctx.client.height;
+                    var dfoc: bol = ctx.client.focused;
+                    render::draw_screen_mmap(map, dw, dw, dh, cfg, [bor]ctx.screen, [bor]atlas, dfoc, true);
+                    if (not ctx.client.present()) { ctx.client.mark_closed(); } else { ctx.screen.clear_dirty(); };
+                } else {};
             };
         } else {};
         if (not ctx.client.closed) {
@@ -119,7 +127,8 @@ pro wayland_loop_no_face(
                 } else {
                     if (fd == master) {
                         var data: vec[u8] = std::unix::read(master, 65536);
-                        if (.len(data) == 0 and std::os::error_kind() != std::os::ERR_WOULD_BLOCK) {
+                        var ek: int = std::os::error_kind();
+                        if (.len(data) == 0 and ek != std::os::ERR_WOULD_BLOCK and ek != std::os::ERR_INTERRUPTED) {
                             ctx.client.mark_closed();
                         } else {
                             if (.len(data) > 0) {
