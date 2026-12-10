@@ -8,6 +8,7 @@ con[exp] MEDIA_MAX_FRAMES: int = 4096;
 typ[exp] MediaFrame: rec = {
     rgba: vec[u8],
     generation: int,
+    opaque: bol,
 };
 
 typ[exp] MediaImage: rec = {
@@ -41,6 +42,7 @@ fun media_clamp_u8(v: int): u8 = {
 fun copy_u8_prefix(src[bor]: vec[u8], count: int): vec[u8] = {
     var n: int = .min(count, .len(src));
     var[mut] out: vec[u8] = {};
+    out.reserve(n);
     var[mut] i: int = 0;
     loop (i < n) {
         out.push(src[i]);
@@ -56,6 +58,7 @@ fun fill_canvas_rgba(w: int, h: int, bg_rgb: int, bg_alpha: int): vec[u8] = {
     var a: u8 = media_i_u8(.bit_and(bg_alpha, 255));
     var count: int = w * h;
     var[mut] out: vec[u8] = {};
+    out.reserve(count * 4);
     var[mut] i: int = 0;
     loop (i < count) {
         out.push(r);
@@ -77,11 +80,10 @@ fun[exp] new_media_store(): MediaStore = {
 
 fun[exp] (MediaStore[bor])find_image_idx(storage_id: int): int = {
     if (storage_id <= 0) { return 0 - 1; } else {};
-    var imgs: vec[MediaImage] = self.images;
-    var n: int = .len(imgs);
+    var n: int = .len(self.images);
     var[mut] i: int = 0;
     loop (i < n) {
-        if (imgs[i].storage_id == storage_id) { return i; } else {};
+        if (self.images[i].storage_id == storage_id) { return i; } else {};
         i = i + 1;
     };
     return 0 - 1;
@@ -96,11 +98,10 @@ fun resolve_frame_slot(fc: int, frame_idx: int): int = {
 fun[exp] (MediaStore[bor])has_frame(storage_id: int, frame_idx: int): bol = {
     var img_idx: int = self.find_image_idx(storage_id);
     if (img_idx < 0) { return false; } else {};
-    var img: MediaImage = self.images[img_idx];
-    var fc: int = .len(img.frames);
+    var fc: int = .len(self.images[img_idx].frames);
     if (fc < 1) { return false; } else {};
     var slot: int = resolve_frame_slot(fc, frame_idx);
-    return .len(img.frames[slot].rgba) > 0;
+    return .len(self.images[img_idx].frames[slot].rgba) > 0;
 };
 
 fun[exp] (MediaStore[bor])frame_width(storage_id: int): int = {
@@ -118,22 +119,29 @@ fun[exp] (MediaStore[bor])frame_height(storage_id: int): int = {
 fun[exp] (MediaStore[bor])frame_generation(storage_id: int, frame_idx: int): int = {
     var img_idx: int = self.find_image_idx(storage_id);
     if (img_idx < 0) { return 0; } else {};
-    var img: MediaImage = self.images[img_idx];
-    var fc: int = .len(img.frames);
+    var fc: int = .len(self.images[img_idx].frames);
     if (fc < 1) { return 0; } else {};
     var slot: int = resolve_frame_slot(fc, frame_idx);
-    if (.len(img.frames[slot].rgba) == 0) { return 0; } else {};
-    return img.frames[slot].generation;
+    if (.len(self.images[img_idx].frames[slot].rgba) == 0) { return 0; } else {};
+    return self.images[img_idx].frames[slot].generation;
+};
+
+fun[exp] (MediaStore[bor])frame_is_opaque(storage_id: int, frame_idx: int): bol = {
+    var img_idx: int = self.find_image_idx(storage_id);
+    if (img_idx < 0) { return false; } else {};
+    var fc: int = .len(self.images[img_idx].frames);
+    if (fc < 1) { return false; } else {};
+    var slot: int = resolve_frame_slot(fc, frame_idx);
+    return self.images[img_idx].frames[slot].opaque;
 };
 
 fun[exp] (MediaStore[bor])frame_rgba(storage_id: int, frame_idx: int): vec[u8] = {
     var img_idx: int = self.find_image_idx(storage_id);
     if (img_idx < 0) { return {}; } else {};
-    var img: MediaImage = self.images[img_idx];
-    var fc: int = .len(img.frames);
+    var fc: int = .len(self.images[img_idx].frames);
     if (fc < 1) { return {}; } else {};
     var slot: int = resolve_frame_slot(fc, frame_idx);
-    return img.frames[slot].rgba;
+    return self.images[img_idx].frames[slot].rgba;
 };
 
 fun[exp] rgb24_to_rgba32(src[bor]: vec[u8], w: int, h: int): vec[u8] = {
@@ -144,6 +152,7 @@ fun[exp] rgb24_to_rgba32(src[bor]: vec[u8], w: int, h: int): vec[u8] = {
     if (need_out > MEDIA_MAX_BYTES or .len(src) < need_in) { return {}; } else {};
     var ff: u8 = media_i_u8(255);
     var[mut] out: vec[u8] = {};
+    out.reserve(need_out);
     var[mut] i: int = 0;
     loop (i < px_n) {
         var off: int = i * 3;
@@ -230,7 +239,7 @@ pro[exp] blit_rgba_rect(
     return;
 };
 
-pro[exp] (MediaStore[mut, bor])upload_rgba(
+pro[exp] (MediaStore[mut, bor])upload_rgba_ex(
     storage_id: int,
     frame_idx: int,
     is_edit: bol,
@@ -243,6 +252,7 @@ pro[exp] (MediaStore[mut, bor])upload_rgba(
     comp_mode: int,
     bg_rgb: int,
     bg_alpha: int,
+    is_opaque: bol,
 ): int = {
     if (storage_id <= 0 or frame_idx < 1 or frame_idx > MEDIA_MAX_FRAMES) { return 0 - 1; } else {};
 
@@ -252,7 +262,7 @@ pro[exp] (MediaStore[mut, bor])upload_rgba(
         if (need > MEDIA_MAX_BYTES or .len(dec_rgba) < need) { return 0 - 1; } else {};
         var root_rgba: vec[u8] = copy_u8_prefix(dec_rgba, need);
         self.gen_clock = self.gen_clock + 1;
-        var f0: MediaFrame = { rgba = root_rgba, generation = self.gen_clock };
+        var f0: MediaFrame = { rgba = root_rgba, generation = self.gen_clock, opaque = is_opaque };
         var slot: MediaImage = { storage_id = storage_id, width = dec_w, height = dec_h, frames = { f0 } };
         var existing: int = self.find_image_idx(storage_id);
         if (existing >= 0) {
@@ -286,7 +296,7 @@ pro[exp] (MediaStore[mut, bor])upload_rgba(
                 canvas = fill_canvas_rgba(img.width, img.height, bg_rgb, bg_alpha);
             };
             self.gen_clock = self.gen_clock + 1;
-            img.frames.push({ rgba = canvas, generation = self.gen_clock });
+            img.frames.push({ rgba = canvas, generation = self.gen_clock, opaque = false });
         };
     } else {
         if (frame_idx > .len(img.frames) or .len(img.frames[frame_idx - 1].rgba) == 0) {
@@ -301,11 +311,32 @@ pro[exp] (MediaStore[mut, bor])upload_rgba(
         self.gen_clock = self.gen_clock + 1;
         tf.rgba = tbuf;
         tf.generation = self.gen_clock;
+        tf.opaque = false;
         img.frames[frame_idx - 1] = tf;
     } else {};
 
     self.images[idx] = img;
     return 0;
+};
+
+pro[exp] (MediaStore[mut, bor])upload_rgba(
+    storage_id: int,
+    frame_idx: int,
+    is_edit: bol,
+    dec_w: int,
+    dec_h: int,
+    dec_rgba[bor]: vec[u8],
+    dst_x: int,
+    dst_y: int,
+    base_frame: int,
+    comp_mode: int,
+    bg_rgb: int,
+    bg_alpha: int,
+): int = {
+    return self.upload_rgba_ex(
+        storage_id, frame_idx, is_edit, dec_w, dec_h, dec_rgba,
+        dst_x, dst_y, base_frame, comp_mode, bg_rgb, bg_alpha, false,
+    );
 };
 
 fun extract_rgba_subrect(src[bor]: vec[u8], stride_w: int, sx: int, sy: int, w: int, h: int): vec[u8] = {
@@ -382,7 +413,7 @@ pro[exp] (MediaStore[mut, bor])compose_frame(
         blit_rgba_rect([mut, bor]dbuf, img.width, img.height, dx, dy, [bor]sbuf, img.width, sx, sy, cw, ch, comp_mode);
     };
     self.gen_clock = self.gen_clock + 1;
-    img.frames[dst_frame - 1] = { rgba = dbuf, generation = self.gen_clock };
+    img.frames[dst_frame - 1] = { rgba = dbuf, generation = self.gen_clock, opaque = false };
     self.images[idx] = img;
     return 0;
 };
