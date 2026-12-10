@@ -99,8 +99,10 @@
             pkgs.pkg-config
             pkgs.patchelf
             pkgs.ncurses
+            pkgs.removeReferencesTo
           ];
           buildInputs = buildLibs;
+          disallowedReferences = [ folPkg ];
 
           dontConfigure = true;
 
@@ -120,6 +122,7 @@
             ' build.fol > build.fol.tmp
             mv build.fol.tmp build.fol
             tic -x -o share/terminfo share/terminfo/xterm-term.terminfo
+            export RUSTFLAGS="--remap-path-prefix=${folPkg}=/fol"
             fol code --profile release build
             runHook postBuild
           '';
@@ -143,6 +146,7 @@
           postFixup = ''
             existingRpath="$(patchelf --print-rpath "$out/bin/term" || true)"
             patchelf --set-rpath "/run/opengl-driver/lib:${lib.makeLibraryPath runtimeLibs}''${existingRpath:+:$existingRpath}" "$out/bin/term"
+            remove-references-to -t "${folPkg}" "$out/bin/term"
           '';
 
           doInstallCheck = true;
