@@ -18,7 +18,7 @@
       flake = false;
     };
     buzz = {
-      url = "github:fol-libs/buzz?rev=dedc20026a23c00b53bf0beab00245f4ca337f3b";
+      url = "github:fol-libs/buzz?rev=10b53f3b876eaacc4aa8b8ae3630bd5398ee5a8d";
       flake = false;
     };
   };

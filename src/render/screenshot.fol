@@ -10,6 +10,184 @@ fun sc_u8_i(b: u8): int = {
     return v;
 };
 
+fun sc_pow_pos(x: flt, y: flt): flt = {
+    if (x <= 0.0) { return 0.0; } else {};
+    return .exp(y * .ln(x));
+};
+
+fun build_srgb_to_lin_lut(): vec[flt] = {
+    var[mut] lut: vec[flt] = {};
+    lut.reserve(256);
+    var[mut] i: int = 0;
+    loop (i < 256) {
+        var c: flt = .int_to_flt(i) / 255.0;
+        if (c <= 0.04045) {
+            lut.push(c / 12.92);
+        } else {
+            lut.push(sc_pow_pos((c + 0.055) / 1.055, 2.4));
+        };
+        i = i + 1;
+    };
+    return lut;
+};
+
+fun build_lin_to_srgb_lut(): vec[u8] = {
+    var[mut] lut: vec[u8] = {};
+    lut.reserve(4096);
+    var[mut] i: int = 0;
+    loop (i < 4096) {
+        var v: flt = .int_to_flt(i) / 4095.0;
+        var[mut] s: flt = 0.0;
+        if (v <= 0.0031308) {
+            s = 12.92 * v;
+        } else {
+            s = (1.055 * sc_pow_pos(v, 1.0 / 2.4)) - 0.055;
+        };
+        var iv: int = .min(255, .max(0, .flt_to_int(s * 255.0 + 0.5)));
+        lut.push(sc_u8(iv));
+        i = i + 1;
+    };
+    return lut;
+};
+
+fun lin_to_u8_lut(l2s[bor]: vec[u8], lin: flt): u8 = {
+    var[mut] idx: int = .flt_to_int(lin * 4095.0 + 0.5);
+    if (idx < 0) { idx = 0; } else {};
+    if (idx > 4095) { idx = 4095; } else {};
+    return l2s[idx];
+};
+
+pro rgba_blend_px_lin(
+    buf[mut, bor]: vec[u8],
+    s2l[bor]: vec[flt],
+    l2s[bor]: vec[u8],
+    w: int,
+    h: int,
+    x: int,
+    y: int,
+    rgb: int,
+    a: int,
+): non = {
+    if (a <= 0 or x < 0 or y < 0 or x >= w or y >= h) { return; } else {};
+    var o: int = (y * w + x) * 4;
+    var sr: int = .bit_and(.shr(rgb, 16), 255);
+    var sg: int = .bit_and(.shr(rgb, 8), 255);
+    var sb: int = .bit_and(rgb, 255);
+    if (a >= 255) {
+        buf[o] = sc_u8(sr);
+        buf[o + 1] = sc_u8(sg);
+        buf[o + 2] = sc_u8(sb);
+        buf[o + 3] = sc_u8(255);
+        return;
+    } else {};
+    var af: flt = .int_to_flt(a) / 255.0;
+    var inv: flt = 1.0 - af;
+    var dr: int = sc_u8_i(buf[o]);
+    var dg: int = sc_u8_i(buf[o + 1]);
+    var db: int = sc_u8_i(buf[o + 2]);
+    buf[o] = lin_to_u8_lut(l2s, s2l[sr] * af + s2l[dr] * inv);
+    buf[o + 1] = lin_to_u8_lut(l2s, s2l[sg] * af + s2l[dg] * inv);
+    buf[o + 2] = lin_to_u8_lut(l2s, s2l[sb] * af + s2l[db] * inv);
+    buf[o + 3] = sc_u8(255);
+    return;
+};
+
+pro rgba_blit_mono_lin(
+    buf[mut, bor]: vec[u8],
+    s2l[bor]: vec[flt],
+    l2s[bor]: vec[u8],
+    fb_w: int,
+    fb_h: int,
+    x: int,
+    y: int,
+    gw: int,
+    gh: int,
+    alpha[bor]: vec[u8],
+    fg_rgb: int,
+    fg_a_u8: int,
+): non = {
+    if (fg_a_u8 <= 0 or gw <= 0 or gh <= 0 or .len(alpha) < gw * gh) { return; } else {};
+    var[mut] ry: int = 0;
+    loop (ry < gh) {
+        var dy: int = y + ry;
+        if (dy >= 0 and dy < fb_h) {
+            var srow: int = ry * gw;
+            var[mut] rx: int = 0;
+            loop (rx < gw) {
+                var dx: int = x + rx;
+                if (dx >= 0 and dx < fb_w) {
+                    var raw_a: int = sc_u8_i(alpha[srow + rx]);
+                    if (raw_a > 0) {
+                        var ea: int = (raw_a * fg_a_u8 + 127) / 255;
+                        if (ea > 0) {
+                            rgba_blend_px_lin(buf, s2l, l2s, fb_w, fb_h, dx, dy, fg_rgb, ea);
+                        } else {};
+                    } else {};
+                } else {};
+                rx = rx + 1;
+            };
+        } else {};
+        ry = ry + 1;
+    };
+    return;
+};
+
+pro rgba_blit_lcd_lin(
+    buf[mut, bor]: vec[u8],
+    s2l[bor]: vec[flt],
+    l2s[bor]: vec[u8],
+    fb_w: int,
+    fb_h: int,
+    x: int,
+    y: int,
+    gw: int,
+    gh: int,
+    lcd_rgba[bor]: vec[u8],
+    fg_rgb: int,
+    fg_a_u8: int,
+): non = {
+    if (fg_a_u8 <= 0 or gw <= 0 or gh <= 0 or .len(lcd_rgba) < gw * gh * 4) { return; } else {};
+    var fr: int = .bit_and(.shr(fg_rgb, 16), 255);
+    var fg: int = .bit_and(.shr(fg_rgb, 8), 255);
+    var fb: int = .bit_and(fg_rgb, 255);
+    var lr_fg: flt = s2l[fr];
+    var lg_fg: flt = s2l[fg];
+    var lb_fg: flt = s2l[fb];
+    var fa_scale: flt = .int_to_flt(fg_a_u8) / (255.0 * 255.0);
+    var[mut] ry: int = 0;
+    loop (ry < gh) {
+        var dy: int = y + ry;
+        if (dy >= 0 and dy < fb_h) {
+            var[mut] rx: int = 0;
+            loop (rx < gw) {
+                var dx: int = x + rx;
+                if (dx >= 0 and dx < fb_w) {
+                    var so: int = (ry * gw + rx) * 4;
+                    var cr: int = sc_u8_i(lcd_rgba[so]);
+                    var cg: int = sc_u8_i(lcd_rgba[so + 1]);
+                    var cb: int = sc_u8_i(lcd_rgba[so + 2]);
+                    if (cr > 0 or cg > 0 or cb > 0) {
+                        var doff: int = (dy * fb_w + dx) * 4;
+                        var ar: flt = .int_to_flt(cr) * fa_scale;
+                        var ag: flt = .int_to_flt(cg) * fa_scale;
+                        var ab: flt = .int_to_flt(cb) * fa_scale;
+                        var dr: int = sc_u8_i(buf[doff]);
+                        var dg: int = sc_u8_i(buf[doff + 1]);
+                        var db: int = sc_u8_i(buf[doff + 2]);
+                        buf[doff] = lin_to_u8_lut(l2s, lr_fg * ar + s2l[dr] * (1.0 - ar));
+                        buf[doff + 1] = lin_to_u8_lut(l2s, lg_fg * ag + s2l[dg] * (1.0 - ag));
+                        buf[doff + 2] = lin_to_u8_lut(l2s, lb_fg * ab + s2l[db] * (1.0 - ab));
+                        buf[doff + 3] = sc_u8(255);
+                    } else {};
+                } else {};
+                rx = rx + 1;
+            };
+        } else {};
+        ry = ry + 1;
+    };
+    return;
+};
+
 pro rgba_blend_px(buf[mut, bor]: vec[u8], w: int, h: int, x: int, y: int, rgb: int, a: int): non = {
     if (a <= 0 or x < 0 or y < 0 or x >= w or y >= h) { return; } else {};
     var o: int = (y * w + x) * 4;
@@ -246,6 +424,9 @@ pro[exp] write_screen_png_ft(
 
     var[mut] buf: vec[u8] = media::fill_canvas_rgba_pub(fb_w, fb_h, clear_bg, 255);
     var bm: font::BitmapFont = font::new_bitmap_font();
+    var s2l: vec[flt] = build_srgb_to_lin_lut();
+    var l2s: vec[u8] = build_lin_to_srgb_lut();
+    var use_lin: bol = cfg.vis.linear_compositing;
     var cur_vis: bol = show_cursor and screen.cur_visible and screen.view_offset == 0;
     var[mut] eff_cur_rgb: int = cfg.cursor_rgb;
     if (screen.cursor_rgb_override >= 0) { eff_cur_rgb = screen.cursor_rgb_override; } else {};
@@ -289,8 +470,14 @@ pro[exp] write_screen_png_ft(
                         var rr: pfont::RasterResult = pfont::rasterize_cluster(face, cps, st, draw_w, ch, true);
                         if (rr.kind == pfont::GLYPH_COLOR and .len(rr.rgba) >= draw_w * ch * 4) {
                             rgba_blit_premul([mut, bor]buf, fb_w, fb_h, px, py, draw_w, ch, [bor]rr.rgba, fg_a);
+                        } else if (rr.kind == pfont::GLYPH_LCD and .len(rr.rgba) >= draw_w * ch * 4) {
+                            rgba_blit_lcd_lin([mut, bor]buf, [bor]s2l, [bor]l2s, fb_w, fb_h, px, py, draw_w, ch, [bor]rr.rgba, fg, fg_a);
                         } else if (rr.kind == pfont::GLYPH_MONO and .len(rr.mono) >= draw_w * ch) {
-                            rgba_blit_mono([mut, bor]buf, fb_w, fb_h, px, py, draw_w, ch, [bor]rr.mono, fg, fg_a);
+                            if (use_lin) {
+                                rgba_blit_mono_lin([mut, bor]buf, [bor]s2l, [bor]l2s, fb_w, fb_h, px, py, draw_w, ch, [bor]rr.mono, fg, fg_a);
+                            } else {
+                                rgba_blit_mono([mut, bor]buf, fb_w, fb_h, px, py, draw_w, ch, [bor]rr.mono, fg, fg_a);
+                            };
                         } else {};
                     } else {
                         if (not is_lead and sprites::sprite_has(cell.cp)) {
@@ -302,8 +489,14 @@ pro[exp] write_screen_png_ft(
                                 var rr2: pfont::RasterResult = pfont::rasterize_cell(face, cell.cp, st, draw_w, ch, true, is_pua);
                                 if (rr2.kind == pfont::GLYPH_COLOR and .len(rr2.rgba) >= draw_w * ch * 4) {
                                     rgba_blit_premul([mut, bor]buf, fb_w, fb_h, px, py, draw_w, ch, [bor]rr2.rgba, fg_a);
+                                } else if (rr2.kind == pfont::GLYPH_LCD and .len(rr2.rgba) >= draw_w * ch * 4) {
+                                    rgba_blit_lcd_lin([mut, bor]buf, [bor]s2l, [bor]l2s, fb_w, fb_h, px, py, draw_w, ch, [bor]rr2.rgba, fg, fg_a);
                                 } else if (rr2.kind == pfont::GLYPH_MONO and .len(rr2.mono) >= draw_w * ch) {
-                                    rgba_blit_mono([mut, bor]buf, fb_w, fb_h, px, py, draw_w, ch, [bor]rr2.mono, fg, fg_a);
+                                    if (use_lin) {
+                                        rgba_blit_mono_lin([mut, bor]buf, [bor]s2l, [bor]l2s, fb_w, fb_h, px, py, draw_w, ch, [bor]rr2.mono, fg, fg_a);
+                                    } else {
+                                        rgba_blit_mono([mut, bor]buf, fb_w, fb_h, px, py, draw_w, ch, [bor]rr2.mono, fg, fg_a);
+                                    };
                                 } else {};
                             } else {
                                 var ba: vec[int] = bm.glyph_alpha(cell.cp, bold);

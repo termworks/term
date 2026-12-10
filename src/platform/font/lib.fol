@@ -12,6 +12,7 @@ use bunicode: pkg = {"buzz/unicode"};
 con[exp] GLYPH_NONE: int = 0;
 con[exp] GLYPH_MONO: int = 1;
 con[exp] GLYPH_COLOR: int = 2;
+con[exp] GLYPH_LCD: int = 3;
 con[exp] MAX_LIGATURE_SPAN: int = 8;
 
 typ[exp] ShapedGlyph: rec = {
@@ -225,6 +226,7 @@ pro[exp] set_family(f[mut, bor]: FontFace, family: str): int = {
     var sm_copy: str = [cln]f.sym_map_spec;
     var ns_copy: str = [cln]f.narrow_spec;
     apply_maps_on_sys(f, [mut, bor]nsys, sm_copy, ns_copy);
+    bfontdb::set_stem_darkening([mut, bor]nsys, f.rcfg.stem_darkening);
     var old_opt: opt[bfontdb::FontSystem] = f.sys_box.pop();
     when (old_opt) { on (old) { bfontdb::close([mov]old); } * {} };
     f.family = fam;
@@ -259,6 +261,32 @@ pro[exp] set_style_fonts(f[mut, bor]: FontFace, bold: str, italic: str, bold_ita
 
 pro[exp] set_force_ltr(f[mut, bor]: FontFace, force_ltr: bol): non = {
     f.force_ltr = force_ltr;
+    return;
+};
+
+pro[exp] set_raster_opts(f[mut, bor]: FontFace, antialias_mode: int, hint_mode: int, stem_darkening: bol): non = {
+    var lcd_on: bol = antialias_mode == 1 or antialias_mode == 2;
+    var bgr_on: bol = antialias_mode == 2;
+    var[mut] hm: int = braster::HINT_LIGHT;
+    if (hint_mode == 0) { hm = braster::HINT_NONE; }
+    else if (hint_mode == 2) { hm = braster::HINT_NORMAL; }
+    else if (hint_mode == 3) { hm = braster::HINT_MONO; } else {};
+    f.rcfg = {
+        lcd_mode = lcd_on,
+        lcd_bgr = bgr_on,
+        hint_mode = hm,
+        stem_darkening = stem_darkening,
+    };
+    if (not f.ok) { return; } else {};
+    var s_opt: opt[bfontdb::FontSystem] = f.sys_box.pop();
+    when (s_opt) {
+        on (sys) {
+            var[mut] ms: bfontdb::FontSystem = [mov]sys;
+            bfontdb::set_stem_darkening([mut, bor]ms, stem_darkening);
+            f.sys_box.push([mov]ms);
+        }
+        * {}
+    };
     return;
 };
 
@@ -464,6 +492,52 @@ fun rgba_alpha_to_mono(rgba[bor]: vec[u8], w: int, h: int): vec[u8] = {
     return mono;
 };
 
+fun lcd_rgb_to_rgba(rgb[bor]: vec[u8], w: int, h: int): vec[u8] = {
+    var total: int = w * h;
+    var[mut] out: vec[u8] = {};
+    out.reserve(total * 4);
+    var n: int = .len(rgb);
+    var[mut] i: int = 0;
+    loop (i < total) {
+        var si: int = i * 3;
+        if (si + 2 < n) {
+            out.push(rgb[si]);
+            out.push(rgb[si + 1]);
+            out.push(rgb[si + 2]);
+            out.push(255);
+        } else {
+            out.push(0);
+            out.push(0);
+            out.push(0);
+            out.push(255);
+        };
+        i = i + 1;
+    };
+    return out;
+};
+
+fun lcd_rgb_to_mono(rgb[bor]: vec[u8], w: int, h: int): vec[u8] = {
+    var total: int = w * h;
+    var[mut] out: vec[u8] = {};
+    out.reserve(total);
+    var n: int = .len(rgb);
+    var[mut] i: int = 0;
+    loop (i < total) {
+        var si: int = i * 3;
+        if (si + 2 < n) {
+            var r: int = .widen(rgb[si]);
+            var g: int = .widen(rgb[si + 1]);
+            var b: int = .widen(rgb[si + 2]);
+            var lum: int = (77 * r + 150 * g + 29 * b + 128) / 256;
+            out.push(.narrow(.min(255, lum)) || 0);
+        } else {
+            out.push(0);
+        };
+        i = i + 1;
+    };
+    return out;
+};
+
 fun convert_buzz_raster(res: braster::RasterResult, want_rgba: bol): RasterResult = {
     if (not res.ok) { return { kind = GLYPH_NONE, mono = {}, rgba = {} }; } else {};
     if (res.image.kind == bcache::IMG_COLOR_RGBA) {
@@ -474,6 +548,16 @@ fun convert_buzz_raster(res: braster::RasterResult, want_rgba: bol): RasterResul
         var rh: int = res.image.h;
         var mono: vec[u8] = rgba_alpha_to_mono([bor]res.image.bytes, rw, rh);
         return { kind = GLYPH_MONO, mono = mono, rgba = {} };
+    } else {};
+    if (res.image.kind == bcache::IMG_LCD_RGB) {
+        var lw: int = res.image.w;
+        var lh: int = res.image.h;
+        if (want_rgba) {
+            var packed: vec[u8] = lcd_rgb_to_rgba([bor]res.image.bytes, lw, lh);
+            return { kind = GLYPH_LCD, mono = {}, rgba = packed };
+        } else {};
+        var lmono: vec[u8] = lcd_rgb_to_mono([bor]res.image.bytes, lw, lh);
+        return { kind = GLYPH_MONO, mono = lmono, rgba = {} };
     } else {};
     return { kind = GLYPH_MONO, mono = res.image.bytes, rgba = {} };
 };
@@ -631,6 +715,61 @@ pro[exp] shape_run(
     return out;
 };
 
+pro[exp] rasterize_shaped_cell(
+    f[mut, bor]: FontFace,
+    style: int,
+    glyphs: vec[ShapedGlyph],
+    out_w: int,
+    out_h: int,
+): RasterResult = {
+    var empty: RasterResult = { kind = GLYPH_NONE, mono = {}, rgba = {} };
+    if (not f.ok or .len(glyphs) == 0 or out_w < 1 or out_h != f.cell_h) { return empty; } else {};
+    var[mut] out: RasterResult = empty;
+    var rcfg: braster::RasterConfig = f.rcfg;
+    var sbits: int = .bit_and(style, 3);
+    var s_opt: opt[bfontdb::FontSystem] = f.sys_box.pop();
+    when (s_opt) {
+        on (sys) {
+            var[mut] ms: bfontdb::FontSystem = [mov]sys;
+            var fallback_fid: int = ms.caches.primary_ids[sbits];
+            var[mut] ins: vec[braster::ShapedGlyphIn] = {};
+            ins.reserve(.len(glyphs));
+            var[mut] i: int = 0;
+            loop (i < .len(glyphs)) {
+                var g: ShapedGlyph = glyphs[i];
+                var[mut] fid: int = g.face_id;
+                if (fid < 0) { fid = fallback_fid; } else {};
+                ins.push({
+                    face_id = fid,
+                    glyph_id = g.glyph_id,
+                    x_advance_266 = g.x_advance,
+                    y_advance_266 = g.y_advance,
+                    x_offset_266 = g.x_offset,
+                    y_offset_266 = g.y_offset,
+                    synthetic_bold = g.syn_bold,
+                    synthetic_italic = g.syn_italic,
+                });
+                i = i + 1;
+            };
+            if (rcfg.lcd_mode) {
+                var rgb: vec[u8] = braster::rasterize_shaped_lcd([mut, bor]ms, [bor]rcfg, [bor]ins, out_w, out_h);
+                if (.len(rgb) >= out_w * out_h * 3) {
+                    var packed: vec[u8] = lcd_rgb_to_rgba([bor]rgb, out_w, out_h);
+                    out = { kind = GLYPH_LCD, mono = {}, rgba = packed };
+                } else {};
+            } else {
+                var mono: vec[u8] = braster::rasterize_shaped_mono([mut, bor]ms, [bor]rcfg, [bor]ins, out_w, out_h);
+                if (.len(mono) >= out_w * out_h) {
+                    out = { kind = GLYPH_MONO, mono = mono, rgba = {} };
+                } else {};
+            };
+            f.sys_box.push([mov]ms);
+        }
+        * {}
+    };
+    return out;
+};
+
 pro[exp] rasterize_shaped_u8(
     f[mut, bor]: FontFace,
     style: int,
@@ -737,10 +876,15 @@ pro[exp] rasterize_cluster(
         };
         if (single_out.kind != GLYPH_NONE) { return single_out; } else {};
 
-        var mono: vec[u8] = rasterize_shaped_u8(f, style, shaped, out_w, out_h);
-        if (.len(mono) >= out_w * out_h) {
-            return { kind = GLYPH_MONO, mono = mono, rgba = {} };
-        } else {};
+        if (want_rgba and f.rcfg.lcd_mode) {
+            var slcd: RasterResult = rasterize_shaped_cell(f, style, shaped, out_w, out_h);
+            if (slcd.kind != GLYPH_NONE) { return slcd; } else {};
+        } else {
+            var mono: vec[u8] = rasterize_shaped_u8(f, style, shaped, out_w, out_h);
+            if (.len(mono) >= out_w * out_h) {
+                return { kind = GLYPH_MONO, mono = mono, rgba = {} };
+            } else {};
+        };
     } else {};
 
     return rasterize_cell(f, cps[0], style, out_w, out_h, want_rgba and not force_mono and prefer_color, false);
