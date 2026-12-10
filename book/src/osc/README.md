@@ -14,6 +14,7 @@ ESC ] <code> ; <payload> <ST | BEL>
 - **Terminator**: Either `BEL` (`0x07`) or 7-bit String Terminator `ST` (`ESC \`, `0x1B 0x5C`).
 - **Reply terminator mirroring**: Synchronous replies mirror the terminator used by the caller (`BEL` -> `BEL`, `ST` -> `ST`). Asynchronous replies emitted later from D-Bus callbacks (such as OSC 99 click/close notifications) always terminate with `ST` (`ESC \`).
 - **Maximum payload size**: **`osc_buf` is capped at 256 KiB** (262,144 bytes). Sequences exceeding this limit are safely truncated/aborted without stalling the parser.
+- **Zero-round-trip discovery (`TERM_EXT_OSC`)**: `term` exports `TERM_EXT_OSC=1330:1,1331:2,1332:1,1333:1,1334:1,1335:1,1336:1,1338:1` in the PTY environment so TUIs and shells can detect extended protocol versions without blocking on `ask` queries.
 
 ## Universal Color Specification Parser (`osc::parse_hex_color`)
 
@@ -43,7 +44,7 @@ See [Hooks, Spatial VT Matchers & Interceptors](../lua-api/hooks-and-interceptor
 
 ---
 
-## Complete Index of Implemented OSCs (31 Native Codes)
+## Complete Index of Implemented OSCs (39 Native Codes)
 
 | Code | Name | Reply? | Category | Page |
 | --- | --- | --- | --- | --- |
@@ -72,7 +73,15 @@ See [Hooks, Spatial VT Matchers & Interceptors](../lua-api/hooks-and-interceptor
 | **119** | Reset Selection Foreground Color | No | Colors | [OSC 119](osc-119.md) |
 | **133** | Shell Integration (Semantic Prompts) | No | Shell | [OSC 133](osc-133.md) |
 | **777** | urxvt Desktop Notifications | No | Notify | [OSC 777](osc-777.md) |
+| **1330** | Palette Namespaces (`0..31`) | On `ask` | Colors | [OSC 1330](osc-1330.md) |
+| **1331** | Per-Cell Opacity v2 (`fg`, `bg`) | On `ask` | Colors / GPU | [OSC 1331](osc-1331.md) |
+| **1332** | Stretch Lines (Dynamic Width Fill) | On `ask` | Layout / Text | [OSC 1332](osc-1332.md) |
+| **1333** | Agent & Process Lifecycle Status | On `ask` | Metadata / UI | [OSC 1333](osc-1333.md) |
+| **1334** | Extensible Semantic Event Bus | On `ask` | Events / IPC | [OSC 1334](osc-1334.md) |
+| **1335** | Multi-Layer Cell Compositing (`0..15`) | On `ask` | Layers / GPU | [OSC 1335](osc-1335.md) |
+| **1336** | Independent Per-Cell Pixel Borders | On `ask` | Borders / GPU | [OSC 1336](osc-1336.md) |
 | **1337** | iTerm2 User Variables (`SetUserVar`) | No | Metadata | [OSC 1337](osc-1337.md) |
+| **1338** | Cell & Layer Introspection Query | Yes (gated) | Introspection | [OSC 1338](osc-1338.md) |
 | **5113** | Kitty TTY File Transfer | Yes | File Transfer | [OSC 5113](osc-5113.md) |
 | **5522** | Kitty Rich Multi-MIME Clipboard | Yes | Clipboard | [OSC 5522](osc-5522.md) |
 | **7501** | Program Status | No | Metadata | [OSC 7501](osc-7501.md) |
