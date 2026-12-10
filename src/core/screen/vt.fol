@@ -539,21 +539,152 @@ pro (Screen[mut, bor])feed_ascii_run_u8(bytes[bor]: vec[u8], start: int, n: int)
     return i;
 };
 
+pro (Screen[mut, bor])try_fast_csi_u8(bytes[bor]: vec[u8], start: int, n: int): int = {
+    if (start + 2 >= n) { return start; } else {};
+    var[mut] j: int = start + 2;
+    var[mut] p0: int = 0;
+    var[mut] p1: int = 0;
+    var[mut] p2: int = 0;
+    var[mut] p3: int = 0;
+    var[mut] p4: int = 0;
+    var[mut] pcount: int = 0;
+    var[mut] cur: int = 0;
+    var[mut] has_d: bol = false;
+    loop (j < n) {
+        var b: int = .widen(bytes[j]);
+        if (b >= 48 and b <= 57) {
+            cur = (cur * 10) + (b - 48);
+            has_d = true;
+            j = j + 1;
+        } else {
+            if (b == 59) {
+                if (pcount >= 5) { return start; } else {};
+                if (pcount == 0) { p0 = cur; } else {
+                    if (pcount == 1) { p1 = cur; } else {
+                        if (pcount == 2) { p2 = cur; } else {
+                            if (pcount == 3) { p3 = cur; } else { p4 = cur; };
+                        };
+                    };
+                };
+                pcount = pcount + 1;
+                cur = 0;
+                has_d = true;
+                j = j + 1;
+            } else {
+                if (b == 109 or b == 72 or b == 102 or b == 75) {
+                    if (self.hooks.wants_csi(b)) { return start; } else {};
+                    if (has_d) {
+                        if (pcount >= 5) { return start; } else {};
+                        if (pcount == 0) { p0 = cur; } else {
+                            if (pcount == 1) { p1 = cur; } else {
+                                if (pcount == 2) { p2 = cur; } else {
+                                    if (pcount == 3) { p3 = cur; } else { p4 = cur; };
+                                };
+                            };
+                        };
+                        pcount = pcount + 1;
+                    } else {};
+                    if (b == 72 or b == 102) {
+                        if (pcount > 2) { return start; } else {};
+                        var[mut] row: int = 0;
+                        if (pcount > 0 and p0 > 0) { row = p0 - 1; } else {};
+                        var[mut] col: int = 0;
+                        if (pcount > 1 and p1 > 0) { col = p1 - 1; } else {};
+                        if (self.origin_mode) {
+                            var lm: int = self.eff_left();
+                            self.move_to(clamp_range(lm + col, lm, self.eff_right()), clamp_range(self.scroll_top + row, self.scroll_top, self.scroll_bottom));
+                        } else {
+                            self.move_to(col, row);
+                        };
+                        return j + 1;
+                    } else {};
+                    if (b == 75) {
+                        if (pcount > 1) { return start; } else {};
+                        self.erase_line(p0);
+                        return j + 1;
+                    } else {};
+                    if (b == 109) {
+                        if (pcount == 0 or (pcount == 1 and p0 == 0)) {
+                            self.reset_attrs();
+                            return j + 1;
+                        } else {};
+                        if (pcount == 5 and (p0 == 38 or p0 == 48) and p1 == 2) {
+                            var rgb: int = (.bit_and(p2, 255) * 65536) + (.bit_and(p3, 255) * 256) + .bit_and(p4, 255);
+                            if (p0 == 38) {
+                                self.cur_fg = rgb;
+                                self.cur_fg_idx = 0 - 1;
+                                self.cur_fg_sgr_idx = 0 - 1;
+                                self.cur_fg_pal = COLOR_TAG_RGB;
+                            } else {
+                                self.cur_bg = rgb;
+                                self.cur_bg_pal = COLOR_TAG_RGB;
+                            };
+                            return j + 1;
+                        } else {};
+                        if (pcount == 3 and (p0 == 38 or p0 == 48) and p1 == 5) {
+                            var ci: int = .bit_and(p2, 255);
+                            self.set_sgr_color(p0, self.resolve_palette(ci), ci);
+                            return j + 1;
+                        } else {};
+                        return start;
+                    } else {};
+                } else {
+                    return start;
+                };
+            };
+        };
+    };
+    return start;
+};
+
 pro[exp] (Screen[mut, bor])feed_u8(bytes[bor]: vec[u8]): non = {
     var n: int = .len(bytes);
     var[mut] i: int = 0;
     loop (i < n) {
         var b0: int = .widen(bytes[i]);
-        if (self.vt_state == STATE_GROUND and self.utf8_need == 0 and not self.insert_mode
-            and not self.grapheme_mode and not self.wrap_next and not self.inspector.active
-            and self.g0 == 0 and self.g1 == 0 and self.g2 == 0 and self.g3 == 0 and self.charset_single_shift == 0
-            and b0 >= 32 and b0 < 127) {
-            var next_i: int = self.feed_ascii_run_u8(bytes, i, n);
-            if (next_i > i) {
-                i = next_i;
+        if (self.vt_state == STATE_GROUND and self.utf8_need == 0 and not self.inspector.active) {
+            if (b0 >= 32 and b0 < 127 and not self.insert_mode and not self.grapheme_mode and not self.wrap_next
+                and self.g0 == 0 and self.g1 == 0 and self.g2 == 0 and self.g3 == 0 and self.charset_single_shift == 0) {
+                var next_i: int = self.feed_ascii_run_u8(bytes, i, n);
+                if (next_i > i) {
+                    i = next_i;
+                } else {
+                    self.feed_byte(b0);
+                    i = i + 1;
+                };
             } else {
-                self.feed_byte(b0);
-                i = i + 1;
+                if (b0 == 10) {
+                    if (self.lnm) { self.cur_col = self.eff_left(); } else {};
+                    self.linefeed();
+                    i = i + 1;
+                } else {
+                    if (b0 == 13) {
+                        self.clear_last_cell();
+                        var lm: int = self.eff_left();
+                        if (self.cur_col >= lm) { self.cur_col = lm; } else { self.cur_col = 0; };
+                        self.wrap_next = false;
+                        i = i + 1;
+                    } else {
+                        if (b0 == 27 and i + 2 < n) {
+                            var b1: int = .widen(bytes[i + 1]);
+                            if (b1 == 91) {
+                                var next_c: int = self.try_fast_csi_u8(bytes, i, n);
+                                if (next_c > i) {
+                                    i = next_c;
+                                } else {
+                                    self.feed_byte(b0);
+                                    i = i + 1;
+                                };
+                            } else {
+                                self.feed_byte(b0);
+                                i = i + 1;
+                            };
+                        } else {
+                            self.feed_byte(b0);
+                            i = i + 1;
+                        };
+                    };
+                };
             };
         } else {
             self.feed_byte(b0);
