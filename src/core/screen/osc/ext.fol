@@ -252,3 +252,270 @@ fun[exp] format_osc1330_have(use_bel: bol): str = {
 fun[exp] format_osc1331_have(use_bel: bol): str = {
     return .byte_to_str(27) + "]1331;have;2;fg,bg" + osc_term(use_bel);
 };
+
+con[exp] COL_TOK_NONE: int = 0;
+con[exp] COL_TOK_RGB: int = 1;
+con[exp] COL_TOK_IDX: int = 2;
+con[exp] COL_TOK_DEF: int = 3;
+con[exp] COL_TOK_FG: int = 4;
+con[exp] COL_TOK_BG: int = 5;
+
+typ[exp] ColorTok: rec = {
+    kind: int,
+    rgb: int,
+    idx: int,
+};
+
+fun[exp] parse_color_token(spec: str): ColorTok = {
+    var s: str = std::strn::trim(spec);
+    if (.len(s) == 0) { return { kind = COL_TOK_NONE, rgb = 0, idx = 0 - 1 }; } else {};
+    var low: str = ascii_lower(s);
+    if (low == "def" or low == "default") {
+        return { kind = COL_TOK_DEF, rgb = 0, idx = 0 - 1 };
+    } else {};
+    if (low == "fg") {
+        return { kind = COL_TOK_FG, rgb = 0, idx = 0 - 1 };
+    } else {};
+    if (low == "bg") {
+        return { kind = COL_TOK_BG, rgb = 0, idx = 0 - 1 };
+    } else {};
+    if (std::strn::starts_with(low, "idx:")) {
+        var rest: str = std::strn::sub(low, 4, .len(low) - 4);
+        var ci: int = parse_uint_strict(rest);
+        if (ci >= 0 and ci <= 255) {
+            return { kind = COL_TOK_IDX, rgb = 0, idx = ci };
+        } else {};
+        return { kind = COL_TOK_NONE, rgb = 0, idx = 0 - 1 };
+    } else {};
+    var rgb: int = parse_ext_color(s);
+    if (rgb >= 0) {
+        return { kind = COL_TOK_RGB, rgb = rgb, idx = 0 - 1 };
+    } else {};
+    return { kind = COL_TOK_NONE, rgb = 0, idx = 0 - 1 };
+};
+
+fun[exp] parse_flags_compact(spec: str): int = {
+    var bs: vec[u8] = .str_bytes(ascii_lower(spec));
+    var n: int = .len(bs);
+    var[mut] fl: int = 0;
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var b: int = .widen(bs[i]);
+        if (b == 98) { fl = .bit_or(fl, 1); } else {};
+        if (b == 100) { fl = .bit_or(fl, 2); } else {};
+        if (b == 105) { fl = .bit_or(fl, 4); } else {};
+        if (b == 117) { fl = .bit_or(fl, 8); } else {};
+        if (b == 114) { fl = .bit_or(fl, 16); } else {};
+        if (b == 115) { fl = .bit_or(fl, 32); } else {};
+        if (b == 99) { fl = .bit_or(fl, 8 + 64); } else {};
+        if (b == 50) { fl = .bit_or(fl, 8 + 4096); } else {};
+        if (b == 46) { fl = .bit_or(fl, 8 + 8192); } else {};
+        if (b == 45) { fl = .bit_or(fl, 8 + 16384); } else {};
+        if (b == 111) { fl = .bit_or(fl, 131072); } else {};
+        i = i + 1;
+    };
+    return fl;
+};
+
+con[exp] LYR_CMD_NONE: int = 0;
+con[exp] LYR_CMD_ASK: int = 1;
+con[exp] LYR_CMD_CFG: int = 2;
+con[exp] LYR_CMD_PUT: int = 3;
+con[exp] LYR_CMD_FILL: int = 4;
+con[exp] LYR_CMD_USE: int = 5;
+con[exp] LYR_CMD_END: int = 6;
+con[exp] LYR_CMD_DEL: int = 7;
+con[exp] LYR_CMD_CLEAR: int = 8;
+con[exp] LYR_CMD_RESET: int = 9;
+
+typ[exp] Osc1335Cmd: rec = {
+    kind: int,
+    layer: int,
+    all_layers: bol,
+    has_x: bol,
+    x: int,
+    has_y: bol,
+    y: int,
+    w: int,
+    h: int,
+    has_vis: bol,
+    vis: bol,
+    has_alpha: bol,
+    alpha: int,
+    has_pin: bol,
+    pin: bol,
+    has_sticky: bol,
+    sticky: bol,
+    fg: ColorTok,
+    bg: ColorTok,
+    ul: ColorTok,
+    has_fa: bol,
+    fa: int,
+    has_ba: bol,
+    ba: int,
+    has_flags: bol,
+    flags: int,
+    ox: int,
+    oy: int,
+    has_cp: bol,
+    cp: int,
+    has_text: bol,
+    text: str,
+};
+
+fun empty_osc1335(): Osc1335Cmd = {
+    var none_c: ColorTok = { kind = COL_TOK_NONE, rgb = 0, idx = 0 - 1 };
+    return {
+        kind = LYR_CMD_NONE, layer = 0 - 1, all_layers = false,
+        has_x = false, x = 0, has_y = false, y = 0, w = 1, h = 1,
+        has_vis = false, vis = true, has_alpha = false, alpha = 100,
+        has_pin = false, pin = false, has_sticky = false, sticky = true,
+        fg = none_c, bg = none_c, ul = none_c,
+        has_fa = false, fa = 100, has_ba = false, ba = 0,
+        has_flags = false, flags = 0, ox = 0, oy = 0,
+        has_cp = false, cp = 0, has_text = false, text = "",
+    };
+};
+
+fun[exp] parse_osc1335(body: str): Osc1335Cmd = {
+    var[mut] head: str = body;
+    var[mut] tail_text: str = "";
+    var[mut] has_tail_text: bol = false;
+    var tpos: int = std::strn::find(body, ";text=");
+    if (tpos >= 0) {
+        head = std::strn::sub(body, 0, tpos);
+        tail_text = std::strn::sub(body, tpos + 6, .len(body) - tpos - 6);
+        has_tail_text = true;
+    } else {};
+    var parts: vec[str] = split_by(head, ";");
+    var n: int = .len(parts);
+    if (n == 0) { return empty_osc1335(); } else {};
+    var verb: str = ascii_lower(std::strn::trim(parts[0]));
+    var[mut] cmd: Osc1335Cmd = empty_osc1335();
+    if (verb == "ask") { cmd.kind = LYR_CMD_ASK; return cmd; } else {};
+    if (verb == "end") { cmd.kind = LYR_CMD_END; return cmd; } else {};
+    if (verb == "reset") { cmd.kind = LYR_CMD_RESET; return cmd; } else {};
+    if (verb == "cfg") { cmd.kind = LYR_CMD_CFG; } else {
+        if (verb == "put") { cmd.kind = LYR_CMD_PUT; } else {
+            if (verb == "fill") { cmd.kind = LYR_CMD_FILL; } else {
+                if (verb == "use") { cmd.kind = LYR_CMD_USE; } else {
+                    if (verb == "del") { cmd.kind = LYR_CMD_DEL; } else {
+                        if (verb == "clear") { cmd.kind = LYR_CMD_CLEAR; } else {
+                            return empty_osc1335();
+                        };
+                    };
+                };
+            };
+        };
+    };
+    if (has_tail_text) {
+        cmd.has_text = true;
+        cmd.text = tail_text;
+    } else {};
+
+    var[mut] i: int = 1;
+    loop (i < n) {
+        var tok: str = parts[i];
+        var eq: int = std::strn::find(tok, "=");
+        if (eq < 0) {
+            if (ascii_lower(std::strn::trim(tok)) == "all") { cmd.all_layers = true; } else {};
+        } else {
+            var k: str = ascii_lower(std::strn::trim(std::strn::sub(tok, 0, eq)));
+            var v: str = std::strn::sub(tok, eq + 1, .len(tok) - eq - 1);
+            if (k == "layer" or k == "l") {
+                if (ascii_lower(v) == "all" or v == "*") {
+                    cmd.all_layers = true;
+                } else {
+                    var lv: int = parse_uint_strict(v);
+                    if (lv >= 0 and lv <= 15) { cmd.layer = lv; } else { return empty_osc1335(); };
+                };
+            } else {};
+            if (k == "x") {
+                var xv: int = parse_uint_strict(v);
+                if (xv >= 0) { cmd.has_x = true; cmd.x = xv; } else { return empty_osc1335(); };
+            } else {};
+            if (k == "y") {
+                var yv: int = parse_uint_strict(v);
+                if (yv >= 0) { cmd.has_y = true; cmd.y = yv; } else { return empty_osc1335(); };
+            } else {};
+            if (k == "w") {
+                var wv: int = parse_uint_strict(v);
+                if (wv >= 1) { cmd.w = wv; } else { return empty_osc1335(); };
+            } else {};
+            if (k == "h") {
+                var hv: int = parse_uint_strict(v);
+                if (hv >= 1) { cmd.h = hv; } else { return empty_osc1335(); };
+            } else {};
+            if (k == "vis") {
+                var vv: int = parse_uint_strict(v);
+                if (vv == 0 or vv == 1) { cmd.has_vis = true; cmd.vis = (vv == 1); } else { return empty_osc1335(); };
+            } else {};
+            if (k == "a" or k == "alpha" or k == "opacity") {
+                var av: int = parse_uint_strict(v);
+                if (av >= 0 and av <= 100) { cmd.has_alpha = true; cmd.alpha = av; } else { return empty_osc1335(); };
+            } else {};
+            if (k == "pin") {
+                var pv: int = parse_uint_strict(v);
+                if (pv == 0 or pv == 1) { cmd.has_pin = true; cmd.pin = (pv == 1); } else { return empty_osc1335(); };
+            } else {};
+            if (k == "sticky") {
+                var sv: int = parse_uint_strict(v);
+                if (sv == 0 or sv == 1) { cmd.has_sticky = true; cmd.sticky = (sv == 1); } else { return empty_osc1335(); };
+            } else {};
+            if (k == "fg") {
+                var ct: ColorTok = parse_color_token(v);
+                if (ct.kind != COL_TOK_NONE) { cmd.fg = ct; } else { return empty_osc1335(); };
+            } else {};
+            if (k == "bg") {
+                var ct: ColorTok = parse_color_token(v);
+                if (ct.kind != COL_TOK_NONE) { cmd.bg = ct; } else { return empty_osc1335(); };
+            } else {};
+            if (k == "ul") {
+                var ct: ColorTok = parse_color_token(v);
+                if (ct.kind != COL_TOK_NONE) { cmd.ul = ct; } else { return empty_osc1335(); };
+            } else {};
+            if (k == "fa") {
+                var fv: int = parse_uint_strict(v);
+                if (fv >= 0 and fv <= 100) { cmd.has_fa = true; cmd.fa = fv; } else { return empty_osc1335(); };
+            } else {};
+            if (k == "ba") {
+                var bv: int = parse_uint_strict(v);
+                if (bv >= 0 and bv <= 100) { cmd.has_ba = true; cmd.ba = bv; } else { return empty_osc1335(); };
+            } else {};
+            if (k == "flags") {
+                cmd.has_flags = true;
+                cmd.flags = parse_flags_compact(v);
+            } else {};
+            if (k == "ox") {
+                var ov: int = parse_int_strict(v);
+                if (ov > (0 - 2048) and ov < 2048) { cmd.ox = ov; } else { return empty_osc1335(); };
+            } else {};
+            if (k == "oy") {
+                var ov: int = parse_int_strict(v);
+                if (ov > (0 - 2048) and ov < 2048) { cmd.oy = ov; } else { return empty_osc1335(); };
+            } else {};
+            if (k == "cp") {
+                var[mut] hs: str = v;
+                if (std::strn::starts_with(ascii_lower(hs), "u+")) {
+                    hs = std::strn::sub(hs, 2, .len(hs) - 2);
+                } else {
+                    if (std::strn::starts_with(ascii_lower(hs), "0x")) {
+                        hs = std::strn::sub(hs, 2, .len(hs) - 2);
+                    } else {};
+                };
+                var cv: int = parse_hex_uint(hs);
+                if (cv >= 0 and cv <= 0x10FFFF) { cmd.has_cp = true; cmd.cp = cv; } else { return empty_osc1335(); };
+            } else {};
+            if (k == "text") {
+                cmd.has_text = true;
+                cmd.text = v;
+            } else {};
+        };
+        i = i + 1;
+    };
+    return cmd;
+};
+
+fun[exp] format_osc1335_have(use_bel: bol): str = {
+    return .byte_to_str(27) + "]1335;have;1;max=15,pin,vis,alpha,offset,stream" + osc_term(use_bel);
+};

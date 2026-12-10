@@ -117,5 +117,95 @@ pro[] run_osc_ext_tests(): int = {
         op_mid_fg == 30 and op_mid_bg == 100 and s.opacity.cur_fg_op == 100 and s.opacity.cur_bg_op == 100
     );
 
+    // Phase 2: OSC 1335 multi-layer cell compositing.
+    var[mut] ls: grid::Screen = grid::new_screen(20, 6, 0xfbf3f9, 0x120c10);
+    ext_feed([mut, bor]ls, esc + "]1335;ask" + st);
+    bad = bad + expect_true("osc1335 ask replies caps", ext_reply_str([mut, bor]ls) == (esc + "]1335;have;1;max=15,pin,vis,alpha,offset,stream" + st));
+
+    // Overstrike '-' on layer 0 with '|' on layer 1 without erasing layer 0.
+    ls.move_to(5, 2);
+    ext_feed([mut, bor]ls, "-");
+    ext_feed([mut, bor]ls, esc + "]1335;put;layer=1;x=5;y=2;fg=#df98c9;fa=90;ba=0;ox=1;oy=-1;text=|" + st);
+    var base_dash: grid::Cell = ls.cell_at(5, 2);
+    var v1: vec[grid::VisibleLayerCell] = ls.visible_layer_cells(false, 0 - 1);
+    bad = bad + expect_true(
+        "osc1335 overstrike preserves layer 0 '-' and places '|' on layer 1 with fa=90 ba=0",
+        base_dash.cp == 45
+        and .len(v1) == 1
+        and v1[0].layer == 1
+        and v1[0].col == 5
+        and v1[0].vis_row == 2
+        and v1[0].cp == 124
+        and v1[0].fg_rgb == 0xdf98c9
+        and v1[0].fg_a_u8 == ((90 * 255 + 50) / 100)
+        and v1[0].bg_a_u8 == 0
+        and v1[0].ox == 1
+        and v1[0].oy == (0 - 1)
+    );
+
+    // Global layer opacity and visibility toggle.
+    ext_feed([mut, bor]ls, esc + "]1335;cfg;layer=1;vis=0" + st);
+    bad = bad + expect_true("osc1335 vis=0 hides layer without deleting cells", .len(ls.visible_layer_cells(false, 0 - 1)) == 0 and .len(ls.layers_main.entries) == 1);
+    ext_feed([mut, bor]ls, esc + "]1335;cfg;layer=1;vis=1;a=50" + st);
+    var v1_half: vec[grid::VisibleLayerCell] = ls.visible_layer_cells(false, 0 - 1);
+    bad = bad + expect_true(
+        "osc1335 global opacity scales effective cell alpha",
+        .len(v1_half) == 1 and v1_half[0].fg_a_u8 == ((45 * 255 + 50) / 100)
+    );
+
+    // Translucent fill on pinned HUD layer 2 survives scroll while layer 1 scrolls into scrollback.
+    ext_feed([mut, bor]ls, esc + "]1335;cfg;layer=2;pin=1" + st);
+    ext_feed([mut, bor]ls, esc + "]1335;fill;layer=2;x=0;y=0;w=2;h=1;bg=#000000;ba=60" + st);
+    ls.move_to(0, 5);
+    ext_feed([mut, bor]ls, "\r\n\r\n");
+    var v_after_scroll: vec[grid::VisibleLayerCell] = ls.visible_layer_cells(false, 0 - 1);
+    bad = bad + expect_true(
+        "osc1335 scroll-attached layer 1 shifts up while pinned layer 2 stays at row 0",
+        .len(v_after_scroll) == 3
+        and v_after_scroll[0].layer == 1 and v_after_scroll[0].vis_row == 0 and not v_after_scroll[0].pin
+        and v_after_scroll[1].layer == 2 and v_after_scroll[1].vis_row == 0 and v_after_scroll[1].pin
+    );
+
+    // Stream mode use/end writes into layer 3 without touching layer 0 and isolates EL.
+    ls.move_to(0, 3);
+    ext_feed([mut, bor]ls, "BASE");
+    ls.move_to(0, 3);
+    ext_feed([mut, bor]ls, esc + "]1335;use;layer=3;fa=80;ba=10" + st + "TOP");
+    var base0: grid::Cell = ls.cell_at(0, 3);
+    var base1: grid::Cell = ls.cell_at(1, 3);
+    bad = bad + expect_true(
+        "osc1335 stream mode writes to layer 3 leaving layer 0 intact",
+        base0.cp == 66 and base1.cp == 65 and ls.layers_main.layer_counts[3] == 3
+    );
+    ls.move_to(1, 3);
+    ext_feed([mut, bor]ls, esc + "[0K" + esc + "]1335;end" + st);
+    bad = bad + expect_true(
+        "osc1335 EL in stream mode erases only active layer 3",
+        ls.layers_main.layer_counts[3] == 1 and ls.cell_at(1, 3).cp == 65
+    );
+
+    // Non-sticky layer prunes on layer 0 overwrite.
+    ext_feed([mut, bor]ls, esc + "]1335;cfg;layer=4;sticky=0" + st);
+    ext_feed([mut, bor]ls, esc + "]1335;put;layer=4;x=2;y=4;text=*" + st);
+    ls.move_to(2, 4);
+    ext_feed([mut, bor]ls, "Z");
+    bad = bad + expect_true("osc1335 sticky=0 prunes cell on layer 0 overwrite", ls.layers_main.layer_counts[4] == 0);
+
+    // Alt-screen isolation preserves main layers.
+    ext_feed([mut, bor]ls, esc + "[?1049h");
+    ext_feed([mut, bor]ls, esc + "]1335;put;layer=1;x=0;y=0;text=A" + st);
+    var alt_cnt: int = .len(ls.layers_alt.entries);
+    ext_feed([mut, bor]ls, esc + "[?1049l");
+    bad = bad + expect_true(
+        "osc1335 isolates alt-screen layers and restores main layers",
+        alt_cnt == 1 and .len(ls.layers_alt.entries) == 0 and ls.layers_main.layer_counts[1] == 1
+    );
+
+    // del and clear.
+    ext_feed([mut, bor]ls, esc + "]1335;clear;layer=2" + st);
+    var after_c2: int = ls.layers_main.layer_counts[2];
+    ext_feed([mut, bor]ls, esc + "]1335;clear;all" + st);
+    bad = bad + expect_true("osc1335 clear layer and clear all work", after_c2 == 0 and .len(ls.layers_main.entries) == 0);
+
     return bad;
 };
