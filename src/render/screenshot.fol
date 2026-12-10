@@ -232,7 +232,8 @@ pro[exp] write_screen_png_ft(
                     rgba_fill_rect([mut, bor]buf, fb_w, fb_h, px, py, draw_w, ch, bg, 255);
                 } else {};
                 var conceal: bol = .bit_and(cell.flags, grid::FLAG_CONCEAL) != 0;
-                if (not conceal and (cell.cp > 32 or cell.cluster_id != 0) and cell.cp != kitty::KITTY_PLACEHOLDER_CP) {
+                var is_sized: bol = .bit_and(cell.flags, grid::FLAG_SIZED_TEXT) != 0;
+                if (not conceal and not is_sized and (cell.cp > 32 or cell.cluster_id != 0) and cell.cp != kitty::KITTY_PLACEHOLDER_CP) {
                     var bold: bol = .bit_and(cell.flags, grid::FLAG_BOLD) != 0;
                     var italic: bol = .bit_and(cell.flags, grid::FLAG_ITALIC) != 0;
                     var[mut] st: int = 0;
@@ -341,6 +342,97 @@ pro[exp] write_screen_png_ft(
             };
             layer = layer + 1;
         };
+    } else {};
+
+    if (has_face) {
+        var spans: vec[grid::VisibleSizedSpan] = screen.visible_sized_spans();
+        var sn: int = .len(spans);
+        if (sn > 0) {
+            var pal: vec[int] = screen.resolved_palette;
+            var[mut] si: int = 0;
+            loop (si < sn) {
+                var s: grid::VisibleSizedSpan = spans[si];
+                var[mut] sfg: int = grid::resolve_cell_fg_raw([bor]pal, def_fg, s.fg, s.flags, s.color_meta, cfg.bold_is_bright, cfg.bold_color);
+                var[mut] sbg: int = grid::resolve_cell_bg_raw([bor]pal, def_bg, s.bg, s.color_meta);
+                var sinv: bol = (.bit_and(s.flags, grid::FLAG_INVERSE) != 0) != rev_video;
+                if (sinv) { var tmp: int = sfg; sfg = sbg; sbg = tmp; } else {};
+                var dx: int = pad + (s.col * cw);
+                var dy: int = pad + (s.vis_row * ch);
+                var bw: int = .min(s.span_cols * cw, 4096);
+                var bh: int = .min(s.span_rows * ch, 2048);
+                if (bw > 0 and bh > 0 and .len(s.text) > 0) {
+                    var[mut] sst: int = 0;
+                    if (.bit_and(s.flags, grid::FLAG_BOLD) != 0) { sst = .bit_or(sst, 1); } else {};
+                    if (.bit_and(s.flags, grid::FLAG_ITALIC) != 0) { sst = .bit_or(sst, 2); } else {};
+                    var srgba: vec[u8] = pfont::rasterize_sized_rgba(
+                        face, s.text, sst, s.scale, s.frac_n, s.frac_d, s.valign, s.halign, sfg, s.flags, cfg.faint_opacity, bw, bh,
+                    );
+                    if (.len(srgba) >= bw * bh * 4) {
+                        var[mut] sry: int = 0;
+                        loop (sry < bh) {
+                            var py: int = dy + sry;
+                            if (py >= 0 and py < fb_h) {
+                                var rbase: int = sry * bw * 4;
+                                var[mut] srx: int = 0;
+                                loop (srx < bw) {
+                                    var px: int = dx + srx;
+                                    if (px >= 0 and px < fb_w) {
+                                        var off: int = rbase + (srx * 4);
+                                        var a: int = sc_u8_i(srgba[off + 3]);
+                                        if (a > 0) {
+                                            var rgb: int = .shl(sc_u8_i(srgba[off]), 16) + .shl(sc_u8_i(srgba[off + 1]), 8) + sc_u8_i(srgba[off + 2]);
+                                            rgba_blend_px([mut, bor]buf, fb_w, fb_h, px, py, rgb, a);
+                                        } else {};
+                                    } else {};
+                                    srx = srx + 1;
+                                };
+                            } else {};
+                            sry = sry + 1;
+                        };
+                    } else {};
+                } else {};
+                si = si + 1;
+            };
+        } else {};
+    } else {};
+
+    if (screen.banner_kind != app::BANNER_NONE) {
+        var[mut] bbg: int = 0xe0af68;
+        if (screen.banner_kind == app::BANNER_CLOSE) { bbg = 0xf7768e; } else {
+            if (screen.banner_kind == app::BANNER_FILE_XFER) { bbg = 0x7dcfff; } else {};
+        };
+        var bbytes: vec[u8] = .str_bytes(screen.banner_text);
+        var bcps: vec[int] = decode_bar_utf8_cps([bor]bbytes);
+        var blen: int = .len(bcps);
+        var bpy: int = pad + (rows - 1) * ch;
+        rgba_fill_rect([mut, bor]buf, fb_w, fb_h, pad, bpy, cols * cw, ch, bbg, 255);
+        var[mut] bc: int = 0;
+        loop (bc < cols and bc < blen) {
+            var bcp: int = bcps[bc];
+            if (bcp > 32) {
+                var bpx: int = pad + bc * cw;
+                if (has_face) {
+                    var brr: pfont::RasterResult = pfont::rasterize_cell(face, bcp, 1, cw, ch, false, false);
+                    if (brr.kind == pfont::GLYPH_MONO and .len(brr.mono) >= cw * ch) {
+                        rgba_blit_mono([mut, bor]buf, fb_w, fb_h, bpx, bpy, cw, ch, [bor]brr.mono, 0x0e1015, 255);
+                    } else {};
+                } else {
+                    var bba: vec[int] = bm.glyph_alpha(bcp, true);
+                    var bba8: vec[u8] = ints_to_u8([bor]bba);
+                    rgba_blit_mono([mut, bor]buf, fb_w, fb_h, bpx, bpy, 8, 16, [bor]bba8, 0x0e1015, 255);
+                };
+            } else {};
+            bc = bc + 1;
+        };
+    } else {};
+
+    if (screen.progress_state > 0 and cfg.progress_bar != app::PROG_BAR_HIDDEN) {
+        var prg: ProgBarRect = compute_progress_rect(fb_w, fb_h, cfg.progress_bar, screen.progress_state, screen.progress_value, std::time::now_ms());
+        var prgb: int = progress_color(screen.progress_state);
+        rgba_fill_rect([mut, bor]buf, fb_w, fb_h, prg.tx, prg.ty, prg.tw, prg.th, 0x1a1e2a, 160);
+        if (prg.bw > 0 and prg.bh > 0) {
+            rgba_fill_rect([mut, bor]buf, fb_w, fb_h, prg.bx, prg.by, prg.bw, prg.bh, prgb, 240);
+        } else {};
     } else {};
 
     return write_rgba_png(path, [bor]buf, fb_w, fb_h, false);
