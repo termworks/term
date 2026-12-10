@@ -144,14 +144,19 @@
           '';
 
           postFixup = ''
-            existingRpath="$(patchelf --print-rpath "$out/bin/term" || true)"
-            patchelf --set-rpath "/run/opengl-driver/lib:${lib.makeLibraryPath runtimeLibs}''${existingRpath:+:$existingRpath}" "$out/bin/term"
+            patchelf --set-interpreter "$(cat "$NIX_CC/nix-support/dynamic-linker")" "$out/bin/term"
+            patchelf --set-rpath "/run/opengl-driver/lib:${lib.makeLibraryPath (runtimeLibs ++ [ pkgs.glibc pkgs.stdenv.cc.cc.lib ])}" "$out/bin/term"
             remove-references-to -t "${folPkg}" "$out/bin/term"
           '';
 
           doInstallCheck = true;
           installCheckPhase = ''
             runHook preInstallCheck
+            interp="$(patchelf --print-interpreter "$out/bin/term")"
+            expected_interp="$(cat "$NIX_CC/nix-support/dynamic-linker")"
+            test "$interp" = "$expected_interp"
+            rpath="$(patchelf --print-rpath "$out/bin/term")"
+            echo "$rpath" | grep -q "${pkgs.glibc}/lib"
             "$out/bin/term" --version | grep -q "${version}"
             "$out/bin/term" --help > /dev/null
             "$out/bin/term" +validate-config -c "$out/share/term/config/init.lua"
