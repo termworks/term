@@ -62,6 +62,7 @@ term --start-as=maximized --opacity=92 --background-blur=true
 | `term +show-key` | Interactive key inspector (enables `CSI > 31 u`, prints hex & escaped bytes until `Ctrl+D`) |
 | `term +icat [--cols N] [--rows N] <image.png>` | Display a PNG inline via Kitty Graphics (`APC G`) |
 | `term +show-face [--font NAME] [--size N] <text>` | Show which font face resolves each UTF-8 codepoint in `<text>` |
+| `term +screenshot [OPTIONS] <out.png>` | Render a VT/OSC stream (`--file`, `--cmd`, or `stdin`) headlessly to a PNG image (`--cols`, `--rows`, `--font`, `--font-size`, `--theme`, `--padding`, `--scale`, `--no-cursor`) |
 | `term +unicode-input [-l\|--list] [-1\|--first] [query\|hex]` | Search Unicode names, resolve hex codepoints, or open an interactive picker |
 | `term +install-terminfo` | Compile and install `xterm-term.terminfo` into `~/.terminfo` via `tic -x` |
 | `term +ssh [ARGS...]` | Run `env TERM=xterm-256color ssh [ARGS...]` |

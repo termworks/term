@@ -42,7 +42,7 @@ When listening, `term` exports `TERM_LISTEN_ON` into the child shell's environme
 term @ [--to <unix:path>] [--password <pw>] [--match <expr>] <command> [args...]
 ```
 
-## Supported Commands (15 Commands)
+## Supported Commands (16 Commands)
 
 | Command | Arguments / Flags | Description |
 | --- | --- | --- |
@@ -61,6 +61,7 @@ term @ [--to <unix:path>] [--password <pw>] [--match <expr>] <command> [args...]
 | `new-tab` | `[--cwd path] [--title str] [--] <cmd...>` | Open a new tab when tab bar is enabled |
 | `focus-tab` | `[-m expr]` | Focus a tab matching the expression |
 | `close-window` | `[-m expr]` | Close matching window(s) |
+| `screenshot` | `<out.png>` | Capture the live GPU or SHM framebuffer of the matching window directly to a PNG file |
 
 ## Examples
 
@@ -83,4 +84,7 @@ term @ send-text 'oslo make test\n'
 
 # Trigger live config reload
 term @ load-config
+
+# Capture a live GPU/SHM PNG screenshot of the window
+term @ screenshot /tmp/term.png
 ```

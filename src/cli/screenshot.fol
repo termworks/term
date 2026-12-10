@@ -1,0 +1,197 @@
+// Headless PNG screenshot subcommand (`term +screenshot [OPTIONS] <out.png>`).
+
+pro feed_cmd_pty(screen[mut, bor]: grid::Screen, cmd_str: str, cols: int, rows: int, cw: int, ch: int, timeout_ms: int): bol = {
+    var fds: vec[int] = std::term::pty_open(cols, rows, cols * cw, rows * ch);
+    if (.len(fds) < 2 or fds[0] < 0 or fds[1] < 0) { return false; } else {};
+    var master: int = fds[0];
+    var slave: int = fds[1];
+    var penv: vec[str] = app::pty_env_overrides();
+    var argv: vec[str] = { "-c", cmd_str };
+    var child: int = std::term::pty_spawn(slave, "/bin/sh", argv, "", penv);
+    var _cs: int = std::unix::close(slave);
+    if (child < 0) {
+        var _cm: int = std::unix::close(master);
+        return false;
+    } else {};
+    var _nb: int = std::unix::set_nonblock(master, true);
+    var deadline: int = std::time::now_ms() + .max(500, timeout_ms);
+    loop (std::time::now_ms() < deadline) {
+        var ready: vec[int] = std::unix::poll({ master }, { std::unix::POLL_IN }, 40);
+        if (.len(ready) >= 2) {
+            var chunk: vec[u8] = std::unix::read(master, 65536);
+            if (.len(chunk) > 0) {
+                screen.feed_u8([bor]chunk);
+                if (.len(screen.replies) > 0) {
+                    var reps: vec[int] = screen.take_replies();
+                    var[mut] rbuf: vec[u8] = {};
+                    var[mut] ri: int = 0;
+                    loop (ri < .len(reps)) {
+                        rbuf.push(.narrow(.bit_and(reps[ri], 255)) || 0);
+                        ri = ri + 1;
+                    };
+                    var _rw: int = std::unix::write(master, rbuf);
+                } else {};
+            } else {
+                if (not std::os::child_running(child)) { break; } else {};
+            };
+        } else {
+            if (not std::os::child_running(child)) {
+                var tail: vec[u8] = std::unix::read(master, 65536);
+                if (.len(tail) > 0) { screen.feed_u8([bor]tail); } else {};
+                break;
+            } else {};
+        };
+    };
+    if (std::os::child_running(child)) {
+        var _kg: int = std::os::signal_child(child, std::os::SIGTERM);
+    } else {};
+    var _aw: int = std::os::await_child(child);
+    var _cm2: int = std::unix::close(master);
+    return true;
+};
+
+pro read_stdin_bytes_all(): vec[u8] = {
+    var[mut] out: vec[u8] = {};
+    var[mut] tries: int = 0;
+    loop (tries < 512 and .len(out) < 4194304) {
+        var chunk: vec[u8] = std::unix::read(0, 16384);
+        var n: int = .len(chunk);
+        if (n <= 0) { break; } else {};
+        var[mut] i: int = 0;
+        loop (i < n) { out.push(chunk[i]); i = i + 1; };
+        tries = tries + 1;
+    };
+    return out;
+};
+
+pro cmd_screenshot(args[bor]: vec[str]): int = {
+    var[mut] cfg_path: str = config::default_config_path();
+    var[mut] clean: bol = false;
+    var[mut] cols: int = 80;
+    var[mut] rows: int = 24;
+    var[mut] scale_120: int = 120;
+    var[mut] in_file: str = "";
+    var[mut] run_cmd: str = "";
+    var[mut] out_path: str = "";
+    var[mut] font_ov: str = "";
+    var[mut] font_sz_ov: int = 0;
+    var[mut] pad_ov: int = 0 - 1;
+    var[mut] theme_ov: str = "";
+    var[mut] show_cursor: bol = true;
+    var[mut] timeout_ms: int = 5000;
+    var[mut] cell_query_pol: int = 0 - 1;
+
+    var n: int = .len(args);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var a: str = args[i];
+        if (a == "-h" or a == "--help") {
+            std::io::echo_str("Usage: term +screenshot [OPTIONS] <out.png>\nOptions:\n  -o, --out PATH       Output PNG file path\n  --file PATH          Read VT/OSC stream from file (default: stdin)\n  --cmd SHELL_CMD      Run command in PTY and render final screen\n  --cols N --rows N    Grid dimensions (default: 80x24)\n  --font NAME          Font family override\n  --font-size PX       Font size override\n  --theme NAME         Theme name override\n  --padding PX         Window padding override\n  --scale N            Scale factor (1 or 2; default: 1)\n  --no-cursor          Hide cursor in rendered PNG\n  --cell-query MODE    off | style | full (for --cmd OSC 1338)\n  --timeout MS         Command timeout in ms (default: 5000)\n  --clean / -c PATH    Skip or specify config file");
+            return 0;
+        } else {};
+        if ((a == "-o" or a == "--out") and i + 1 < n) { out_path = args[i + 1]; i = i + 2; } else {
+            if (a == "--file" and i + 1 < n) { in_file = args[i + 1]; i = i + 2; } else {
+                if (a == "--cmd" and i + 1 < n) { run_cmd = args[i + 1]; i = i + 2; } else {
+                    if (a == "--cols" and i + 1 < n) { cols = .max(1, std::strn::to_int(args[i + 1], 80)); i = i + 2; } else {
+                        if (a == "--rows" and i + 1 < n) { rows = .max(1, std::strn::to_int(args[i + 1], 24)); i = i + 2; } else {
+                            if (a == "--font" and i + 1 < n) { font_ov = args[i + 1]; i = i + 2; } else {
+                                if (a == "--font-size" and i + 1 < n) { font_sz_ov = std::strn::to_int(args[i + 1], 14); i = i + 2; } else {
+                                    if (a == "--theme" and i + 1 < n) { theme_ov = args[i + 1]; i = i + 2; } else {
+                                        if (a == "--padding" and i + 1 < n) { pad_ov = std::strn::to_int(args[i + 1], 12); i = i + 2; } else {
+                                            if (a == "--scale" and i + 1 < n) {
+                                                var sv: int = std::strn::to_int(args[i + 1], 1);
+                                                scale_120 = .max(120, sv * 120);
+                                                i = i + 2;
+                                            } else {
+                                                if (a == "--timeout" and i + 1 < n) { timeout_ms = std::strn::to_int(args[i + 1], 5000); i = i + 2; } else {
+                                                    if (a == "--cell-query" and i + 1 < n) {
+                                                        var m: str = args[i + 1];
+                                                        if (m == "off") { cell_query_pol = grid::CELL_QUERY_OFF; } else {
+                                                            if (m == "full") { cell_query_pol = grid::CELL_QUERY_FULL; } else { cell_query_pol = grid::CELL_QUERY_STYLE; };
+                                                        };
+                                                        i = i + 2;
+                                                    } else {
+                                                        if ((a == "-c" or a == "--config") and i + 1 < n) { cfg_path = args[i + 1]; i = i + 2; } else {
+                                                            if (a == "--clean") { clean = true; i = i + 1; } else {
+                                                                if (a == "--no-cursor") { show_cursor = false; i = i + 1; } else {
+                                                                    if (a == "--cursor") { show_cursor = true; i = i + 1; } else {
+                                                                        if (.len(out_path) == 0) { out_path = a; } else {};
+                                                                        i = i + 1;
+                                                                    };
+                                                                };
+                                                            };
+                                                        };
+                                                    };
+                                                };
+                                            };
+                                        };
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+
+    if (.len(out_path) == 0) {
+        std::io::write_err("term +screenshot: missing output PNG path\n");
+        return 2;
+    } else {};
+
+    var res: config::LoadResult = config::load_config_ex(app::default_config(), cfg_path, false, true, clean);
+    var[mut] base_cfg: app::Config = res.cfg;
+    if (.len(theme_ov) > 0) {
+        base_cfg.theme = theme_ov;
+        base_cfg.theme_dark = theme_ov;
+        base_cfg.theme_light = theme_ov;
+    } else {};
+    var[mut] cfg: app::Config = config::apply_theme_for_scheme(base_cfg, 1);
+    if (.len(font_ov) > 0) { cfg.font_family = font_ov; } else {};
+    if (font_sz_ov >= 8 and font_sz_ov <= 72) { cfg.font_size = font_sz_ov; } else {};
+    if (pad_ov >= 0) { cfg.padding = pad_ov; } else {};
+
+    var px_sz: int = (cfg.font_size * scale_120 + 60) / 120;
+    var[mut] face: pfont::FontFace = pfont::open(cfg.font_family, px_sz);
+    var has_f: bol = face.ok;
+    if (has_f) {
+        render::apply_font_config([mut, bor]face, cfg);
+        cfg.cell_w = pfont::cell_w([bor]face);
+        cfg.cell_h = pfont::cell_h([bor]face);
+    } else {};
+    cfg.padding = (cfg.padding * scale_120 + 60) / 120;
+
+    var[mut] screen: grid::Screen = grid::new_screen(cols, rows, cfg.fg_rgb, cfg.bg_rgb);
+    screen.set_pixel_size(cols * cfg.cell_w, rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
+    var pal: vec[int] = cfg.palette;
+    screen.apply_full_theme(
+        cfg.fg_rgb, cfg.bg_rgb, cfg.cursor_shape, [bor]pal,
+        cfg.cursor_rgb, cfg.cursor_text_rgb, cfg.sel_bg_rgb, cfg.sel_fg_rgb, false,
+    );
+    if (cell_query_pol >= 0) {
+        screen.set_cell_query_policy(cell_query_pol);
+    } else {
+        screen.set_cell_query_policy(cfg.cell_query_policy);
+    };
+
+    if (.len(run_cmd) > 0) {
+        var _okc: bol = feed_cmd_pty([mut, bor]screen, run_cmd, cols, rows, cfg.cell_w, cfg.cell_h, timeout_ms);
+    } else {
+        if (.len(in_file) > 0) {
+            var raw: vec[u8] = .read_bytes(in_file);
+            screen.feed_u8([bor]raw);
+        } else {
+            var raw_in: vec[u8] = read_stdin_bytes_all();
+            screen.feed_u8([bor]raw_in);
+        };
+    };
+
+    var ok: bol = render::write_screen_png_ft(out_path, [bor]screen, cfg, [mut, bor]face, has_f, scale_120, show_cursor);
+    if (has_f) { pfont::close([mut, bor]face); } else {};
+    if (not ok) {
+        std::io::write_err("term +screenshot: failed to write PNG: " + out_path + "\n");
+        return 1;
+    } else {};
+    return 0;
+};

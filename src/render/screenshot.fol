@@ -1,0 +1,356 @@
+// Pure-FOL software RGBA8 renderer and PNG screenshot writer for Screen (headless & fallback).
+
+fun sc_u8(v: int): u8 = {
+    var b: u8 = .narrow(.bit_and(v, 255)) || 0;
+    return b;
+};
+
+fun sc_u8_i(b: u8): int = {
+    var v: int = .widen(b);
+    return v;
+};
+
+pro rgba_blend_px(buf[mut, bor]: vec[u8], w: int, h: int, x: int, y: int, rgb: int, a: int): non = {
+    if (a <= 0 or x < 0 or y < 0 or x >= w or y >= h) { return; } else {};
+    var o: int = (y * w + x) * 4;
+    var sr: int = .bit_and(.shr(rgb, 16), 255);
+    var sg: int = .bit_and(.shr(rgb, 8), 255);
+    var sb: int = .bit_and(rgb, 255);
+    if (a >= 255) {
+        buf[o] = sc_u8(sr);
+        buf[o + 1] = sc_u8(sg);
+        buf[o + 2] = sc_u8(sb);
+        buf[o + 3] = sc_u8(255);
+        return;
+    } else {};
+    var dr: int = sc_u8_i(buf[o]);
+    var dg: int = sc_u8_i(buf[o + 1]);
+    var db: int = sc_u8_i(buf[o + 2]);
+    var inv: int = 255 - a;
+    buf[o] = sc_u8((sr * a + dr * inv + 127) / 255);
+    buf[o + 1] = sc_u8((sg * a + dg * inv + 127) / 255);
+    buf[o + 2] = sc_u8((sb * a + db * inv + 127) / 255);
+    buf[o + 3] = sc_u8(255);
+    return;
+};
+
+pro rgba_fill_rect(buf[mut, bor]: vec[u8], fb_w: int, fb_h: int, x: int, y: int, rw: int, rh: int, rgb: int, a: int): non = {
+    if (a <= 0 or rw <= 0 or rh <= 0) { return; } else {};
+    var x0: int = .max(0, x);
+    var y0: int = .max(0, y);
+    var x1: int = .min(fb_w, x + rw);
+    var y1: int = .min(fb_h, y + rh);
+    if (x1 <= x0 or y1 <= y0) { return; } else {};
+    var[mut] py: int = y0;
+    loop (py < y1) {
+        var[mut] px: int = x0;
+        loop (px < x1) {
+            rgba_blend_px(buf, fb_w, fb_h, px, py, rgb, a);
+            px = px + 1;
+        };
+        py = py + 1;
+    };
+    return;
+};
+
+pro rgba_blit_mono(
+    buf[mut, bor]: vec[u8],
+    fb_w: int,
+    fb_h: int,
+    x: int,
+    y: int,
+    gw: int,
+    gh: int,
+    alpha[bor]: vec[u8],
+    fg_rgb: int,
+    fg_a_u8: int,
+): non = {
+    if (fg_a_u8 <= 0 or gw <= 0 or gh <= 0 or .len(alpha) < gw * gh) { return; } else {};
+    var[mut] ry: int = 0;
+    loop (ry < gh) {
+        var dy: int = y + ry;
+        if (dy >= 0 and dy < fb_h) {
+            var srow: int = ry * gw;
+            var[mut] rx: int = 0;
+            loop (rx < gw) {
+                var dx: int = x + rx;
+                if (dx >= 0 and dx < fb_w) {
+                    var raw_a: int = sc_u8_i(alpha[srow + rx]);
+                    if (raw_a > 0) {
+                        var ea: int = (raw_a * fg_a_u8 + 127) / 255;
+                        if (ea > 0) {
+                            rgba_blend_px(buf, fb_w, fb_h, dx, dy, fg_rgb, ea);
+                        } else {};
+                    } else {};
+                } else {};
+                rx = rx + 1;
+            };
+        } else {};
+        ry = ry + 1;
+    };
+    return;
+};
+
+fun sc_edge_hit(d: int, along: int, w: int, st: int): bol = {
+    if (w <= 0) { return false; } else {};
+    if (st == 3) { return (d == 0) or (d == 2); } else {};
+    if (d >= w) { return false; } else {};
+    if (st == 1) { return (along % 6) < 4; } else {};
+    if (st == 2) { return (along % 2) == 0; } else {};
+    return true;
+};
+
+pro rgba_draw_border_cell(
+    buf[mut, bor]: vec[u8],
+    fb_w: int,
+    fb_h: int,
+    px: int,
+    py: int,
+    cw: int,
+    ch: int,
+    b: grid::VisibleCellBorder,
+): non = {
+    var[mut] ry: int = 0;
+    loop (ry < ch) {
+        var dy: int = py + ry;
+        if (dy >= 0 and dy < fb_h) {
+            var dt: int = ry;
+            var db: int = (ch - 1) - ry;
+            var[mut] rx: int = 0;
+            loop (rx < cw) {
+                var dx: int = px + rx;
+                if (dx >= 0 and dx < fb_w) {
+                    var dl: int = rx;
+                    var dr: int = (cw - 1) - rx;
+                    var[mut] best_d: int = 1000000;
+                    var[mut] best_rgba: int = 0;
+                    if (sc_edge_hit(dt, rx, b.w_t, b.s_t) and dt < best_d) { best_d = dt; best_rgba = b.rgba_t; } else {};
+                    if (sc_edge_hit(dr, ry, b.w_r, b.s_r) and dr < best_d) { best_d = dr; best_rgba = b.rgba_r; } else {};
+                    if (sc_edge_hit(db, rx, b.w_b, b.s_b) and db < best_d) { best_d = db; best_rgba = b.rgba_b; } else {};
+                    if (sc_edge_hit(dl, ry, b.w_l, b.s_l) and dl < best_d) { best_d = dl; best_rgba = b.rgba_l; } else {};
+                    if (best_d < 1000000) {
+                        var ea: int = .bit_and(.shr(best_rgba, 24), 255);
+                        if (ea > 0) {
+                            rgba_blend_px(buf, fb_w, fb_h, dx, dy, .bit_and(best_rgba, 0xFFFFFF), ea);
+                        } else {};
+                    } else {};
+                } else {};
+                rx = rx + 1;
+            };
+        } else {};
+        ry = ry + 1;
+    };
+    return;
+};
+
+pro rgba_draw_underline(buf[mut, bor]: vec[u8], fb_w: int, fb_h: int, x: int, y: int, cw: int, ch: int, flags: int, rgb: int, a: int): non = {
+    if (.bit_and(flags, grid::FLAG_DOUBLE_UL) != 0) {
+        rgba_fill_rect(buf, fb_w, fb_h, x, y + ch - 1, cw, 1, rgb, a);
+        rgba_fill_rect(buf, fb_w, fb_h, x, y + ch - 3, cw, 1, rgb, a);
+        return;
+    } else {};
+    if (.bit_and(flags, grid::FLAG_DOTTED_UL) != 0) {
+        var[mut] dx: int = 0;
+        loop (dx < cw) {
+            if ((dx % 2) == 0) { rgba_blend_px(buf, fb_w, fb_h, x + dx, y + ch - 2, rgb, a); } else {};
+            dx = dx + 1;
+        };
+        return;
+    } else {};
+    if (.bit_and(flags, grid::FLAG_DASHED_UL) != 0) {
+        var[mut] dx: int = 0;
+        loop (dx < cw) {
+            if ((dx % 5) < 3) { rgba_blend_px(buf, fb_w, fb_h, x + dx, y + ch - 2, rgb, a); } else {};
+            dx = dx + 1;
+        };
+        return;
+    } else {};
+    rgba_fill_rect(buf, fb_w, fb_h, x, y + ch - 2, cw, 1, rgb, a);
+    return;
+};
+
+pro[exp] write_screen_png_ft(
+    path: str,
+    screen[bor]: grid::Screen,
+    cfg: app::Config,
+    face[mut, bor]: pfont::FontFace,
+    has_face: bol,
+    scale_120: int,
+    show_cursor: bol,
+): bol = {
+    if (.len(path) == 0) { return false; } else {};
+    var cols: int = .max(1, screen.cols);
+    var rows: int = .max(1, screen.rows);
+    var[mut] cw: int = cfg.cell_w;
+    var[mut] ch: int = cfg.cell_h;
+    if (has_face) {
+        cw = .max(1, pfont::cell_w(face));
+        ch = .max(1, pfont::cell_h(face));
+    } else {
+        if (cw < 4) { cw = 8; } else {};
+        if (ch < 8) { ch = 16; } else {};
+    };
+    var pad: int = .max(0, cfg.padding);
+    var fb_w: int = cols * cw + pad * 2;
+    var fb_h: int = rows * ch + pad * 2;
+    var def_bg: int = screen.default_bg;
+    var def_fg: int = screen.default_fg;
+    var rev_video: bol = screen.reverse_video;
+    var[mut] clear_bg: int = def_bg;
+    if (rev_video) { clear_bg = def_fg; } else {};
+
+    var[mut] buf: vec[u8] = media::fill_canvas_rgba_pub(fb_w, fb_h, clear_bg, 255);
+    var bm: font::BitmapFont = font::new_bitmap_font();
+    var cur_vis: bol = show_cursor and screen.cur_visible and screen.view_offset == 0;
+    var[mut] eff_cur_rgb: int = cfg.cursor_rgb;
+    if (screen.cursor_rgb_override >= 0) { eff_cur_rgb = screen.cursor_rgb_override; } else {};
+
+    var[mut] r: int = 0;
+    loop (r < rows) {
+        var py: int = pad + r * ch;
+        var[mut] c: int = 0;
+        loop (c < cols) {
+            var cell: grid::Cell = screen.cell_at(c, r);
+            var is_tail: bol = .bit_and(cell.flags, grid::FLAG_WIDE_TAIL) != 0;
+            var is_lead: bol = .bit_and(cell.flags, grid::FLAG_WIDE_LEAD) != 0;
+            if (not is_tail) {
+                var px: int = pad + c * cw;
+                var[mut] draw_w: int = cw;
+                if (is_lead and c + 1 < cols) { draw_w = cw * 2; } else {};
+                var[mut] bg: int = screen.resolve_cell_bg_blended(cell);
+                var[mut] fg: int = screen.resolve_cell_fg_ns(cell.fg, cell.flags, cell.color_meta, cfg.bold_is_bright, cfg.bold_color);
+                var fg_a: int = ((100 - grid::color_meta_fg_trans(cell.color_meta)) * 255 + 50) / 100;
+                var inv: bol = (.bit_and(cell.flags, grid::FLAG_INVERSE) != 0) != rev_video;
+                if (inv) { var tmp: int = fg; fg = bg; bg = tmp; } else {};
+                if (.bit_and(cell.flags, grid::FLAG_DIM) != 0) { fg = blend_dim_rgb(fg, bg, cfg.faint_opacity); } else {};
+                var is_cur: bol = cur_vis and r == screen.cur_row and c == screen.cur_col;
+                if (is_cur and screen.cursor_shape == grid::CURSOR_BLOCK) {
+                    bg = eff_cur_rgb;
+                    fg = clear_bg;
+                } else {};
+                if (bg != clear_bg) {
+                    rgba_fill_rect([mut, bor]buf, fb_w, fb_h, px, py, draw_w, ch, bg, 255);
+                } else {};
+                var conceal: bol = .bit_and(cell.flags, grid::FLAG_CONCEAL) != 0;
+                if (not conceal and (cell.cp > 32 or cell.cluster_id != 0) and cell.cp != kitty::KITTY_PLACEHOLDER_CP) {
+                    var bold: bol = .bit_and(cell.flags, grid::FLAG_BOLD) != 0;
+                    var italic: bol = .bit_and(cell.flags, grid::FLAG_ITALIC) != 0;
+                    var[mut] st: int = 0;
+                    if (bold) { st = .bit_or(st, 1); } else {};
+                    if (italic) { st = .bit_or(st, 2); } else {};
+                    if (has_face and cell.cluster_id > 0) {
+                        var cps: vec[int] = screen.cluster_cps_of(cell);
+                        var rr: pfont::RasterResult = pfont::rasterize_cluster(face, cps, st, draw_w, ch, false);
+                        if (rr.kind == pfont::GLYPH_MONO and .len(rr.mono) >= draw_w * ch) {
+                            rgba_blit_mono([mut, bor]buf, fb_w, fb_h, px, py, draw_w, ch, [bor]rr.mono, fg, fg_a);
+                        } else {};
+                    } else {
+                        if (not is_lead and sprites::sprite_has(cell.cp)) {
+                            var sp: vec[u8] = sprites::sprite_rasterize_u8(cell.cp, cw, ch);
+                            rgba_blit_mono([mut, bor]buf, fb_w, fb_h, px, py, cw, ch, [bor]sp, fg, fg_a);
+                        } else {
+                            if (has_face) {
+                                var is_pua: bol = (cell.cp >= 0xE000 and cell.cp <= 0xF8FF) or (cell.cp >= 0xF0000 and cell.cp <= 0xFFFFD);
+                                var rr2: pfont::RasterResult = pfont::rasterize_cell(face, cell.cp, st, draw_w, ch, false, is_pua);
+                                if (rr2.kind == pfont::GLYPH_MONO and .len(rr2.mono) >= draw_w * ch) {
+                                    rgba_blit_mono([mut, bor]buf, fb_w, fb_h, px, py, draw_w, ch, [bor]rr2.mono, fg, fg_a);
+                                } else {};
+                            } else {
+                                var ba: vec[int] = bm.glyph_alpha(cell.cp, bold);
+                                var ba8: vec[u8] = ints_to_u8([bor]ba);
+                                rgba_blit_mono([mut, bor]buf, fb_w, fb_h, px, py, 8, 16, [bor]ba8, fg, fg_a);
+                            };
+                        };
+                    };
+                } else {};
+                if (not conceal and .bit_and(cell.flags, grid::FLAG_UNDERLINE) != 0) {
+                    var[mut] ul_rgb: int = fg;
+                    if (cell.ul_color >= 0) { ul_rgb = cell.ul_color; } else {};
+                    rgba_draw_underline([mut, bor]buf, fb_w, fb_h, px, py, draw_w, ch, cell.flags, ul_rgb, fg_a);
+                } else {};
+                if (not conceal and .bit_and(cell.flags, grid::FLAG_STRIKE) != 0) {
+                    rgba_fill_rect([mut, bor]buf, fb_w, fb_h, px, py + (ch / 2), draw_w, 1, fg, fg_a);
+                } else {};
+                if (not conceal and .bit_and(cell.flags, grid::FLAG_OVERLINE) != 0) {
+                    rgba_fill_rect([mut, bor]buf, fb_w, fb_h, px, py, draw_w, 1, fg, fg_a);
+                } else {};
+                if (is_cur and screen.cursor_shape == grid::CURSOR_UNDERLINE) {
+                    rgba_fill_rect([mut, bor]buf, fb_w, fb_h, px, py + ch - 2, draw_w, 2, eff_cur_rgb, 255);
+                } else {};
+                if (is_cur and screen.cursor_shape == grid::CURSOR_BAR) {
+                    rgba_fill_rect([mut, bor]buf, fb_w, fb_h, px, py, 2, ch, eff_cur_rgb, 255);
+                } else {};
+            } else {};
+            c = c + 1;
+        };
+        r = r + 1;
+    };
+
+    if (screen.has_visible_layers() or screen.has_visible_borders()) {
+        var lcells: vec[grid::VisibleLayerCell] = screen.visible_layer_cells(cfg.bold_is_bright, cfg.bold_color);
+        var borders: vec[grid::VisibleCellBorder] = screen.visible_cell_borders(scale_120);
+        var nl: int = .len(lcells);
+        var nb: int = .len(borders);
+        var[mut] layer: int = 0;
+        loop (layer < grid::MAX_LAYERS) {
+            if (layer > 0) {
+                var[mut] li: int = 0;
+                loop (li < nl) {
+                    var lc: grid::VisibleLayerCell = lcells[li];
+                    if (lc.layer == layer) {
+                        var px: int = pad + lc.col * cw + lc.ox;
+                        var py: int = pad + lc.vis_row * ch + lc.oy;
+                        if (lc.bg_a_u8 > 0) {
+                            rgba_fill_rect([mut, bor]buf, fb_w, fb_h, px, py, cw, ch, lc.bg_rgb, lc.bg_a_u8);
+                        } else {};
+                        if (lc.fg_a_u8 > 0 and lc.cp > 32) {
+                            var bold: bol = .bit_and(lc.flags, grid::FLAG_BOLD) != 0;
+                            var italic: bol = .bit_and(lc.flags, grid::FLAG_ITALIC) != 0;
+                            var[mut] st: int = 0;
+                            if (bold) { st = .bit_or(st, 1); } else {};
+                            if (italic) { st = .bit_or(st, 2); } else {};
+                            if (sprites::sprite_has(lc.cp)) {
+                                var sp: vec[u8] = sprites::sprite_rasterize_u8(lc.cp, cw, ch);
+                                rgba_blit_mono([mut, bor]buf, fb_w, fb_h, px, py, cw, ch, [bor]sp, lc.fg_rgb, lc.fg_a_u8);
+                            } else {
+                                if (has_face) {
+                                    var rr: pfont::RasterResult = pfont::rasterize_cell(face, lc.cp, st, cw, ch, false, false);
+                                    if (rr.kind == pfont::GLYPH_MONO and .len(rr.mono) >= cw * ch) {
+                                        rgba_blit_mono([mut, bor]buf, fb_w, fb_h, px, py, cw, ch, [bor]rr.mono, lc.fg_rgb, lc.fg_a_u8);
+                                    } else {};
+                                } else {
+                                    var ba: vec[int] = bm.glyph_alpha(lc.cp, bold);
+                                    var ba8: vec[u8] = ints_to_u8([bor]ba);
+                                    rgba_blit_mono([mut, bor]buf, fb_w, fb_h, px, py, 8, 16, [bor]ba8, lc.fg_rgb, lc.fg_a_u8);
+                                };
+                            };
+                        } else {};
+                    } else {};
+                    li = li + 1;
+                };
+            } else {};
+            var[mut] bi: int = 0;
+            loop (bi < nb) {
+                var b: grid::VisibleCellBorder = borders[bi];
+                if (b.layer == layer) {
+                    var px: int = pad + b.col * cw;
+                    var py: int = pad + b.vis_row * ch;
+                    rgba_draw_border_cell([mut, bor]buf, fb_w, fb_h, px, py, cw, ch, b);
+                } else {};
+                bi = bi + 1;
+            };
+            layer = layer + 1;
+        };
+    } else {};
+
+    return write_rgba_png(path, [bor]buf, fb_w, fb_h, false);
+};
+
+pro[exp] write_screen_png(path: str, screen[bor]: grid::Screen, cfg: app::Config): bol = {
+    var[mut] face: pfont::FontFace = pfont::open(cfg.font_family, cfg.font_size);
+    var has_f: bol = face.ok;
+    if (has_f) { apply_font_config([mut, bor]face, cfg); } else {};
+    var ok: bol = write_screen_png_ft(path, screen, cfg, [mut, bor]face, has_f, 120, true);
+    if (has_f) { pfont::close([mut, bor]face); } else {};
+    return ok;
+};

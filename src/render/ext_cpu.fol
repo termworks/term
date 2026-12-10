@@ -16,59 +16,63 @@ fun cpu_blend_rgb_u8(src: int, dst: int, a: int): int = {
     return .shl(r, 16) + .shl(g, 8) + b;
 };
 
-pro mmap_draw_border_edge(
-    map: int,
-    stride: int,
-    fb_w: int,
-    fb_h: int,
-    x: int,
-    y: int,
-    w: int,
-    h: int,
-    horiz: bol,
-    style: int,
-    rgba: int,
-    dst_bg: int,
-): non = {
-    var a: int = .bit_and(.shr(rgba, 24), 255);
+pro mmap_blend_px(map: int, stride: int, fb_w: int, fb_h: int, x: int, y: int, rgb: int, a: int): non = {
+    if (a <= 0 or x < 0 or y < 0 or x >= fb_w or y >= fb_h) { return; } else {};
+    var off: int = (y * stride + x) * 4;
+    if (a >= 255) {
+        var _w: int = std::unix::mmap_write_u32(map, off, app::rgb_to_xrgb(rgb));
+        return;
+    } else {};
+    var dp: int = std::unix::mmap_read_u32(map, off);
+    var blended: int = cpu_blend_rgb_u8(rgb, .bit_and(dp, 0xFFFFFF), a);
+    var _w2: int = std::unix::mmap_write_u32(map, off, app::rgb_to_xrgb(blended));
+    return;
+};
+
+pro mmap_blend_rect(map: int, stride: int, fb_w: int, fb_h: int, x: int, y: int, w: int, h: int, rgb: int, a: int): non = {
     if (a <= 0 or w <= 0 or h <= 0) { return; } else {};
-    var rgb: int = cpu_blend_rgb_u8(.bit_and(rgba, 0xFFFFFF), dst_bg, a);
-    var xrgb: int = app::rgb_to_xrgb(rgb);
-    if (style == 0) {
-        mmap_fill_rect_clamped(map, stride, fb_w, fb_h, x, y, w, h, xrgb);
+    var x0: int = .max(0, x);
+    var y0: int = .max(0, y);
+    var x1: int = .min(fb_w, x + w);
+    var y1: int = .min(fb_h, y + h);
+    if (x1 <= x0 or y1 <= y0) { return; } else {};
+    if (a >= 255) {
+        var _r: int = std::unix::mmap_fill_rect_u32(map, stride, x0, y0, x1 - x0, y1 - y0, app::rgb_to_xrgb(rgb));
         return;
     } else {};
-    if (style == 3) {
-        if (horiz) {
-            mmap_fill_rect_clamped(map, stride, fb_w, fb_h, x, y, w, 1, xrgb);
-            if (h >= 3) {
-                mmap_fill_rect_clamped(map, stride, fb_w, fb_h, x, y + h - 1, w, 1, xrgb);
-            } else {};
-        } else {
-            mmap_fill_rect_clamped(map, stride, fb_w, fb_h, x, y, 1, h, xrgb);
-            if (w >= 3) {
-                mmap_fill_rect_clamped(map, stride, fb_w, fb_h, x + w - 1, y, 1, h, xrgb);
-            } else {};
+    var[mut] py: int = y0;
+    loop (py < y1) {
+        var[mut] px: int = x0;
+        loop (px < x1) {
+            mmap_blend_px(map, stride, fb_w, fb_h, px, py, rgb, a);
+            px = px + 1;
         };
-        return;
-    } else {};
-    var[mut] period: int = 6;
-    var[mut] on_len: int = 4;
-    if (style == 2) { period = 2; on_len = 1; } else {};
-    if (horiz) {
-        var[mut] dx: int = 0;
-        loop (dx < w) {
-            var seg: int = .min(on_len, w - dx);
-            mmap_fill_rect_clamped(map, stride, fb_w, fb_h, x + dx, y, seg, h, xrgb);
-            dx = dx + period;
-        };
-    } else {
-        var[mut] dy: int = 0;
-        loop (dy < h) {
-            var seg: int = .min(on_len, h - dy);
-            mmap_fill_rect_clamped(map, stride, fb_w, fb_h, x, y + dy, w, seg, xrgb);
-            dy = dy + period;
-        };
+        py = py + 1;
+    };
+    return;
+};
+
+pro mmap_blend_glyph(map: int, stride: int, fb_w: int, fb_h: int, x: int, y: int, gw: int, gh: int, alpha[bor]: vec[u8], fg_rgb: int, fg_a: int): non = {
+    if (fg_a <= 0 or gw <= 0 or gh <= 0 or .len(alpha) < gw * gh) { return; } else {};
+    var[mut] ry: int = 0;
+    loop (ry < gh) {
+        var dy: int = y + ry;
+        if (dy >= 0 and dy < fb_h) {
+            var srow: int = ry * gw;
+            var[mut] rx: int = 0;
+            loop (rx < gw) {
+                var dx: int = x + rx;
+                if (dx >= 0 and dx < fb_w) {
+                    var raw_a: int = .widen(alpha[srow + rx]);
+                    if (raw_a > 0) {
+                        var ea: int = (raw_a * fg_a + 127) / 255;
+                        if (ea > 0) { mmap_blend_px(map, stride, fb_w, fb_h, dx, dy, fg_rgb, ea); } else {};
+                    } else {};
+                } else {};
+                rx = rx + 1;
+            };
+        } else {};
+        ry = ry + 1;
     };
     return;
 };
@@ -83,12 +87,37 @@ pro mmap_draw_cell_border(
     cw: int,
     ch: int,
     b: grid::VisibleCellBorder,
-    dst_bg: int,
 ): non = {
-    if (b.w_t > 0) { mmap_draw_border_edge(map, stride, fb_w, fb_h, px, py, cw, .min(b.w_t, ch), true, b.s_t, b.rgba_t, dst_bg); } else {};
-    if (b.w_b > 0) { var bh: int = .min(b.w_b, ch); mmap_draw_border_edge(map, stride, fb_w, fb_h, px, py + ch - bh, cw, bh, true, b.s_b, b.rgba_b, dst_bg); } else {};
-    if (b.w_l > 0) { mmap_draw_border_edge(map, stride, fb_w, fb_h, px, py, .min(b.w_l, cw), ch, false, b.s_l, b.rgba_l, dst_bg); } else {};
-    if (b.w_r > 0) { var rw: int = .min(b.w_r, cw); mmap_draw_border_edge(map, stride, fb_w, fb_h, px + cw - rw, py, rw, ch, false, b.s_r, b.rgba_r, dst_bg); } else {};
+    var[mut] ry: int = 0;
+    loop (ry < ch) {
+        var dy: int = py + ry;
+        if (dy >= 0 and dy < fb_h) {
+            var dt: int = ry;
+            var db: int = (ch - 1) - ry;
+            var[mut] rx: int = 0;
+            loop (rx < cw) {
+                var dx: int = px + rx;
+                if (dx >= 0 and dx < fb_w) {
+                    var dl: int = rx;
+                    var dr: int = (cw - 1) - rx;
+                    var[mut] best_d: int = 1000000;
+                    var[mut] best_rgba: int = 0;
+                    if (sc_edge_hit(dt, rx, b.w_t, b.s_t) and dt < best_d) { best_d = dt; best_rgba = b.rgba_t; } else {};
+                    if (sc_edge_hit(dr, ry, b.w_r, b.s_r) and dr < best_d) { best_d = dr; best_rgba = b.rgba_r; } else {};
+                    if (sc_edge_hit(db, rx, b.w_b, b.s_b) and db < best_d) { best_d = db; best_rgba = b.rgba_b; } else {};
+                    if (sc_edge_hit(dl, ry, b.w_l, b.s_l) and dl < best_d) { best_d = dl; best_rgba = b.rgba_l; } else {};
+                    if (best_d < 1000000) {
+                        var ea: int = .bit_and(.shr(best_rgba, 24), 255);
+                        if (ea > 0) {
+                            mmap_blend_px(map, stride, fb_w, fb_h, dx, dy, .bit_and(best_rgba, 0xFFFFFF), ea);
+                        } else {};
+                    } else {};
+                } else {};
+                rx = rx + 1;
+            };
+        } else {};
+        ry = ry + 1;
+    };
     return;
 };
 
@@ -120,22 +149,18 @@ pro draw_ext_mmap_ft(
                 if (lc.layer == layer) {
                     var px: int = app::cell_x(lc.col, pr.left, cw) + lc.ox;
                     var py: int = app::cell_y(lc.vis_row, pr.top, ch) + lc.oy;
-                    var base_cell: grid::Cell = screen.cell_at(lc.col, lc.vis_row);
-                    var[mut] eff_bg: int = screen.resolve_cell_bg_blended(base_cell);
                     if (lc.bg_a_u8 > 0) {
-                        eff_bg = cpu_blend_rgb_u8(lc.bg_rgb, eff_bg, lc.bg_a_u8);
-                        mmap_fill_rect_clamped(map, stride, fb_w, fb_h, px, py, cw, ch, app::rgb_to_xrgb(eff_bg));
+                        mmap_blend_rect(map, stride, fb_w, fb_h, px, py, cw, ch, lc.bg_rgb, lc.bg_a_u8);
                     } else {};
                     if (lc.fg_a_u8 > 0 and lc.cp > 32) {
-                        var eff_fg: int = cpu_blend_rgb_u8(lc.fg_rgb, eff_bg, lc.fg_a_u8);
                         var bold: bol = .bit_and(lc.flags, grid::FLAG_BOLD) != 0;
                         var italic: bol = .bit_and(lc.flags, grid::FLAG_ITALIC) != 0;
                         if (not italic and lc.cp >= 32 and lc.cp <= 126) {
                             var gidx: int = lc.cp - 32;
                             if (bold) {
-                                mmap_blit_alpha_clamped(map, stride, fb_w, fb_h, px, py, cw, ch, atlas.bold_u8[gidx], eff_fg, eff_bg);
+                                mmap_blend_glyph(map, stride, fb_w, fb_h, px, py, cw, ch, [bor]atlas.bold_u8[gidx], lc.fg_rgb, lc.fg_a_u8);
                             } else {
-                                mmap_blit_alpha_clamped(map, stride, fb_w, fb_h, px, py, cw, ch, atlas.regular_u8[gidx], eff_fg, eff_bg);
+                                mmap_blend_glyph(map, stride, fb_w, fb_h, px, py, cw, ch, [bor]atlas.regular_u8[gidx], lc.fg_rgb, lc.fg_a_u8);
                             };
                         } else {
                             var[mut] st: int = 0;
@@ -143,7 +168,7 @@ pro draw_ext_mmap_ft(
                             if (italic) { st = .bit_or(st, 2); } else {};
                             var rr: pfont::RasterResult = pfont::rasterize_cell(face, lc.cp, st, cw, ch, false, false);
                             if (rr.kind == pfont::GLYPH_MONO and .len(rr.mono) >= cw * ch) {
-                                mmap_blit_alpha_clamped(map, stride, fb_w, fb_h, px, py, cw, ch, rr.mono, eff_fg, eff_bg);
+                                mmap_blend_glyph(map, stride, fb_w, fb_h, px, py, cw, ch, [bor]rr.mono, lc.fg_rgb, lc.fg_a_u8);
                             } else {};
                         };
                     } else {};
@@ -157,9 +182,7 @@ pro draw_ext_mmap_ft(
             if (b.layer == layer) {
                 var px: int = app::cell_x(b.col, pr.left, cw);
                 var py: int = app::cell_y(b.vis_row, pr.top, ch);
-                var base_cell: grid::Cell = screen.cell_at(b.col, b.vis_row);
-                var dst_bg: int = screen.resolve_cell_bg_blended(base_cell);
-                mmap_draw_cell_border(map, stride, fb_w, fb_h, px, py, cw, ch, b, dst_bg);
+                mmap_draw_cell_border(map, stride, fb_w, fb_h, px, py, cw, ch, b);
             } else {};
             bi = bi + 1;
         };
@@ -198,17 +221,14 @@ pro draw_ext_mmap(
                 if (lc.layer == layer) {
                     var px: int = app::cell_x(lc.col, pr.left, cw) + lc.ox;
                     var py: int = app::cell_y(lc.vis_row, pr.top, ch) + lc.oy;
-                    var base_cell: grid::Cell = screen.cell_at(lc.col, lc.vis_row);
-                    var[mut] eff_bg: int = screen.resolve_cell_bg_blended(base_cell);
                     if (lc.bg_a_u8 > 0) {
-                        eff_bg = cpu_blend_rgb_u8(lc.bg_rgb, eff_bg, lc.bg_a_u8);
-                        mmap_fill_rect_clamped(map, stride, fb_w, fb_h, px, py, cw, ch, app::rgb_to_xrgb(eff_bg));
+                        mmap_blend_rect(map, stride, fb_w, fb_h, px, py, cw, ch, lc.bg_rgb, lc.bg_a_u8);
                     } else {};
                     if (lc.fg_a_u8 > 0 and lc.cp > 32) {
-                        var eff_fg: int = cpu_blend_rgb_u8(lc.fg_rgb, eff_bg, lc.fg_a_u8);
                         var bold: bol = .bit_and(lc.flags, grid::FLAG_BOLD) != 0;
                         var alpha: vec[int] = lookup_glyph_vecs([bor]reg, [bor]bld, [bor]bm, cw, ch, lc.cp, bold);
-                        mmap_blit_alpha_clamped(map, stride, fb_w, fb_h, px, py, cw, ch, ints_to_u8([bor]alpha), eff_fg, eff_bg);
+                        var a8: vec[u8] = ints_to_u8([bor]alpha);
+                        mmap_blend_glyph(map, stride, fb_w, fb_h, px, py, cw, ch, [bor]a8, lc.fg_rgb, lc.fg_a_u8);
                     } else {};
                 } else {};
                 i = i + 1;
@@ -220,9 +240,7 @@ pro draw_ext_mmap(
             if (b.layer == layer) {
                 var px: int = app::cell_x(b.col, pr.left, cw);
                 var py: int = app::cell_y(b.vis_row, pr.top, ch);
-                var base_cell: grid::Cell = screen.cell_at(b.col, b.vis_row);
-                var dst_bg: int = screen.resolve_cell_bg_blended(base_cell);
-                mmap_draw_cell_border(map, stride, fb_w, fb_h, px, py, cw, ch, b, dst_bg);
+                mmap_draw_cell_border(map, stride, fb_w, fb_h, px, py, cw, ch, b);
             } else {};
             bi = bi + 1;
         };
