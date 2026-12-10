@@ -1,0 +1,37 @@
+# Rendering Pipeline (GPU, SHM, KMS)
+
+`term` uses a three-tier rendering fallback chain so it delivers maximum GPU performance where hardware acceleration is available while still booting cleanly in headless, software, or emergency VT environments.
+
+## 1. Primary Path: Zero-Copy EGL/GLES3/GBM DMA-BUF (`src/platform/gpu/`, `src/render/gpu.fol`)
+
+On Wayland compositors advertising `zwp_linux_dmabuf_v1` (v3+) and on `--kms` consoles:
+
+1. **Device & Context Init**: Probes DRM render nodes `/dev/dri/renderD128..130` (or the KMS DRM FD), creates a `gbm_device`, initializes surfaceless EGL (`EGL_PLATFORM_SURFACELESS_MESA`) with an **OpenGL ES 3.0** context.
+2. **Double-Buffered DMA-BUF Slots**: Allocates two GBM BOs (`slot0`, `slot1`) exported via `gbm_bo_get_fd`, imported as EGL images (`EGL_LINUX_DMA_BUF_EXT`) bound to GLES3 FBO textures, and attached to Wayland via `zwp_linux_dmabuf_v1` (or DRM framebuffers via `drmModeAddFB` on KMS).
+3. **Glyph Atlas (`atlas.fol`)**:
+   - **R8 monochrome atlas** (`2048×2048`) for normal text, bold/italic, ligatures, and procedural sprites.
+   - **RGBA8 color atlas** (`1024×1024`) for color emoji (`FT_LOAD_COLOR` / `BGRA`).
+   - 8192-slot open-addressed hash table + fast direct ASCII cache. If the atlas fills or hash probes overflow mid-frame, `atlas_gen` increments and `draw_screen_gpu_tabs_ui` triggers a single full-grid re-upload so no cell is ever drawn stale.
+4. **Instanced Cell Drawing (`glsl.fol`, `draw.fol`)**:
+   - Each terminal cell is uploaded as a compact 32-byte VBO instance record (`vbo_dirty_lo..vbo_dirty_hi` dirty-row range updates only modified rows).
+   - Single-pass opaque draw (`u_pass = 2`) when no Kitty graphics, wallpaper, or active cursor trail are present; switches automatically to 2-pass (`u_pass = 0` backgrounds + `u_pass = 1` foregrounds) to sandwich Kitty graphics tiers (`z < -2^30`, `-2^30 <= z < 0`, `z >= 0`) and smooth cursor trails.
+   - Text alpha compositing defaults to `text_gamma = 100` (`1.0`) and `linear_compositing = false`, matching `mmap.fol`'s direct sRGB blend on top of FreeType's stem-darkened outlines for maximum crispness.
+5. **Post-Processing Pipeline (`post.fol`)**: When custom GLSL shaders are configured, the scene renders to an offscreen `fbo_scene` and ping-pongs through up to 8 Shadertoy-compatible fragment passes before blitting to the DMA-BUF slot.
+
+## 2. Secondary Path: FreeType + `wl_shm` / KMS Dumb-Buffer CPU Renderer (`src/render/mmap.fol`, `kms.fol`)
+
+If DMA-BUF / EGL initialization fails (or on compositors without `zwp_linux_dmabuf_v1`):
+
+- Pre-caches `u8` alpha bitmaps for ASCII (`32..126`, regular & bold) in `FontAtlas` to avoid per-cell allocations.
+- Uses `sprites::sprite_rasterize_u8` for box drawing, blocks, Braille, and Powerline glyphs, and live FreeType `rasterize_cell` / `rasterize_cluster` for Unicode, wide CJK characters, italics, and grapheme clusters.
+- Supports selections, search highlights, underlines (including curly/double/dotted/dashed), IME preedit, Kitty graphics (CPU store), progress bar, banners, and Lua UI overlays.
+
+## 3. Emergency Fallback: Built-in 8×16 Bitmap Renderer (`wayland/fallback.fol`, `kms/fallback.fol`)
+
+If FreeType itself cannot be loaded or no font can be opened, `term` still starts using its embedded 8×16 bitmap font (`src/core/font/lib.fol`) over `wl_shm` or DRM dumb buffers.
+
+## Frame Pacing & Synchronization
+
+- **Wayland frame callbacks**: Presents are gated by `wl_surface.frame` (`frame_pending`), while pending `xdg_surface.configure` events bypass `frame_pending` and flush `ack_configure` atomically right before `wl_surface.commit` to prevent resize deadlocks.
+- **DEC Mode `?2026` (Synchronized Output)**: Suppresses drawing while an application brackets a frame with `CSI ? 2026 h` .. `CSI ? 2026 l`, guarded by a 250 ms anti-starvation watchdog (`SyncWatch`).
+- **Idle Efficiency**: Cursor blink timers do not mark the window dirty when the cursor is hidden (`btop`, `htop`, `mpv`), unfocused, or after `stop_blinking_after` expires.

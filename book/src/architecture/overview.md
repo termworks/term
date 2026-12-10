@@ -1,0 +1,48 @@
+# System Overview
+
+`term` is organized into five clean layers under `src/`, separating pure terminal logic from platform/OS adapters and display backends:
+
+```text
+src/
+├── main.fol          # Entrypoint: CLI prescan -> subcommand or session -> KMS/Wayland
+├── cli/              # +subcommands, term @ IPC client, term api RPC client, +unicode-input
+├── core/             # Platform-independent logic (no GL/Wayland/DRM dependencies)
+│   ├── app/          # Config structs, layout engine, UI overlay state, hooks, Unicode tables
+│   ├── config/       # CLI parser, KV parsers, Lua host & plugin loader, 15 built-in themes
+│   ├── screen/       # VT500/UTF-8 parser, CSI/DCS/SGR/modes, 31 OSCs, Kitty gfx, reflow, search
+│   ├── input/        # Key encoding, Kitty CSI u, mouse maps, keybinds, temporal gesture engine
+│   ├── ipc/          # JSON IPC wire codec, constant-time auth, --match DSL
+│   ├── lua/          # Live Lua 5.4 runtime (luna): API prelude, watchers, rules, hooks, RPC
+│   ├── dbus/         # Pure-FOL D-Bus wire client (notifications, portal color-scheme, watches)
+│   ├── sprites/      # Procedural sprite rasterizer (box, block, braille, powerline, geometric)
+│   ├── media/        # Pure-FOL PNG decoder & MediaStore RGBA frame store
+│   ├── proc/         # /proc foreground process, shell, SSH, and multiplexer inspection
+│   └── font/         # Built-in 8x16 bitmap fallback font
+├── platform/         # Hardware & C library adapters (loaded via binds.fol + dynlib)
+│   ├── gpu/          # Surfaceless EGL + GLES 3.0 + GBM DMA-BUF instanced renderer & shaders
+│   ├── font/         # FreeType2 + Fontconfig + HarfBuzz shaping & rasterization
+│   ├── kms/          # DRM/KMS + libseat + libudev + evdev VT console adapter
+│   ├── xkb/          # libxkbcommon + Compose state
+│   ├── dynlib/       # Runtime shared library discovery across Nix/Linux paths
+│   └── rawfd/        # Raw file descriptor adoption helpers
+├── render/           # Bridges between core::screen and GPU / SHM / KMS framebuffers
+└── backend/          # Event loops and windowing protocols
+    ├── wayland/      # Pure-FOL Wayland wire protocol + GPU/SHM/fallback loops + tabs + IPC
+    └── kms/          # DRM/KMS GPU/dumb-buffer/fallback boot console loops
+```
+
+## Event Loop Design
+
+Every backend runs a single-threaded, `poll()`-driven event loop with zero busy-waiting:
+
+- **Wayland socket** (`client.sock`) — Compositor events, input, clipboard/DnD, frame callbacks, configures
+- **PTY master(s)** (`master` + background tab FDs) — Non-blocking 64 KiB reads fed directly into `Screen::feed_u8`
+- **Signal FD** (`signalfd`) — `SIGINT`, `SIGTERM`, `SIGUSR1`/`SIGUSR2` (live reload), and `SIGCHLD` (instant close when the active shell exits even if background jobs still hold `/dev/pts/N`)
+- **Timer FDs** (`timerfd`) — Cursor blink (suppressed when cursor is hidden or blinking stopped), key repeat, Lua timers & gesture deadlines
+- **Inotify FDs** — Config/plugin hot-reload + user `term.watch.*` file/dir watchers
+- **D-Bus FD** — Portal dark/light theme changes, desktop notification actions/close signals, and custom `term.watch.dbus` signals
+- **IPC & RPC sockets** — `term @` remote control server, single-instance listener, and `term api` live Lua RPC server
+
+## Language & Dependencies
+
+`term` is written in **FOL** (`build.fol`) with `fol_model = "memo"`. Its sole external FOL package dependency is **`luna`** (`https://github.com/fol-libs/luna`), providing the embedded Lua 5.4 VM. All C library interop is declared cleanly in `binds.fol` using `pkg-config`.

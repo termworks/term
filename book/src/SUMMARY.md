@@ -1,0 +1,84 @@
+# Summary
+
+[Introduction](intro.md)
+
+# Getting Started
+
+- [Installation & Building](getting-started/installation.md)
+- [CLI Flags & Subcommands](getting-started/cli.md)
+- [Shell Integration & Terminfo](getting-started/shell-integration.md)
+
+# Architecture
+
+- [System Overview](architecture/overview.md)
+- [Rendering Pipeline (GPU, SHM, KMS)](architecture/rendering.md)
+- [Wayland & DRM/KMS Backends](architecture/wayland-and-kms.md)
+
+# Configuration
+
+- [Lua Configuration & Live Reload](configuration/lua-config.md)
+- [Configuration Options Reference](configuration/options.md)
+- [Themes & Color Management](configuration/themes-and-colors.md)
+- [Fonts, Shaping & Procedural Sprites](configuration/fonts-and-sprites.md)
+- [Custom GLSL Post-Processing Shaders](configuration/shaders.md)
+- [Keybindings & Built-in Actions](configuration/keybindings.md)
+- [Temporal Gesture Engine (Holds, Combos, Layers)](configuration/gestures.md)
+- [Mouse Maps & Selection](configuration/mouse.md)
+
+# Dynamic Lua API
+
+- [Runtime Model & Live Proxies](lua-api/overview.md)
+- [Watchers & Timers](lua-api/watchers-and-timers.md)
+- [Hooks, Spatial VT Matchers & Interceptors](lua-api/hooks-and-interceptors.md)
+- [Context Rules & Dynamic Layout](lua-api/rules-and-layout.md)
+- [Overlays, Toasts, Modals & Choosers](lua-api/ui-overlays.md)
+- [Screen, Process, Window, GPU & Utilities](lua-api/screen-proc-window.md)
+- [Cross-Process Live RPC (`term api`)](lua-api/live-rpc.md)
+
+# Remote Control
+
+- [Remote Control IPC (`term @`)](remote-control/ipc.md)
+- [In-Band DCS Commands & `--match` Expressions](remote-control/dcs-and-matching.md)
+
+# Terminal Protocols
+
+- [VT Emulation, DECSET Modes & Queries](protocols/vt-and-modes.md)
+- [Kitty Keyboard Protocol (CSI u)](protocols/kitty-keyboard.md)
+- [Kitty Graphics Protocol (APC G)](protocols/kitty-graphics.md)
+- [SGR Attributes & Styled Underlines](protocols/sgr-and-underlines.md)
+
+# OSC Reference
+
+- [OSC Overview, Framing & Interception](osc/README.md)
+  - [OSC 0 — Set Icon Name & Window Title](osc/osc-0.md)
+  - [OSC 2 — Set Window Title](osc/osc-2.md)
+  - [OSC 4 — Set / Query 256-Color Palette](osc/osc-4.md)
+  - [OSC 7 — Current Working Directory](osc/osc-7.md)
+  - [OSC 8 — Explicit Hyperlinks](osc/osc-8.md)
+  - [OSC 9 — Progress Bar (9;4) & Simple Notification](osc/osc-9.md)
+  - [OSC 10 — Default Foreground Color](osc/osc-10.md)
+  - [OSC 11 — Default Background Color](osc/osc-11.md)
+  - [OSC 12 — Cursor Color](osc/osc-12.md)
+  - [OSC 17 — Selection Background Color](osc/osc-17.md)
+  - [OSC 19 — Selection Foreground Color](osc/osc-19.md)
+  - [OSC 21 — Kitty Unified Color Control](osc/osc-21.md)
+  - [OSC 22 — Mouse Pointer Shape](osc/osc-22.md)
+  - [OSC 52 — Clipboard & Primary Selection](osc/osc-52.md)
+  - [OSC 66 — Kitty Text Sizing](osc/osc-66.md)
+  - [OSC 72 — Kitty Drag & Drop](osc/osc-72.md)
+  - [OSC 99 — Kitty Desktop Notifications](osc/osc-99.md)
+  - [OSC 104 — Reset 256-Color Palette](osc/osc-104.md)
+  - [OSC 110 — Reset Default Foreground Color](osc/osc-110.md)
+  - [OSC 111 — Reset Default Background Color](osc/osc-111.md)
+  - [OSC 112 — Reset Cursor Color](osc/osc-112.md)
+  - [OSC 117 — Reset Selection Background Color](osc/osc-117.md)
+  - [OSC 119 — Reset Selection Foreground Color](osc/osc-119.md)
+  - [OSC 133 — Shell Integration (Semantic Prompts)](osc/osc-133.md)
+  - [OSC 777 — urxvt Desktop Notifications](osc/osc-777.md)
+  - [OSC 1337 — iTerm2 User Variables](osc/osc-1337.md)
+  - [OSC 5113 — Kitty TTY File Transfer](osc/osc-5113.md)
+  - [OSC 5522 — Kitty Rich Multi-MIME Clipboard](osc/osc-5522.md)
+  - [OSC 7501 — Program Status](osc/osc-7501.md)
+  - [OSC 30001 — Kitty Push Colors](osc/osc-30001.md)
+  - [OSC 30101 — Kitty Pop Colors](osc/osc-30101.md)
+  - [Custom & Unknown OSC Sequences](osc/custom-osc.md)

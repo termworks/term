@@ -1,0 +1,70 @@
+# CLI Flags & Subcommands
+
+`term` supports standard terminal invocation flags, Kitty-compatible `-o`/`--override` and `--<option>` overrides, DRM/KMS and layer-shell modes, and `+` utility / `@` remote-control subcommands.
+
+## Invocation Forms
+
+```bash
+term [OPTIONS...] [-- | -e CMD [ARGS...]]
+term +<subcommand> [ARGS...]
+term @ [REMOTE_OPTIONS...] <ipc-cmd> [ARGS...]
+term api [--to|--sock PATH] <verb> [ARGS...]
+term lua-api
+```
+
+Scanning for prescan flags stops at `-e`, `--command`, `--execute`, or `--`. Any first positional argument not starting with `-` also begins the command `exec_args`.
+
+## Core CLI Flags
+
+| Flag | Description |
+|---|---|
+| `-h`, `--help` | Print usage help and exit `0` |
+| `-V`, `-v`, `--version` | Print `term 0.3.13` and exit `0` |
+| `-c PATH`, `--config PATH`, `--config=PATH` | Load config from `PATH` (`NONE`/`none` disables config & plugins) |
+| `--clean` | Skip `init.lua` and all plugins (`default_config()` only) |
+| `--noplugin` | Load `init.lua` but skip `pack/*/start/*`, `plugin/**`, and `after/plugin/**` |
+| `-o KEY=VAL`, `--override KEY=VAL` | Override any config key (replayed on every live reload) |
+| `-T TITLE` | Set window title and lock it |
+| `-d DIR`, `--directory DIR` | Set initial working directory (`~` expanded) |
+| `-e CMD...`, `--command`, `--execute`, `--` | Execute `CMD` instead of default shell |
+| `-1`, `--single-instance` | Join or start a single-instance group (`@term-si-<uid>[-<group>]`) |
+| `--no-single-instance` | Force a separate process even if configured as single-instance |
+| `--systemd-scope` | Run child inside `systemd-run --user --scope --quiet --collect` |
+| `--quick-terminal` | Launch as a `zwlr_layer_shell_v1` quick-terminal overlay |
+| `--panel` | Launch as a top-layer `zwlr_layer_shell_v1` panel |
+| `--kms`, `--login`, `--vt N` | Launch on a Linux DRM/KMS console (optional `/bin/login` and target VT) |
+| `--grab-keyboard` | Request Wayland keyboard grab (`zwp_keyboard_shortcuts_inhibit_v1`) |
+| `--hold` | Keep window open after child exits |
+| `--detach`, `--detached-log PATH` | Detach flags |
+| `--wait-for-single-instance-window-close` | Wait until the spawned single-instance window closes |
+| `--dump-commands`, `--replay-commands PATH`, `--dump-bytes PATH` | VT stream debugging flags |
+| `--debug-rendering` / `--debug-gl`, `--debug-input` / `--debug-keyboard`, `--debug-font-fallback` | Diagnostic flags |
+
+## Full Config-Key CLI Parity
+
+**Any** configuration key can also be passed directly on the CLI as `--<key> <value>` or `--<key>=<value>` (hyphens are normalized to underscores, lowercased, and replayed on hot reload). Examples:
+
+```bash
+term --font-size=16 --window-padding-width="24 24" --theme=tokyonight
+term --allow-remote-control=yes --listen-on=unix:/tmp/term.sock
+term --quick-terminal --edge=top --layer=overlay --margin="10 40"
+term --start-as=maximized --opacity=92 --background-blur=true
+```
+
+## Built-in Subcommands
+
+| Subcommand | Purpose |
+|---|---|
+| `term +show-config [-c PATH] [--noplugin] [--clean] [--scheme dark\|light] [overrides...]` | Print the resolved Lua configuration |
+| `term +validate-config [-c PATH] [--noplugin] [--clean]` | Validate `init.lua`, plugins, keybinds, and mouse maps (`OK (N files checked)`) |
+| `term +list-themes` | List all built-in & custom themes with 24-bit ANSI color swatches |
+| `term +list-fonts` | List available Fontconfig font families |
+| `term +show-key` | Interactive key inspector (enables `CSI > 31 u`, prints hex & escaped bytes until `Ctrl+D`) |
+| `term +icat [--cols N] [--rows N] <image.png>` | Display a PNG inline via Kitty Graphics (`APC G`) |
+| `term +show-face [--font NAME] [--size N] <text>` | Show which font face resolves each UTF-8 codepoint in `<text>` |
+| `term +unicode-input [-l\|--list] [-1\|--first] [query\|hex]` | Search Unicode names, resolve hex codepoints, or open an interactive picker |
+| `term +install-terminfo` | Compile and install `xterm-term.terminfo` into `~/.terminfo` via `tic -x` |
+| `term +ssh [ARGS...]` | Run `env TERM=xterm-256color ssh [ARGS...]` |
+| `term @ [OPTIONS] <cmd> [ARGS...]` | Send a JSON IPC command to a running `term` instance ([Remote Control](../remote-control/ipc.md)) |
+| `term api [--to\|--sock PATH] <verb> [ARGS...]` | Call a verb on `term`'s live Lua RPC server ([Live RPC](../lua-api/live-rpc.md)) |
+| `term lua-api` | Print the standalone plain-Lua client stub for calling into `term` from external scripts |
