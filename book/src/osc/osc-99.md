@@ -9,6 +9,8 @@
 | **Lua Hooks** | `term.on.osc` (`code = 99`), `term.on.notify` |
 | **Source** | `src/core/screen/osc.fol`, `src/app/wl/lib.fol` |
 
+![OSC 99 Kitty Desktop Notifications screenshot](images/osc-99.png)
+
 ## Wire Format
 
 ```text

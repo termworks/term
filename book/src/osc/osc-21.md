@@ -9,6 +9,8 @@
 | **Lua Hooks** | `term.on.osc` (`code = 21`) |
 | **Source** | `src/core/screen/osc.fol` |
 
+![OSC 21 Kitty Unified Color Control screenshot](images/osc-21.png)
+
 ## Wire Format
 
 ```text

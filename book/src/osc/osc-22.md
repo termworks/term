@@ -9,6 +9,8 @@
 | **Lua Hooks** | `term.on.osc` (`code = 22`) |
 | **Source** | `src/core/screen/osc.fol`, `src/app/wl/lib.fol` |
 
+![OSC 22 Kitty Mouse Pointer Shape screenshot](images/osc-22.png)
+
 ## Wire Format
 
 ```text

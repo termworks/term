@@ -9,6 +9,8 @@
 | **Lua Hooks** | `term.on.osc` (`code = 72`), `term.on.drop` |
 | **Source** | `src/core/screen/osc.fol`, `src/app/wl/lib.fol` |
 
+![OSC 72 Kitty Drag & Drop screenshot](images/osc-72.png)
+
 ## Wire Format
 
 ```text

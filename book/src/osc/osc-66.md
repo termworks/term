@@ -9,6 +9,8 @@
 | **Lua Hooks** | `term.on.osc` (`code = 66`) |
 | **Source** | `src/core/screen/osc.fol`, `src/core/gpu/lib.fol` |
 
+![OSC 66 Kitty Text Sizing screenshot](images/osc-66.png)
+
 ## Wire Format
 
 ```text

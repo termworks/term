@@ -9,6 +9,8 @@
 | **Lua Hooks** | `term.on.osc` (`code = 9`), `term.on.notify` |
 | **Source** | `src/core/screen/osc.fol`, `src/app/wl/lib.fol`, `src/core/render/` |
 
+![OSC 9;4 Native Progress Bar screenshot](images/osc-9.png)
+
 ## Wire Format
 
 ### Subcommand 1: Progress Bar (`OSC 9;4`)
