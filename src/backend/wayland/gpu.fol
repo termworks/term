@@ -90,7 +90,7 @@ pro wayland_gpu_loop(
         var armed: int = std::unix::timerfd_arm(blink_fd, cfg.vis.cursor_blink_ms, cfg.vis.cursor_blink_ms);
     } else {};
     var repeat_fd: int = std::unix::timerfd_open(true);
-    var sig_fd: int = std::unix::signalfd_open({ std::os::SIGINT, std::os::SIGTERM, std::os::SIGUSR1, std::os::SIGUSR2 });
+    var sig_fd: int = std::unix::signalfd_open({ std::os::SIGINT, std::os::SIGTERM, std::os::SIGUSR1, std::os::SIGUSR2, 17 });
     var[mut] watched_dirs: vec[str] = {};
     var[mut] wdi: int = 0;
     loop (wdi < .len(initial_watch_dirs)) { watched_dirs.push(initial_watch_dirs[wdi]); wdi = wdi + 1; };
@@ -434,6 +434,7 @@ pro wayland_gpu_loop(
                     };
                 } else {
                     if (fd == master) {
+                        var[mut] pty_closed: bol = false;
                         if (.bit_and(rev, std::unix::POLL_IN) != 0) {
                             var[mut] reads: int = 0;
                             loop (reads < 64) {
@@ -441,7 +442,7 @@ pro wayland_gpu_loop(
                                 if (.len(data) == 0) {
                                     var ek: int = std::os::error_kind();
                                     if (ek != std::os::ERR_WOULD_BLOCK and ek != std::os::ERR_INTERRUPTED) {
-                                        if (ctx.tabs.count() > 1) { ctx.st.set_tab_op(TAB_OP_CLOSE, 0); } else { ctx.client.mark_closed(); };
+                                        pty_closed = true;
                                     } else {};
                                     reads = 64;
                                 } else {
@@ -449,11 +450,10 @@ pro wayland_gpu_loop(
                                     reads = reads + 1;
                                 };
                             };
-                        } else {
-                            if (.bit_and(rev, std::unix::POLL_HUP) != 0 or .bit_and(rev, std::unix::POLL_ERR) != 0) {
-                                if (ctx.tabs.count() > 1) { ctx.st.set_tab_op(TAB_OP_CLOSE, 0); } else { ctx.client.mark_closed(); };
-                            } else {};
-                        };
+                        } else {};
+                        if (pty_closed or .bit_and(rev, std::unix::POLL_HUP) != 0 or .bit_and(rev, std::unix::POLL_ERR) != 0 or not std::os::child_running(child)) {
+                            if (ctx.tabs.count() > 1) { ctx.st.set_tab_op(TAB_OP_CLOSE, 0); } else { ctx.client.mark_closed(); };
+                        } else {};
                     } else {
                         if (fd == blink_fd) {
                             var ticks: int = std::unix::timerfd_read(blink_fd);
@@ -478,19 +478,27 @@ pro wayland_gpu_loop(
                                     var info: vec[int] = std::unix::signalfd_read(sig_fd);
                                     if (.len(info) > 0) {
                                         var signo: int = info[0];
-                                        if (lua_live.wreg.has_signal_watch(signo)) {
-                                            var snow: int = std::time::now_ms();
-                                            var sig_tx: ltx::HostTx = lua_live.handle_signal_vm(signo, [mut, bor]ctx.watchers.lua_rt, snow);
-                                            if (.len(sig_tx.ops) > 0) {
-                                                var sig_eff: lrt::BridgeEffects = lua_live.apply_tx([bor]sig_tx, [mut, bor]cfg, [mut, bor]ctx.screen, snow);
-                                                ctx.apply_lua_effects(sig_eff, [mut, bor]lua_live, [mut, bor]db, master, [mut, bor]cfg, base_font_size, base_opacity, true, true);
-                                                ctx.apply_lua_gpu_font_effects(sig_eff, gpu, face, master, [mut, bor]cfg, lua_live.layout_adj);
+                                        if (signo == 17) {
+                                            if (not std::os::child_running(child)) {
+                                                var tail_data: vec[u8] = std::unix::read(master, 65536);
+                                                if (.len(tail_data) > 0) { ctx.screen.feed_u8([bor]tail_data); } else {};
+                                                if (ctx.tabs.count() > 1) { ctx.st.set_tab_op(TAB_OP_CLOSE, 0); } else { ctx.client.mark_closed(); };
                                             } else {};
                                         } else {
-                                            if (signo == std::os::SIGUSR1 or signo == std::os::SIGUSR2) {
-                                                ctx.st.set_pending_reload(true);
+                                            if (lua_live.wreg.has_signal_watch(signo)) {
+                                                var snow: int = std::time::now_ms();
+                                                var sig_tx: ltx::HostTx = lua_live.handle_signal_vm(signo, [mut, bor]ctx.watchers.lua_rt, snow);
+                                                if (.len(sig_tx.ops) > 0) {
+                                                    var sig_eff: lrt::BridgeEffects = lua_live.apply_tx([bor]sig_tx, [mut, bor]cfg, [mut, bor]ctx.screen, snow);
+                                                    ctx.apply_lua_effects(sig_eff, [mut, bor]lua_live, [mut, bor]db, master, [mut, bor]cfg, base_font_size, base_opacity, true, true);
+                                                    ctx.apply_lua_gpu_font_effects(sig_eff, gpu, face, master, [mut, bor]cfg, lua_live.layout_adj);
+                                                } else {};
                                             } else {
-                                                ctx.client.mark_closed();
+                                                if (signo == std::os::SIGUSR1 or signo == std::os::SIGUSR2) {
+                                                    ctx.st.set_pending_reload(true);
+                                                } else {
+                                                    ctx.client.mark_closed();
+                                                };
                                             };
                                         };
                                     } else {};

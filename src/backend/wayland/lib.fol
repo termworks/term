@@ -171,7 +171,7 @@ pro wayland_event_loop(
         var armed: int = std::unix::timerfd_arm(blink_fd, cfg.vis.cursor_blink_ms, cfg.vis.cursor_blink_ms);
     } else {};
     var repeat_fd: int = std::unix::timerfd_open(true);
-    var sig_fd: int = std::unix::signalfd_open({ std::os::SIGINT, std::os::SIGTERM, std::os::SIGUSR1, std::os::SIGUSR2 });
+    var sig_fd: int = std::unix::signalfd_open({ std::os::SIGINT, std::os::SIGTERM, std::os::SIGUSR1, std::os::SIGUSR2, 17 });
     var[mut] watched_dirs: vec[str] = {};
     var[mut] wdi: int = 0;
     loop (wdi < .len(initial_watch_dirs)) { watched_dirs.push(initial_watch_dirs[wdi]); wdi = wdi + 1; };
@@ -500,22 +500,24 @@ pro wayland_event_loop(
                     };
                 } else {
                     if (fd == master) {
+                        var[mut] pty_closed: bol = false;
                         if (.bit_and(rev, std::unix::POLL_IN) != 0) {
                             var[mut] reads: int = 0;
                             loop (reads < 64) {
                                 var data: vec[u8] = std::unix::read(master, 65536);
                                 if (.len(data) == 0) {
                                     var ek: int = std::os::error_kind();
-                                    if (ek != std::os::ERR_WOULD_BLOCK and ek != std::os::ERR_INTERRUPTED) { ctx.client.mark_closed(); } else {};
+                                    if (ek != std::os::ERR_WOULD_BLOCK and ek != std::os::ERR_INTERRUPTED) { pty_closed = true; } else {};
                                     reads = 64;
                                 } else {
                                     ctx.screen.feed_u8([bor]data);
                                     reads = reads + 1;
                                 };
                             };
-                        } else {
-                            if (.bit_and(rev, std::unix::POLL_HUP) != 0 or .bit_and(rev, std::unix::POLL_ERR) != 0) { ctx.client.mark_closed(); } else {};
-                        };
+                        } else {};
+                        if (pty_closed or .bit_and(rev, std::unix::POLL_HUP) != 0 or .bit_and(rev, std::unix::POLL_ERR) != 0 or not std::os::child_running(child)) {
+                            ctx.client.mark_closed();
+                        } else {};
                     } else {
                         if (fd == blink_fd) {
                             var ticks: int = std::unix::timerfd_read(blink_fd);
@@ -540,10 +542,18 @@ pro wayland_event_loop(
                                     var info: vec[int] = std::unix::signalfd_read(sig_fd);
                                     if (.len(info) > 0) {
                                         var signo: int = info[0];
-                                        if (signo == std::os::SIGUSR1 or signo == std::os::SIGUSR2) {
-                                            ctx.st.set_pending_reload(true);
+                                        if (signo == 17) {
+                                            if (not std::os::child_running(child)) {
+                                                var tail_data: vec[u8] = std::unix::read(master, 65536);
+                                                if (.len(tail_data) > 0) { ctx.screen.feed_u8([bor]tail_data); } else {};
+                                                ctx.client.mark_closed();
+                                            } else {};
                                         } else {
-                                            ctx.client.mark_closed();
+                                            if (signo == std::os::SIGUSR1 or signo == std::os::SIGUSR2) {
+                                                ctx.st.set_pending_reload(true);
+                                            } else {
+                                                ctx.client.mark_closed();
+                                            };
                                         };
                                     } else {};
                                 } else {
