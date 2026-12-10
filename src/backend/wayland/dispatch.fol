@@ -34,6 +34,10 @@ typ InputState: rec = {
     pending_tab_op: int,
     pending_tab_arg: int,
     wheel_accum_120: int,
+    wheel_accum_px: int,
+    wheel_accum_h_px: int,
+    scroll_anim_px: flt,
+    scroll_anim_last_ms: int,
     pinch_scale_acc: int,
     pending_lua_tx: bol,
     kb_state: input::KeybindState,
@@ -74,6 +78,10 @@ fun new_input_state(focused: bol): InputState = {
         pending_tab_op = 0,
         pending_tab_arg = 0,
         wheel_accum_120 = 0,
+        wheel_accum_px = 0,
+        wheel_accum_h_px = 0,
+        scroll_anim_px = 0.0,
+        scroll_anim_last_ms = 0,
         pinch_scale_acc = 256,
         pending_lua_tx = false,
         kb_state = input::new_keybind_state(),
@@ -140,6 +148,48 @@ pro (InputState[mut, bor])set_last_typing_ms(ms: int): non = { self.last_typing_
 pro (InputState[mut, bor])set_tab_bar_rows(r: int): non = { self.tab_bar_rows = r; return; };
 pro (InputState[mut, bor])set_tab_op(op: int, arg: int): non = { self.pending_tab_op = op; self.pending_tab_arg = arg; return; };
 pro (InputState[mut, bor])set_wheel_accum_120(v: int): non = { self.wheel_accum_120 = v; return; };
+pro (InputState[mut, bor])set_wheel_accum_px(v: int): non = { self.wheel_accum_px = v; return; };
+pro (InputState[mut, bor])set_wheel_accum_h_px(v: int): non = { self.wheel_accum_h_px = v; return; };
+pro (InputState[mut, bor])reset_scroll_anim(): non = {
+    self.scroll_anim_px = 0.0;
+    self.scroll_anim_last_ms = 0;
+    return;
+};
+pro (InputState[mut, bor])add_scroll_anim_px(delta_px: flt, max_abs_px: flt, now_ms: int): non = {
+    if (self.scroll_anim_px == 0.0) { self.scroll_anim_last_ms = now_ms; } else {};
+    var[mut] next: flt = self.scroll_anim_px + delta_px;
+    if (next > max_abs_px) { next = max_abs_px; } else {};
+    if (next < (0.0 - max_abs_px)) { next = 0.0 - max_abs_px; } else {};
+    self.scroll_anim_px = next;
+    return;
+};
+pro (InputState[mut, bor])tick_scroll_anim(now_ms: int, cancel: bol): bol = {
+    if (cancel) {
+        var was_on: bol = self.scroll_anim_px != 0.0;
+        self.scroll_anim_px = 0.0;
+        self.scroll_anim_last_ms = 0;
+        return was_on;
+    } else {};
+    var cur: flt = self.scroll_anim_px;
+    if (cur == 0.0) { return false; } else {};
+    var[mut] dt: int = 16;
+    if (self.scroll_anim_last_ms > 0) {
+        dt = now_ms - self.scroll_anim_last_ms;
+        if (dt < 1) { return true; } else {};
+        if (dt > 50) { dt = 50; } else {};
+    } else {};
+    self.scroll_anim_last_ms = now_ms;
+    var x: flt = .int_to_flt(dt) * 0.024;
+    var decay: flt = 1.0 / (1.0 + x + (0.5 * x * x));
+    var next: flt = cur * decay;
+    if (next < 0.35 and next > (0.0 - 0.35)) {
+        self.scroll_anim_px = 0.0;
+        self.scroll_anim_last_ms = 0;
+        return true;
+    } else {};
+    self.scroll_anim_px = next;
+    return true;
+};
 pro (InputState[mut, bor])set_pinch_scale(v: int): non = { self.pinch_scale_acc = v; return; };
 pro (InputState[mut, bor])set_pending_lua_tx(v: bol): non = { self.pending_lua_tx = v; return; };
 pro (InputState[mut, bor])activate_kb_table(name: str, once: bol): non = { self.kb_state.activate_table(name, once); return; };
@@ -244,6 +294,7 @@ pro (WaylandCtx[mut, bor])dispatch_events(
         var kind: int = evs[ei];
         var a: int = evs[ei + 1];
         var b: int = evs[ei + 2];
+        var ev_c: int = evs[ei + 3];
 
         if (kind == wayland::EV_KEY_PRESS) {
             if (lua_live.ui_st.modal.kind != lui::MODAL_NONE) {
@@ -466,12 +517,47 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                                 var px: int = self.client.pointer_x;
                                 var py: int = self.client.pointer_y;
                                 var mods: int = self.client.mods;
-                                var sd: int = handle_wheel(master, [bor]self.screen, cfg, pr.left, pr.top + (w_off * cfg.cell_h), px, py, a, b, mods);
-                                if (sd != 0) {
-                                    self.screen.scroll_view(sd);
-                                    self.st.set_full_upload(true);
-                                    self.client.mark_dirty();
-                                } else {};
+                                var shift_byp: bol = cfg.mouse_shift_capture and input::has_shift(mods);
+                                var is_tui_scroll: bol = (self.screen.mouse_mode > 0 and not shift_byp) or self.screen.in_alt;
+                                var es_w: int = .max(60, self.client.effective_scale_120());
+                                if (b == 0) {
+                                    var[mut] mult10: int = cfg.beh.touch_scroll_mult_x10;
+                                    if (ev_c == 0) { mult10 = cfg.beh.wheel_scroll_mult_x10; } else {};
+                                    var scaled_a: int = (a * mult10) / 10;
+                                    var[mut] acc_px: int = self.st.wheel_accum_px + scaled_a;
+                                    var[mut] step_px: int = .max(256, (cfg.cell_h * 120 * 256) / es_w);
+                                    if (is_tui_scroll) { step_px = .max(4096, (step_px * 3) / 2); } else {};
+                                    var[mut] wnow_s: int = 0;
+                                    var max_anim: flt = .int_to_flt(cfg.cell_h * 3);
+                                    loop (acc_px >= step_px or acc_px <= 0 - step_px) {
+                                        var[mut] sdir: int = 1;
+                                        if (acc_px < 0) { sdir = 0 - 1; acc_px = acc_px + step_px; } else { acc_px = acc_px - step_px; };
+                                        if (is_tui_scroll) {
+                                            var _sd_t: int = handle_wheel(master, [bor]self.screen, cfg, pr.left, pr.top + (w_off * cfg.cell_h), px, py, sdir, b, mods);
+                                        } else {
+                                            var prev_vo: int = self.screen.view_offset;
+                                            var[mut] line_d: int = 0 - sdir;
+                                            self.screen.scroll_view(line_d);
+                                            var actual_d: int = self.screen.view_offset - prev_vo;
+                                            if (actual_d != 0) {
+                                                if (wnow_s == 0) { wnow_s = std::time::now_ms(); } else {};
+                                                self.st.add_scroll_anim_px(.int_to_flt(0 - (actual_d * cfg.cell_h)), max_anim, wnow_s);
+                                                self.st.set_full_upload(true);
+                                                self.client.mark_dirty();
+                                            } else {};
+                                        };
+                                    };
+                                    self.st.set_wheel_accum_px(acc_px);
+                                } else {
+                                    var[mut] acc_h: int = self.st.wheel_accum_h_px + a;
+                                    var step_h: int = 6144;
+                                    loop (acc_h >= step_h or acc_h <= 0 - step_h) {
+                                        var[mut] hdir: int = 1;
+                                        if (acc_h < 0) { hdir = 0 - 1; acc_h = acc_h + step_h; } else { acc_h = acc_h - step_h; };
+                                        var _sd_h: int = handle_wheel(master, [bor]self.screen, cfg, pr.left, pr.top + (w_off * cfg.cell_h), px, py, hdir, b, mods);
+                                    };
+                                    self.st.set_wheel_accum_h_px(acc_h);
+                                };
                             } else {};
                         } else {
                             if (kind == wayland::EV_MOUSE_WHEEL_120) {
@@ -498,21 +584,58 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                                     var px120: int = self.client.pointer_x;
                                     var py120: int = self.client.pointer_y;
                                     var mods120: int = self.client.mods;
-                                    loop (rem >= 120 or rem <= 0 - 120) {
-                                        var[mut] step_d: int = 120;
-                                        if (rem < 0) { step_d = 0 - 120; rem = rem + 120; } else { rem = rem - 120; };
-                                        var sd120: int = handle_wheel(master, [bor]self.screen, cfg, pr120.left, pr120.top + (w_off120 * cfg.cell_h), px120, py120, step_d, b, mods120);
-                                        if (sd120 != 0) {
-                                            self.screen.scroll_view(sd120);
-                                            self.st.set_full_upload(true);
-                                            self.client.mark_dirty();
-                                        } else {};
+                                    var shift_byp120: bol = cfg.mouse_shift_capture and input::has_shift(mods120);
+                                    var is_tui120: bol = (self.screen.mouse_mode > 0 and not shift_byp120) or self.screen.in_alt or b != 0;
+                                    if (is_tui120) {
+                                        loop (rem >= 120 or rem <= 0 - 120) {
+                                            var[mut] step_d: int = 120;
+                                            if (rem < 0) { step_d = 0 - 120; rem = rem + 120; } else { rem = rem - 120; };
+                                            var sd120: int = handle_wheel(master, [bor]self.screen, cfg, pr120.left, pr120.top + (w_off120 * cfg.cell_h), px120, py120, step_d, b, mods120);
+                                            if (sd120 != 0) {
+                                                self.screen.scroll_view(sd120);
+                                                self.st.set_full_upload(true);
+                                                self.client.mark_dirty();
+                                            } else {};
+                                        };
+                                    } else {
+                                        var raw_m120: int = cfg.beh.wheel_scroll_mult_x10;
+                                        var neg120: bol = raw_m120 < 0;
+                                        var[mut] abs_m120: int = raw_m120;
+                                        if (neg120) { abs_m120 = 0 - abs_m120; } else {};
+                                        var[mut] mult120: int = .max(cfg.beh.wheel_scroll_min_lines, (abs_m120 + 5) / 10);
+                                        if (mult120 < 1) { mult120 = .max(1, cfg.mouse_scroll_multiplier); } else {};
+                                        var line_step120: int = .max(1, 120 / mult120);
+                                        var max_anim120: flt = .int_to_flt(cfg.cell_h * 4);
+                                        var[mut] wnow120: int = 0;
+                                        loop (rem >= line_step120 or rem <= 0 - line_step120) {
+                                            var[mut] up120: bol = false;
+                                            if (rem < 0) {
+                                                up120 = not neg120;
+                                                rem = rem + line_step120;
+                                            } else {
+                                                up120 = neg120;
+                                                rem = rem - line_step120;
+                                            };
+                                            var prev_vo120: int = self.screen.view_offset;
+                                            var[mut] ldelta: int = 0 - 1;
+                                            if (up120) { ldelta = 1; } else {};
+                                            self.screen.scroll_view(ldelta);
+                                            var act120: int = self.screen.view_offset - prev_vo120;
+                                            if (act120 != 0) {
+                                                if (wnow120 == 0) { wnow120 = std::time::now_ms(); } else {};
+                                                self.st.add_scroll_anim_px(.int_to_flt(0 - (act120 * cfg.cell_h)), max_anim120, wnow120);
+                                                self.st.set_full_upload(true);
+                                                self.client.mark_dirty();
+                                            } else {};
+                                        };
                                     };
                                     self.st.set_wheel_accum_120(rem);
                                 } else {};
                             } else {
                                 if (kind == wayland::EV_MOUSE_WHEEL_STOP) {
                                     self.st.set_wheel_accum_120(0);
+                                    self.st.set_wheel_accum_px(0);
+                                    self.st.set_wheel_accum_h_px(0);
                                 } else {
                                     if (kind == wayland::EV_GESTURE_PINCH) {
                                         if (allow_zoom_search and a > 0) {
