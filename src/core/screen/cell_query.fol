@@ -1,0 +1,348 @@
+// OSC 1338 cell and layer introspection query engine with configurable security policy.
+
+con[exp] CELL_QUERY_OFF: int = 0;
+con[exp] CELL_QUERY_STYLE: int = 1;
+con[exp] CELL_QUERY_FULL: int = 2;
+con[exp] MAX_QUERY_RECT_CELLS: int = 512;
+
+typ[exp] CellQueryInfo: rec = {
+    exists: bol,
+    fg_rgb: int,
+    bg_rgb: int,
+    fa: int,
+    ba: int,
+    fg_tag: int,
+    fg_ns: int,
+    bg_tag: int,
+    bg_ns: int,
+    flags: int,
+    cp: int,
+};
+
+pro[exp] (Screen[mut, bor])set_cell_query_policy(pol: int): non = {
+    if (pol == CELL_QUERY_OFF or pol == CELL_QUERY_STYLE or pol == CELL_QUERY_FULL) {
+        self.cell_query_policy = pol;
+    } else {};
+    return;
+};
+
+fun format_flags_compact(flags: int): str = {
+    var[mut] out: str = "";
+    if (.bit_and(flags, FLAG_BOLD) != 0) { out = out + "b"; } else {};
+    if (.bit_and(flags, FLAG_DIM) != 0) { out = out + "d"; } else {};
+    if (.bit_and(flags, FLAG_ITALIC) != 0) { out = out + "i"; } else {};
+    if (.bit_and(flags, FLAG_UNDERLINE) != 0) {
+        if (.bit_and(flags, FLAG_CURLY_UL) != 0) { out = out + "c"; } else {
+            if (.bit_and(flags, FLAG_DOUBLE_UL) != 0) { out = out + "2"; } else {
+                if (.bit_and(flags, FLAG_DOTTED_UL) != 0) { out = out + "."; } else {
+                    if (.bit_and(flags, FLAG_DASHED_UL) != 0) { out = out + "-"; } else { out = out + "u"; };
+                };
+            };
+        };
+    } else {};
+    if (.bit_and(flags, FLAG_STRIKE) != 0) { out = out + "s"; } else {};
+    if (.bit_and(flags, FLAG_OVERLINE) != 0) { out = out + "o"; } else {};
+    if (.bit_and(flags, FLAG_INVERSE) != 0) { out = out + "r"; } else {};
+    if (.bit_and(flags, FLAG_WIDE_LEAD) != 0) { out = out + "w"; } else {};
+    if (.len(out) == 0) { return "none"; } else {};
+    return out;
+};
+
+fun format_color_src(tag: int, ns: int): str = {
+    var[mut] base: str = "rgb";
+    if (tag == COLOR_TAG_DEFAULT) {
+        base = "def";
+    } else {
+        if (tag >= 1 and tag <= 256) {
+            base = "idx:" + std::fmt::int_to_str(tag - 1);
+        } else {};
+    };
+    if (ns > 0) { return base + ":ns" + std::fmt::int_to_str(ns); } else {};
+    return base;
+};
+
+fun format_cp_hex(cp: int): str = {
+    var digits: str = "0123456789ABCDEF";
+    var[mut] v: int = cp;
+    if (v < 0) { v = 0; } else {};
+    var[mut] rev: vec[str] = {};
+    loop (v > 0 or .len(rev) < 4) {
+        var d: int = .bit_and(v, 15);
+        rev.push(std::strn::sub(digits, d, 1));
+        v = .shr(v, 4);
+    };
+    var[mut] out: str = "U+";
+    var[mut] i: int = .len(rev) - 1;
+    loop (i >= 0) { out = out + rev[i]; i = i - 1; };
+    return out;
+};
+
+fun sanitize_query_char(cp: int): str = {
+    if (cp < 32 or cp == 127 or cp == 59) { return ""; } else {};
+    return .str_from_bytes(encode_utf8_cp_u8(cp));
+};
+
+fun[exp] (Screen[bor])query_cell_layer(col: int, vis_row: int, layer: int): CellQueryInfo = {
+    if (col < 0 or col >= self.cols or vis_row < 0 or vis_row >= self.rows or layer < 0 or layer >= MAX_LAYERS) {
+        return {
+            exists = false, fg_rgb = 0, bg_rgb = 0, fa = 0, ba = 0,
+            fg_tag = COLOR_TAG_DEFAULT, fg_ns = 0, bg_tag = COLOR_TAG_DEFAULT, bg_ns = 0,
+            flags = 0, cp = 0,
+        };
+    } else {};
+    if (layer == 0) {
+        var c: Cell = self.cell_at(col, vis_row);
+        var[mut] fg: int = self.resolve_cell_fg(c, false, 0 - 1);
+        var[mut] bg: int = self.resolve_cell_bg(c);
+        var inv: bol = (.bit_and(c.flags, FLAG_INVERSE) != 0) != self.reverse_video;
+        if (inv) { var tmp: int = fg; fg = bg; bg = tmp; } else {};
+        var fa: int = 100 - color_meta_fg_trans(c.color_meta);
+        var ba: int = 100 - color_meta_bg_trans(c.color_meta);
+        return {
+            exists = true,
+            fg_rgb = fg, bg_rgb = bg, fa = fa, ba = ba,
+            fg_tag = .bit_and(c.color_meta, 511), fg_ns = color_meta_ns(c.color_meta),
+            bg_tag = .bit_and(.shr(c.color_meta, 9), 511), bg_ns = color_meta_ns(c.color_meta),
+            flags = c.flags, cp = c.cp,
+        };
+    } else {};
+    var srow: int = self.layer_storage_row(layer, vis_row);
+    var[mut] idx: int = 0 - 1;
+    var[mut] e: LayerCell = {
+        layer = layer, row = srow, col = col, cp = 0, cluster_id = 0,
+        fg = 0, fg_tag = COLOR_TAG_DEFAULT, fg_ns = 0, bg = 0, bg_tag = COLOR_TAG_DEFAULT, bg_ns = 0,
+        fg_alpha = 0, bg_alpha = 0, flags = 0, ul_color = 0 - 1, ox = 0, oy = 0,
+    };
+    var[mut] lop: int = 100;
+    if (self.in_alt) {
+        idx = self.layers_alt.find_idx(layer, srow, col);
+        if (idx >= 0) { e = self.layers_alt.entries[idx]; lop = self.layers_alt.meta[layer].opacity; } else {};
+    } else {
+        idx = self.layers_main.find_idx(layer, srow, col);
+        if (idx >= 0) { e = self.layers_main.entries[idx]; lop = self.layers_main.meta[layer].opacity; } else {};
+    };
+    if (idx < 0) {
+        return {
+            exists = false, fg_rgb = 0, bg_rgb = 0, fa = 0, ba = 0,
+            fg_tag = COLOR_TAG_DEFAULT, fg_ns = 0, bg_tag = COLOR_TAG_DEFAULT, bg_ns = 0,
+            flags = 0, cp = 0,
+        };
+    } else {};
+    var[mut] fg: int = self.resolve_layer_cell_fg(e, false, 0 - 1);
+    var[mut] bg: int = self.resolve_layer_cell_bg(e);
+    if (.bit_and(e.flags, FLAG_INVERSE) != 0) { var tmp: int = fg; fg = bg; bg = tmp; } else {};
+    var eff_fa: int = (e.fg_alpha * lop + 50) / 100;
+    var eff_ba: int = (e.bg_alpha * lop + 50) / 100;
+    return {
+        exists = true,
+        fg_rgb = fg, bg_rgb = bg, fa = eff_fa, ba = eff_ba,
+        fg_tag = e.fg_tag, fg_ns = e.fg_ns, bg_tag = e.bg_tag, bg_ns = e.bg_ns,
+        flags = e.flags, cp = e.cp,
+    };
+};
+
+fun[exp] (Screen[bor])query_cell_final(col: int, vis_row: int): CellQueryInfo = {
+    var base: CellQueryInfo = self.query_cell_layer(col, vis_row, 0);
+    if (not base.exists) { return base; } else {};
+    var[mut] cur_bg: int = base.bg_rgb;
+    if (base.ba < 100) { cur_bg = blend_rgb_srgb(cur_bg, self.default_bg, base.ba); } else {};
+    var[mut] top_fg: int = base.fg_rgb;
+    if (base.fa < 100) { top_fg = blend_rgb_srgb(top_fg, cur_bg, base.fa); } else {};
+    var[mut] top_fa: int = base.fa;
+    var[mut] top_cp: int = base.cp;
+    var[mut] top_flags: int = base.flags;
+
+    var[mut] l: int = 1;
+    loop (l < MAX_LAYERS) {
+        var[mut] vis: bol = true;
+        var[mut] cnt: int = 0;
+        if (self.in_alt) {
+            vis = self.layers_alt.meta[l].visible;
+            cnt = self.layers_alt.layer_counts[l];
+        } else {
+            vis = self.layers_main.meta[l].visible;
+            cnt = self.layers_main.layer_counts[l];
+        };
+        if (vis and cnt > 0) {
+            var q: CellQueryInfo = self.query_cell_layer(col, vis_row, l);
+            if (q.exists) {
+                if (q.ba > 0) {
+                    cur_bg = blend_rgb_srgb(q.bg_rgb, cur_bg, q.ba);
+                    top_fg = blend_rgb_srgb(q.bg_rgb, top_fg, q.ba);
+                } else {};
+                if (q.cp > 32 and q.fa > 0) {
+                    top_fg = blend_rgb_srgb(q.fg_rgb, cur_bg, q.fa);
+                    top_fa = q.fa;
+                    top_cp = q.cp;
+                    top_flags = q.flags;
+                } else {};
+            } else {};
+        } else {};
+        l = l + 1;
+    };
+    return {
+        exists = true,
+        fg_rgb = top_fg, bg_rgb = cur_bg, fa = top_fa, ba = 100,
+        fg_tag = COLOR_TAG_RGB, fg_ns = 0, bg_tag = COLOR_TAG_RGB, bg_ns = 0,
+        flags = top_flags, cp = top_cp,
+    };
+};
+
+fun[exp] (Screen[bor])populated_layers_csv(col: int, vis_row: int): str = {
+    var[mut] out: str = "0";
+    var[mut] l: int = 1;
+    loop (l < MAX_LAYERS) {
+        var srow: int = self.layer_storage_row(l, vis_row);
+        var[mut] idx: int = 0 - 1;
+        if (self.in_alt) {
+            idx = self.layers_alt.find_idx(l, srow, col);
+        } else {
+            idx = self.layers_main.find_idx(l, srow, col);
+        };
+        if (idx >= 0) { out = out + "," + std::fmt::int_to_str(l); } else {};
+        l = l + 1;
+    };
+    return out;
+};
+
+fun (Screen[bor])format_cell_reply_body(
+    req_id: str,
+    col: int,
+    vis_row: int,
+    layer_label: str,
+    border_layer: int,
+    q: CellQueryInfo,
+    fields: int,
+    allow_text: bol,
+): str = {
+    var[mut] out: str = "1338;cell";
+    if (.len(req_id) > 0) { out = out + ";id=" + req_id; } else {};
+    out = out + ";x=" + std::fmt::int_to_str(col) + ";y=" + std::fmt::int_to_str(vis_row) + ";layer=" + layer_label;
+    if (not q.exists) { return out + ";empty=1"; } else {};
+    if (.bit_and(fields, osc::QRY_F_FG) != 0) { out = out + ";fg=" + osc::format_hex_rgb(q.fg_rgb); } else {};
+    if (.bit_and(fields, osc::QRY_F_FA) != 0) { out = out + ";fa=" + std::fmt::int_to_str(q.fa); } else {};
+    if (.bit_and(fields, osc::QRY_F_BG) != 0) { out = out + ";bg=" + osc::format_hex_rgb(q.bg_rgb); } else {};
+    if (.bit_and(fields, osc::QRY_F_BA) != 0) { out = out + ";ba=" + std::fmt::int_to_str(q.ba); } else {};
+    if (.bit_and(fields, osc::QRY_F_FLAGS) != 0) { out = out + ";flags=" + format_flags_compact(q.flags); } else {};
+    if (.bit_and(fields, osc::QRY_F_SRC) != 0) {
+        out = out + ";fg_src=" + format_color_src(q.fg_tag, q.fg_ns) + ";bg_src=" + format_color_src(q.bg_tag, q.bg_ns);
+    } else {};
+    if (.bit_and(fields, osc::QRY_F_BORDERS) != 0) {
+        out = out + ";borders=" + self.format_cell_borders(col, vis_row, border_layer);
+    } else {};
+    if (.bit_and(fields, osc::QRY_F_LAYERS) != 0) {
+        out = out + ";layers=" + self.populated_layers_csv(col, vis_row);
+    } else {};
+    if (allow_text and .bit_and(fields, osc::QRY_F_CP) != 0) {
+        out = out + ";cp=" + format_cp_hex(q.cp);
+    } else {};
+    if (allow_text and .bit_and(fields, osc::QRY_F_CH) != 0) {
+        out = out + ";ch=" + sanitize_query_char(q.cp);
+    } else {};
+    return out;
+};
+
+pro (Screen[mut, bor])apply_osc1338(body: str): non = {
+    if (self.cell_query_policy == CELL_QUERY_OFF) { return; } else {};
+    var cmd: osc::Osc1338Cmd = osc::parse_osc1338(body);
+    if (cmd.kind == osc::QRY_CMD_NONE) { return; } else {};
+    var allow_text: bol = self.cell_query_policy == CELL_QUERY_FULL;
+    var esc: str = .byte_to_str(27);
+    var term_s: str = osc::osc_term(self.osc_term_bel);
+
+    if (cmd.kind == osc::QRY_CMD_ASK) {
+        self.push_reply(osc::format_osc1338_have(allow_text, self.osc_term_bel));
+        return;
+    } else {};
+
+    var[mut] x0: int = self.cur_col;
+    var[mut] y0: int = self.cur_row;
+    if (cmd.has_x) { x0 = cmd.x; } else {};
+    if (cmd.has_y) { y0 = cmd.y; } else {};
+
+    if (cmd.kind == osc::QRY_CMD_GET) {
+        if (x0 < 0 or x0 >= self.cols or y0 < 0 or y0 >= self.rows) {
+            var[mut] oob: str = "1338;cell";
+            if (.len(cmd.req_id) > 0) { oob = oob + ";id=" + cmd.req_id; } else {};
+            oob = oob + ";x=" + std::fmt::int_to_str(x0) + ";y=" + std::fmt::int_to_str(y0) + ";layer=" + std::fmt::int_to_str(cmd.layer) + ";oob=1";
+            self.push_reply(esc + "]" + oob + term_s);
+            return;
+        } else {};
+        if (cmd.layer_mode == osc::QRY_LAYER_FINAL) {
+            var qf: CellQueryInfo = self.query_cell_final(x0, y0);
+            var rep: str = self.format_cell_reply_body(cmd.req_id, x0, y0, "final", 0, qf, cmd.fields, allow_text);
+            self.push_reply(esc + "]" + rep + term_s);
+            return;
+        } else {};
+        if (cmd.layer_mode == osc::QRY_LAYER_ALL) {
+            var q0: CellQueryInfo = self.query_cell_layer(x0, y0, 0);
+            var r0: str = self.format_cell_reply_body(cmd.req_id, x0, y0, "0", 0, q0, cmd.fields, allow_text);
+            self.push_reply(esc + "]" + r0 + term_s);
+            var[mut] l: int = 1;
+            loop (l < MAX_LAYERS) {
+                var ql: CellQueryInfo = self.query_cell_layer(x0, y0, l);
+                if (ql.exists) {
+                    var rl: str = self.format_cell_reply_body(cmd.req_id, x0, y0, std::fmt::int_to_str(l), l, ql, cmd.fields, allow_text);
+                    self.push_reply(esc + "]" + rl + term_s);
+                } else {};
+                l = l + 1;
+            };
+            var[mut] end_s: str = "1338;end";
+            if (.len(cmd.req_id) > 0) { end_s = end_s + ";id=" + cmd.req_id; } else {};
+            end_s = end_s + ";x=" + std::fmt::int_to_str(x0) + ";y=" + std::fmt::int_to_str(y0);
+            self.push_reply(esc + "]" + end_s + term_s);
+            return;
+        } else {};
+        var qn: CellQueryInfo = self.query_cell_layer(x0, y0, cmd.layer);
+        var rn: str = self.format_cell_reply_body(cmd.req_id, x0, y0, std::fmt::int_to_str(cmd.layer), cmd.layer, qn, cmd.fields, allow_text);
+        self.push_reply(esc + "]" + rn + term_s);
+        return;
+    } else {};
+
+    if (cmd.kind == osc::QRY_CMD_RECT) {
+        var total: int = cmd.w * cmd.h;
+        var[mut] hdr: str = "1338;rect";
+        if (.len(cmd.req_id) > 0) { hdr = hdr + ";id=" + cmd.req_id; } else {};
+        if (total <= 0 or total > MAX_QUERY_RECT_CELLS) {
+            self.push_reply(esc + "]" + hdr + ";err=too_large" + term_s);
+            return;
+        } else {};
+        var[mut] llabel: str = std::fmt::int_to_str(cmd.layer);
+        if (cmd.layer_mode == osc::QRY_LAYER_FINAL) { llabel = "final"; } else {};
+        hdr = hdr + ";x=" + std::fmt::int_to_str(x0) + ";y=" + std::fmt::int_to_str(y0)
+        + ";w=" + std::fmt::int_to_str(cmd.w) + ";h=" + std::fmt::int_to_str(cmd.h)
+        + ";layer=" + llabel + ";data=";
+        var[mut] data: str = "";
+        var[mut] first: bol = true;
+        var[mut] r: int = y0;
+        loop (r < y0 + cmd.h) {
+            var[mut] c: int = x0;
+            loop (c < x0 + cmd.w) {
+                if (not first) { data = data + ","; } else { first = false; };
+                var[mut] q: CellQueryInfo = {
+                    exists = false, fg_rgb = 0, bg_rgb = 0, fa = 0, ba = 0,
+                    fg_tag = COLOR_TAG_DEFAULT, fg_ns = 0, bg_tag = COLOR_TAG_DEFAULT, bg_ns = 0,
+                    flags = 0, cp = 0,
+                };
+                if (cmd.layer_mode == osc::QRY_LAYER_FINAL) {
+                    q = self.query_cell_final(c, r);
+                } else {
+                    q = self.query_cell_layer(c, r, cmd.layer);
+                };
+                if (not q.exists) {
+                    data = data + "-";
+                } else {
+                    var[mut] item: str = osc::format_hex_rgb(q.fg_rgb) + "/" + osc::format_hex_rgb(q.bg_rgb);
+                    if (.bit_and(cmd.fields, osc::QRY_F_FA + osc::QRY_F_BA) != 0) {
+                        item = item + "/" + std::fmt::int_to_str(q.fa) + "/" + std::fmt::int_to_str(q.ba);
+                    } else {};
+                    data = data + item;
+                };
+                c = c + 1;
+            };
+            r = r + 1;
+        };
+        self.push_reply(esc + "]" + hdr + data + term_s);
+    } else {};
+    return;
+};
