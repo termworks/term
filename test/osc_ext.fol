@@ -1,0 +1,121 @@
+// Tests for extended private OSC protocols (1330..1338).
+
+pro ext_feed(s[mut, bor]: grid::Screen, text: str): non = {
+    var bs: vec[int] = sbytes(text);
+    s.feed([bor]bs);
+    return;
+};
+
+pro ext_reply_str(s[mut, bor]: grid::Screen): str = {
+    var reps: vec[int] = s.take_replies();
+    var[mut] out: vec[u8] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(reps)) {
+        out.push(.narrow(.bit_and(reps[i], 255)) || 0);
+        i = i + 1;
+    };
+    return .str_from_bytes(out);
+};
+
+pro[] run_osc_ext_tests(): int = {
+    var[mut] bad: int = 0;
+    var esc: str = .byte_to_str(27);
+    var st: str = esc + "\\";
+    var bel: str = .byte_to_str(7);
+
+    // Phase 1: OSC 1330 palette namespaces & OSC 1331 per-cell opacity.
+    var[mut] s: grid::Screen = grid::new_screen(20, 6, 0xeeeeee, 0x101010);
+
+    ext_feed([mut, bor]s, esc + "]1330;ask" + st);
+    bad = bad + expect_true("osc1330 ask replies ST", ext_reply_str([mut, bor]s) == (esc + "]1330;have;1330;31" + st));
+
+    ext_feed([mut, bor]s, esc + "]1330;ask" + bel);
+    bad = bad + expect_true("osc1330 ask mirrors BEL", ext_reply_str([mut, bor]s) == (esc + "]1330;have;1330;31" + bel));
+
+    ext_feed([mut, bor]s, esc + "]1330;set;4;1=#ff5555;bg=0a0a0a;cursor=#00ff88" + st);
+    ext_feed([mut, bor]s, esc + "]1330;use;4" + st);
+    bad = bad + expect_true("osc1330 active cursor color", s.active_ns_cursor_rgb() == 0x00ff88);
+    ext_feed([mut, bor]s, esc + "[31mA" + esc + "[0mB");
+    ext_feed([mut, bor]s, esc + "]1330;end" + st);
+    ext_feed([mut, bor]s, esc + "[31mC");
+
+    var ca: grid::Cell = s.cell_at(0, 0);
+    var cb: grid::Cell = s.cell_at(1, 0);
+    var cc: grid::Cell = s.cell_at(2, 0);
+    bad = bad + expect_true(
+        "osc1330 resolves slot 4 fg/bg and survives SGR 0",
+        s.resolve_cell_fg(ca, false, 0 - 1) == 0xff5555
+        and s.resolve_cell_bg(ca) == 0x0a0a0a
+        and grid::color_meta_ns(cb.color_meta) == 4
+        and s.resolve_cell_bg(cb) == 0x0a0a0a
+        and grid::color_meta_ns(cc.color_meta) == 0
+        and s.resolve_cell_fg(cc, false, 0 - 1) != 0xff5555
+    );
+
+    ext_feed([mut, bor]s, esc + "]1330;set;4;1=#00ff88" + st);
+    bad = bad + expect_true(
+        "osc1330 live re-theme repaints existing cell without redraw",
+        s.resolve_cell_fg(ca, false, 0 - 1) == 0x00ff88
+    );
+
+    ext_feed([mut, bor]s, esc + "]1330;use;1" + st + esc + "]1330;use;40" + st);
+    bad = bad + expect_true("osc1330 rejects slot 1 and out-of-range slots", s.ns_pal.cur_ns == 0);
+
+    ext_feed([mut, bor]s, esc + "]1330;use;4" + st + esc + "]1330;use;5" + st);
+    var ns_inner: int = s.ns_pal.cur_ns;
+    ext_feed([mut, bor]s, esc + "]1330;end" + st);
+    var ns_outer: int = s.ns_pal.cur_ns;
+    ext_feed([mut, bor]s, esc + "]1330;end" + st + esc + "]1330;end" + st);
+    bad = bad + expect_true("osc1330 nested stack pops cleanly", ns_inner == 5 and ns_outer == 4 and s.ns_pal.cur_ns == 0);
+
+    ext_feed([mut, bor]s, esc + "]1330;set;*;1=#112233" + st);
+    bad = bad + expect_true("osc1330 set * updates active slot 4", s.resolve_cell_fg(ca, false, 0 - 1) == 0x112233);
+
+    ext_feed([mut, bor]s, esc + "]1330;reset;4" + st);
+    bad = bad + expect_true("osc1330 reset restores default palette", s.resolve_cell_fg(ca, false, 0 - 1) == s.resolve_palette(1));
+
+    // OSC 1331 per-cell opacity v2 (fg + bg).
+    ext_feed([mut, bor]s, esc + "]1331;ask" + st);
+    bad = bad + expect_true("osc1331 ask replies v2 fg,bg", ext_reply_str([mut, bor]s) == (esc + "]1331;have;2;fg,bg" + st));
+
+    s.move_to(0, 1);
+    ext_feed([mut, bor]s, esc + "]1331;use;fg=30" + st + esc + "[38;2;200;100;0mX");
+    ext_feed([mut, bor]s, esc + "]1331;use;bg=25" + st + esc + "[48;2;100;200;250mY");
+    ext_feed([mut, bor]s, esc + "]1331;use;fg=105" + st + esc + "]1331;use;fg=-5" + st);
+    var cx: grid::Cell = s.cell_at(0, 1);
+    var cy: grid::Cell = s.cell_at(1, 1);
+    bad = bad + expect_true(
+        "osc1331 records fg/bg transparency and ignores invalid values",
+        grid::color_meta_fg_trans(cx.color_meta) == 70
+        and grid::color_meta_bg_trans(cx.color_meta) == 0
+        and grid::color_meta_fg_trans(cy.color_meta) == 70
+        and grid::color_meta_bg_trans(cy.color_meta) == 75
+        and s.opacity.cur_fg_op == 30
+        and s.opacity.cur_bg_op == 25
+    );
+    var packed_x: int = s.resolve_cell_fg_packed(cx, false, 0 - 1);
+    var expected_trans_u8: int = ((70 * 255) + 50) / 100;
+    bad = bad + expect_true(
+        "osc1331 packs fg trans into top byte of GPU RGB",
+        .bit_and(.shr(packed_x, 24), 255) == expected_trans_u8 and .bit_and(packed_x, 0xFFFFFF) == 0xc86400
+    );
+
+    // DECCARA preserves namespace and opacity bits.
+    ext_feed([mut, bor]s, esc + "[2;1;2;2;1$r");
+    var cy_after: grid::Cell = s.cell_at(1, 1);
+    bad = bad + expect_true(
+        "DECCARA preserves OSC 1331 opacity metadata",
+        grid::color_meta_fg_trans(cy_after.color_meta) == 70 and grid::color_meta_bg_trans(cy_after.color_meta) == 75
+    );
+
+    ext_feed([mut, bor]s, esc + "]1331;end" + st);
+    var op_mid_fg: int = s.opacity.cur_fg_op;
+    var op_mid_bg: int = s.opacity.cur_bg_op;
+    ext_feed([mut, bor]s, esc + "]1331;reset" + st);
+    bad = bad + expect_true(
+        "osc1331 end and reset restore opacity stack",
+        op_mid_fg == 30 and op_mid_bg == 100 and s.opacity.cur_fg_op == 100 and s.opacity.cur_bg_op == 100
+    );
+
+    return bad;
+};
