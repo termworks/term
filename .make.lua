@@ -216,7 +216,22 @@ end
 local function make_portable(path)
   local has_pe = oslo.run{ "sh", "-c", "command -v patchelf", capture = true }
   if not has_pe.ok then return end
-  oslo.run{ "patchelf", "--set-interpreter", "/lib64/ld-linux-x86-64.so.2", "--set-rpath", runtime_rpath(), path }
+  local interp = "/lib64/ld-linux-x86-64.so.2"
+  local rp = runtime_rpath()
+  local nix_cc = os.getenv("NIX_CC")
+  if nix_cc and nix_cc ~= "" then
+    local f = io.open(nix_cc .. "/nix-support/dynamic-linker", "r")
+    if f then
+      local dl = (f:read("*a") or ""):match("^%s*(.-)%s*$")
+      f:close()
+      if dl ~= "" then
+        interp = dl
+        local dl_dir = dl:match("^(.*)/[^/]+$")
+        if dl_dir and dl_dir ~= "" then rp = rp .. ":" .. dl_dir end
+      end
+    end
+  end
+  oslo.run{ "patchelf", "--set-interpreter", interp, "--set-rpath", rp, path }
 end
 
 make.recipe{

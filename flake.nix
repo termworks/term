@@ -17,10 +17,14 @@
       url = "github:fol-libs/luna?rev=2e7d75a9921b50b01e9f171b851d6fa10fc1db6b";
       flake = false;
     };
+    buzz = {
+      url = "github:fol-libs/buzz?rev=dedc20026a23c00b53bf0beab00245f4ca337f3b";
+      flake = false;
+    };
   };
 
   outputs =
-    { nixpkgs, flake-utils, nixgl, fol, luna, ... }:
+    { nixpkgs, flake-utils, nixgl, fol, luna, buzz, ... }:
     flake-utils.lib.eachSystem [ "x86_64-linux" ] (
       system:
       let
@@ -112,12 +116,16 @@
             mkdir -p "$HOME"
             cp -r ${luna} "$TMPDIR/luna"
             chmod -R u+w "$TMPDIR/luna"
-            awk -v target="$TMPDIR/luna" '
-              /alias = "luna",/ { in_luna = 1 }
-              in_luna && /source = "git",/ { sub(/source = "git",/, "source = \"loc\",") }
-              in_luna && /target = / { sub(/target = "[^"]*",/, "target = \"" target "\",") }
-              in_luna && /version = / { next }
-              in_luna && /\}\);/ { in_luna = 0 }
+            cp -r ${buzz} "$TMPDIR/buzz"
+            chmod -R u+w "$TMPDIR/buzz"
+            awk -v luna_t="$TMPDIR/luna" -v buzz_t="$TMPDIR/buzz" '
+              /alias = "luna",/ { dep = "luna" }
+              /alias = "buzz",/ { dep = "buzz" }
+              dep != "" && /source = "git",/ { sub(/source = "git",/, "source = \"loc\",") }
+              dep == "luna" && /target = / { sub(/target = "[^"]*",/, "target = \"" luna_t "\",") }
+              dep == "buzz" && /target = / { sub(/target = "[^"]*",/, "target = \"" buzz_t "\",") }
+              dep != "" && /version = / { next }
+              dep != "" && /\}\);/ { dep = "" }
               { print }
             ' build.fol > build.fol.tmp
             mv build.fol.tmp build.fol
