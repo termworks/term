@@ -1,0 +1,244 @@
+// Hardening regression tests for VT500 edge cases, scroll regions, wide chars, and TUI stress.
+
+fun hard_row_trim(s[bor]: grid::Screen, row: int): str = {
+    var[mut] end_c: int = s.cols - 1;
+    loop (end_c >= 0 and s.cell_at(end_c, row).cp == 32) {
+        end_c = end_c - 1;
+    };
+    var[mut] out: str = "";
+    var[mut] c: int = 0;
+    loop (c <= end_c) {
+        var cell: grid::Cell = s.cell_at(c, row);
+        if (.bit_and(cell.flags, grid::FLAG_WIDE_TAIL) == 0) {
+            if (cell.cp >= 32 and cell.cp < 127) {
+                out = out + .byte_to_str(cell.cp);
+            } else {
+                out = out + "?";
+            };
+        } else {};
+        c = c + 1;
+    };
+    return out;
+};
+
+pro hard_replies_str(s[mut, bor]: grid::Screen): str = {
+    var rs: vec[int] = s.take_replies();
+    var[mut] out: str = "";
+    var[mut] i: int = 0;
+    loop (i < .len(rs)) {
+        out = out + .byte_to_str(rs[i]);
+        i = i + 1;
+    };
+    return out;
+};
+
+pro[] run_hardening_tests(): int = {
+    var[mut] bad: int = 0;
+    var esc: str = .byte_to_str(27);
+    var bel: str = .byte_to_str(7);
+
+    // 1. IL/DL reset cur_col to left margin and cancel wrap_next.
+    var[mut] s1: grid::Screen = grid::new_screen(10, 5, 0xd8dee9, 0x0e1015);
+    var b1: vec[int] = sbytes(
+        "0123456789" +
+        esc + "[1;4r" +
+        esc + "[2;10H" + "X" +
+        esc + "[L" + "NEW" +
+        esc + "[2;8H" + esc + "[M" + "DEL"
+    );
+    s1.feed([bor]b1);
+    bad = bad + expect_true(
+        "Hardening 1: IL and DL reset cur_col to left margin and cancel wrap_next",
+        hard_row_trim([bor]s1, 1) == "DEL      X" and s1.cur_col == 3 and not s1.wrap_next
+    );
+
+    // 2. ED 3 clears only scrollback and preserves live screen and clusters; invalid ED/EL ignored.
+    var[mut] s2: grid::Screen = grid::new_screen(12, 3, 0xd8dee9, 0x0e1015);
+    var b2a: vec[int] = sbytes("SB1\r\nSB2\r\nLIVE0\r\nLIVE1\r\ne");
+    var b2u: vec[int] = { 0xCC, 0x81 };
+    var b2b: vec[int] = sbytes(esc + "[3J" + esc + "[9K" + esc + "[4J");
+    s2.feed([bor]b2a);
+    s2.feed([bor]b2u);
+    s2.feed([bor]b2b);
+    var ec_cps: vec[int] = s2.cell_cps(0, 2);
+    bad = bad + expect_true(
+        "Hardening 2: ED 3 preserves live screen and grapheme clusters; invalid ED/EL modes ignored",
+        s2.sb_rows == 0 and hard_row_trim([bor]s2, 0) == "LIVE0" and hard_row_trim([bor]s2, 1) == "LIVE1"
+        and .len(ec_cps) == 2 and ec_cps[0] == 101 and ec_cps[1] == 0x0301
+    );
+
+    // 3. wrap_next cleared by EL, ECH, ICH, DCH, and DECAWM off.
+    var[mut] s3: grid::Screen = grid::new_screen(5, 3, 0xd8dee9, 0x0e1015);
+    var b3: vec[int] = sbytes(
+        "ABCDE" + esc + "[K" + "Z" +
+        esc + "[2;1H" + "12345" + esc + "[1X" + "Y" +
+        esc + "[3;1H" + "PQRST" + esc + "[?7l" + "W"
+    );
+    s3.feed([bor]b3);
+    bad = bad + expect_true(
+        "Hardening 3: EL, ECH, and ?7l clear wrap_next without unintended wrap",
+        hard_row_trim([bor]s3, 0) == "ABCDZ" and hard_row_trim([bor]s3, 1) == "1234Y" and hard_row_trim([bor]s3, 2) == "PQRSW"
+    );
+
+    // 4. Wide char at cols-2 advances cur_col to cols-1 so CUB/EL behave per VT spec.
+    var[mut] s4: grid::Screen = grid::new_screen(6, 2, 0xd8dee9, 0x0e1015);
+    var b4a: vec[int] = sbytes("ABCD");
+    var b4u: vec[int] = { 0xE4, 0xB8, 0xAD };
+    s4.feed([bor]b4a);
+    s4.feed([bor]b4u);
+    var w_col: int = s4.cur_col;
+    var w_wrap: bol = s4.wrap_next;
+    var b4b: vec[int] = sbytes(esc + "[D");
+    s4.feed([bor]b4b);
+    bad = bad + expect_true(
+        "Hardening 4: wide char at cols-2 sets cur_col=cols-1 with wrap_next and CUB moves to cols-2",
+        w_col == 5 and w_wrap and s4.cur_col == 4 and s4.cell_at(4, 0).cp == 0x4E2D
+    );
+
+    // 5. Mode 2048 emits immediate CSI 48 resize report; DA1/DA2 ignore non-zero Ps.
+    var[mut] s5: grid::Screen = grid::new_screen(80, 24, 0xd8dee9, 0x0e1015);
+    s5.set_pixel_size(800, 480, 10, 20);
+    var b5: vec[int] = sbytes(esc + "[?2048h" + esc + "[1c" + esc + "[>1c");
+    s5.feed([bor]b5);
+    var rep5: str = hard_replies_str([mut, bor]s5);
+    bad = bad + expect_true(
+        "Hardening 5: CSI ?2048h emits initial CSI 48 report and non-zero DA1/DA2 are silent",
+        rep5 == (esc + "[48;24;80;480;800t")
+    );
+
+    // 6. Redundant ?1049h/l and alt-screen mode hygiene (DECLRMM, DECOM, selection, last_cp).
+    var[mut] s6: grid::Screen = grid::new_screen(20, 6, 0xd8dee9, 0x0e1015);
+    var b6: vec[int] = sbytes(
+        esc + "[3;5HMAIN" +
+        esc + "[?1049l" +
+        esc + "[?1049h" +
+        esc + "[?69h" + esc + "[2;10s" + esc + "[?6h" +
+        esc + "[2;2HALT" +
+        esc + "[?1049h" +
+        esc + "[?1049l"
+    );
+    s6.feed([bor]b6);
+    bad = bad + expect_true(
+        "Hardening 6: redundant ?1049l/h are safe and leaving alt resets DECLRMM, DECOM, and last_cp",
+        not s6.in_alt and not s6.declrmm and not s6.origin_mode and s6.last_cp == 0
+        and s6.cur_row == 2 and s6.cur_col == 8
+    );
+
+    // 7. Invalid DECSTBM/DECSLRM are ignored without resetting active margins or homing cursor.
+    var[mut] s7: grid::Screen = grid::new_screen(20, 10, 0xd8dee9, 0x0e1015);
+    var b7: vec[int] = sbytes(
+        esc + "[2;8r" +
+        esc + "[5;6H" +
+        esc + "[5;5r" +
+        esc + "[9;3r" +
+        esc + "[?69h" + esc + "[3;15s" + esc + "[5;6H" + esc + "[12;4s"
+    );
+    s7.feed([bor]b7);
+    bad = bad + expect_true(
+        "Hardening 7: invalid DECSTBM and DECSLRM preserve active margins and cursor position",
+        s7.scroll_top == 1 and s7.scroll_bottom == 7
+        and s7.margin_left == 2 and s7.margin_right == 14
+        and s7.cur_row == 4 and s7.cur_col == 5
+    );
+
+    // 8. Malformed CSI and C0 inside CSI/ESC never leak garbage text or mis-dispatch.
+    var[mut] s8: grid::Screen = grid::new_screen(20, 4, 0xd8dee9, 0x0e1015);
+    var b8: vec[int] = sbytes(
+        "OK" +
+        esc + "[1;2" + bel + "3H" +
+        esc + "[??1049h" +
+        esc + "[!123p" +
+        esc + "[!!p" +
+        esc + "[1" + .byte_to_str(0) + ";1H" +
+        "END"
+    );
+    s8.feed([bor]b8);
+    bad = bad + expect_true(
+        "Hardening 8: malformed CSI and embedded C0/BEL never print garbage or mis-dispatch",
+        s8.bell_pending and not s8.in_alt and hard_row_trim([bor]s8, 0) == "END"
+    );
+
+    // 9. REP requires prior char; truncated SGR does not leak blink/dim; restore_cursor clears stale wrap_next.
+    var[mut] s9: grid::Screen = grid::new_screen(10, 3, 0xd8dee9, 0x0e1015);
+    var b9: vec[int] = sbytes(
+        esc + "[5b" +
+        esc + "[38;5m" + esc + "[38;2;1;2m" +
+        "0123456789" + esc + "7" + esc + "[2;1H"
+    );
+    s9.feed([bor]b9);
+    s9.resize(20, 3);
+    var b9b: vec[int] = sbytes(esc + "8X");
+    s9.feed([bor]b9b);
+    bad = bad + expect_true(
+        "Hardening 9: REP before char is no-op, truncated SGR safe, restore_cursor drops stale wrap_next",
+        .bit_and(s9.cur_flags, grid::FLAG_BLINK + grid::FLAG_DIM) == 0
+        and hard_row_trim([bor]s9, 0) == "012345678X" and hard_row_trim([bor]s9, 1) == ""
+    );
+
+    // 10. Fullscreen nvim-style scroll stress via feed_u8 with pinned header/footer, DECSTBM, DL/IL, ECH, truecolor.
+    var[mut] s10: grid::Screen = grid::new_screen(40, 12, 0xd8dee9, 0x0e1015);
+    var init10: vec[u8] = .str_bytes(
+        esc + "[?1049h" + esc + "[2J" +
+        esc + "[1;1HHEADER-PINNED" +
+        esc + "[12;1HSTATUS-PINNED" +
+        esc + "[2;11r"
+    );
+    s10.feed_u8([bor]init10);
+    var[mut] k: int = 0;
+    loop (k < 60) {
+        var line_tag: str = "L" + std::fmt::int_to_str(k) + " body text";
+        var step_u8: vec[u8] = .str_bytes(
+            esc + "[2;15H" + esc + "[M" +
+            esc + "[11;1H" + esc + "[38;2;120;200;255m" + line_tag + esc + "[10X" + esc + "[K" + esc + "[0m"
+        );
+        s10.feed_u8([bor]step_u8);
+        k = k + 1;
+    };
+    var rev_u8: vec[u8] = .str_bytes(
+        esc + "[2;20H" + esc + "[L" + "TOP-INSERTED" + esc + "[K"
+    );
+    s10.feed_u8([bor]rev_u8);
+    bad = bad + expect_true(
+        "Hardening 10: nvim-style DECSTBM + DL/IL + ECH + truecolor scroll stress keeps exact grid",
+        hard_row_trim([bor]s10, 0) == "HEADER-PINNED"
+        and hard_row_trim([bor]s10, 1) == "TOP-INSERTED"
+        and hard_row_trim([bor]s10, 2) == "L50 body text"
+        and hard_row_trim([bor]s10, 10) == "L58 body text"
+        and hard_row_trim([bor]s10, 11) == "STATUS-PINNED"
+    );
+
+    // 11. Circular row ring wraparound + alt-screen roundtrip + partial scroll + resize.
+    var[mut] s11: grid::Screen = grid::new_screen(20, 5, 0xd8dee9, 0x0e1015);
+    var[mut] r11: int = 0;
+    loop (r11 < 120) {
+        var ln11: vec[u8] = .str_bytes("ROW-" + std::fmt::int_to_str(r11) + "\r\n");
+        s11.feed_u8([bor]ln11);
+        r11 = r11 + 1;
+    };
+    var alt_trip: vec[u8] = .str_bytes(esc + "[?1049hALT-BODY" + esc + "[?1049l");
+    s11.feed_u8([bor]alt_trip);
+    bad = bad + expect_true(
+        "Hardening 11: live_head ring wraparound survives 120 scrolls and alt-screen roundtrip",
+        hard_row_trim([bor]s11, 0) == "ROW-116"
+        and hard_row_trim([bor]s11, 1) == "ROW-117"
+        and hard_row_trim([bor]s11, 2) == "ROW-118"
+        and hard_row_trim([bor]s11, 3) == "ROW-119"
+        and hard_row_trim([bor]s11, 4) == ""
+    );
+
+    // 12. RIS (full_reset) resets saved cursor theme colors and clears selection/search/last_cp.
+    var[mut] s12: grid::Screen = grid::new_screen(12, 4, 0x112233, 0x445566);
+    s12.default_fg = 0xabcdef;
+    s12.default_bg = 0x010203;
+    s12.sel_active = true;
+    s12.search_active = true;
+    s12.last_cp = 65;
+    s12.full_reset();
+    bad = bad + expect_true(
+        "Hardening 12: full_reset restores theme colors into saved cursors and clears UI state",
+        s12.saved_main.fg == 0x112233 and s12.saved_main.bg == 0x445566
+        and not s12.sel_active and not s12.search_active and s12.last_cp == 0
+    );
+
+    return bad;
+};
