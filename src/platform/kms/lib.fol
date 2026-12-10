@@ -341,6 +341,58 @@ pro[exp] blit_alpha(
     return;
 };
 
+pro[exp] blit_alpha_over(
+    k[mut, bor]: KmsSession,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    alpha: vec[int],
+    fg_rgb: int,
+): non = {
+    if (w <= 0 or h <= 0 or k.stride_px <= 0 or .len(alpha) < w * h) { return; } else {};
+    var map: int = kms_back_map(k);
+    if (map <= 0) { return; } else {};
+    var x0: int = .max(0, x);
+    var y0: int = .max(0, y);
+    var x1: int = .min(k.width, x + w);
+    var y1: int = .min(k.height, y + h);
+    if (x0 >= x1 or y0 >= y1) { return; } else {};
+    var fr: int = .bit_and(.shr(fg_rgb, 16), 255);
+    var fg_c: int = .bit_and(.shr(fg_rgb, 8), 255);
+    var fb: int = .bit_and(fg_rgb, 255);
+    var fg_xrgb: int = .bit_or(XRGB_OPAQUE, .bit_and(fg_rgb, RGB_MASK));
+    var[mut] py: int = y0;
+    loop (py < y1) {
+        var srow: int = (py - y) * w;
+        var drow: int = py * k.stride_px;
+        var[mut] px: int = x0;
+        loop (px < x1) {
+            var a: int = alpha[srow + (px - x)];
+            if (a > 0) {
+                var off: int = (drow + px) * 4;
+                if (a >= 255) {
+                    var w0: int = std::unix::mmap_write_u32(map, off, fg_xrgb);
+                } else {
+                    var dp: int = std::unix::mmap_read_u32(map, off);
+                    var dr: int = .bit_and(.shr(dp, 16), 255);
+                    var dg: int = .bit_and(.shr(dp, 8), 255);
+                    var db: int = .bit_and(dp, 255);
+                    var inv: int = 255 - a;
+                    var rr: int = (fr * a + dr * inv + 127) / 255;
+                    var gg: int = (fg_c * a + dg * inv + 127) / 255;
+                    var bb: int = (fb * a + db * inv + 127) / 255;
+                    var px_out: int = .bit_or(XRGB_OPAQUE, .bit_or(.shl(rr, 16), .bit_or(.shl(gg, 8), bb)));
+                    var w1: int = std::unix::mmap_write_u32(map, off, px_out);
+                };
+            } else {};
+            px = px + 1;
+        };
+        py = py + 1;
+    };
+    return;
+};
+
 pro[exp] blit_rgba(
     k[mut, bor]: KmsSession,
     rgba: vec[u8],
@@ -357,13 +409,23 @@ pro[exp] blit_rgba(
 ): non = {
     if (img_w < 1 or img_h < 1 or src_w < 1 or src_h < 1 or dst_w < 1 or dst_h < 1) { return; } else {};
     if (.len(rgba) < img_w * img_h * 4 or k.stride_px <= 0) { return; } else {};
+    var[mut] csx: int = src_x;
+    var[mut] csy: int = src_y;
+    var[mut] csw: int = src_w;
+    var[mut] csh: int = src_h;
+    if (csx < 0) { csw = csw + csx; csx = 0; } else {};
+    if (csy < 0) { csh = csh + csy; csy = 0; } else {};
+    if (csx >= img_w or csy >= img_h) { return; } else {};
+    if (csw > img_w - csx) { csw = img_w - csx; } else {};
+    if (csh > img_h - csy) { csh = img_h - csy; } else {};
+    if (csw <= 0 or csh <= 0) { return; } else {};
     var map: int = kms_back_map(k);
     if (map <= 0) { return; } else {};
     var[mut] dy: int = 0;
     loop (dy < dst_h) {
         var ty: int = dst_y + dy;
         if (ty >= 0 and ty < k.height) {
-            var sy: int = src_y + ((dy * src_h) / dst_h);
+            var sy: int = csy + ((dy * csh) / dst_h);
             if (sy >= 0 and sy < img_h) {
                 var row_off: int = ty * k.stride_px;
                 var src_row: int = sy * img_w;
@@ -371,7 +433,7 @@ pro[exp] blit_rgba(
                 loop (dx < dst_w) {
                     var tx: int = dst_x + dx;
                     if (tx >= 0 and tx < k.width) {
-                        var sx: int = src_x + ((dx * src_w) / dst_w);
+                        var sx: int = csx + ((dx * csw) / dst_w);
                         if (sx >= 0 and sx < img_w) {
                             var sp: int = (src_row + sx) * 4;
                             var a: int = .widen(rgba[sp + 3]);

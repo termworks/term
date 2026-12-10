@@ -15,6 +15,13 @@ con[exp] ANIM_STOPPED: int = 0;
 con[exp] ANIM_LOADING: int = 1;
 con[exp] ANIM_RUNNING: int = 2;
 
+pro[exp] (KittyState[mut, bor])reset_chunk(): non = {
+    self.chunk_active = false;
+    self.chunk_buf = {};
+    self.chunk_b64_carry = {};
+    return;
+};
+
 pro[exp] (KittyState[mut, bor])clear_all(): non = {
     var imgs: vec[KittyImage] = self.images;
     var[mut] i: int = 0;
@@ -61,11 +68,24 @@ pro[exp] (KittyState[mut, bor])dispatch_apc_raw(
     var parsed: KittyCmd = parse_cmd(header);
     var[mut] cmd: KittyCmd = parsed;
     if (self.chunk_active) {
-        cmd = self.chunk_cmd;
-        cmd.more = parsed.more;
+        if (parsed.has_action and parsed.action != self.chunk_cmd.action) {
+            self.reset_chunk();
+        } else {
+            cmd = self.chunk_cmd;
+            cmd.more = parsed.more;
+            if (parsed.has_quiet) { cmd.quiet = parsed.quiet; } else {};
+        };
     } else {};
 
     if (not self.chunk_active) {
+        if (cmd.action != "t" and cmd.action != "T" and cmd.action != "q" and cmd.action != "p"
+            and cmd.action != "d" and cmd.action != "f" and cmd.action != "a" and cmd.action != "c") {
+            return {
+                reply = format_reply(cmd.quiet, cmd.img_id, cmd.img_num, cmd.pid, 0, "EINVAL:unsupported action", false),
+                dirty = false, move_cursor = false, placed_cols = 0, placed_rows = 0, need_scroll = 0,
+                next_storage_id = next_storage_id,
+            };
+        } else {};
         if (cmd.action == "d") {
             var chg: bol = self.handle_delete(cmd, cur_col, cur_row, sb_rows, screen_rows, cell_w, cell_h, in_alt);
             return {
@@ -77,14 +97,12 @@ pro[exp] (KittyState[mut, bor])dispatch_apc_raw(
         if (cmd.action == "a") {
             var ar: str = self.handle_anim_control(cmd, now_ms);
             var is_ok: bol = std::strn::starts_with(ar, "OK:");
-            var[mut] msg: str = ar;
-            var[mut] rid: int = cmd.img_id;
-            if (is_ok) {
-                rid = std::strn::to_int(std::strn::sub(ar, 3, .len(ar) - 3), cmd.img_id);
-                msg = "OK";
+            var[mut] arep: str = "";
+            if (not is_ok) {
+                arep = format_reply(cmd.quiet, cmd.img_id, cmd.img_num, 0, 0, ar, false);
             } else {};
             return {
-                reply = format_reply(cmd.quiet, rid, cmd.img_num, 0, 0, msg, false),
+                reply = arep,
                 dirty = is_ok, move_cursor = false,
                 placed_cols = 0, placed_rows = 0, need_scroll = 0,
                 next_storage_id = next_storage_id,
@@ -93,14 +111,12 @@ pro[exp] (KittyState[mut, bor])dispatch_apc_raw(
         if (cmd.action == "c") {
             var cr: str = self.handle_compose(cmd);
             var is_ok: bol = std::strn::starts_with(cr, "OK:");
-            var[mut] msg: str = cr;
-            var[mut] rid: int = cmd.img_id;
-            if (is_ok) {
-                rid = std::strn::to_int(std::strn::sub(cr, 3, .len(cr) - 3), cmd.img_id);
-                msg = "OK";
+            var[mut] crep: str = "";
+            if (not is_ok) {
+                crep = format_reply(cmd.quiet, cmd.img_id, cmd.img_num, 0, 0, cr, false);
             } else {};
             return {
-                reply = format_reply(cmd.quiet, rid, cmd.img_num, 0, 0, msg, false),
+                reply = crep,
                 dirty = is_ok, move_cursor = false,
                 placed_cols = 0, placed_rows = 0, need_scroll = 0,
                 next_storage_id = next_storage_id,
@@ -129,6 +145,14 @@ pro[exp] (KittyState[mut, bor])dispatch_apc_raw(
     var b64r: B64ChunkRes = b64_decode_chunk(payload_str, [bor]self.chunk_b64_carry, cmd.more != 1);
     var[mut] cbuf: vec[int] = self.chunk_buf;
     var bn: int = .len(b64r.bytes);
+    if (.len(cbuf) + bn > KITTY_MAX_BYTES) {
+        self.reset_chunk();
+        return {
+            reply = format_reply(cmd.quiet, cmd.img_id, cmd.img_num, cmd.pid, 0, "ENOMEM:chunked payload exceeds quota", false),
+            dirty = false, move_cursor = false, placed_cols = 0, placed_rows = 0, need_scroll = 0,
+            next_storage_id = next_storage_id,
+        };
+    } else {};
     var[mut] bi: int = 0;
     loop (bi < bn) { cbuf.push(b64r.bytes[bi]); bi = bi + 1; };
     self.chunk_buf = cbuf;
@@ -138,19 +162,54 @@ pro[exp] (KittyState[mut, bor])dispatch_apc_raw(
         if (not self.chunk_active) {
             self.chunk_cmd = cmd;
             self.chunk_active = true;
-        } else {};
+        } else {
+            self.chunk_cmd.quiet = cmd.quiet;
+        };
         return empty_res;
     } else {};
 
     var payload_bytes: vec[int] = self.chunk_buf;
-    self.chunk_buf = {};
-    self.chunk_b64_carry = {};
-    self.chunk_active = false;
+    self.reset_chunk();
 
     if (cmd.action == "q") {
+        if (cmd.img_id > 0 and cmd.img_num > 0) {
+            return {
+                reply = format_reply(cmd.quiet, cmd.img_id, cmd.img_num, cmd.pid, 0, "EINVAL:cannot specify both i and I", true),
+                dirty = false, move_cursor = false, placed_cols = 0, placed_rows = 0, need_scroll = 0,
+                next_storage_id = next_storage_id,
+            };
+        } else {};
+        if (cmd.fmt != 24 and cmd.fmt != 32 and cmd.fmt != 100) {
+            return {
+                reply = format_reply(cmd.quiet, cmd.img_id, cmd.img_num, cmd.pid, 0, "EINVAL:unsupported format", true),
+                dirty = false, move_cursor = false, placed_cols = 0, placed_rows = 0, need_scroll = 0,
+                next_storage_id = next_storage_id,
+            };
+        } else {};
+        if (.len(cmd.comp) > 0 and cmd.comp != "z") {
+            return {
+                reply = format_reply(cmd.quiet, cmd.img_id, cmd.img_num, cmd.pid, 0, "EINVAL:unsupported compression", true),
+                dirty = false, move_cursor = false, placed_cols = 0, placed_rows = 0, need_scroll = 0,
+                next_storage_id = next_storage_id,
+            };
+        } else {};
         var tr: TransportRes = self.read_transport(cmd, [bor]payload_bytes);
         var[mut] qmsg: str = "OK";
-        if (not tr.ok) { qmsg = tr.err; } else {};
+        if (not tr.ok) {
+            qmsg = tr.err;
+        } else if (.len(tr.bytes) > 0 and cmd.comp != "z") {
+            if (cmd.fmt == 100) {
+                var qihdr: PngDims = parse_png_ihdr([bor]tr.bytes);
+                if (not qihdr.ok) { qmsg = "EINVAL:invalid PNG header"; } else {};
+            } else {
+                if (cmd.s_w < 1 or cmd.v_h < 1 or cmd.s_w > 16384 or cmd.v_h > 16384) {
+                    qmsg = "EINVAL:invalid dimensions";
+                } else {
+                    var qneed: int = cmd.s_w * cmd.v_h * (cmd.fmt / 8);
+                    if (.len(tr.bytes) < qneed) { qmsg = "ENODATA:insufficient pixel data"; } else {};
+                };
+            };
+        } else {};
         return {
             reply = format_reply(cmd.quiet, cmd.img_id, cmd.img_num, cmd.pid, 0, qmsg, true),
             dirty = false, move_cursor = false, placed_cols = 0, placed_rows = 0, need_scroll = 0,
@@ -181,7 +240,7 @@ pro[exp] (KittyState[mut, bor])dispatch_apc_raw(
             };
         } else {};
         return {
-            reply = format_reply(cmd.quiet, cmd.img_id, cmd.img_num, 0, 0, fr, false),
+            reply = format_reply(cmd.quiet, cmd.img_id, cmd.img_num, 0, cmd.frame_r, fr, false),
             dirty = false, move_cursor = false, placed_cols = 0, placed_rows = 0, need_scroll = 0,
             next_storage_id = next_storage_id,
         };

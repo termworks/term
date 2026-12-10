@@ -40,12 +40,15 @@ fun resolve_origin_in(pls[bor]: vec[KittyPlacement], pl: KittyPlacement): Resolv
     var[mut] cur_img: int = pl.parent_img_id;
     var[mut] cur_pid: int = pl.parent_pid;
     var[mut] depth: int = 0;
-    loop (depth < 32) {
+    loop (depth < 8) {
         var pidx: int = find_placement_in(pls, cur_img, cur_pid);
         if (pidx < 0) {
             return { valid = false, col = 0, abs_row = 0 };
         } else {};
         var par: KittyPlacement = pls[pidx];
+        if (par.is_virtual) {
+            return { valid = false, col = 0, abs_row = 0 };
+        } else {};
         if (par.parent_img_id <= 0) {
             return { valid = true, col = par.col + acc_c, abs_row = par.abs_row + acc_r };
         } else {};
@@ -63,23 +66,25 @@ fun[exp] (KittyState[bor])resolve_origin(pl: KittyPlacement): ResolvedOrigin = {
     return resolve_origin_in([bor]pls, pl);
 };
 
-fun (KittyState[bor])would_create_cycle(img_id: int, pid: int, par_img: int, par_pid: int): bol = {
-    if (pid > 0 and img_id == par_img and pid == par_pid) { return true; } else {};
+fun (KittyState[bor])check_parent_chain(img_id: int, pid: int, par_img: int, par_pid: int): str = {
+    if (pid > 0 and img_id == par_img and pid == par_pid) { return "ECYCLE:relative placement cycle"; } else {};
     var pls: vec[KittyPlacement] = self.placements;
     var[mut] cur_img: int = par_img;
     var[mut] cur_pid: int = par_pid;
-    var[mut] depth: int = 0;
-    loop (depth < 32) {
+    var[mut] depth: int = 1;
+    loop (depth < 8) {
         var idx: int = find_placement_in([bor]pls, cur_img, cur_pid);
-        if (idx < 0) { return false; } else {};
+        if (idx < 0) { return ""; } else {};
         var par: KittyPlacement = pls[idx];
-        if (par.parent_img_id <= 0) { return false; } else {};
-        if (pid > 0 and par.parent_img_id == img_id and par.parent_pid == pid) { return true; } else {};
+        if (par.parent_img_id <= 0) { return ""; } else {};
+        if (pid > 0 and par.parent_img_id == img_id and par.parent_pid == pid) {
+            return "ECYCLE:relative placement cycle";
+        } else {};
         cur_img = par.parent_img_id;
         cur_pid = par.parent_pid;
         depth = depth + 1;
     };
-    return true;
+    return "ETOODEEP:relative placement chain exceeds max depth 8";
 };
 
 fun resolve_cell_box_in(pls[bor]: vec[KittyPlacement], pl: KittyPlacement, base_row: int, cell_w: int, cell_h: int): ResolvedCellBox = {
@@ -89,6 +94,8 @@ fun resolve_cell_box_in(pls[bor]: vec[KittyPlacement], pl: KittyPlacement, base_
     } else {};
     var cw: int = .max(1, cell_w);
     var ch: int = .max(1, cell_h);
+    var ox: int = .max(0, .min(pl.off_x, cw - 1));
+    var oy: int = .max(0, .min(pl.off_y, ch - 1));
     var sw: int = .max(1, pl.src_w);
     var sh: int = .max(1, pl.src_h);
     var[mut] dw: int = sw;
@@ -107,8 +114,10 @@ fun resolve_cell_box_in(pls[bor]: vec[KittyPlacement], pl: KittyPlacement, base_
             } else {};
         };
     };
-    var span_c: int = .max(1, (dw + pl.off_x + cw - 1) / cw);
-    var span_r: int = .max(1, (dh + pl.off_y + ch - 1) / ch);
+    var[mut] span_c: int = .max(1, (dw + ox + cw - 1) / cw);
+    if (pl.cols > 0) { span_c = pl.cols; } else {};
+    var[mut] span_r: int = .max(1, (dh + oy + ch - 1) / ch);
+    if (pl.rows > 0) { span_r = pl.rows; } else {};
     var r0: int = orig.abs_row - base_row;
     return {
         valid = true,
@@ -121,9 +130,10 @@ fun resolve_cell_box_in(pls[bor]: vec[KittyPlacement], pl: KittyPlacement, base_
     };
 };
 
-pro (KittyState[mut, bor])cascade_delete_orphaned_children(): non = {
+pro (KittyState[mut, bor])cascade_delete_orphaned_children_collect(): vec[int] = {
+    var[mut] removed_ids: vec[int] = {};
     var[mut] pass: int = 0;
-    loop (pass < 32) {
+    loop (pass < 16) {
         var pls: vec[KittyPlacement] = self.placements;
         var n: int = .len(pls);
         var[mut] next: vec[KittyPlacement] = {};
@@ -133,6 +143,7 @@ pro (KittyState[mut, bor])cascade_delete_orphaned_children(): non = {
             var p: KittyPlacement = pls[i];
             if (p.parent_img_id > 0 and find_placement_in([bor]pls, p.parent_img_id, p.parent_pid) < 0) {
                 removed = true;
+                removed_ids.push(p.image_id);
             } else {
                 next.push(p);
             };
@@ -142,6 +153,11 @@ pro (KittyState[mut, bor])cascade_delete_orphaned_children(): non = {
         if (not removed) { break; } else {};
         pass = pass + 1;
     };
+    return removed_ids;
+};
+
+pro (KittyState[mut, bor])cascade_delete_orphaned_children(): non = {
+    var _ids: vec[int] = self.cascade_delete_orphaned_children_collect();
     return;
 };
 
@@ -158,30 +174,40 @@ pro (KittyState[mut, bor])upsert_placement(
     if (is_virt and cmd.parent_id > 0) {
         return { err = "EINVAL:virtual placement cannot be relative", span_cols = 0, span_rows = 0 };
     } else {};
+    if (cmd.parent_pid > 0 and cmd.parent_id <= 0) {
+        return { err = "EINVAL:Q requires P", span_cols = 0, span_rows = 0 };
+    } else {};
     if (cmd.parent_id > 0) {
         if (self.find_placement_idx(cmd.parent_id, cmd.parent_pid) < 0) {
             return { err = "ENOENT:parent placement not found", span_cols = 0, span_rows = 0 };
         } else {};
-        if (self.would_create_cycle(img.id, cmd.pid, cmd.parent_id, cmd.parent_pid)) {
-            return { err = "ECYCLE:relative placement cycle", span_cols = 0, span_rows = 0 };
+        var perr: str = self.check_parent_chain(img.id, cmd.pid, cmd.parent_id, cmd.parent_pid);
+        if (.len(perr) > 0) {
+            return { err = perr, span_cols = 0, span_rows = 0 };
         } else {};
     } else {};
 
     var cw: int = .max(1, cell_w);
     var ch: int = .max(1, cell_h);
-    var sx: int = .max(0, .min(cmd.x, img.px_w - 1));
-    var sy: int = .max(0, .min(cmd.y, img.px_h - 1));
-    var max_sw: int = .max(1, img.px_w - sx);
-    var max_sh: int = .max(1, img.px_h - sy);
-    var[mut] sw: int = max_sw;
-    var[mut] sh: int = max_sh;
-    if (cmd.w > 0) { sw = .min(cmd.w, max_sw); } else {};
-    if (cmd.h > 0) { sh = .min(cmd.h, max_sh); } else {};
+    var[mut] sx: int = .max(0, cmd.x);
+    var[mut] sy: int = .max(0, cmd.y);
+    var[mut] sw: int = 0;
+    var[mut] sh: int = 0;
+    if (sx < img.px_w and sy < img.px_h) {
+        var max_sw: int = img.px_w - sx;
+        var max_sh: int = img.px_h - sy;
+        sw = max_sw;
+        sh = max_sh;
+        if (cmd.w > 0) { sw = .min(cmd.w, max_sw); } else {};
+        if (cmd.h > 0) { sh = .min(cmd.h, max_sh); } else {};
+    } else {};
 
     var ox: int = .max(0, .min(cmd.off_x, cw - 1));
     var oy: int = .max(0, .min(cmd.off_y, ch - 1));
     var[mut] req_c: int = .max(0, cmd.cols);
     var[mut] req_r: int = .max(0, cmd.rows);
+    var eff_sw: int = .max(1, sw);
+    var eff_sh: int = .max(1, sh);
 
     var[mut] span_c: int = 1;
     var[mut] span_r: int = 1;
@@ -192,39 +218,42 @@ pro (KittyState[mut, bor])upsert_placement(
         } else {
             if (req_c > 0) {
                 span_c = req_c;
-                span_r = .max(1, (((req_c * cw * sh) / sw) + ch - 1) / ch);
+                span_r = .max(1, ((req_c * cw * eff_sh) + (eff_sw * ch) - 1) / (eff_sw * ch));
             } else {
                 if (req_r > 0) {
                     span_r = req_r;
-                    span_c = .max(1, (((req_r * ch * sw) / sh) + cw - 1) / cw);
+                    span_c = .max(1, ((req_r * ch * eff_sw) + (eff_sh * cw) - 1) / (eff_sh * cw));
                 } else {
-                    span_c = .max(1, (sw + cw - 1) / cw);
-                    span_r = .max(1, (sh + ch - 1) / ch);
+                    span_c = .max(1, (eff_sw + cw - 1) / cw);
+                    span_r = .max(1, (eff_sh + ch - 1) / ch);
                 };
             };
         };
         req_c = span_c;
         req_r = span_r;
     } else {
-        var[mut] dw: int = sw;
-        var[mut] dh: int = sh;
+        var[mut] dw: int = eff_sw;
+        var[mut] dh: int = eff_sh;
         if (req_c > 0 and req_r > 0) {
             dw = req_c * cw;
             dh = req_r * ch;
         } else {
             if (req_c > 0) {
                 dw = req_c * cw;
-                dh = .max(1, ((dw * sh) + (sw / 2)) / sw);
+                dh = .max(1, ((dw * eff_sh) + (eff_sw / 2)) / eff_sw);
             } else {
                 if (req_r > 0) {
                     dh = req_r * ch;
-                    dw = .max(1, ((dh * sw) + (sh / 2)) / sh);
+                    dw = .max(1, ((dh * eff_sw) + (eff_sh / 2)) / eff_sh);
                 } else {};
             };
         };
-        span_c = .max(1, (dw + ox + cw - 1) / cw);
-        span_r = .max(1, (dh + oy + ch - 1) / ch);
+        if (req_c > 0) { span_c = req_c; } else { span_c = .max(1, (dw + ox + cw - 1) / cw); };
+        if (req_r > 0) { span_r = req_r; } else { span_r = .max(1, (dh + oy + ch - 1) / ch); };
     };
+
+    var[mut] pl_z: int = cmd.z;
+    if (is_virt and not cmd.has_z) { pl_z = 0 - 1; } else {};
 
     var pl: KittyPlacement = {
         image_id = img.id,
@@ -239,7 +268,7 @@ pro (KittyState[mut, bor])upsert_placement(
         off_y = oy,
         cols = req_c,
         rows = req_r,
-        z_index = cmd.z,
+        z_index = pl_z,
         is_virtual = is_virt,
         parent_img_id = cmd.parent_id,
         parent_pid = cmd.parent_pid,
@@ -253,6 +282,16 @@ pro (KittyState[mut, bor])upsert_placement(
             self.placements[existing] = pl;
             return { err = "", span_cols = span_c, span_rows = span_r };
         } else {};
+    } else if (is_virt) {
+        var pls_v: vec[KittyPlacement] = self.placements;
+        var[mut] vi: int = 0;
+        loop (vi < .len(pls_v)) {
+            if (pls_v[vi].is_virtual and pls_v[vi].image_id == img.id and pls_v[vi].placement_id == 0) {
+                self.placements[vi] = pl;
+                return { err = "", span_cols = span_c, span_rows = span_r };
+            } else {};
+            vi = vi + 1;
+        };
     } else {};
     self.placements.push(pl);
     return { err = "", span_cols = span_c, span_rows = span_r };
@@ -282,8 +321,11 @@ pro[exp] (KittyState[mut, bor])on_scroll_up(
             next.push(p);
         } else {
             var vr: int = p.abs_row - base_row;
-            if (vr >= top and vr <= bottom) {
-                if (vr - count < top) {
+            var span_r: int = .max(1, .max(p.rows, (p.src_h + p.off_y + 15) / 16));
+            var vr_end: int = vr + span_r;
+            if (vr_end > top and vr <= bottom) {
+                var new_vr: int = vr - count;
+                if (new_vr + span_r <= top) {
                     removed = true;
                 } else {
                     p.abs_row = p.abs_row - count;
@@ -353,7 +395,36 @@ pro[exp] (KittyState[mut, bor])on_scrollback_drop(dropped: int, cell_h: int): no
             next.push(p);
         } else {
             p.abs_row = p.abs_row - dropped;
-            var span_r: int = .max(1, .max(p.rows, (p.src_h + ch - 1) / ch));
+            var span_r: int = .max(1, .max(p.rows, (p.src_h + p.off_y + ch - 1) / ch));
+            if (p.abs_row + span_r <= 0) {
+                removed = true;
+            } else {
+                next.push(p);
+            };
+        };
+        i = i + 1;
+    };
+    self.placements = next;
+    if (removed) { self.cascade_delete_orphaned_children(); } else {};
+    return;
+};
+
+pro[exp] (KittyState[mut, bor])on_reflow_shift(old_sb: int, new_sb: int, cell_h: int): non = {
+    var delta: int = new_sb - old_sb;
+    if (delta == 0) { return; } else {};
+    var ch: int = .max(1, cell_h);
+    var pls: vec[KittyPlacement] = self.placements;
+    var n: int = .len(pls);
+    var[mut] next: vec[KittyPlacement] = {};
+    var[mut] removed: bol = false;
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var[mut] p: KittyPlacement = pls[i];
+        if (p.is_virtual or p.parent_img_id > 0) {
+            next.push(p);
+        } else {
+            p.abs_row = p.abs_row + delta;
+            var span_r: int = .max(1, .max(p.rows, (p.src_h + p.off_y + ch - 1) / ch));
             if (p.abs_row + span_r <= 0) {
                 removed = true;
             } else {
@@ -368,9 +439,9 @@ pro[exp] (KittyState[mut, bor])on_scrollback_drop(dropped: int, cell_h: int): no
 };
 
 pro[exp] (KittyState[mut, bor])on_erase_display(mode: int, sb_rows: int, screen_rows: int, in_alt: bol): non = {
-    if (mode == 22) { return; } else {};
+    if (mode == 22 and not in_alt) { return; } else {};
     if (mode == 3) {
-        if (in_alt or sb_rows <= 0) { return; } else {};
+        if (sb_rows <= 0) { return; } else {};
         var pls3: vec[KittyPlacement] = self.placements;
         var n3: int = .len(pls3);
         var[mut] next3: vec[KittyPlacement] = {};
@@ -397,7 +468,7 @@ pro[exp] (KittyState[mut, bor])on_erase_display(mode: int, sb_rows: int, screen_
         if (removed3) { self.cascade_delete_orphaned_children(); } else {};
         return;
     } else {};
-    if (mode == 2) {
+    if (mode == 2 or (mode == 22 and in_alt)) {
         var[mut] base_row: int = sb_rows;
         if (in_alt) { base_row = 0; } else {};
         var pls: vec[KittyPlacement] = self.placements;
@@ -412,7 +483,8 @@ pro[exp] (KittyState[mut, bor])on_erase_display(mode: int, sb_rows: int, screen_
             } else {
                 var orig: ResolvedOrigin = resolve_origin_in([bor]pls, p);
                 var vr: int = orig.abs_row - base_row;
-                if (orig.valid and vr >= 0 and vr < screen_rows) {
+                var span_r: int = .max(1, .max(p.rows, (p.src_h + p.off_y + 15) / 16));
+                if (orig.valid and vr + span_r > 0 and vr < screen_rows) {
                     removed = true;
                 } else {
                     next.push(p);
@@ -430,6 +502,73 @@ fun draw_less(a: KittyResolvedDraw, b: KittyResolvedDraw): bol = {
     if (a.z_index != b.z_index) { return a.z_index < b.z_index; } else {};
     if (a.image_id != b.image_id) { return a.image_id < b.image_id; } else {};
     return a.placement_id < b.placement_id;
+};
+
+fun[exp] sort_resolved_draws(src[bor]: vec[KittyResolvedDraw]): vec[KittyResolvedDraw] = {
+    var[mut] out: vec[KittyResolvedDraw] = src;
+    var m: int = .len(out);
+    var[mut] si: int = 1;
+    loop (si < m) {
+        var key: KittyResolvedDraw = out[si];
+        var[mut] sj: int = si - 1;
+        loop (sj >= 0 and draw_less(key, out[sj])) {
+            out[sj + 1] = out[sj];
+            sj = sj - 1;
+        };
+        out[sj + 1] = key;
+        si = si + 1;
+    };
+    return out;
+};
+
+fun[exp] clip_draw_to_viewport(
+    d: KittyResolvedDraw,
+    vp_x: int,
+    vp_y: int,
+    vp_w: int,
+    vp_h: int,
+): KittyResolvedDraw = {
+    var empty: KittyResolvedDraw = {
+        storage_id = 0, frame_idx = 0, src_x = 0, src_y = 0, src_w = 0, src_h = 0,
+        dst_x = 0, dst_y = 0, dst_w = 0, dst_h = 0, z_index = 0, image_id = 0, placement_id = 0, is_virtual = false,
+    };
+    if (d.src_w <= 0 or d.src_h <= 0 or d.dst_w <= 0 or d.dst_h <= 0 or vp_w <= 0 or vp_h <= 0) {
+        return empty;
+    } else {};
+    var dx0: int = d.dst_x;
+    var dy0: int = d.dst_y;
+    var dx1: int = d.dst_x + d.dst_w;
+    var dy1: int = d.dst_y + d.dst_h;
+    var cx0: int = .max(dx0, vp_x);
+    var cy0: int = .max(dy0, vp_y);
+    var cx1: int = .min(dx1, vp_x + vp_w);
+    var cy1: int = .min(dy1, vp_y + vp_h);
+    if (cx1 <= cx0 or cy1 <= cy0) { return empty; } else {};
+    if (cx0 == dx0 and cy0 == dy0 and cx1 == dx1 and cy1 == dy1) {
+        return d;
+    } else {};
+    var sx0: int = d.src_x + ((cx0 - dx0) * d.src_w) / d.dst_w;
+    var sy0: int = d.src_y + ((cy0 - dy0) * d.src_h) / d.dst_h;
+    var sx1: int = d.src_x + (((cx1 - dx0) * d.src_w) + d.dst_w - 1) / d.dst_w;
+    var sy1: int = d.src_y + (((cy1 - dy0) * d.src_h) + d.dst_h - 1) / d.dst_h;
+    var csx1: int = .min(d.src_x + d.src_w, .max(sx0 + 1, sx1));
+    var csy1: int = .min(d.src_y + d.src_h, .max(sy0 + 1, sy1));
+    return {
+        storage_id = d.storage_id,
+        frame_idx = d.frame_idx,
+        src_x = sx0,
+        src_y = sy0,
+        src_w = csx1 - sx0,
+        src_h = csy1 - sy0,
+        dst_x = cx0,
+        dst_y = cy0,
+        dst_w = cx1 - cx0,
+        dst_h = cy1 - cy0,
+        z_index = d.z_index,
+        image_id = d.image_id,
+        placement_id = d.placement_id,
+        is_virtual = d.is_virtual,
+    };
 };
 
 fun[exp] (KittyState[bor])resolve_visible_placements(
@@ -453,12 +592,14 @@ fun[exp] (KittyState[bor])resolve_visible_placements(
     var[mut] i: int = 0;
     loop (i < n) {
         var pl: KittyPlacement = pls[i];
-        if (not pl.is_virtual) {
+        if (not pl.is_virtual and pl.src_w > 0 and pl.src_h > 0) {
             var img_idx: int = find_image_in([bor]imgs, pl.image_id);
             if (img_idx >= 0) {
                 var rc: ResolvedCellBox = resolve_cell_box_in([bor]pls, pl, top_abs, cw, ch);
                 if (rc.valid and rc.row1 > 0 and rc.row0 < screen_rows) {
                     var img: KittyImage = imgs[img_idx];
+                    var ox: int = .max(0, .min(pl.off_x, cw - 1));
+                    var oy: int = .max(0, .min(pl.off_y, ch - 1));
                     out.push({
                         storage_id = img.storage_id,
                         frame_idx = img.cur_frame,
@@ -466,8 +607,8 @@ fun[exp] (KittyState[bor])resolve_visible_placements(
                         src_y = pl.src_y,
                         src_w = pl.src_w,
                         src_h = pl.src_h,
-                        dst_x = pad_left + (rc.col0 * cw) + pl.off_x,
-                        dst_y = pad_top + (rc.row0 * ch) + pl.off_y,
+                        dst_x = pad_left + (rc.col0 * cw) + ox,
+                        dst_y = pad_top + (rc.row0 * ch) + oy,
                         dst_w = rc.dst_w,
                         dst_h = rc.dst_h,
                         z_index = pl.z_index,
@@ -480,20 +621,7 @@ fun[exp] (KittyState[bor])resolve_visible_placements(
         } else {};
         i = i + 1;
     };
-
-    var m: int = .len(out);
-    var[mut] si: int = 1;
-    loop (si < m) {
-        var key: KittyResolvedDraw = out[si];
-        var[mut] sj: int = si - 1;
-        loop (sj >= 0 and draw_less(key, out[sj])) {
-            out[sj + 1] = out[sj];
-            sj = sj - 1;
-        };
-        out[sj + 1] = key;
-        si = si + 1;
-    };
-    return out;
+    return sort_resolved_draws([bor]out);
 };
 
 pro[exp] (KittyState[mut, bor])on_unscroll(new_sb_rows: int, screen_rows: int): non = {
@@ -502,15 +630,19 @@ pro[exp] (KittyState[mut, bor])on_unscroll(new_sb_rows: int, screen_rows: int): 
     if (n == 0) { return; } else {};
     var max_abs: int = new_sb_rows + screen_rows;
     var[mut] next: vec[KittyPlacement] = {};
+    var[mut] removed: bol = false;
     var[mut] i: int = 0;
     loop (i < n) {
         var pl: KittyPlacement = pls[i];
         if (pl.is_virtual or pl.parent_img_id > 0 or pl.abs_row < max_abs) {
             next.push(pl);
-        } else {};
+        } else {
+            removed = true;
+        };
         i = i + 1;
     };
     self.placements = next;
+    if (removed) { self.cascade_delete_orphaned_children(); } else {};
     return;
 };
 

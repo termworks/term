@@ -25,7 +25,7 @@ fun[exp] parse_cmd(header: str): KittyCmd = {
         if (eq > 0) {
             var k: str = std::strn::sub(kv, 0, eq);
             var v: str = std::strn::sub(kv, eq + 1, .len(kv) - eq - 1);
-            if (k == "a") { c.action = v; } else {};
+            if (k == "a") { c.action = v; c.has_action = true; } else {};
             if (k == "f") { c.fmt = std::strn::to_int(v, 32); } else {};
             if (k == "t") { c.trans = v; } else {};
             if (k == "o") { c.comp = v; } else {};
@@ -35,7 +35,7 @@ fun[exp] parse_cmd(header: str): KittyCmd = {
             if (k == "I") { c.img_num = std::strn::to_int(v, 0); } else {};
             if (k == "p") { c.pid = std::strn::to_int(v, 0); } else {};
             if (k == "m") { c.more = std::strn::to_int(v, 0); } else {};
-            if (k == "q") { c.quiet = std::strn::to_int(v, 0); } else {};
+            if (k == "q") { c.quiet = std::strn::to_int(v, 0); c.has_quiet = true; } else {};
             if (k == "d") { c.del_sel = v; } else {};
             if (k == "x") { c.x = std::strn::to_int(v, 0); } else {};
             if (k == "y") { c.y = std::strn::to_int(v, 0); } else {};
@@ -133,6 +133,9 @@ fun[exp] parse_png_ihdr(bytes[bor]: vec[int]): PngDims = {
         or bytes[4] != 13 or bytes[5] != 10 or bytes[6] != 26 or bytes[7] != 10) {
         return { ok = false, w = 0, h = 0 };
     } else {};
+    if (bytes[8] != 0 or bytes[9] != 0 or bytes[10] != 0 or bytes[11] != 13) {
+        return { ok = false, w = 0, h = 0 };
+    } else {};
     if (bytes[12] != 73 or bytes[13] != 72 or bytes[14] != 68 or bytes[15] != 82) {
         return { ok = false, w = 0, h = 0 };
     } else {};
@@ -157,6 +160,29 @@ fun slice_bytes(src[bor]: vec[int], offset: int, limit: int): vec[int] = {
     return out;
 };
 
+fun is_disallowed_special_path(p: str): bol = {
+    if (std::strn::starts_with(p, "/dev/shm/")) { return false; } else {};
+    if (std::strn::starts_with(p, "/dev/") or p == "/dev") { return true; } else {};
+    if (std::strn::starts_with(p, "/proc/") or p == "/proc") { return true; } else {};
+    if (std::strn::starts_with(p, "/sys/") or p == "/sys") { return true; } else {};
+    return false;
+};
+
+pro is_allowed_temp_path(p: str): bol = {
+    if (std::strn::starts_with(p, "/tmp/") or std::strn::starts_with(p, "/var/tmp/") or std::strn::starts_with(p, "/dev/shm/")) {
+        return true;
+    } else {};
+    var td: str = std::os::env("TMPDIR");
+    if (.len(td) > 0) {
+        if (std::strn::ends_with(td, "/")) {
+            if (std::strn::starts_with(p, td)) { return true; } else {};
+        } else {
+            if (std::strn::starts_with(p, td + "/")) { return true; } else {};
+        };
+    } else {};
+    return false;
+};
+
 pro (KittyState[mut, bor])read_transport(cmd: KittyCmd, raw_payload[bor]: vec[int]): TransportRes = {
     if (cmd.trans == "d" or .len(cmd.trans) == 0) {
         return { ok = true, err = "", bytes = raw_payload };
@@ -164,7 +190,9 @@ pro (KittyState[mut, bor])read_transport(cmd: KittyCmd, raw_payload[bor]: vec[in
     var[mut] path_u8: vec[u8] = {};
     var[mut] pi: int = 0;
     loop (pi < .len(raw_payload)) {
-        path_u8.push(.narrow(.bit_and(raw_payload[pi], 255)) || 0);
+        var b: int = .bit_and(raw_payload[pi], 255);
+        if (b == 0) { return { ok = false, err = "EBADF:invalid NUL in path", bytes = {} }; } else {};
+        path_u8.push(.narrow(b) || 0);
         pi = pi + 1;
     };
     var path: str = .str_from_bytes(path_u8);
@@ -175,7 +203,7 @@ pro (KittyState[mut, bor])read_transport(cmd: KittyCmd, raw_payload[bor]: vec[in
         if (cmd.trans == "t" and not std::strn::contains(path, "tty-graphics-protocol")) {
             return { ok = false, err = "EBADF:temp path missing tty-graphics-protocol", bytes = {} };
         } else {};
-        if (std::strn::starts_with(path, "/dev/") or std::strn::starts_with(path, "/proc/") or std::strn::starts_with(path, "/sys/")) {
+        if (is_disallowed_special_path(path)) {
             return { ok = false, err = "EBADF:disallowed special path", bytes = {} };
         } else {};
         if (.is_dir(path)) {
@@ -184,8 +212,33 @@ pro (KittyState[mut, bor])read_transport(cmd: KittyCmd, raw_payload[bor]: vec[in
         if (not .file_exists(path)) {
             return { ok = false, err = "ENOENT:file not found", bytes = {} };
         } else {};
-        var raw_data: vec[u8] = .read_bytes(path);
+        var resolved: str = std::fs::resolve(path);
+        var[mut] check_p: str = path;
+        if (.len(resolved) > 0) { check_p = resolved; } else {};
+        if (is_disallowed_special_path(check_p)) {
+            return { ok = false, err = "EBADF:disallowed special path", bytes = {} };
+        } else {};
+        if (cmd.trans == "t") {
+            if (not std::strn::contains(check_p, "tty-graphics-protocol") or not is_allowed_temp_path(check_p)) {
+                return { ok = false, err = "EBADF:temp path outside temp directory", bytes = {} };
+            } else {};
+        } else {};
+        var sraw: vec[int] = std::fs::stat(check_p);
+        if (.len(sraw) > 0) {
+            var st: std::fs::Stat = std::fs::stat_from_vec(sraw);
+            if (std::fs::is_dir_mode(st.mode)) {
+                return { ok = false, err = "EBADF:path is a directory", bytes = {} };
+            } else {};
+            if (not std::fs::is_reg(st.mode)) {
+                return { ok = false, err = "EBADF:not a regular file", bytes = {} };
+            } else {};
+            if (st.size > KITTY_MAX_BYTES) {
+                return { ok = false, err = "ENOMEM:file exceeds quota", bytes = {} };
+            } else {};
+        } else {};
+        var raw_data: vec[u8] = .read_bytes(check_p);
         var[mut] data: vec[int] = {};
+        data.reserve(.len(raw_data));
         var[mut] di: int = 0;
         loop (di < .len(raw_data)) {
             var db: int = .widen(raw_data[di]);
@@ -198,7 +251,7 @@ pro (KittyState[mut, bor])read_transport(cmd: KittyCmd, raw_payload[bor]: vec[in
                 storage_id = 0, frame_idx = 0, is_edit = 0, src_w = 0, src_h = 0,
                 fmt = 0, compressed = 0, src_x = 0, src_y = 0, dst_x = 0, dst_y = 0,
                 base_frame = 0, comp_mode = 0, bg_rgb = 0, bg_alpha = 0,
-                payload = {}, path = path,
+                payload = {}, path = check_p,
             });
         } else {};
         return { ok = true, err = "", bytes = slice_bytes([bor]data, cmd.offset, cmd.size_limit) };
@@ -206,42 +259,28 @@ pro (KittyState[mut, bor])read_transport(cmd: KittyCmd, raw_payload[bor]: vec[in
     if (cmd.trans == "s") {
         var shm_fd: int = std::unix::shm_open(path, 0, 0);
         if (shm_fd < 0) { return { ok = false, err = "ENOENT:shm_open failed", bytes = {} }; } else {};
-        var[mut] blen: int = cmd.size_limit;
-        if (blen <= 0 and cmd.fmt != 100) {
-            blen = cmd.s_w * cmd.v_h * (cmd.fmt / 8);
-        } else {};
         var off: int = .max(0, cmd.offset);
-        var[mut] decoded: vec[int] = {};
-        if (blen > 0) {
-            var map: int = std::unix::mmap_open(shm_fd, 0, off + blen, std::unix::PROT_READ, false);
-            if (map > 0) {
-                var raw_shm: vec[u8] = std::unix::mmap_read_bytes(map, off, blen);
-                var rsn: int = .len(raw_shm);
-                var[mut] rsi: int = 0;
-                loop (rsi < rsn) {
-                    decoded.push(.widen(raw_shm[rsi]));
-                    rsi = rsi + 1;
-                };
-                var mc: int = std::unix::mmap_close(map);
-            } else {};
-        } else {
-            var[mut] all_shm: vec[int] = {};
-            var[mut] total_r: int = 0;
-            loop (total_r < 67108864) {
-                var chunk: vec[u8] = std::unix::read(shm_fd, 65536);
-                var cn: int = .len(chunk);
-                if (cn <= 0) { break; } else {};
-                var[mut] ci: int = 0;
-                loop (ci < cn) {
-                    all_shm.push(.widen(chunk[ci]));
-                    ci = ci + 1;
-                };
-                total_r = total_r + cn;
+        var[mut] max_read: int = KITTY_MAX_BYTES;
+        if (cmd.size_limit > 0 and off + cmd.size_limit < max_read) {
+            max_read = off + cmd.size_limit;
+        } else {};
+        var[mut] all_shm: vec[int] = {};
+        var[mut] total_r: int = 0;
+        loop (total_r < max_read) {
+            var want: int = .min(65536, max_read - total_r);
+            var chunk: vec[u8] = std::unix::read(shm_fd, want);
+            var cn: int = .len(chunk);
+            if (cn <= 0) { break; } else {};
+            var[mut] ci: int = 0;
+            loop (ci < cn) {
+                all_shm.push(.widen(chunk[ci]));
+                ci = ci + 1;
             };
-            decoded = slice_bytes([bor]all_shm, off, cmd.size_limit);
+            total_r = total_r + cn;
         };
         var fc: int = std::unix::close(shm_fd);
         var ul: int = std::unix::shm_unlink(path);
+        var decoded: vec[int] = slice_bytes([bor]all_shm, off, cmd.size_limit);
         return { ok = true, err = "", bytes = decoded };
     } else {};
     return { ok = false, err = "EINVAL:unsupported transmission medium", bytes = {} };

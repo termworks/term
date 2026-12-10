@@ -4,26 +4,53 @@ fun to_i32(v: int): i32 = {
     return .narrow(v) || 0;
 };
 
-pro draw_images_kms(
+fun has_kitty_under_text_kms(draws[bor]: vec[kitty::KittyResolvedDraw]): bol = {
+    var n: int = .len(draws);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (draws[i].z_index < 0) { return true; } else {};
+        i = i + 1;
+    };
+    return false;
+};
+
+pro draw_kitty_tier_kms(
     kms[mut, bor]: pkms::KmsSession,
     store[bor]: media::MediaStore,
     draws[bor]: vec[kitty::KittyResolvedDraw],
+    tier: int,
+    vp_x: int,
+    vp_y: int,
+    vp_w: int,
+    vp_h: int,
 ): non = {
+    var z_bg: int = 0 - kitty::KITTY_Z_BG_ABS;
     var count: int = .len(draws);
     var[mut] idx: int = 0;
     loop (idx < count) {
         var d: kitty::KittyResolvedDraw = draws[idx];
-        if (store.has_frame(d.storage_id, d.frame_idx)) {
-            var iw: int = store.frame_width(d.storage_id);
-            var ih: int = store.frame_height(d.storage_id);
-            var rgba: vec[u8] = store.frame_rgba(d.storage_id, d.frame_idx);
-            if (iw > 0 and ih > 0 and .len(rgba) >= iw * ih * 4) {
-                pkms::blit_rgba(
-                    kms, rgba,
-                    iw, ih,
-                    d.src_x, d.src_y, d.src_w, d.src_h,
-                    d.dst_x, d.dst_y, d.dst_w, d.dst_h,
-                );
+        var[mut] match: bol = false;
+        if (tier == 0) {
+            match = d.z_index < z_bg;
+        } else if (tier == 1) {
+            match = d.z_index >= z_bg and d.z_index < 0;
+        } else {
+            match = d.z_index >= 0;
+        };
+        if (match and store.has_frame(d.storage_id, d.frame_idx)) {
+            var cd: kitty::KittyResolvedDraw = kitty::clip_draw_to_viewport(d, vp_x, vp_y, vp_w, vp_h);
+            if (cd.dst_w > 0 and cd.dst_h > 0) {
+                var iw: int = store.frame_width(cd.storage_id);
+                var ih: int = store.frame_height(cd.storage_id);
+                var rgba: vec[u8] = store.frame_rgba(cd.storage_id, cd.frame_idx);
+                if (iw > 0 and ih > 0 and .len(rgba) >= iw * ih * 4) {
+                    pkms::blit_rgba(
+                        kms, rgba,
+                        iw, ih,
+                        cd.src_x, cd.src_y, cd.src_w, cd.src_h,
+                        cd.dst_x, cd.dst_y, cd.dst_w, cd.dst_h,
+                    );
+                } else {};
             } else {};
         } else {};
         idx = idx + 1;
@@ -102,6 +129,34 @@ pro[exp] draw_screen_kms_ft(
     var fb_w: int = pkms::width(kms);
     var fb_h: int = pkms::height(kms);
     var pr: app::PadRect = app::compute_padding(fb_w, fb_h, cfg.padding, cw, ch, cols, rows, cfg.window_padding_balance);
+    var draws: vec[kitty::KittyResolvedDraw] = screen.resolve_kitty_draws(pr.left, pr.top, cw, ch);
+    var has_kitty: bol = .len(draws) > 0;
+    var over_img: bol = has_kitty_under_text_kms([bor]draws);
+    var vp_w: int = cols * cw;
+    var vp_h: int = rows * ch;
+    if (has_kitty) { draw_kitty_tier_kms(kms, store, [bor]draws, 0, pr.left, pr.top, vp_w, vp_h); } else {};
+
+    var[mut] br: int = 0;
+    loop (br < rows) {
+        var bpy: int = app::cell_y(br, pr.top, ch);
+        var[mut] bc: int = 0;
+        loop (bc < cols) {
+            var bcell: grid::Cell = fetch_cell(screen, view_off, def_fg, def_bg, bc, br);
+            var bis_cur: bol = cur_vis and br == cur_r and bc == cur_c;
+            var[mut] bbg: int = screen.resolve_cell_bg_blended(bcell);
+            var[mut] bfg: int = screen.resolve_cell_fg_blended(bcell, cfg.bold_is_bright, cfg.bold_color);
+            var binv: bol = (.bit_and(bcell.flags, grid::FLAG_INVERSE) != 0) != rev_video;
+            if (binv) { var tmp: int = bfg; bfg = bbg; bbg = tmp; } else {};
+            var bcur_show: bol = bis_cur and (blink_on or not screen.cursor_blink);
+            if (bcur_show and screen.cursor_shape == grid::CURSOR_BLOCK) { bbg = cfg.cursor_rgb; } else {};
+            if (bbg != clear_bg) {
+                pkms::fill_rect(kms, app::cell_x(bc, pr.left, cw), bpy, cw, ch, bbg);
+            } else {};
+            bc = bc + 1;
+        };
+        br = br + 1;
+    };
+    if (has_kitty) { draw_kitty_tier_kms(kms, store, [bor]draws, 1, pr.left, pr.top, vp_w, vp_h); } else {};
 
     var[mut] r: int = 0;
     loop (r < rows) {
@@ -126,15 +181,16 @@ pro[exp] draw_screen_kms_ft(
                     bg = cfg.cursor_rgb;
                     fg = clear_bg;
                 } else {};
-                if (bg != clear_bg) {
-                    pkms::fill_rect(kms, px, py, cw, ch, bg);
-                } else {};
                 var conceal: bol = .bit_and(cell.flags, grid::FLAG_CONCEAL) != 0;
                 var hide_blink: bol = .bit_and(cell.flags, grid::FLAG_BLINK) != 0 and not blink_on;
                 if (not conceal and not hide_blink and cell.cp != 32 and cell.cp != 0 and cell.cp != kitty::KITTY_PLACEHOLDER_CP and .bit_and(cell.flags, grid::FLAG_WIDE_TAIL) == 0) {
                     var bold: bol = .bit_and(cell.flags, grid::FLAG_BOLD) != 0;
                     var alpha: vec[int] = lookup_glyph_ft_vecs([bor]reg, [bor]bld, face, cw, ch, cell.cp, bold);
-                    pkms::blit_alpha(kms, px, py, cw, ch, alpha, fg, bg);
+                    if (over_img) {
+                        pkms::blit_alpha_over(kms, px, py, cw, ch, alpha, fg);
+                    } else {
+                        pkms::blit_alpha(kms, px, py, cw, ch, alpha, fg, bg);
+                    };
                 } else {};
                 if (not conceal and .bit_and(cell.flags, grid::FLAG_UNDERLINE) != 0) {
                     var[mut] ul_rgb: int = fg;
@@ -158,11 +214,8 @@ pro[exp] draw_screen_kms_ft(
         };
         r = r + 1;
     };
-    var draws: vec[kitty::KittyResolvedDraw] = screen.resolve_kitty_draws(pr.left, pr.top, cw, ch);
-    if (.len(draws) > 0) {
-        draw_images_kms(kms, store, [bor]draws);
-    } else {};
     draw_ext_kms(kms, pr, cw, ch, cfg, screen, atlas);
+    if (has_kitty) { draw_kitty_tier_kms(kms, store, [bor]draws, 2, pr.left, pr.top, vp_w, vp_h); } else {};
     draw_extra_cursors_kms(kms, pr, cw, ch, cfg, screen, blink_on);
     draw_progress_kms(kms, fb_w, fb_h, cfg, screen);
     return;
@@ -197,6 +250,33 @@ pro[exp] draw_screen_kms(
     var fb_w: int = pkms::width(kms);
     var fb_h: int = pkms::height(kms);
     var pr: app::PadRect = app::compute_padding(fb_w, fb_h, cfg.padding, cw, ch, cols, rows, cfg.window_padding_balance);
+    var draws: vec[kitty::KittyResolvedDraw] = screen.resolve_kitty_draws(pr.left, pr.top, cw, ch);
+    var has_kitty: bol = .len(draws) > 0;
+    var over_img: bol = has_kitty_under_text_kms([bor]draws);
+    var vp_w: int = cols * cw;
+    var vp_h: int = rows * ch;
+    if (has_kitty) { draw_kitty_tier_kms(kms, store, [bor]draws, 0, pr.left, pr.top, vp_w, vp_h); } else {};
+
+    var[mut] br: int = 0;
+    loop (br < rows) {
+        var bpy: int = app::cell_y(br, pr.top, ch);
+        var[mut] bc: int = 0;
+        loop (bc < cols) {
+            var bcell: grid::Cell = fetch_cell(screen, view_off, def_fg, def_bg, bc, br);
+            var bis_cur: bol = cur_vis and br == cur_r and bc == cur_c;
+            var[mut] bbg: int = screen.resolve_cell_bg_blended(bcell);
+            var[mut] bfg: int = screen.resolve_cell_fg_blended(bcell, cfg.bold_is_bright, cfg.bold_color);
+            var binv: bol = (.bit_and(bcell.flags, grid::FLAG_INVERSE) != 0) != rev_video;
+            if (binv) { var tmp: int = bfg; bfg = bbg; bbg = tmp; } else {};
+            if (bis_cur and (blink_on or not screen.cursor_blink)) { bbg = cfg.cursor_rgb; } else {};
+            if (bbg != clear_bg) {
+                pkms::fill_rect(kms, app::cell_x(bc, pr.left, cw), bpy, cw, ch, bbg);
+            } else {};
+            bc = bc + 1;
+        };
+        br = br + 1;
+    };
+    if (has_kitty) { draw_kitty_tier_kms(kms, store, [bor]draws, 1, pr.left, pr.top, vp_w, vp_h); } else {};
 
     var[mut] r: int = 0;
     loop (r < rows) {
@@ -220,15 +300,16 @@ pro[exp] draw_screen_kms(
                     bg = cfg.cursor_rgb;
                     fg = clear_bg;
                 } else {};
-                if (bg != clear_bg) {
-                    pkms::fill_rect(kms, px, py, cw, ch, bg);
-                } else {};
                 var conceal: bol = .bit_and(cell.flags, grid::FLAG_CONCEAL) != 0;
                 var hide_blink: bol = .bit_and(cell.flags, grid::FLAG_BLINK) != 0 and not blink_on;
                 if (not conceal and not hide_blink and cell.cp != 32 and cell.cp != 0 and cell.cp != kitty::KITTY_PLACEHOLDER_CP and .bit_and(cell.flags, grid::FLAG_WIDE_TAIL) == 0) {
                     var bold: bol = .bit_and(cell.flags, grid::FLAG_BOLD) != 0;
                     var alpha: vec[int] = lookup_glyph_vecs([bor]reg, [bor]bld, [bor]bm, cw, ch, cell.cp, bold);
-                    pkms::blit_alpha(kms, px, py, cw, ch, alpha, fg, bg);
+                    if (over_img) {
+                        pkms::blit_alpha_over(kms, px, py, cw, ch, alpha, fg);
+                    } else {
+                        pkms::blit_alpha(kms, px, py, cw, ch, alpha, fg, bg);
+                    };
                 } else {};
                 if (not conceal and .bit_and(cell.flags, grid::FLAG_UNDERLINE) != 0) {
                     var[mut] ul_rgb: int = fg;
@@ -246,11 +327,8 @@ pro[exp] draw_screen_kms(
         };
         r = r + 1;
     };
-    var draws: vec[kitty::KittyResolvedDraw] = screen.resolve_kitty_draws(pr.left, pr.top, cw, ch);
-    if (.len(draws) > 0) {
-        draw_images_kms(kms, store, [bor]draws);
-    } else {};
     draw_ext_kms(kms, pr, cw, ch, cfg, screen, atlas);
+    if (has_kitty) { draw_kitty_tier_kms(kms, store, [bor]draws, 2, pr.left, pr.top, vp_w, vp_h); } else {};
     draw_extra_cursors_kms(kms, pr, cw, ch, cfg, screen, blink_on);
     draw_progress_kms(kms, fb_w, fb_h, cfg, screen);
     return;

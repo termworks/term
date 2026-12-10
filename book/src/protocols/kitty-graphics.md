@@ -1,6 +1,6 @@
 # Kitty Graphics Protocol (`APC G`)
 
-`term` implements the **Kitty Graphics Protocol** for high-resolution inline images, animations, relative placements, and Unicode placeholders, rendered on both the OpenGL GPU pipeline and the CPU SHM fallback.
+`term` implements the **Kitty Graphics Protocol** for high-resolution inline images, animations, relative placements, and Unicode placeholders, rendered with full 3-tier z-ordering across all four backends: **OpenGL ES 3.0 GPU** (bilinear filtering + premultiplied alpha), **Wayland SHM**, **DRM/KMS fallback**, and **headless `+screenshot`**.
 
 > **Note on Sixel**: Sixel graphics (`DCS ... q`) are **not** implemented. Use the Kitty Graphics Protocol (`APC G`), which supports 32-bit RGBA alpha, lossless PNG/zlib compression, animation frames, z-index layering, and tmux/multiplexer-safe Unicode placeholders.
 
@@ -10,9 +10,9 @@
 ESC _ G <key=value,key=value,...> ; <base64-payload> ESC \
 ```
 
-- **Buffer capacity**: Up to **16 MiB** per APC frame.
-- **Image quota**: **320 MiB** decoded pixel storage per screen buffer, with automatic **LRU eviction** when the quota is exceeded.
-- **Screen isolation**: Main and alternate screen buffers maintain completely separate image stores and placement lists.
+- **Buffer capacity**: Up to **16 MiB** per APC frame; chunked uploads (`m=1`) capped at **320 MiB** with automatic recovery from abandoned chunks (`CAN`/`SUB`/new `a=`).
+- **Image quota**: **320 MiB** decoded pixel storage per screen buffer (including animation frames), with automatic **LRU eviction** (preferring unplaced images first) when the quota is exceeded.
+- **Screen & tab isolation**: Main and alternate screen buffers maintain separate image stores and placement lists, and each tab isolates its GPU/media storage namespace and drains textures cleanly on close.
 
 ## Actions (`a=`)
 
@@ -33,7 +33,7 @@ ESC _ G <key=value,key=value,...> ; <base64-payload> ESC \
 | --- | --- | --- |
 | `f=` | `24` (RGB), `32` (RGBA, default), `100` (PNG) | Payload pixel format (`s=` width and `v=` height required for `24`/`32`) |
 | `o=` | `z` | Decompress payload with zlib (`inflate`) before decoding pixels |
-| `t=` | `d` (direct, default), `f` (file path), `t` (temporary file — unlinked after read), `s` (POSIX shared memory `shm_open`) | Data transport medium |
+| `t=` | `d` (direct, default), `f` (regular file path; rejects `/dev/` except `/dev/shm/`, `/proc/`, `/sys/`), `t` (temporary regular file inside `/tmp/`, `/var/tmp/`, `/dev/shm/`, or `$TMPDIR` containing `tty-graphics-protocol`, unlinked after read), `s` (POSIX shared memory `shm_open`, bounded read + `shm_unlink`) | Data transport medium |
 | `m=` | `1` (more chunks follow), `0` (final chunk) | Chunked streaming across multiple `APC G` sequences |
 | `q=` | `0` (all replies), `1` (errors only), `2` (silent) | Quiet mode controlling `APC G i=<id>;OK ST` responses |
 
@@ -44,11 +44,11 @@ ESC _ G <key=value,key=value,...> ; <base64-payload> ESC \
   - `z < 0`: Drawn between cell backgrounds and text glyphs.
   - `z >= 0`: Drawn above text glyphs.
 - **Sub-cell positioning & cropping**: `x`, `y`, `w`, `h` (source crop in pixels); `X`, `Y` (sub-cell pixel offsets); `c`, `r` (target columns/rows); `C=1` (do not move cursor after placing).
-- **Relative placements (`P=`, `Q=`, `H=`, `V=`)**: Anchor a child placement to a parent image/placement ID with horizontal/vertical cell offsets. Chains up to **depth 32** are resolved; cycles are rejected with `ECYCLE`.
+- **Relative placements (`P=`, `Q=`, `H=`, `V=`)**: Anchor a child placement to a parent image/placement ID (including `U=1` virtual parents) with horizontal/vertical cell offsets. Chains up to **depth 8** are resolved; deeper chains return `ETOODEEP`, cycles return `ECYCLE`, and `Q=` without `P=` returns `EINVAL`.
 
 ## Unicode Placeholders (`U=1`)
 
-For multiplexers (`hexe`, `tmux`, `zellij`) and TUI split panes that manage their own cell grids, `term` supports virtual placements (`U=1`) referenced via **`U+10EEEE`** combined with Kitty's **297 row/column diacritics** (foreground color encodes the 24-bit image ID, underline color encodes placement ID, and combining diacritics encode the cell's `(row, col)` inside the image).
+For multiplexers (`hexe`, `tmux`, `zellij`) and TUI split panes that manage their own cell grids, `term` supports virtual placements (`U=1`) referenced via **`U+10EEEE`** combined with Kitty's **297 row/column diacritics** (foreground color encodes the 24-bit image ID, underline color encodes placement ID, 3rd diacritic `< 256` encodes the top byte of the 32-bit image ID, and combining diacritics encode the cell's `(row, col)` inside the image). Virtual placements default to `z = -1` (between cell backgrounds and text) unless an explicit `z=` is supplied, and default-foreground cells are ignored cleanly.
 
 ## Deletion Selectors (`a=d,d=<sel>`)
 

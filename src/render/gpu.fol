@@ -77,35 +77,44 @@ pro draw_kitty_tier(
     store[bor]: media::MediaStore,
     draws[bor]: vec[kitty::KittyResolvedDraw],
     tier: int,
+    vp_x: int,
+    vp_y: int,
+    vp_w: int,
+    vp_h: int,
 ): non = {
     var z_bg: int = 0 - kitty::KITTY_Z_BG_ABS;
+    var scroll_y: int = .flt_to_int(gpu.ext.scroll_px_y);
     var n: int = .len(draws);
     var[mut] i: int = 0;
     loop (i < n) {
-        var d: kitty::KittyResolvedDraw = draws[i];
+        var[mut] d: kitty::KittyResolvedDraw = draws[i];
         var[mut] match: bol = false;
         if (tier == 0) {
-            match = (not d.is_virtual) and (d.z_index < z_bg);
+            match = d.z_index < z_bg;
+        } else if (tier == 1) {
+            match = d.z_index >= z_bg and d.z_index < 0;
         } else {
-            if (tier == 1) {
-                match = d.is_virtual or (d.z_index >= z_bg and d.z_index < 0);
-            } else {
-                match = (not d.is_virtual) and (d.z_index >= 0);
-            };
+            match = d.z_index >= 0;
         };
         if (match and store.has_frame(d.storage_id, d.frame_idx)) {
-            var iw: int = store.frame_width(d.storage_id);
-            var ih: int = store.frame_height(d.storage_id);
-            var gen: int = store.frame_generation(d.storage_id, d.frame_idx);
-            var rgba: vec[u8] = store.frame_rgba(d.storage_id, d.frame_idx);
-            if (iw > 0 and ih > 0 and .len(rgba) >= iw * ih * 4) {
-                pgpu::draw_kitty(
-                    gpu,
-                    d.storage_id, d.frame_idx,
-                    iw, ih, gen, rgba,
-                    d.src_x, d.src_y, d.src_w, d.src_h,
-                    d.dst_x, d.dst_y, d.dst_w, d.dst_h,
-                );
+            if (scroll_y != 0) {
+                d.dst_y = d.dst_y + scroll_y;
+            } else {};
+            var cd: kitty::KittyResolvedDraw = kitty::clip_draw_to_viewport(d, vp_x, vp_y, vp_w, vp_h);
+            if (cd.dst_w > 0 and cd.dst_h > 0) {
+                var iw: int = store.frame_width(cd.storage_id);
+                var ih: int = store.frame_height(cd.storage_id);
+                var gen: int = store.frame_generation(cd.storage_id, cd.frame_idx);
+                var rgba: vec[u8] = store.frame_rgba(cd.storage_id, cd.frame_idx);
+                if (iw > 0 and ih > 0 and .len(rgba) >= iw * ih * 4) {
+                    pgpu::draw_kitty(
+                        gpu,
+                        cd.storage_id, cd.frame_idx,
+                        iw, ih, gen, rgba,
+                        cd.src_x, cd.src_y, cd.src_w, cd.src_h,
+                        cd.dst_x, cd.dst_y, cd.dst_w, cd.dst_h,
+                    );
+                } else {};
             } else {};
         } else {};
         i = i + 1;
@@ -499,6 +508,8 @@ pro[exp] draw_screen_gpu_tabs_ui(
     var[mut] clear_bg: int = def_bg;
     if (rev_video) { clear_bg = def_fg; } else {};
 
+    var vp_w: int = cols * cw;
+    var vp_h: int = rows * ch;
     var draws: vec[kitty::KittyResolvedDraw] = screen.resolve_kitty_draws(scr_pr.left, scr_pr.top, cw, ch);
     var trail_pass: bol = cfg.cursor_trail > 0 and (.bit_and(cur_mode, 15) != 0 or pgpu::needs_anim(gpu) != 0);
     var use_two_pass: bol = .len(draws) > 0 or pgpu::has_bg_image(gpu) != 0 or trail_pass;
@@ -508,19 +519,20 @@ pro[exp] draw_screen_gpu_tabs_ui(
             gpu, screen.cur_col, screen.cur_row + row_off, cur_rgb, cur_mode, 2,
         );
         draw_layers_and_borders_gpu(gpu, face, row_off, cfg, screen, scale_120, blink_on);
+        draw_sized_spans_gpu(gpu, face, scr_pr, cw, ch, cfg, screen);
     } else {
-        draw_kitty_tier(gpu, store, [bor]draws, 0);
+        draw_kitty_tier(gpu, store, [bor]draws, 0, scr_pr.left, scr_pr.top, vp_w, vp_h);
         pgpu::draw_cells_pass(
             gpu, screen.cur_col, screen.cur_row + row_off, cur_rgb, cur_mode, 0,
         );
-        draw_kitty_tier(gpu, store, [bor]draws, 1);
+        draw_kitty_tier(gpu, store, [bor]draws, 1, scr_pr.left, scr_pr.top, vp_w, vp_h);
         pgpu::draw_cells_pass(
             gpu, screen.cur_col, screen.cur_row + row_off, cur_rgb, cur_mode, 1,
         );
         draw_layers_and_borders_gpu(gpu, face, row_off, cfg, screen, scale_120, blink_on);
-        draw_kitty_tier(gpu, store, [bor]draws, 2);
+        draw_sized_spans_gpu(gpu, face, scr_pr, cw, ch, cfg, screen);
+        draw_kitty_tier(gpu, store, [bor]draws, 2, scr_pr.left, scr_pr.top, vp_w, vp_h);
     };
-    draw_sized_spans_gpu(gpu, face, scr_pr, cw, ch, cfg, screen);
     draw_extra_cursors_gpu(gpu, pr, cw, ch, row_off, cfg, screen, focused, blink_on);
     draw_s8_post_rects_gpu(gpu, pr, fb_w, fb_h, cw, ch, cols, rows, row_off, screen);
     if (toast_row >= 0 and toast_c1 >= toast_c0 and not has_bottom_bar) {

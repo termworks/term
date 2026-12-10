@@ -1,0 +1,349 @@
+// Comprehensive Kitty Graphics Protocol unit tests (transports, validation, placements, placeholders, animations, deletes, lifecycle).
+
+fun kg_b64_encode(bytes[bor]: vec[int]): str = {
+    var alpha: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    var ab: vec[u8] = .str_bytes(alpha);
+    var n: int = .len(bytes);
+    var[mut] out: vec[u8] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var b0: int = .bit_and(bytes[i], 255);
+        var has1: bol = i + 1 < n;
+        var has2: bol = i + 2 < n;
+        var b1: int = 0;
+        var b2: int = 0;
+        if (has1) { b1 = .bit_and(bytes[i + 1], 255); } else {};
+        if (has2) { b2 = .bit_and(bytes[i + 2], 255); } else {};
+        var c0: int = .shr(b0, 2);
+        var c1: int = .bit_or(.shl(.bit_and(b0, 3), 4), .shr(b1, 4));
+        var c2: int = .bit_or(.shl(.bit_and(b1, 15), 2), .shr(b2, 6));
+        var c3: int = .bit_and(b2, 63);
+        out.push(ab[c0]);
+        out.push(ab[c1]);
+        if (has1) { out.push(ab[c2]); } else { out.push(.narrow(61) || 0); };
+        if (has2) { out.push(ab[c3]); } else { out.push(.narrow(61) || 0); };
+        i = i + 3;
+    };
+    return .str_from_bytes(out);
+};
+
+fun kg_b64_str(s: str): str = {
+    var bs: vec[u8] = .str_bytes(s);
+    var[mut] ints: vec[int] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(bs)) {
+        ints.push(.widen(bs[i]));
+        i = i + 1;
+    };
+    return kg_b64_encode([bor]ints);
+};
+
+pro[] test_kitty_validation_and_chunks(): int = {
+    var[mut] bad: int = 0;
+    var esc: str = .byte_to_str(27);
+    var st: str = esc + "\\";
+
+    var[mut] s: grid::Screen = grid::new_screen(20, 6, 0xd8dee9, 0x0e1015);
+    s.set_pixel_size(160, 96, 8, 16);
+
+    // Unknown action rejected; unknown compression rejected.
+    s.replies = {};
+    var unk_a: vec[int] = sbytes(esc + "_Ga=x,i=1;" + st);
+    s.feed([bor]unk_a);
+    var rep_unk_a: str = bstr(s.replies);
+    s.replies = {};
+    var unk_o: vec[int] = sbytes(esc + "_Ga=t,f=32,s=1,v=1,o=x,i=2;/wAA/w==" + st);
+    s.feed([bor]unk_o);
+    var rep_unk_o: str = bstr(s.replies);
+    bad = bad + expect_true(
+        "Kitty rejects unknown action a=x and unknown compression o=x with EINVAL",
+        std::strn::contains(rep_unk_a, "EINVAL") and std::strn::contains(rep_unk_o, "EINVAL") and .len(s.kitty_main.images) == 0
+    );
+
+    // a=q validation: invalid format, i+I, bad PNG, truncated RGB fail; valid 1x1 RGB & empty probe succeed.
+    s.replies = {};
+    var q_bad_f: vec[int] = sbytes(esc + "_Ga=q,f=99,i=1;AAAA" + st);
+    s.feed([bor]q_bad_f);
+    var r_qbf: str = bstr(s.replies);
+    s.replies = {};
+    var q_bad_png: vec[int] = sbytes(esc + "_Ga=q,f=100,i=2;AAAA" + st);
+    s.feed([bor]q_bad_png);
+    var r_qbp: str = bstr(s.replies);
+    s.replies = {};
+    var q_ok_rgb: vec[int] = sbytes(esc + "_Ga=q,t=d,f=24,s=1,v=1,i=31;AAAA" + st);
+    s.feed([bor]q_ok_rgb);
+    var r_qok: str = bstr(s.replies);
+    s.replies = {};
+    var q_probe: vec[int] = sbytes(esc + "_Ga=q,i=7;" + st);
+    s.feed([bor]q_probe);
+    var r_qpr: str = bstr(s.replies);
+    bad = bad + expect_true(
+        "Kitty a=q validates format/PNG while allowing valid RGB and empty probe",
+        std::strn::contains(r_qbf, "EINVAL") and std::strn::contains(r_qbp, "EINVAL")
+        and std::strn::contains(r_qok, "i=31;OK") and std::strn::contains(r_qpr, "i=7;OK")
+    );
+
+    // Abandoned m=1 chunk recovered by a=d and CAN; continuation q=2 suppresses reply.
+    var img1: vec[int] = sbytes(esc + "_Ga=T,f=32,s=1,v=1,i=10,C=1;/wAA/w==" + st);
+    s.feed([bor]img1);
+    var ab_chunk: vec[int] = sbytes(esc + "_Ga=T,f=32,s=1,v=1,i=11,m=1;/wA" + st);
+    s.feed([bor]ab_chunk);
+    var del_after: vec[int] = sbytes(esc + "_Ga=d,d=A" + st);
+    s.feed([bor]del_after);
+    var rec_ok: bol = (not s.kitty_main.chunk_active) and .len(s.kitty_main.images) == 0;
+
+    s.replies = {};
+    var q_c1: vec[int] = sbytes(esc + "_Ga=t,f=32,s=1,v=1,i=12,m=1;/wA" + st);
+    var q_c2: vec[int] = sbytes(esc + "_Gm=0,q=2;A/w==" + st);
+    s.feed([bor]q_c1);
+    s.feed([bor]q_c2);
+    var cont_q_ok: bol = .len(s.replies) == 0 and .len(s.kitty_main.images) == 1;
+    bad = bad + expect_true(
+        "Kitty recovers from abandoned m=1 chunks and inherits q= on final chunk",
+        rec_ok and cont_q_ok
+    );
+
+    // Real file transport t=f with O=/S= and t=t temp security checks.
+    var tf_path: str = "/tmp/term-test-tty-graphics-protocol-unit.bin";
+    var tf_bytes: vec[u8] = {
+        .narrow(1) || 0, .narrow(2) || 0, .narrow(3) || 0, .narrow(4) || 0,
+        .narrow(255) || 0, .narrow(128) || 0, .narrow(64) || 0, .narrow(255) || 0,
+    };
+    var fh: int = std::fs::open_write(tf_path);
+    if (fh >= 0) {
+        var _w: int = std::fs::write_chunk(fh, tf_bytes);
+        var _cl: int = std::fs::close(fh);
+    } else {};
+    var b64_tf: str = kg_b64_str(tf_path);
+    s.take_gfx_ops();
+    s.replies = {};
+    var tf_cmd: vec[int] = sbytes(esc + "_Ga=t,t=f,f=32,s=1,v=1,O=4,S=4,i=20;" + b64_tf + st);
+    s.feed([bor]tf_cmd);
+    var tf_ops = s.take_gfx_ops();
+    var tf_ok: bol = std::strn::contains(bstr(s.replies), "i=20;OK")
+        and .len(tf_ops) == 1 and .len(tf_ops[0].payload) == 4
+        and tf_ops[0].payload[0] == 255 and tf_ops[0].payload[1] == 128 and tf_ops[0].payload[2] == 64;
+
+    s.replies = {};
+    var tt_cmd: vec[int] = sbytes(esc + "_Ga=t,t=t,f=32,s=1,v=1,O=4,S=4,i=21;" + b64_tf + st);
+    s.feed([bor]tt_cmd);
+    var tt_ops = s.take_gfx_ops();
+    var tt_ok: bol = std::strn::contains(bstr(s.replies), "i=21;OK")
+        and .len(tt_ops) == 2 and tt_ops[0].kind == kitty::GFX_OP_UNLINK_TEMP;
+    var _rm: int = .remove_file(tf_path);
+
+    // Reject //dev/null traversal and non-temp path with tty-graphics-protocol.
+    s.replies = {};
+    var bad_dev2: vec[int] = sbytes(esc + "_Ga=q,t=f,f=32,s=1,v=1,i=22;" + kg_b64_str("//dev/null") + st);
+    s.feed([bor]bad_dev2);
+    var r_dev2: str = bstr(s.replies);
+    bad = bad + expect_true(
+        "Kitty t=f/t=t handles O=/S= slices, queues temp unlink, and rejects //dev/null",
+        tf_ok and tt_ok and std::strn::contains(r_dev2, "EBADF")
+    );
+
+    // Provisional f=100,o=z dims sync updates both image and placement.
+    var[mut] pz: grid::Screen = grid::new_screen(20, 10, 0xd8dee9, 0x0e1015);
+    pz.set_pixel_size(160, 160, 8, 16);
+    var zpng: vec[int] = sbytes(esc + "_Ga=T,f=100,o=z,i=50,C=1;AA==" + st);
+    pz.feed([bor]zpng);
+    var sid50: int = pz.kitty_main.images[0].storage_id;
+    pz.sync_kitty_image_dims(sid50, 64, 32);
+    var pdraws = pz.resolve_kitty_draws(0, 0, 8, 16);
+    bad = bad + expect_true(
+        "Kitty f=100,o=z sync_kitty_image_dims upgrades provisional 1x1 to full 64x32",
+        pz.kitty_main.images[0].px_w == 64 and pz.kitty_main.images[0].px_h == 32
+        and .len(pdraws) == 1 and pdraws[0].dst_w == 64 and pdraws[0].dst_h == 32
+    );
+    return bad;
+};
+
+pro[] test_kitty_placements_placeholders_anim(): int = {
+    var[mut] bad: int = 0;
+    var esc: str = .byte_to_str(27);
+    var st: str = esc + "\\";
+
+    // Out-of-bounds crop emits 0 draws; explicit c=3,X=2 keeps span_cols=3; depth > 8 returns ETOODEEP.
+    var[mut] s: grid::Screen = grid::new_screen(20, 10, 0xd8dee9, 0x0e1015);
+    s.set_pixel_size(160, 160, 8, 16);
+    var oob: vec[int] = sbytes(
+        esc + "_Ga=t,f=32,s=1,v=1,i=1;/wAA/w==" + st +
+        esc + "_Ga=p,i=1,p=1,x=5,y=5,C=1" + st
+    );
+    s.feed([bor]oob);
+    var oob_draws = s.resolve_kitty_draws(0, 0, 8, 16);
+
+    s.cur_col = 0;
+    s.cur_row = 0;
+    var cx: vec[int] = sbytes(esc + "_Ga=p,i=1,p=2,c=3,r=1,X=2,C=0" + st);
+    s.feed([bor]cx);
+    var cx_ok: bol = s.cur_col == 3 and s.cur_row == 0;
+
+    // Build relative chain of depth 8 (p=10..17), then 9th child must fail with ETOODEEP.
+    var[mut] chain_str: str = esc + "_Ga=p,i=1,p=10,C=1" + st;
+    var[mut] k: int = 11;
+    loop (k <= 17) {
+        chain_str = chain_str + esc + "_Ga=p,i=1,p=" + std::fmt::int_to_str(k) + ",P=1,Q=" + std::fmt::int_to_str(k - 1) + ",H=1,V=0" + st;
+        k = k + 1;
+    };
+    var ch_b: vec[int] = sbytes(chain_str);
+    s.feed([bor]ch_b);
+    s.replies = {};
+    var ch_9: vec[int] = sbytes(esc + "_Ga=p,i=1,p=18,P=1,Q=17,H=1,V=0" + st);
+    s.feed([bor]ch_9);
+    var r_deep: str = bstr(s.replies);
+    s.replies = {};
+    var bad_q: vec[int] = sbytes(esc + "_Ga=p,i=1,p=19,Q=10" + st);
+    s.feed([bor]bad_q);
+    var r_bq: str = bstr(s.replies);
+    bad = bad + expect_true(
+        "Kitty handles OOB crop, explicit c/X span, ETOODEEP at depth 8, and Q-without-P",
+        .len(oob_draws) == 0 and cx_ok and std::strn::contains(r_deep, "ETOODEEP") and std::strn::contains(r_bq, "EINVAL")
+    );
+
+    // Unicode placeholder: default fg => invalid (fg=0), 3rd diacritic >=256 invalid, U=1 p=0 upserts, relative child of U=1 renders.
+    var ph: str = utf8_str_cp(0x10EEEE);
+    var d0: str = utf8_str_cp(0x0305);
+    var d1: str = utf8_str_cp(0x030D);
+    var[mut] u: grid::Screen = grid::new_screen(12, 5, 0xd8dee9, 0x0e1015);
+    u.set_pixel_size(96, 80, 8, 16);
+    var u_def: vec[int] = sbytes(esc + "[0m" + ph + d0 + d0);
+    u.feed([bor]u_def);
+    var def_runs = u.scan_placeholder_runs();
+    var c_bad_msb: vec[int] = { 0x10EEEE, 0x0305, 0x0305, 0x1D244 };
+    var dec_bad: kitty::PlaceholderCell = kitty::decode_placeholder_cell(42, 0, [bor]c_bad_msb, false, 0, 0, 0, 0);
+    // Explicit 1-diacritic cell must NOT inherit MSB from prev_id.
+    var c_no_inh: vec[int] = { 0x10EEEE, 0x030D };
+    var dec_no_inh: kitty::PlaceholderCell = kitty::decode_placeholder_cell(42, 0, [bor]c_no_inh, true, 16777216 + 42, 0, 0, 0);
+
+    var u_virt: vec[int] = sbytes(
+        esc + "[2;1H" +
+        esc + "_Ga=T,U=1,f=32,s=1,v=1,i=7,c=2,r=1;/wAA/w==" + st +
+        esc + "_Ga=p,U=1,i=7,c=3,r=1,z=2" + st +
+        esc + "_Ga=t,f=32,s=1,v=1,i=8;/wAA/w==" + st +
+        esc + "_Ga=p,i=8,p=1,P=7,Q=0,H=1,V=1,z=5" + st +
+        esc + "[38;2;0;0;7m" + ph + d0 + d0 + ph + ph + esc + "[0m"
+    );
+    u.feed([bor]u_virt);
+    var v_draws = u.resolve_kitty_draws(0, 0, 8, 16);
+    var v_upsert_ok: bol = .len(u.kitty_main.placements) == 2;
+    var v_child_ok: bol = .len(v_draws) == 2 and v_draws[0].is_virtual and v_draws[0].z_index == 2
+        and (not v_draws[1].is_virtual) and v_draws[1].image_id == 8 and v_draws[1].dst_x == 8 and v_draws[1].dst_y == 32;
+    bad = bad + expect_true(
+        "Kitty U+10EEEE rejects default fg & MSB>=256, avoids wrong MSB inherit, upserts p=0, renders relative child",
+        .len(def_runs) == 0 and (not dec_bad.valid) and dec_no_inh.valid and dec_no_inh.image_id == 42
+        and v_upsert_ok and v_child_ok
+    );
+
+    // Animations: a=a & a=c silent on OK, all-gapless no busy-spin, d=f nonexistent I= is no-op, MediaStore compose_frame pixels.
+    var[mut] a: grid::Screen = grid::new_screen(10, 4, 0xd8dee9, 0x0e1015);
+    var a1: vec[int] = sbytes(
+        esc + "_Ga=t,f=32,s=1,v=1,i=60;/wAA/w==" + st +
+        esc + "_Ga=f,i=60,f=32,s=1,v=1,z=-1;/wAA/w==" + st +
+        esc + "_Ga=f,i=60,r=1,f=32,s=1,v=1,z=-1;/wAA/w==" + st
+    );
+    a.feed([bor]a1);
+    a.replies = {};
+    var ac_ok_cmd: vec[int] = sbytes(
+        esc + "_Ga=c,i=60" + st +
+        esc + "_Ga=a,i=60,s=3" + st
+    );
+    a.feed([bor]ac_ok_cmd);
+    var silent_ok: bol = .len(a.replies) == 0;
+    var no_spin: bol = a.next_kitty_anim_ms(1000) < 0;
+
+    // d=f with nonexistent I=999 must NOT wipe image 60's extra frames.
+    var df_miss: vec[int] = sbytes(esc + "_Ga=d,d=f,I=999" + st);
+    a.feed([bor]df_miss);
+    var df_safe: bol = .len(a.kitty_main.images[0].frames) == 2;
+
+    // MediaStore compose_frame pixel check (red frame 1 composed over blue frame 2).
+    var[mut] ms: media::MediaStore = media::new_media_store();
+    var red_px: vec[u8] = { .narrow(255) || 0, .narrow(0) || 0, .narrow(0) || 0, .narrow(255) || 0 };
+    var blue_px: vec[u8] = { .narrow(0) || 0, .narrow(0) || 0, .narrow(255) || 0, .narrow(255) || 0 };
+    var _u1: int = ms.upload_rgba(1, 1, false, 1, 1, [bor]red_px, 0, 0, 0, 1, 0, 0);
+    var _u2: int = ms.upload_rgba(1, 2, false, 1, 1, [bor]blue_px, 0, 0, 0, 1, 0, 0);
+    var _cp: int = ms.compose_frame(1, 1, 2, 0, 0, 0, 0, 1, 1, 1);
+    var f2_rgba: vec[u8] = ms.frame_rgba(1, 2);
+    var[mut] r0: int = 0;
+    var[mut] b0: int = 255;
+    if (.len(f2_rgba) == 4) {
+        r0 = .widen(f2_rgba[0]);
+        b0 = .widen(f2_rgba[2]);
+    } else {};
+    var comp_px_ok: bol = .len(f2_rgba) == 4 and r0 == 255 and b0 == 0;
+    bad = bad + expect_true(
+        "Kitty a=a/a=c silent on OK, gapless no busy-spin, d=f safe on missing I=, compose_frame pixels match",
+        silent_ok and no_spin and df_safe and comp_px_ok
+    );
+    return bad;
+};
+
+pro[] test_kitty_lifecycle_and_clipping(): int = {
+    var[mut] bad: int = 0;
+    var esc: str = .byte_to_str(27);
+    var st: str = esc + "\\";
+
+    // Reflow, ED 3 in alt screen, ED 22 with sb_cap=0, set_scrollback_cap(0), viewport clipping.
+    var[mut] s: grid::Screen = grid::new_screen(10, 4, 0xd8dee9, 0x0e1015);
+    s.set_pixel_size(80, 64, 8, 16);
+    var fill_sb: vec[int] = sbytes("L1\r\nL2\r\nL3\r\nL4\r\nL5\r\nL6\r\n");
+    s.feed([bor]fill_sb);
+    var old_sb: int = s.sb_rows;
+    var place_live: vec[int] = sbytes(esc + "[1;1H" + esc + "_Ga=T,f=32,s=1,v=1,c=1,r=2,i=1,C=1;/wAA/w==" + st);
+    s.feed([bor]place_live);
+    // Enter alt screen and run ED 3 (ESC[3J]); returning to main screen must keep placement at row 0.
+    var alt_ed3: vec[int] = sbytes(esc + "[?1049h" + esc + "[3J" + esc + "[?1049l");
+    s.feed([bor]alt_ed3);
+    var ed3_draws = s.resolve_kitty_draws(10, 20, 8, 16);
+    var ed3_ok: bol = old_sb > 0 and s.sb_rows == 0 and .len(ed3_draws) == 1 and ed3_draws[0].dst_y == 20;
+
+    // Viewport clipping: placement scrolled 1 row above viewport clips dst_y to pad_top and crops src_y/src_h.
+    var d_off: kitty::KittyResolvedDraw = {
+        storage_id = 1, frame_idx = 1, src_x = 0, src_y = 0, src_w = 16, src_h = 32,
+        dst_x = 10, dst_y = 4, dst_w = 16, dst_h = 32, z_index = 0, image_id = 1, placement_id = 0, is_virtual = false,
+    };
+    var clipped: kitty::KittyResolvedDraw = kitty::clip_draw_to_viewport(d_off, 10, 20, 80, 64);
+    var clip_ok: bol = clipped.dst_y == 20 and clipped.dst_h == 16 and clipped.src_y == 16 and clipped.src_h == 16;
+
+    // ED 22 when sb_cap == 0 clears visible placements.
+    s.set_scrollback_cap(0);
+    var ed22: vec[int] = sbytes(esc + "[22J");
+    s.feed([bor]ed22);
+    var ed22_ok: bol = .len(s.kitty_main.placements) == 0;
+
+    // Uppercase d=C cascades child placement deletion and prunes child's unreferenced image.
+    var[mut] cs2: grid::Screen = grid::new_screen(10, 4, 0xd8dee9, 0x0e1015);
+    cs2.set_pixel_size(80, 64, 8, 16);
+    var casc: vec[int] = sbytes(
+        esc + "[1;1H" +
+        esc + "_Ga=T,f=32,s=1,v=1,i=40,p=1,C=1;/wAA/w==" + st +
+        esc + "_Ga=t,f=32,s=1,v=1,i=41;/wAA/w==" + st +
+        esc + "_Ga=p,i=41,p=1,P=40,Q=1,H=1,V=0" + st +
+        esc + "_Ga=d,d=C" + st
+    );
+    cs2.feed([bor]casc);
+    var casc_prune_ok: bol = .len(cs2.kitty_main.placements) == 0 and .len(cs2.kitty_main.images) == 0;
+
+    // d=I with specific nonexistent p= does not delete unplaced image.
+    var unp: vec[int] = sbytes(
+        esc + "_Ga=t,f=32,s=1,v=1,i=70;/wAA/w==" + st +
+        esc + "_Ga=d,d=I,i=70,p=5" + st
+    );
+    cs2.feed([bor]unp);
+    var unp_ok: bol = .len(cs2.kitty_main.images) == 1 and cs2.kitty_main.images[0].id == 70;
+
+    bad = bad + expect_true(
+        "Kitty lifecycle (alt ED 3, ED 22 sb_cap=0, viewport clip, uppercase cascade prune, d=I+p) works",
+        ed3_ok and clip_ok and ed22_ok and casc_prune_ok and unp_ok
+    );
+    return bad;
+};
+
+pro[] run_kitty_graphics_tests(): int = {
+    var[mut] bad: int = 0;
+    bad = bad + test_kitty_validation_and_chunks();
+    bad = bad + test_kitty_placements_placeholders_anim();
+    bad = bad + test_kitty_lifecycle_and_clipping();
+    return bad;
+};

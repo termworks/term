@@ -56,12 +56,18 @@ pro (KittyState[mut, bor])evict_lru_for(need_bytes: int, protect_storage_id: int
         var n: int = .len(imgs);
         var[mut] victim: int = 0 - 1;
         var[mut] best_tick: int = 0;
+        var[mut] best_placed: bol = true;
         var[mut] i: int = 0;
         loop (i < n) {
             if (imgs[i].storage_id != protect_storage_id) {
-                if (victim < 0 or imgs[i].lru_tick < best_tick) {
+                var has_p: bol = self.image_has_placements(imgs[i].id);
+                var better: bol = (victim < 0)
+                    or (best_placed and not has_p)
+                    or ((has_p == best_placed) and imgs[i].lru_tick < best_tick);
+                if (better) {
                     victim = i;
                     best_tick = imgs[i].lru_tick;
+                    best_placed = has_p;
                 } else {};
             } else {};
             i = i + 1;
@@ -80,6 +86,41 @@ pro (KittyState[mut, bor])evict_lru_for(need_bytes: int, protect_storage_id: int
         self.delete_image_at(victim);
     };
     return;
+};
+
+pro[exp] (KittyState[mut, bor])sync_image_dims(storage_id: int, real_w: int, real_h: int): bol = {
+    if (storage_id <= 0 or real_w < 1 or real_h < 1) { return false; } else {};
+    var imgs: vec[KittyImage] = self.images;
+    var[mut] idx: int = 0 - 1;
+    var[mut] i: int = 0;
+    loop (i < .len(imgs)) {
+        if (imgs[i].storage_id == storage_id) { idx = i; break; } else {};
+        i = i + 1;
+    };
+    if (idx < 0) { return false; } else {};
+    var[mut] img: KittyImage = imgs[idx];
+    if (not img.provisional_dims and img.px_w == real_w and img.px_h == real_h) { return false; } else {};
+    var old_w: int = img.px_w;
+    var old_h: int = img.px_h;
+    var new_bs: int = real_w * real_h * 4 * .max(1, .len(img.frames));
+    self.total_bytes = .max(0, self.total_bytes - img.byte_size) + new_bs;
+    img.px_w = real_w;
+    img.px_h = real_h;
+    img.provisional_dims = false;
+    img.byte_size = new_bs;
+    self.images[idx] = img;
+    var pls: vec[KittyPlacement] = self.placements;
+    var[mut] pi: int = 0;
+    loop (pi < .len(pls)) {
+        var[mut] pl: KittyPlacement = pls[pi];
+        if (pl.image_id == img.id and pl.src_x == 0 and pl.src_y == 0 and pl.src_w == old_w and pl.src_h == old_h) {
+            pl.src_w = real_w;
+            pl.src_h = real_h;
+            self.placements[pi] = pl;
+        } else {};
+        pi = pi + 1;
+    };
+    return true;
 };
 
 pro (KittyState[mut, bor])alloc_auto_id(): int = {
@@ -190,10 +231,18 @@ pro (KittyState[mut, bor])handle_transmit(
             next_storage_id = next_storage_id,
         };
     } else {};
+    if (.len(cmd.comp) > 0 and cmd.comp != "z") {
+        return {
+            reply = format_reply(cmd.quiet, cmd.img_id, cmd.img_num, cmd.pid, 0, "EINVAL:unsupported compression", false),
+            dirty = false, move_cursor = false, placed_cols = 0, placed_rows = 0, need_scroll = 0,
+            next_storage_id = next_storage_id,
+        };
+    } else {};
 
     var[mut] w: int = cmd.s_w;
     var[mut] h: int = cmd.v_h;
     var is_z: bol = cmd.comp == "z";
+    var[mut] prov_dims: bol = false;
     if (cmd.fmt == 100) {
         if (not is_z) {
             var ihdr: PngDims = parse_png_ihdr(data);
@@ -208,8 +257,8 @@ pro (KittyState[mut, bor])handle_transmit(
                 };
             };
         } else {
-            if (w <= 0) { w = 1; } else {};
-            if (h <= 0) { h = 1; } else {};
+            if (w <= 0) { w = 1; prov_dims = true; } else {};
+            if (h <= 0) { h = 1; prov_dims = true; } else {};
         };
     } else {
         if (w < 1 or h < 1 or w > 16384 or h > 16384) {
@@ -241,9 +290,11 @@ pro (KittyState[mut, bor])handle_transmit(
     } else {};
 
     var[mut] img_id: int = cmd.img_id;
+    var[mut] replaced_placed: bol = false;
     if (img_id > 0) {
         var old_idx: int = self.find_image_idx(img_id);
         if (old_idx >= 0) {
+            replaced_placed = self.image_has_placements(img_id);
             self.remove_placements_of(img_id);
             self.delete_image_at(old_idx);
         } else {};
@@ -261,6 +312,7 @@ pro (KittyState[mut, bor])handle_transmit(
         storage_id = sid,
         px_w = w,
         px_h = h,
+        provisional_dims = prov_dims,
         byte_size = byte_size,
         lru_tick = self.lru_clock,
         frames = { { gap_ms = 40 } },
@@ -304,7 +356,7 @@ pro (KittyState[mut, bor])handle_transmit(
     if (cmd.img_id > 0 or cmd.img_num > 0) { out_id = img_id; } else {};
     return {
         reply = format_reply(cmd.quiet, out_id, cmd.img_num, 0, 0, "OK", false),
-        dirty = false,
+        dirty = replaced_placed,
         move_cursor = false,
         placed_cols = 0,
         placed_rows = 0,
