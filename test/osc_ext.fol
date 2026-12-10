@@ -120,7 +120,7 @@ pro[] run_osc_ext_tests(): int = {
     // Phase 2: OSC 1335 multi-layer cell compositing.
     var[mut] ls: grid::Screen = grid::new_screen(20, 6, 0xfbf3f9, 0x120c10);
     ext_feed([mut, bor]ls, esc + "]1335;ask" + st);
-    bad = bad + expect_true("osc1335 ask replies caps", ext_reply_str([mut, bor]ls) == (esc + "]1335;have;1;max=15,pin,vis,alpha,offset,stream" + st));
+    bad = bad + expect_true("osc1335 ask replies caps", ext_reply_str([mut, bor]ls) == (esc + "]1335;have;1;max=15,pin,vis,alpha,offset,stream,select" + st));
 
     // Overstrike '-' on layer 0 with '|' on layer 1 without erasing layer 0.
     ls.move_to(5, 2);
@@ -494,6 +494,69 @@ pro[] run_osc_ext_tests(): int = {
     bad = bad + expect_true(
         "osc1335 supports positional layer shorthand for use and clear",
         pos_put_ok and .len(ls_s.visible_layer_cells(false, 0 - 1)) == 0
+    );
+
+    // OSC 1335 select (non-stacking > 20 switches), stream ox/oy, and unified OSC 1331 opacity sync.
+    var[mut] fl_s: grid::Screen = grid::new_screen(20, 4, 0xeeeeee, 0x101010);
+    var[mut] sw_i: int = 0;
+    loop (sw_i < 24) {
+        ext_feed([mut, bor]fl_s, esc + "]1335;select;2;fa=80;ba=10;ox=2;oy=-1" + st + esc + "]1335;select;0" + st);
+        sw_i = sw_i + 1;
+    };
+    ext_feed([mut, bor]fl_s, esc + "]1331;use;fg=70" + st + "A");
+    ext_feed([mut, bor]fl_s, esc + "]1335;select;2;fa=90;ba=0;ox=3;oy=2" + st + esc + "[1;1H|");
+    ext_feed([mut, bor]fl_s, esc + "]1335;select;ox=-1;oy=4" + st + esc + "[1;2H/");
+    ext_feed([mut, bor]fl_s, esc + "]1331;use;fg=40;bg=20" + st + esc + "[1;3HX" + esc + "]1331;end" + st + esc + "[1;4HY");
+    ext_feed([mut, bor]fl_s, esc + "]1331;select;fg=55" + st + esc + "[1;5HZ" + esc + "]1335;select;0" + st + esc + "[1;6HB");
+    var fl_cells: vec[grid::VisibleLayerCell] = fl_s.visible_layer_cells(false, 0 - 1);
+    var[mut] ok_sel_c0: bol = false;
+    var[mut] ok_sel_c1: bol = false;
+    var[mut] ok_sel_c2: bol = false;
+    var[mut] ok_sel_c3: bol = false;
+    var[mut] ok_sel_c4: bol = false;
+    var[mut] fci: int = 0;
+    loop (fci < .len(fl_cells)) {
+        var fc: grid::VisibleLayerCell = fl_cells[fci];
+        if (fc.col == 0 and fc.cp == 124 and fc.ox == 3 and fc.oy == 2 and fc.fg_a_u8 == 230 and fc.bg_a_u8 == 0) { ok_sel_c0 = true; } else {};
+        if (fc.col == 1 and fc.cp == 47 and fc.ox == (0 - 1) and fc.oy == 4 and fc.fg_a_u8 == 230) { ok_sel_c1 = true; } else {};
+        if (fc.col == 2 and fc.cp == 88 and fc.fg_a_u8 == 102 and fc.bg_a_u8 == 51) { ok_sel_c2 = true; } else {};
+        if (fc.col == 3 and fc.cp == 89 and fc.fg_a_u8 == 230 and fc.bg_a_u8 == 0) { ok_sel_c3 = true; } else {};
+        if (fc.col == 4 and fc.cp == 90 and fc.fg_a_u8 == 140 and fc.bg_a_u8 == 0) { ok_sel_c4 = true; } else {};
+        fci = fci + 1;
+    };
+    var base_b: grid::Cell = fl_s.cell_at(5, 0);
+    bad = bad + expect_true(
+        "osc1335 select avoids stack limit, streams ox/oy, and syncs osc1331 opacity per layer",
+        .len(fl_s.layer_stack) == 0 and ok_sel_c0 and ok_sel_c1 and ok_sel_c2 and ok_sel_c3 and ok_sel_c4
+        and base_b.cp == 66 and grid::color_meta_fg_trans(base_b.color_meta) == 30
+    );
+
+    // OSC 1335 use/end preserves and restores stream ox/oy across nested layers.
+    var[mut] ux_s: grid::Screen = grid::new_screen(10, 2, 0xeeeeee, 0x101010);
+    ext_feed([mut, bor]ux_s, esc + "]1335;use;1;ox=2;oy=3" + st + "A" + esc + "]1335;use;2;ox=-2;oy=-1" + st + "B" + esc + "]1335;end" + st + "C" + esc + "]1335;end" + st);
+    var uxc: vec[grid::VisibleLayerCell] = ux_s.visible_layer_cells(false, 0 - 1);
+    var[mut] ux_ok: int = 0;
+    var[mut] uxi: int = 0;
+    loop (uxi < .len(uxc)) {
+        var u: grid::VisibleLayerCell = uxc[uxi];
+        if (u.cp == 65 and u.layer == 1 and u.ox == 2 and u.oy == 3) { ux_ok = ux_ok + 1; } else {};
+        if (u.cp == 66 and u.layer == 2 and u.ox == (0 - 2) and u.oy == (0 - 1)) { ux_ok = ux_ok + 1; } else {};
+        if (u.cp == 67 and u.layer == 1 and u.ox == 2 and u.oy == 3) { ux_ok = ux_ok + 1; } else {};
+        uxi = uxi + 1;
+    };
+    bad = bad + expect_true(
+        "osc1335 use/end pushes and restores stream ox/oy offsets",
+        ux_ok == 3 and ux_s.active_layer == 0 and ux_s.active_layer_ox == 0 and ux_s.active_layer_oy == 0
+    );
+
+    // OSC 1330 select switches palette namespace without pushing onto stack.
+    var[mut] nsel: grid::Screen = grid::new_screen(10, 2, 0xeeeeee, 0x101010);
+    ext_feed([mut, bor]nsel, esc + "]1330;set;4;c1=#123456" + st + esc + "]1330;select;4" + st + esc + "[31mR" + esc + "]1330;select;0" + st);
+    var nrc: grid::Cell = nsel.cell_at(0, 0);
+    bad = bad + expect_true(
+        "osc1330 select switches namespace without pushing stack",
+        .len(nsel.ns_pal.stack) == 0 and nsel.ns_pal.cur_ns == 0
+        and nsel.resolve_cell_fg_ns(nrc.fg, nrc.flags, nrc.color_meta, false, 0 - 1) == 0x123456
     );
 
     return bad;
