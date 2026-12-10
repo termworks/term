@@ -857,3 +857,187 @@ fun[exp] format_osc1338_have(allow_text: bol, use_bel: bol): str = {
     if (allow_text) { caps = caps + ",text"; } else {};
     return .byte_to_str(27) + "]1338;have;1;" + caps + osc_term(use_bel);
 };
+
+// OSC 1332 stretch lines parser.
+
+con[exp] STR_CMD_NONE: int = 0;
+con[exp] STR_CMD_ASK: int = 1;
+con[exp] STR_CMD_BEGIN: int = 2;
+con[exp] STR_CMD_FILL: int = 3;
+con[exp] STR_CMD_END: int = 4;
+
+typ[exp] Osc1332Cmd: rec = {
+    kind: int,
+    cps: vec[int],
+};
+
+fun is_stretch_glyph_allowed(cp: int): bol = {
+    if (cp >= 0x20 and cp <= 0x7E) { return true; } else {};
+    if (cp >= 0xA0 and cp <= 0xFF) { return true; } else {};
+    if (cp >= 0x2000 and cp <= 0x206F) { return true; } else {};
+    if (cp >= 0x2190 and cp <= 0x21FF) { return true; } else {};
+    if (cp >= 0x2500 and cp <= 0x25FF) { return true; } else {};
+    return false;
+};
+
+fun[exp] parse_osc1332(body: str): Osc1332Cmd = {
+    var parts: vec[str] = split_by(body, ";");
+    var n: int = .len(parts);
+    if (n == 0) { return { kind = STR_CMD_NONE, cps = {} }; } else {};
+    var verb: str = ascii_lower(std::strn::trim(parts[0]));
+    if (verb == "ask") { return { kind = STR_CMD_ASK, cps = {} }; } else {};
+    if (verb == "begin") { return { kind = STR_CMD_BEGIN, cps = {} }; } else {};
+    if (verb == "end") { return { kind = STR_CMD_END, cps = {} }; } else {};
+    if (verb == "fill" and n >= 2) {
+        var cps: vec[int] = decode_utf8_cps(parts[1]);
+        var cn: int = .len(cps);
+        if (cn < 1 or cn > 8) { return { kind = STR_CMD_NONE, cps = {} }; } else {};
+        var[mut] i: int = 0;
+        loop (i < cn) {
+            if (not is_stretch_glyph_allowed(cps[i])) {
+                return { kind = STR_CMD_NONE, cps = {} };
+            } else {};
+            i = i + 1;
+        };
+        return { kind = STR_CMD_FILL, cps = cps };
+    } else {};
+    return { kind = STR_CMD_NONE, cps = {} };
+};
+
+fun[exp] format_osc1332_have(use_bel: bol): str = {
+    return .byte_to_str(27) + "]1332;have;1" + osc_term(use_bel);
+};
+
+// OSC 1333 lifecycle status parser.
+
+con[exp] LC_CMD_NONE: int = 0;
+con[exp] LC_CMD_HAVE: int = 1;
+con[exp] LC_CMD_SET: int = 2;
+con[exp] LC_CMD_CLEAR: int = 3;
+
+con[exp] LC_IDLE: int = 0;
+con[exp] LC_WORKING: int = 1;
+con[exp] LC_BLOCKED: int = 2;
+con[exp] LC_DONE: int = 3;
+
+typ[exp] Osc1333Cmd: rec = {
+    kind: int,
+    status: int,
+    note: str,
+};
+
+fun parse_lifecycle_status(s: str): int = {
+    var low: str = ascii_lower(std::strn::trim(s));
+    if (low == "idle" or low == "clear" or low == "none") { return LC_IDLE; } else {};
+    if (low == "working" or low == "busy" or low == "running") { return LC_WORKING; } else {};
+    if (low == "blocked" or low == "waiting" or low == "input") { return LC_BLOCKED; } else {};
+    if (low == "done" or low == "finished" or low == "ready") { return LC_DONE; } else {};
+    return 0 - 1;
+};
+
+fun sanitize_status_note(raw: str): str = {
+    var bs: vec[u8] = .str_bytes(raw);
+    var n: int = .min(.len(bs), 160);
+    var[mut] out: vec[u8] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var b: int = .widen(bs[i]);
+        if (b >= 32 and b != 127) { out.push(bs[i]); } else {};
+        i = i + 1;
+    };
+    return .str_from_bytes(out);
+};
+
+fun[exp] parse_osc1333(body: str): Osc1333Cmd = {
+    if (.len(body) == 0) { return { kind = LC_CMD_NONE, status = LC_IDLE, note = "" }; } else {};
+    var sep1: int = std::strn::find(body, ";");
+    var[mut] tok0: str = body;
+    var[mut] rest1: str = "";
+    if (sep1 >= 0) {
+        tok0 = std::strn::sub(body, 0, sep1);
+        rest1 = std::strn::sub(body, sep1 + 1, .len(body) - sep1 - 1);
+    } else {};
+    var low0: str = ascii_lower(std::strn::trim(tok0));
+    if (low0 == "have" or low0 == "ask") {
+        return { kind = LC_CMD_HAVE, status = LC_IDLE, note = "" };
+    } else {};
+    if (low0 == "clear") {
+        return { kind = LC_CMD_CLEAR, status = LC_IDLE, note = "" };
+    } else {};
+    if (low0 == "set") {
+        var sep2: int = std::strn::find(rest1, ";");
+        var[mut] st_tok: str = rest1;
+        var[mut] note_s: str = "";
+        if (sep2 >= 0) {
+            st_tok = std::strn::sub(rest1, 0, sep2);
+            note_s = std::strn::sub(rest1, sep2 + 1, .len(rest1) - sep2 - 1);
+        } else {};
+        var sv: int = parse_lifecycle_status(st_tok);
+        if (sv < 0) { return { kind = LC_CMD_NONE, status = LC_IDLE, note = "" }; } else {};
+        return { kind = LC_CMD_SET, status = sv, note = sanitize_status_note(note_s) };
+    } else {};
+    var sh: int = parse_lifecycle_status(low0);
+    if (sh >= 0) {
+        return { kind = LC_CMD_SET, status = sh, note = sanitize_status_note(rest1) };
+    } else {};
+    return { kind = LC_CMD_NONE, status = LC_IDLE, note = "" };
+};
+
+fun[exp] format_osc1333_have(use_bel: bol): str = {
+    return .byte_to_str(27) + "]1333;have;1" + osc_term(use_bel);
+};
+
+// OSC 1334 extensible semantic event bus parser.
+
+con[exp] EV_CMD_NONE: int = 0;
+con[exp] EV_CMD_HAVE: int = 1;
+con[exp] EV_CMD_EVENT: int = 2;
+
+typ[exp] Osc1334Cmd: rec = {
+    kind: int,
+    topic: str,
+    payload: str,
+};
+
+fun is_valid_ev_topic(topic: str): bol = {
+    var bs: vec[u8] = .str_bytes(topic);
+    var n: int = .len(bs);
+    if (n == 0 or n > 64) { return false; } else {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var b: int = .widen(bs[i]);
+        var ok: bol = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+        or b == 95 or b == 45 or b == 46;
+        if (not ok) { return false; } else {};
+        i = i + 1;
+    };
+    return true;
+};
+
+fun[exp] parse_osc1334(body: str): Osc1334Cmd = {
+    if (.len(body) == 0) { return { kind = EV_CMD_NONE, topic = "", payload = "" }; } else {};
+    var low: str = ascii_lower(std::strn::trim(body));
+    if (low == "have" or low == "ask") {
+        return { kind = EV_CMD_HAVE, topic = "", payload = "" };
+    } else {};
+    var sep1: int = std::strn::find(body, ";");
+    if (sep1 < 0) { return { kind = EV_CMD_NONE, topic = "", payload = "" }; } else {};
+    var verb: str = ascii_lower(std::strn::sub(body, 0, sep1));
+    if (verb != "event") { return { kind = EV_CMD_NONE, topic = "", payload = "" }; } else {};
+    var rest: str = std::strn::sub(body, sep1 + 1, .len(body) - sep1 - 1);
+    var sep2: int = std::strn::find(rest, ";");
+    if (sep2 < 0) { return { kind = EV_CMD_NONE, topic = "", payload = "" }; } else {};
+    var topic: str = std::strn::sub(rest, 0, sep2);
+    var payload: str = std::strn::sub(rest, sep2 + 1, .len(rest) - sep2 - 1);
+    if (not is_valid_ev_topic(topic)) { return { kind = EV_CMD_NONE, topic = "", payload = "" }; } else {};
+    var plen: int = .len(payload);
+    if (plen < 2 or plen > 4096) { return { kind = EV_CMD_NONE, topic = "", payload = "" }; } else {};
+    if (not std::strn::starts_with(payload, "{") or not std::strn::ends_with(payload, "}")) {
+        return { kind = EV_CMD_NONE, topic = "", payload = "" };
+    } else {};
+    return { kind = EV_CMD_EVENT, topic = topic, payload = payload };
+};
+
+fun[exp] format_osc1334_have(use_bel: bol): str = {
+    return .byte_to_str(27) + "]1334;have;1" + osc_term(use_bel);
+};

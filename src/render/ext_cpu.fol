@@ -1,0 +1,342 @@
+// CPU software fallback compositing for OSC 1335 layers and OSC 1336 borders.
+
+fun cpu_blend_rgb_u8(src: int, dst: int, a: int): int = {
+    if (a <= 0) { return dst; } else {};
+    if (a >= 255) { return src; } else {};
+    var sr: int = .bit_and(.shr(src, 16), 255);
+    var sg: int = .bit_and(.shr(src, 8), 255);
+    var sb: int = .bit_and(src, 255);
+    var dr: int = .bit_and(.shr(dst, 16), 255);
+    var dg: int = .bit_and(.shr(dst, 8), 255);
+    var db: int = .bit_and(dst, 255);
+    var inv: int = 255 - a;
+    var r: int = (sr * a + dr * inv + 127) / 255;
+    var g: int = (sg * a + dg * inv + 127) / 255;
+    var b: int = (sb * a + db * inv + 127) / 255;
+    return .shl(r, 16) + .shl(g, 8) + b;
+};
+
+pro mmap_draw_border_edge(
+    map: int,
+    stride: int,
+    fb_w: int,
+    fb_h: int,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    horiz: bol,
+    style: int,
+    rgba: int,
+    dst_bg: int,
+): non = {
+    var a: int = .bit_and(.shr(rgba, 24), 255);
+    if (a <= 0 or w <= 0 or h <= 0) { return; } else {};
+    var rgb: int = cpu_blend_rgb_u8(.bit_and(rgba, 0xFFFFFF), dst_bg, a);
+    var xrgb: int = app::rgb_to_xrgb(rgb);
+    if (style == 0) {
+        mmap_fill_rect_clamped(map, stride, fb_w, fb_h, x, y, w, h, xrgb);
+        return;
+    } else {};
+    if (style == 3) {
+        if (horiz) {
+            mmap_fill_rect_clamped(map, stride, fb_w, fb_h, x, y, w, 1, xrgb);
+            if (h >= 3) {
+                mmap_fill_rect_clamped(map, stride, fb_w, fb_h, x, y + h - 1, w, 1, xrgb);
+            } else {};
+        } else {
+            mmap_fill_rect_clamped(map, stride, fb_w, fb_h, x, y, 1, h, xrgb);
+            if (w >= 3) {
+                mmap_fill_rect_clamped(map, stride, fb_w, fb_h, x + w - 1, y, 1, h, xrgb);
+            } else {};
+        };
+        return;
+    } else {};
+    var[mut] period: int = 6;
+    var[mut] on_len: int = 4;
+    if (style == 2) { period = 2; on_len = 1; } else {};
+    if (horiz) {
+        var[mut] dx: int = 0;
+        loop (dx < w) {
+            var seg: int = .min(on_len, w - dx);
+            mmap_fill_rect_clamped(map, stride, fb_w, fb_h, x + dx, y, seg, h, xrgb);
+            dx = dx + period;
+        };
+    } else {
+        var[mut] dy: int = 0;
+        loop (dy < h) {
+            var seg: int = .min(on_len, h - dy);
+            mmap_fill_rect_clamped(map, stride, fb_w, fb_h, x, y + dy, w, seg, xrgb);
+            dy = dy + period;
+        };
+    };
+    return;
+};
+
+pro mmap_draw_cell_border(
+    map: int,
+    stride: int,
+    fb_w: int,
+    fb_h: int,
+    px: int,
+    py: int,
+    cw: int,
+    ch: int,
+    b: grid::VisibleCellBorder,
+    dst_bg: int,
+): non = {
+    if (b.w_t > 0) { mmap_draw_border_edge(map, stride, fb_w, fb_h, px, py, cw, .min(b.w_t, ch), true, b.s_t, b.rgba_t, dst_bg); } else {};
+    if (b.w_b > 0) { var bh: int = .min(b.w_b, ch); mmap_draw_border_edge(map, stride, fb_w, fb_h, px, py + ch - bh, cw, bh, true, b.s_b, b.rgba_b, dst_bg); } else {};
+    if (b.w_l > 0) { mmap_draw_border_edge(map, stride, fb_w, fb_h, px, py, .min(b.w_l, cw), ch, false, b.s_l, b.rgba_l, dst_bg); } else {};
+    if (b.w_r > 0) { var rw: int = .min(b.w_r, cw); mmap_draw_border_edge(map, stride, fb_w, fb_h, px + cw - rw, py, rw, ch, false, b.s_r, b.rgba_r, dst_bg); } else {};
+    return;
+};
+
+pro draw_ext_mmap_ft(
+    map: int,
+    stride: int,
+    fb_w: int,
+    fb_h: int,
+    pr: app::PadRect,
+    cw: int,
+    ch: int,
+    cfg: app::Config,
+    screen[bor]: grid::Screen,
+    atlas[bor]: FontAtlas,
+    face[mut, bor]: pfont::FontFace,
+): non = {
+    if (not screen.has_visible_layers() and not screen.has_visible_borders()) { return; } else {};
+    var lcells: vec[grid::VisibleLayerCell] = screen.visible_layer_cells(cfg.bold_is_bright, cfg.bold_color);
+    var borders: vec[grid::VisibleCellBorder] = screen.visible_cell_borders(120);
+    var nl: int = .len(lcells);
+    var nb: int = .len(borders);
+    if (nl == 0 and nb == 0) { return; } else {};
+    var[mut] layer: int = 0;
+    loop (layer < grid::MAX_LAYERS) {
+        if (layer > 0) {
+            var[mut] i: int = 0;
+            loop (i < nl) {
+                var lc: grid::VisibleLayerCell = lcells[i];
+                if (lc.layer == layer) {
+                    var px: int = app::cell_x(lc.col, pr.left, cw) + lc.ox;
+                    var py: int = app::cell_y(lc.vis_row, pr.top, ch) + lc.oy;
+                    var base_cell: grid::Cell = screen.cell_at(lc.col, lc.vis_row);
+                    var[mut] eff_bg: int = screen.resolve_cell_bg_blended(base_cell);
+                    if (lc.bg_a_u8 > 0) {
+                        eff_bg = cpu_blend_rgb_u8(lc.bg_rgb, eff_bg, lc.bg_a_u8);
+                        mmap_fill_rect_clamped(map, stride, fb_w, fb_h, px, py, cw, ch, app::rgb_to_xrgb(eff_bg));
+                    } else {};
+                    if (lc.fg_a_u8 > 0 and lc.cp > 32) {
+                        var eff_fg: int = cpu_blend_rgb_u8(lc.fg_rgb, eff_bg, lc.fg_a_u8);
+                        var bold: bol = .bit_and(lc.flags, grid::FLAG_BOLD) != 0;
+                        var italic: bol = .bit_and(lc.flags, grid::FLAG_ITALIC) != 0;
+                        if (not italic and lc.cp >= 32 and lc.cp <= 126) {
+                            var gidx: int = lc.cp - 32;
+                            if (bold) {
+                                mmap_blit_alpha_clamped(map, stride, fb_w, fb_h, px, py, cw, ch, atlas.bold_u8[gidx], eff_fg, eff_bg);
+                            } else {
+                                mmap_blit_alpha_clamped(map, stride, fb_w, fb_h, px, py, cw, ch, atlas.regular_u8[gidx], eff_fg, eff_bg);
+                            };
+                        } else {
+                            var[mut] st: int = 0;
+                            if (bold) { st = .bit_or(st, 1); } else {};
+                            if (italic) { st = .bit_or(st, 2); } else {};
+                            var rr: pfont::RasterResult = pfont::rasterize_cell(face, lc.cp, st, cw, ch, false, false);
+                            if (rr.kind == pfont::GLYPH_MONO and .len(rr.mono) >= cw * ch) {
+                                mmap_blit_alpha_clamped(map, stride, fb_w, fb_h, px, py, cw, ch, rr.mono, eff_fg, eff_bg);
+                            } else {};
+                        };
+                    } else {};
+                } else {};
+                i = i + 1;
+            };
+        } else {};
+        var[mut] bi: int = 0;
+        loop (bi < nb) {
+            var b: grid::VisibleCellBorder = borders[bi];
+            if (b.layer == layer) {
+                var px: int = app::cell_x(b.col, pr.left, cw);
+                var py: int = app::cell_y(b.vis_row, pr.top, ch);
+                var base_cell: grid::Cell = screen.cell_at(b.col, b.vis_row);
+                var dst_bg: int = screen.resolve_cell_bg_blended(base_cell);
+                mmap_draw_cell_border(map, stride, fb_w, fb_h, px, py, cw, ch, b, dst_bg);
+            } else {};
+            bi = bi + 1;
+        };
+        layer = layer + 1;
+    };
+    return;
+};
+
+pro draw_ext_mmap(
+    map: int,
+    stride: int,
+    fb_w: int,
+    fb_h: int,
+    pr: app::PadRect,
+    cw: int,
+    ch: int,
+    cfg: app::Config,
+    screen[bor]: grid::Screen,
+    atlas[bor]: FontAtlas,
+): non = {
+    if (not screen.has_visible_layers() and not screen.has_visible_borders()) { return; } else {};
+    var lcells: vec[grid::VisibleLayerCell] = screen.visible_layer_cells(cfg.bold_is_bright, cfg.bold_color);
+    var borders: vec[grid::VisibleCellBorder] = screen.visible_cell_borders(120);
+    var nl: int = .len(lcells);
+    var nb: int = .len(borders);
+    if (nl == 0 and nb == 0) { return; } else {};
+    var reg: vec[vec[int]] = atlas.regular;
+    var bld: vec[vec[int]] = atlas.bold;
+    var bm: font::BitmapFont = atlas.fallback;
+    var[mut] layer: int = 0;
+    loop (layer < grid::MAX_LAYERS) {
+        if (layer > 0) {
+            var[mut] i: int = 0;
+            loop (i < nl) {
+                var lc: grid::VisibleLayerCell = lcells[i];
+                if (lc.layer == layer) {
+                    var px: int = app::cell_x(lc.col, pr.left, cw) + lc.ox;
+                    var py: int = app::cell_y(lc.vis_row, pr.top, ch) + lc.oy;
+                    var base_cell: grid::Cell = screen.cell_at(lc.col, lc.vis_row);
+                    var[mut] eff_bg: int = screen.resolve_cell_bg_blended(base_cell);
+                    if (lc.bg_a_u8 > 0) {
+                        eff_bg = cpu_blend_rgb_u8(lc.bg_rgb, eff_bg, lc.bg_a_u8);
+                        mmap_fill_rect_clamped(map, stride, fb_w, fb_h, px, py, cw, ch, app::rgb_to_xrgb(eff_bg));
+                    } else {};
+                    if (lc.fg_a_u8 > 0 and lc.cp > 32) {
+                        var eff_fg: int = cpu_blend_rgb_u8(lc.fg_rgb, eff_bg, lc.fg_a_u8);
+                        var bold: bol = .bit_and(lc.flags, grid::FLAG_BOLD) != 0;
+                        var alpha: vec[int] = lookup_glyph_vecs([bor]reg, [bor]bld, [bor]bm, cw, ch, lc.cp, bold);
+                        mmap_blit_alpha_clamped(map, stride, fb_w, fb_h, px, py, cw, ch, ints_to_u8([bor]alpha), eff_fg, eff_bg);
+                    } else {};
+                } else {};
+                i = i + 1;
+            };
+        } else {};
+        var[mut] bi: int = 0;
+        loop (bi < nb) {
+            var b: grid::VisibleCellBorder = borders[bi];
+            if (b.layer == layer) {
+                var px: int = app::cell_x(b.col, pr.left, cw);
+                var py: int = app::cell_y(b.vis_row, pr.top, ch);
+                var base_cell: grid::Cell = screen.cell_at(b.col, b.vis_row);
+                var dst_bg: int = screen.resolve_cell_bg_blended(base_cell);
+                mmap_draw_cell_border(map, stride, fb_w, fb_h, px, py, cw, ch, b, dst_bg);
+            } else {};
+            bi = bi + 1;
+        };
+        layer = layer + 1;
+    };
+    return;
+};
+
+pro kms_draw_border_edge(
+    kms[mut, bor]: pkms::KmsSession,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    horiz: bol,
+    style: int,
+    rgba: int,
+    dst_bg: int,
+): non = {
+    var a: int = .bit_and(.shr(rgba, 24), 255);
+    if (a <= 0 or w <= 0 or h <= 0) { return; } else {};
+    var rgb: int = cpu_blend_rgb_u8(.bit_and(rgba, 0xFFFFFF), dst_bg, a);
+    if (style == 0) {
+        pkms::fill_rect(kms, x, y, w, h, rgb);
+        return;
+    } else {};
+    if (style == 3) {
+        if (horiz) {
+            pkms::fill_rect(kms, x, y, w, 1, rgb);
+            if (h >= 3) { pkms::fill_rect(kms, x, y + h - 1, w, 1, rgb); } else {};
+        } else {
+            pkms::fill_rect(kms, x, y, 1, h, rgb);
+            if (w >= 3) { pkms::fill_rect(kms, x + w - 1, y, 1, h, rgb); } else {};
+        };
+        return;
+    } else {};
+    var[mut] period: int = 6;
+    var[mut] on_len: int = 4;
+    if (style == 2) { period = 2; on_len = 1; } else {};
+    if (horiz) {
+        var[mut] dx: int = 0;
+        loop (dx < w) {
+            pkms::fill_rect(kms, x + dx, y, .min(on_len, w - dx), h, rgb);
+            dx = dx + period;
+        };
+    } else {
+        var[mut] dy: int = 0;
+        loop (dy < h) {
+            pkms::fill_rect(kms, x, y + dy, w, .min(on_len, h - dy), rgb);
+            dy = dy + period;
+        };
+    };
+    return;
+};
+
+pro draw_ext_kms(
+    kms[mut, bor]: pkms::KmsSession,
+    pr: app::PadRect,
+    cw: int,
+    ch: int,
+    cfg: app::Config,
+    screen[bor]: grid::Screen,
+    atlas[bor]: FontAtlas,
+): non = {
+    if (not screen.has_visible_layers() and not screen.has_visible_borders()) { return; } else {};
+    var lcells: vec[grid::VisibleLayerCell] = screen.visible_layer_cells(cfg.bold_is_bright, cfg.bold_color);
+    var borders: vec[grid::VisibleCellBorder] = screen.visible_cell_borders(120);
+    var nl: int = .len(lcells);
+    var nb: int = .len(borders);
+    if (nl == 0 and nb == 0) { return; } else {};
+    var reg: vec[vec[int]] = atlas.regular;
+    var bld: vec[vec[int]] = atlas.bold;
+    var bm: font::BitmapFont = atlas.fallback;
+    var[mut] layer: int = 0;
+    loop (layer < grid::MAX_LAYERS) {
+        if (layer > 0) {
+            var[mut] i: int = 0;
+            loop (i < nl) {
+                var lc: grid::VisibleLayerCell = lcells[i];
+                if (lc.layer == layer) {
+                    var px: int = app::cell_x(lc.col, pr.left, cw) + lc.ox;
+                    var py: int = app::cell_y(lc.vis_row, pr.top, ch) + lc.oy;
+                    var base_cell: grid::Cell = screen.cell_at(lc.col, lc.vis_row);
+                    var[mut] eff_bg: int = screen.resolve_cell_bg_blended(base_cell);
+                    if (lc.bg_a_u8 > 0) {
+                        eff_bg = cpu_blend_rgb_u8(lc.bg_rgb, eff_bg, lc.bg_a_u8);
+                        pkms::fill_rect(kms, px, py, cw, ch, eff_bg);
+                    } else {};
+                    if (lc.fg_a_u8 > 0 and lc.cp > 32) {
+                        var eff_fg: int = cpu_blend_rgb_u8(lc.fg_rgb, eff_bg, lc.fg_a_u8);
+                        var bold: bol = .bit_and(lc.flags, grid::FLAG_BOLD) != 0;
+                        var alpha: vec[int] = lookup_glyph_vecs([bor]reg, [bor]bld, [bor]bm, cw, ch, lc.cp, bold);
+                        pkms::blit_alpha(kms, px, py, cw, ch, alpha, eff_fg, eff_bg);
+                    } else {};
+                } else {};
+                i = i + 1;
+            };
+        } else {};
+        var[mut] bi: int = 0;
+        loop (bi < nb) {
+            var b: grid::VisibleCellBorder = borders[bi];
+            if (b.layer == layer) {
+                var px: int = app::cell_x(b.col, pr.left, cw);
+                var py: int = app::cell_y(b.vis_row, pr.top, ch);
+                var base_cell: grid::Cell = screen.cell_at(b.col, b.vis_row);
+                var dst_bg: int = screen.resolve_cell_bg_blended(base_cell);
+                if (b.w_t > 0) { kms_draw_border_edge(kms, px, py, cw, .min(b.w_t, ch), true, b.s_t, b.rgba_t, dst_bg); } else {};
+                if (b.w_b > 0) { var bh: int = .min(b.w_b, ch); kms_draw_border_edge(kms, px, py + ch - bh, cw, bh, true, b.s_b, b.rgba_b, dst_bg); } else {};
+                if (b.w_l > 0) { kms_draw_border_edge(kms, px, py, .min(b.w_l, cw), ch, false, b.s_l, b.rgba_l, dst_bg); } else {};
+                if (b.w_r > 0) { var rw: int = .min(b.w_r, cw); kms_draw_border_edge(kms, px + cw - rw, py, rw, ch, false, b.s_r, b.rgba_r, dst_bg); } else {};
+            } else {};
+            bi = bi + 1;
+        };
+        layer = layer + 1;
+    };
+    return;
+};

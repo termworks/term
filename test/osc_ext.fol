@@ -352,5 +352,104 @@ pro[] run_osc_ext_tests(): int = {
         and std::strn::contains(qbig, "err=too_large")
     );
 
+    // Phase 5: OSC 1332 stretch lines, OSC 1333 lifecycle, OSC 1334 semantic events, TERM_EXT_OSC, Lua config.
+    var[mut] ss: grid::Screen = grid::new_screen(20, 6, 0xeeeeee, 0x101010);
+    ext_feed([mut, bor]ss, esc + "]1332;ask" + st);
+    bad = bad + expect_true("osc1332 ask replies have", ext_reply_str([mut, bor]ss) == (esc + "]1332;have;1" + st));
+
+    // Stretch line with 2 fill points: "AB" (2) + fill1("-") + "CD" (2) + fill2(".") + "EF" (2) => 14 free => 7 + 7.
+    ext_feed([mut, bor]ss, esc + "]1332;begin" + st + "AB" + esc + "]1332;fill;-" + st + "CD" + esc + "]1332;fill;." + st + "EF" + esc + "]1332;end" + st);
+    var row0_20: str = ss.row_plain_text(0);
+    bad = bad + expect_true(
+        "osc1332 expands multi-fill line to 20 cols",
+        row0_20 == "AB-------CD.......EF"
+    );
+
+    // Odd free space distributes remainder to leftmost fill (cols=11 => 5 free => 3 + 2).
+    ss.resize(11, 6);
+    var row0_11: str = ss.row_plain_text(0);
+    bad = bad + expect_true(
+        "osc1332 reflows narrower without wrapping and gives remainder to leftmost fill",
+        row0_11 == "AB---CD..EF" and ss.row_plain_text(1) == ""
+    );
+
+    // Growing wider re-expands cleanly from stored StretchItems (cols=15 => 9 free => 5 + 4).
+    ss.resize(15, 6);
+    bad = bad + expect_true(
+        "osc1332 reflows wider cleanly",
+        ss.row_plain_text(0) == "AB-----CD....EF"
+    );
+
+    // LF auto-closes an open stretch line and multi-char pattern repeats.
+    ss.move_to(0, 1);
+    ext_feed([mut, bor]ss, esc + "]1332;begin" + st + "[" + esc + "]1332;fill;=-" + st + "]\n");
+    bad = bad + expect_true(
+        "osc1332 LF auto-closes and repeats multi-char fill pattern",
+        not ss.stretch_is_open() and ss.row_plain_text(1) == "[=-=-=-=-=-=-=]"
+    );
+
+    // OSC 1333 lifecycle status: ask, set, aliases, note sanitization, attention, clear.
+    ext_feed([mut, bor]ss, esc + "]1333;ask" + st);
+    bad = bad + expect_true("osc1333 ask replies have", ext_reply_str([mut, bor]ss) == (esc + "]1333;have;1" + st));
+    ext_feed([mut, bor]ss, esc + "]1333;busy;compiling;foo" + st);
+    bad = bad + expect_true(
+        "osc1333 maps busy alias to working without attention",
+        ss.lifecycle.status == osc::LC_WORKING and ss.lifecycle.note == "compiling;foo" and not ss.lifecycle.attention
+    );
+    ext_feed([mut, bor]ss, esc + "]1333;set;waiting;approve deploy" + st);
+    bad = bad + expect_true(
+        "osc1333 maps waiting to blocked with attention",
+        ss.lifecycle.status == osc::LC_BLOCKED and ss.lifecycle.note == "approve deploy" and ss.lifecycle.attention
+    );
+    ss.clear_lifecycle_attention();
+    ext_feed([mut, bor]ss, esc + "]1333;clear" + st);
+    bad = bad + expect_true(
+        "osc1333 clear resets lifecycle to idle",
+        ss.lifecycle.status == osc::LC_IDLE and .len(ss.lifecycle.note) == 0 and not ss.lifecycle.attention
+    );
+
+    // OSC 1334 semantic event bus: ask, valid JSON events, invalid rejection, ring cap.
+    ext_feed([mut, bor]ss, esc + "]1334;ask" + st);
+    bad = bad + expect_true("osc1334 ask replies have", ext_reply_str([mut, bor]ss) == (esc + "]1334;have;1" + st));
+    ext_feed([mut, bor]ss, esc + "]1334;event;trek;{\"path\":\"/tmp\"}" + st);
+    ext_feed([mut, bor]ss, esc + "]1334;event;bad topic;{\"x\":1}" + st);
+    ext_feed([mut, bor]ss, esc + "]1334;event;cmd;not-json" + st);
+    var evs: vec[grid::SemanticEvent] = ss.take_semantic_events();
+    bad = bad + expect_true(
+        "osc1334 queues valid semantic events and rejects malformed topic or JSON",
+        .len(evs) == 1 and evs[0].topic == "trek" and evs[0].payload == "{\"path\":\"/tmp\"}"
+    );
+
+    // Ring buffer caps at MAX_SEMANTIC_EVENTS (32).
+    var[mut] ei: int = 0;
+    loop (ei < 40) {
+        ext_feed([mut, bor]ss, esc + "]1334;event;cmd;{\"n\":" + std::fmt::int_to_str(ei) + "}" + st);
+        ei = ei + 1;
+    };
+    var evs_cap: vec[grid::SemanticEvent] = ss.take_semantic_events();
+    bad = bad + expect_true(
+        "osc1334 ring caps at 32 newest events",
+        .len(evs_cap) == grid::MAX_SEMANTIC_EVENTS and evs_cap[0].payload == "{\"n\":8}"
+    );
+
+    // TERM_EXT_OSC env var is advertised by pty_env_overrides.
+    var penv: vec[str] = app::pty_env_overrides();
+    var[mut] has_ext_env: bol = false;
+    var[mut] pi: int = 0;
+    loop (pi < .len(penv)) {
+        if (penv[pi] == "TERM_EXT_OSC=1330:1,1331:2,1332:1,1333:1,1334:1,1335:1,1336:1,1338:1") {
+            has_ext_env = true;
+        } else {};
+        pi = pi + 1;
+    };
+    bad = bad + expect_true("pty_env_overrides advertises TERM_EXT_OSC", has_ext_env);
+
+    // Lua prelude exposes term.cell_layers and term.borders helpers.
+    var pre_src: str = lapi::live_api_prelude_src();
+    bad = bad + expect_true(
+        "lua prelude defines term.cell_layers and term.borders",
+        std::strn::contains(pre_src, "M.cell_layers = {") and std::strn::contains(pre_src, "M.borders = {")
+    );
+
     return bad;
 };

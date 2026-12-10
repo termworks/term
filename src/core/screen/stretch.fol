@@ -1,0 +1,447 @@
+// OSC 1332 stretch lines: dynamic width fill points surviving resize and scrollback.
+
+con[exp] MAX_STRETCH_ROWS: int = 256;
+con[exp] MAX_STRETCH_PATTERNS: int = 64;
+
+typ[exp] StretchItem: rec = {
+    is_fill: bol,
+    pat_id: int,
+    cell: Cell,
+};
+
+typ[exp] StretchRow: rec = {
+    abs_row: int,
+    items: vec[StretchItem],
+};
+
+typ[exp] StretchState: rec = {
+    open: bol,
+    saved_autowrap: bol,
+    open_row: int,
+    open_items: vec[StretchItem],
+    patterns: vec[vec[int]],
+    rows: vec[StretchRow],
+};
+
+fun[exp] new_stretch_state(): StretchState = {
+    return {
+        open = false,
+        saved_autowrap = true,
+        open_row = 0,
+        open_items = {},
+        patterns = {},
+        rows = {},
+    };
+};
+
+fun stretch_pats_eq(a[bor]: vec[int], b[bor]: vec[int]): bol = {
+    if (.len(a) != .len(b)) { return false; } else {};
+    var[mut] i: int = 0;
+    loop (i < .len(a)) {
+        if (a[i] != b[i]) { return false; } else {};
+        i = i + 1;
+    };
+    return true;
+};
+
+pro (StretchState[mut, bor])intern_pattern(cps[bor]: vec[int]): int = {
+    var n: int = .len(self.patterns);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (stretch_pats_eq([bor]self.patterns[i], cps)) { return i; } else {};
+        i = i + 1;
+    };
+    if (n >= MAX_STRETCH_PATTERNS) { return 0 - 1; } else {};
+    var[mut] copy: vec[int] = {};
+    var[mut] k: int = 0;
+    loop (k < .len(cps)) { copy.push(cps[k]); k = k + 1; };
+    self.patterns.push(copy);
+    return n;
+};
+
+fun expand_stretch_cells(
+    items[bor]: vec[StretchItem],
+    patterns[bor]: vec[vec[int]],
+    cols: int,
+    blank: Cell,
+): vec[Cell] = {
+    var[mut] out: vec[Cell] = {};
+    var ni: int = .len(items);
+    var[mut] content_w: int = 0;
+    var[mut] n_fills: int = 0;
+    var[mut] i: int = 0;
+    loop (i < ni) {
+        if (items[i].is_fill) {
+            n_fills = n_fills + 1;
+        } else {
+            if (.bit_and(items[i].cell.flags, FLAG_WIDE_LEAD) != 0) {
+                content_w = content_w + 2;
+            } else {
+                content_w = content_w + 1;
+            };
+        };
+        i = i + 1;
+    };
+    var free_w: int = .max(0, cols - content_w);
+    var[mut] base_share: int = 0;
+    var[mut] rem_share: int = 0;
+    if (n_fills > 0) {
+        base_share = free_w / n_fills;
+        rem_share = free_w % n_fills;
+    } else {};
+
+    var[mut] fill_idx: int = 0;
+    var[mut] col: int = 0;
+    var[mut] k: int = 0;
+    loop (k < ni and col < cols) {
+        var it: StretchItem = items[k];
+        if (it.is_fill) {
+            var[mut] share: int = base_share;
+            if (fill_idx < rem_share) { share = share + 1; } else {};
+            fill_idx = fill_idx + 1;
+            if (share > 0 and it.pat_id >= 0 and it.pat_id < .len(patterns)) {
+                var pat: vec[int] = patterns[it.pat_id];
+                var plen: int = .len(pat);
+                if (plen > 0) {
+                    var[mut] fi: int = 0;
+                    loop (fi < share and col < cols) {
+                        var[mut] c: Cell = it.cell;
+                        c.cp = pat[fi % plen];
+                        out.push(c);
+                        col = col + 1;
+                        fi = fi + 1;
+                    };
+                } else {};
+            } else {};
+        } else {
+            var is_w: bol = .bit_and(it.cell.flags, FLAG_WIDE_LEAD) != 0;
+            if (is_w) {
+                if (col + 2 <= cols) {
+                    out.push(it.cell);
+                    var[mut] tail: Cell = it.cell;
+                    tail.cp = 32;
+                    tail.flags = .bit_or(.bit_and(it.cell.flags, .bit_not(FLAG_WIDE_LEAD)), FLAG_WIDE_TAIL);
+                    out.push(tail);
+                    col = col + 2;
+                } else {
+                    break;
+                };
+            } else {
+                out.push(it.cell);
+                col = col + 1;
+            };
+        };
+        k = k + 1;
+    };
+    loop (col < cols) {
+        out.push(blank);
+        col = col + 1;
+    };
+    return out;
+};
+
+pro (Screen[mut, bor])write_stretch_row_live(vis_row: int, items[bor]: vec[StretchItem], patterns[bor]: vec[vec[int]]): non = {
+    if (vis_row < 0 or vis_row >= self.rows) { return; } else {};
+    var cols: int = self.cols;
+    var blank: Cell = blank_cell(self.default_fg, self.default_bg);
+    var expanded: vec[Cell] = expand_stretch_cells(items, patterns, cols, blank);
+    var pr: int = self.phys_row(vis_row);
+    var base: int = pr * cols;
+    var[mut] c: int = 0;
+    loop (c < cols) {
+        self.cells[base + c] = expanded[c];
+        c = c + 1;
+    };
+    self.wrapped[pr] = 0;
+    self.dirty[vis_row] = 1;
+    return;
+};
+
+pro (Screen[mut, bor])stretch_store_row(abs_row: int, items: vec[StretchItem]): non = {
+    var[mut] st: StretchState = self.stretch_main;
+    if (self.in_alt) { st = self.stretch_alt; } else {};
+    var[mut] next: vec[StretchRow] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(st.rows)) {
+        if (st.rows[i].abs_row != abs_row) { next.push(st.rows[i]); } else {};
+        i = i + 1;
+    };
+    if (.len(next) >= MAX_STRETCH_ROWS) {
+        var[mut] trimmed: vec[StretchRow] = {};
+        var[mut] ti: int = 1;
+        loop (ti < .len(next)) { trimmed.push(next[ti]); ti = ti + 1; };
+        next = trimmed;
+    } else {};
+    next.push({ abs_row = abs_row, items = items });
+    st.rows = next;
+    if (self.in_alt) { self.stretch_alt = st; } else { self.stretch_main = st; };
+    return;
+};
+
+pro (Screen[mut, bor])stretch_finish_open(): non = {
+    var[mut] is_open: bol = false;
+    var[mut] saved_aw: bol = true;
+    var[mut] o_row: int = 0;
+    var[mut] o_items: vec[StretchItem] = {};
+    var[mut] pats: vec[vec[int]] = {};
+    if (self.in_alt) {
+        is_open = self.stretch_alt.open;
+        saved_aw = self.stretch_alt.saved_autowrap;
+        o_row = self.stretch_alt.open_row;
+        o_items = self.stretch_alt.open_items;
+        pats = self.stretch_alt.patterns;
+        self.stretch_alt.open = false;
+        self.stretch_alt.open_items = {};
+    } else {
+        is_open = self.stretch_main.open;
+        saved_aw = self.stretch_main.saved_autowrap;
+        o_row = self.stretch_main.open_row;
+        o_items = self.stretch_main.open_items;
+        pats = self.stretch_main.patterns;
+        self.stretch_main.open = false;
+        self.stretch_main.open_items = {};
+    };
+    if (not is_open) { return; } else {};
+    self.auto_wrap = saved_aw;
+    self.write_stretch_row_live(o_row, [bor]o_items, [bor]pats);
+    var abs_r: int = self.layer_base_abs() + o_row;
+    self.stretch_store_row(abs_r, o_items);
+    self.cur_col = .max(0, self.cols - 1);
+    self.wrap_next = false;
+    return;
+};
+
+fun[exp] (Screen[bor])stretch_is_open(): bol = {
+    if (self.in_alt) { return self.stretch_alt.open; } else {};
+    return self.stretch_main.open;
+};
+
+pro[exp] (Screen[mut, bor])stretch_put_char(cp: int): non = {
+    var w: int = char_width(cp);
+    if (w == 0) { return; } else {};
+    var[mut] fl: int = self.cur_flags;
+    if (self.char_protected) { fl = .bit_or(fl, FLAG_PROTECTED); } else {};
+    if (self.cur_fg_idx >= 0 and self.cur_fg_idx <= 7) {
+        fl = .bit_or(fl, FLAG_FG_ANSI8 + .shl(self.cur_fg_idx, FLAG_FG_IDX_SHIFT));
+    } else {};
+    if (w == 2) { fl = .bit_or(fl, FLAG_WIDE_LEAD); } else {};
+    var c: Cell = {
+        cp = cp, fg = self.cur_fg, bg = self.cur_bg, flags = fl,
+        ul_color = self.cur_ul_color, cluster_id = 0, link_id = self.cur_link_id,
+        color_meta = self.cur_color_meta(),
+    };
+    var it: StretchItem = { is_fill = false, pat_id = 0 - 1, cell = c };
+    if (self.in_alt) {
+        self.stretch_alt.open_items.push(it);
+    } else {
+        self.stretch_main.open_items.push(it);
+    };
+    return;
+};
+
+pro (Screen[mut, bor])apply_osc1332(body: str): non = {
+    var cmd: osc::Osc1332Cmd = osc::parse_osc1332(body);
+    if (cmd.kind == osc::STR_CMD_NONE) { return; } else {};
+    if (cmd.kind == osc::STR_CMD_ASK) {
+        self.push_reply(osc::format_osc1332_have(self.osc_term_bel));
+        return;
+    } else {};
+    if (cmd.kind == osc::STR_CMD_BEGIN) {
+        if (self.stretch_is_open()) { self.stretch_finish_open(); } else {};
+        var saved_aw: bol = self.auto_wrap;
+        self.auto_wrap = false;
+        self.wrap_next = false;
+        if (self.in_alt) {
+            self.stretch_alt.open = true;
+            self.stretch_alt.saved_autowrap = saved_aw;
+            self.stretch_alt.open_row = self.cur_row;
+            self.stretch_alt.open_items = {};
+        } else {
+            self.stretch_main.open = true;
+            self.stretch_main.saved_autowrap = saved_aw;
+            self.stretch_main.open_row = self.cur_row;
+            self.stretch_main.open_items = {};
+        };
+        return;
+    } else {};
+    if (cmd.kind == osc::STR_CMD_FILL) {
+        if (not self.stretch_is_open()) { return; } else {};
+        var cps: vec[int] = cmd.cps;
+        var[mut] pid: int = 0 - 1;
+        if (self.in_alt) {
+            pid = self.stretch_alt.intern_pattern([bor]cps);
+        } else {
+            pid = self.stretch_main.intern_pattern([bor]cps);
+        };
+        if (pid < 0) { return; } else {};
+        var[mut] fl: int = self.cur_flags;
+        if (self.cur_fg_idx >= 0 and self.cur_fg_idx <= 7) {
+            fl = .bit_or(fl, FLAG_FG_ANSI8 + .shl(self.cur_fg_idx, FLAG_FG_IDX_SHIFT));
+        } else {};
+        var fc: Cell = {
+            cp = 32, fg = self.cur_fg, bg = self.cur_bg, flags = fl,
+            ul_color = self.cur_ul_color, cluster_id = 0, link_id = self.cur_link_id,
+            color_meta = self.cur_color_meta(),
+        };
+        var it: StretchItem = { is_fill = true, pat_id = pid, cell = fc };
+        if (self.in_alt) {
+            self.stretch_alt.open_items.push(it);
+        } else {
+            self.stretch_main.open_items.push(it);
+        };
+        return;
+    } else {};
+    if (cmd.kind == osc::STR_CMD_END) {
+        self.stretch_finish_open();
+    } else {};
+    return;
+};
+
+pro (Screen[mut, bor])stretch_relayout_visible(): non = {
+    var[mut] st: StretchState = self.stretch_main;
+    var[mut] base_abs: int = self.sb_rows;
+    if (self.in_alt) { st = self.stretch_alt; base_abs = 0; } else {};
+    var nr: int = .len(st.rows);
+    if (nr == 0) { return; } else {};
+    var cols: int = self.cols;
+    var blank: Cell = blank_cell(self.default_fg, self.default_bg);
+    var[mut] i: int = 0;
+    loop (i < nr) {
+        var sr: StretchRow = st.rows[i];
+        var vr: int = sr.abs_row - base_abs;
+        if (vr >= 0 and vr < self.rows) {
+            self.write_stretch_row_live(vr, [bor]sr.items, [bor]st.patterns);
+        } else {
+            if (not self.in_alt and sr.abs_row >= 0 and sr.abs_row < self.sb_rows and self.sb_cols == cols) {
+                var ring_n: int = .max(1, .len(self.sb_wrapped));
+                var phys: int = (self.sb_head + sr.abs_row) % ring_n;
+                var off: int = phys * self.sb_cols;
+                var expanded: vec[Cell] = expand_stretch_cells([bor]sr.items, [bor]st.patterns, cols, blank);
+                var[mut] c: int = 0;
+                loop (c < cols and off + c < .len(self.sb_cells)) {
+                    self.sb_cells[off + c] = expanded[c];
+                    c = c + 1;
+                };
+            } else {};
+        };
+        i = i + 1;
+    };
+    return;
+};
+
+pro (Screen[mut, bor])stretch_on_scroll_up(top: int, bottom: int, count: int, push_sb: bol): non = {
+    if (count <= 0) { return; } else {};
+    if (push_sb and not self.in_alt and top == 0 and bottom == self.rows - 1) { return; } else {};
+    var base_abs: int = self.layer_base_abs();
+    var[mut] st: StretchState = self.stretch_main;
+    if (self.in_alt) { st = self.stretch_alt; } else {};
+    if (.len(st.rows) == 0) { return; } else {};
+    var[mut] next: vec[StretchRow] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(st.rows)) {
+        var[mut] sr: StretchRow = st.rows[i];
+        var vr: int = sr.abs_row - base_abs;
+        if (vr >= top and vr <= bottom) {
+            if (vr - count >= top) { sr.abs_row = sr.abs_row - count; next.push(sr); } else {};
+        } else {
+            next.push(sr);
+        };
+        i = i + 1;
+    };
+    st.rows = next;
+    if (self.in_alt) { self.stretch_alt = st; } else { self.stretch_main = st; };
+    return;
+};
+
+pro (Screen[mut, bor])stretch_on_scroll_down(top: int, bottom: int, count: int): non = {
+    if (count <= 0) { return; } else {};
+    var base_abs: int = self.layer_base_abs();
+    var[mut] st: StretchState = self.stretch_main;
+    if (self.in_alt) { st = self.stretch_alt; } else {};
+    if (.len(st.rows) == 0) { return; } else {};
+    var[mut] next: vec[StretchRow] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(st.rows)) {
+        var[mut] sr: StretchRow = st.rows[i];
+        var vr: int = sr.abs_row - base_abs;
+        if (vr >= top and vr <= bottom) {
+            if (vr + count <= bottom) { sr.abs_row = sr.abs_row + count; next.push(sr); } else {};
+        } else {
+            next.push(sr);
+        };
+        i = i + 1;
+    };
+    st.rows = next;
+    if (self.in_alt) { self.stretch_alt = st; } else { self.stretch_main = st; };
+    return;
+};
+
+pro (Screen[mut, bor])stretch_on_scrollback_drop(dropped: int): non = {
+    if (dropped <= 0 or .len(self.stretch_main.rows) == 0) { return; } else {};
+    var[mut] st: StretchState = self.stretch_main;
+    var[mut] next: vec[StretchRow] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(st.rows)) {
+        var[mut] sr: StretchRow = st.rows[i];
+        sr.abs_row = sr.abs_row - dropped;
+        if (sr.abs_row >= 0) { next.push(sr); } else {};
+        i = i + 1;
+    };
+    st.rows = next;
+    self.stretch_main = st;
+    return;
+};
+
+pro (Screen[mut, bor])stretch_on_erase_row(vis_row: int): non = {
+    var abs_r: int = self.layer_base_abs() + vis_row;
+    var[mut] st: StretchState = self.stretch_main;
+    if (self.in_alt) { st = self.stretch_alt; } else {};
+    if (.len(st.rows) == 0) { return; } else {};
+    var[mut] next: vec[StretchRow] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(st.rows)) {
+        if (st.rows[i].abs_row != abs_r) { next.push(st.rows[i]); } else {};
+        i = i + 1;
+    };
+    st.rows = next;
+    if (self.in_alt) { self.stretch_alt = st; } else { self.stretch_main = st; };
+    return;
+};
+
+fun stretch_find_row_idx(rows[bor]: vec[StretchRow], abs_row: int): int = {
+    var n: int = .len(rows);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (rows[i].abs_row == abs_row) { return i; } else {};
+        i = i + 1;
+    };
+    return 0 - 1;
+};
+
+pro (Screen[mut, bor])stretch_on_erase_display(mode: int): non = {
+    if (mode == 3) {
+        if (not self.in_alt and self.sb_rows > 0) {
+            self.stretch_on_scrollback_drop(self.sb_rows);
+        } else {};
+        return;
+    } else {};
+    var base_abs: int = self.layer_base_abs();
+    var[mut] st: StretchState = self.stretch_main;
+    if (self.in_alt) { st = self.stretch_alt; } else {};
+    if (.len(st.rows) == 0) { return; } else {};
+    var[mut] next: vec[StretchRow] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(st.rows)) {
+        var sr: StretchRow = st.rows[i];
+        var vr: int = sr.abs_row - base_abs;
+        var[mut] drop: bol = false;
+        if (mode == 2 and vr >= 0 and vr < self.rows) { drop = true; } else {};
+        if (mode == 0 and vr > self.cur_row and vr < self.rows) { drop = true; } else {};
+        if (mode == 1 and vr >= 0 and vr < self.cur_row) { drop = true; } else {};
+        if (not drop) { next.push(sr); } else {};
+        i = i + 1;
+    };
+    st.rows = next;
+    if (self.in_alt) { self.stretch_alt = st; } else { self.stretch_main = st; };
+    return;
+};
