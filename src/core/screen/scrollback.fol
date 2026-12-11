@@ -112,12 +112,14 @@ pro[exp] (Screen[mut, bor])set_scrollback_cap(lines: int): non = {
         if (self.sb_rows > 0) {
             self.kitty_main.on_erase_display(3, self.sb_rows, self.rows, self.cell_w, self.cell_h, false);
         } else {};
+        var old_lu: vec[int] = self.sb_cold.live_used;
         self.sb_cells = {};
         self.sb_wrapped = {};
         self.sb_rows = 0;
         self.sb_head = 0;
         self.sb_hot_rows = 0;
         self.sb_cold = new_cold_scrollback();
+        self.sb_cold.live_used = old_lu;
         self.view_offset = 0;
     } else {};
     return;
@@ -130,6 +132,7 @@ pro (Screen[mut, bor])push_scrollback_rows(count: int): non = {
         if (self.sb_rows > 0) {
             self.kitty_main.on_erase_display(3, self.sb_rows, self.rows, self.cell_w, self.cell_h, false);
         } else {};
+        var old_lu: vec[int] = self.sb_cold.live_used;
         self.sb_cells = {};
         self.sb_wrapped = {};
         self.sb_cols = cols;
@@ -137,6 +140,7 @@ pro (Screen[mut, bor])push_scrollback_rows(count: int): non = {
         self.sb_head = 0;
         self.sb_hot_rows = 0;
         self.sb_cold = new_cold_scrollback();
+        self.sb_cold.live_used = old_lu;
         self.view_offset = 0;
         self.prompt_marks = {};
     } else {};
@@ -145,11 +149,13 @@ pro (Screen[mut, bor])push_scrollback_rows(count: int): non = {
     var[mut] sb_hot_rows: int = self.sb_hot_rows;
     var[mut] sb_head: int = self.sb_head;
     var rows_to_push: int = .min(count, self.rows);
+    var def_blank: Cell = blank_cell(self.default_fg, self.default_bg);
     var[mut] dropped: int = 0;
     var[mut] r: int = 0;
     loop (r < rows_to_push) {
         var pr: int = self.phys_row(r);
         var src: int = pr * cols;
+        var u_src: int = self.live_used_at(pr);
         var[mut] wflag: int = 0;
         if (pr < .len(self.wrapped)) { wflag = self.wrapped[pr]; } else {};
         if (sb_hot_rows < hot_cap) {
@@ -159,26 +165,31 @@ pro (Screen[mut, bor])push_scrollback_rows(count: int): non = {
                 c = c + 1;
             };
             self.sb_wrapped.push(wflag);
+            self.sb_cold.sb_used.push(u_src);
             sb_hot_rows = sb_hot_rows + 1;
         } else {
             var ring_cap: int = .max(1, .len(self.sb_wrapped));
             var slot: int = sb_head % ring_cap;
             var dst: int = slot * cols;
+            var[mut] old_u: int = cols;
+            if (slot < .len(self.sb_cold.sb_used)) { old_u = self.sb_cold.sb_used[slot]; } else {};
             if (cold_cap > 0) {
                 var old_w: int = self.sb_wrapped[slot];
-                var dfg: int = self.default_fg;
-                var dbg: int = self.default_bg;
-                var crow: ColdRow = encode_cold_row([bor]self.sb_cells, dst, cols, old_w, dfg, dbg);
-                dropped = dropped + self.sb_cold.push_row(crow, cold_cap);
+                dropped = dropped + self.spill_hot_slot_to_cold(dst, old_u, old_w, cold_cap);
             } else {
                 dropped = dropped + 1;
             };
             var[mut] c: int = 0;
-            loop (c < cols) {
+            loop (c < u_src) {
                 self.sb_cells[dst + c] = self.cells[src + c];
                 c = c + 1;
             };
+            loop (c < old_u) {
+                self.sb_cells[dst + c] = def_blank;
+                c = c + 1;
+            };
             self.sb_wrapped[slot] = wflag;
+            if (slot < .len(self.sb_cold.sb_used)) { self.sb_cold.sb_used[slot] = u_src; } else {};
             sb_head = (sb_head + 1) % ring_cap;
         };
         r = r + 1;
@@ -308,6 +319,8 @@ pro (Screen[mut, bor])unscroll_rows(count: int): non = {
     self.wrapped = live_w;
     self.sb_hot_rows = new_hot_rows;
     self.sb_rows = new_sb_rows;
+    self.sb_cold.sb_used = make_dirty(new_hot_rows, sb_cols);
+    self.mark_all_live_used();
     self.kitty_main.on_unscroll(new_sb_rows, rows);
     self.sized_on_unscroll(new_sb_rows);
     self.layers_on_unscroll(new_sb_rows);

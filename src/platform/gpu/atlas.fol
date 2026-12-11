@@ -81,6 +81,33 @@ pro ensure_ascii_glyph_fast(
     return;
 };
 
+pro ensure_bmp_sym_fast(
+    g[mut, bor]: GpuRenderer,
+    f[mut, bor]: font::FontFace,
+    cp: int,
+    cell_idx: int,
+): non = {
+    var slot: int = cp - 0x2500;
+    var k: int = g.bmp_sym_kind[slot];
+    if (k > 0) {
+        g.row_insts[cell_idx].atlas_xy = g.bmp_sym_xy[slot];
+        g.row_insts[cell_idx].has_glyph = k;
+        return;
+    } else {};
+    if (k < 0) { return; } else {};
+    var glk: GlyphLookup = ensure_glyph(g, f, cp, 0, false, false);
+    if (glk.kind != font::GLYPH_NONE) {
+        var xy: int = pack_atlas_xy(glk.ax, glk.ay);
+        g.bmp_sym_xy[slot] = xy;
+        g.bmp_sym_kind[slot] = glk.kind;
+        g.row_insts[cell_idx].atlas_xy = xy;
+        g.row_insts[cell_idx].has_glyph = glk.kind;
+    } else {
+        g.bmp_sym_kind[slot] = 0 - 1;
+    };
+    return;
+};
+
 pro flush_vbo(g[mut, bor]: GpuRenderer): non = {
     if (g.vbo_dirty_lo > g.vbo_dirty_hi) { return; } else {};
     var cols: int = g.cols;
@@ -501,6 +528,7 @@ pro[exp] upload_row(g[mut, bor]: GpuRenderer, f[mut, bor]: font::FontFace, row: 
                             var[mut] needs_hb: bol = has_custom;
                             var[mut] scan_c: int = c;
                             var[mut] prev_cp: int = 0;
+                            var[mut] prev_lig: bol = false;
                             var[mut] fast_ok: bol = not has_custom;
                             loop (scan_c < cols and fast_ok) {
                                 if (scan_c > run_start and g.disable_ligatures == 1 and row == g.cur_row and scan_c == g.cur_col) {
@@ -514,10 +542,12 @@ pro[exp] upload_row(g[mut, bor]: GpuRenderer, f[mut, bor]: font::FontFace, row: 
                                 if (rcp <= 32 or .bit_and(rf, wide_mask) != 0 or rst != style or g.row_insts[scan_c].fg_rgb != fg0 or g.row_insts[scan_c].bg_rgb != bg0 or .bit_and(rf, run_attr_mask) != attr0) {
                                     break;
                                 } else {};
-                                if (rcp >= 127 or is_ascii_lig_trigger(rcp) or (prev_cp == 119 and rcp == 119) or (prev_cp == 48 and rcp == 120)) {
+                                var cur_lig: bol = is_ascii_lig_trigger(rcp);
+                                if (rcp >= 127 or (prev_lig and cur_lig) or (prev_cp == 119 and rcp == 119) or (prev_cp == 48 and rcp == 120)) {
                                     needs_hb = true;
                                     fast_ok = false;
                                 } else {
+                                    prev_lig = cur_lig;
                                     prev_cp = rcp;
                                     scan_c = scan_c + 1;
                                     if (solo_cur) { break; } else {};
@@ -575,6 +605,9 @@ pro[exp] upload_row(g[mut, bor]: GpuRenderer, f[mut, bor]: font::FontFace, row: 
                                 };
                             };
                         };
+                    } else if (raw_cp >= 0x2500 and raw_cp <= 0x28FF and .bit_and(flags, wide_mask) == 0) {
+                        ensure_bmp_sym_fast(g, f, raw_cp, c);
+                        c = c + 1;
                     } else {
                         if (not wide and is_nerd_pua(raw_cp)) {
                             var[mut] can_ov: bol = false;
@@ -668,27 +701,49 @@ pro[exp] upload_row(g[mut, bor]: GpuRenderer, f[mut, bor]: font::FontFace, row: 
         };
     };
 
-    var row_byte_base: int = row * cols * 32;
+    var row_inst_base: int = row * cols;
+    var row_byte_base: int = row_inst_base * 32;
+    var check_prev: bol = g.vbo_prev_valid and (row_inst_base + cols <= .len(g.vbo_prev));
+    var[mut] row_changed: bol = not check_prev;
     var[mut] bi: int = 0;
     loop (bi < cols) {
         var ci: CellInst = g.row_insts[bi];
-        var bo: int = row_byte_base + (bi * 32);
-        write_le32_at([mut, bor]g.vbo_staging, bo, ci.col_row);
-        write_le32_at([mut, bor]g.vbo_staging, bo + 4, ci.atlas_xy);
-        write_le32_at([mut, bor]g.vbo_staging, bo + 8, ci.fg_rgb);
-        write_le32_at([mut, bor]g.vbo_staging, bo + 12, ci.bg_rgb);
-        write_le32_at([mut, bor]g.vbo_staging, bo + 16, ci.flags);
-        write_le32_at([mut, bor]g.vbo_staging, bo + 20, ci.ul_rgb);
-        write_le32_at([mut, bor]g.vbo_staging, bo + 24, ci.has_glyph);
-        write_le32_at([mut, bor]g.vbo_staging, bo + 28, 0);
+        var[mut] diff: bol = true;
+        if (check_prev) {
+            var pv: CellInst = g.vbo_prev[row_inst_base + bi];
+            if (pv.col_row == ci.col_row and pv.atlas_xy == ci.atlas_xy and pv.fg_rgb == ci.fg_rgb
+                and pv.bg_rgb == ci.bg_rgb and pv.flags == ci.flags and pv.ul_rgb == ci.ul_rgb and pv.has_glyph == ci.has_glyph) {
+                diff = false;
+            } else {};
+        } else {};
+        if (diff) {
+            if (row_inst_base + bi < .len(g.vbo_prev)) {
+                g.vbo_prev[row_inst_base + bi] = ci;
+            } else {};
+            var bo: int = row_byte_base + (bi * 32);
+            write_le32_at([mut, bor]g.vbo_staging, bo, ci.col_row);
+            write_le32_at([mut, bor]g.vbo_staging, bo + 4, ci.atlas_xy);
+            write_le32_at([mut, bor]g.vbo_staging, bo + 8, ci.fg_rgb);
+            write_le32_at([mut, bor]g.vbo_staging, bo + 12, ci.bg_rgb);
+            write_le32_at([mut, bor]g.vbo_staging, bo + 16, ci.flags);
+            write_le32_at([mut, bor]g.vbo_staging, bo + 20, ci.ul_rgb);
+            write_le32_at([mut, bor]g.vbo_staging, bo + 24, ci.has_glyph);
+            write_le32_at([mut, bor]g.vbo_staging, bo + 28, 0);
+            row_changed = true;
+        } else {};
         bi = bi + 1;
     };
-    if (g.vbo_dirty_lo > g.vbo_dirty_hi) {
-        g.vbo_dirty_lo = row;
-        g.vbo_dirty_hi = row;
-    } else {
-        if (row < g.vbo_dirty_lo) { g.vbo_dirty_lo = row; } else {};
-        if (row > g.vbo_dirty_hi) { g.vbo_dirty_hi = row; } else {};
-    };
+    if (row == g.rows - 1 and not g.vbo_prev_valid) {
+        g.vbo_prev_valid = true;
+    } else {};
+    if (row_changed) {
+        if (g.vbo_dirty_lo > g.vbo_dirty_hi) {
+            g.vbo_dirty_lo = row;
+            g.vbo_dirty_hi = row;
+        } else {
+            if (row < g.vbo_dirty_lo) { g.vbo_dirty_lo = row; } else {};
+            if (row > g.vbo_dirty_hi) { g.vbo_dirty_hi = row; } else {};
+        };
+    } else {};
     return;
 };

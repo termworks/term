@@ -1,6 +1,7 @@
-// Compressed cold scrollback archive using trailing-blank trim, style dedup, RLE, and 1-byte ASCII spans.
+// Chunked compressed cold scrollback archive (256 rows/chunk, trailing-blank trim, style dedup, RLE, 1-byte ASCII).
 
-con[exp] SB_HOT_CAP: int = 1024;
+con[exp] SB_HOT_CAP: int = 128;
+con COLD_CHUNK_ROWS: int = 256;
 
 typ[exp] ColdStyle: rec = {
     fg: int,
@@ -11,8 +12,11 @@ typ[exp] ColdStyle: rec = {
     color_meta: int,
 };
 
-typ[exp] ColdRow: rec = {
-    wrapped: int,
+typ[exp] ColdChunk: rec = {
+    count: int,
+    row_wrapped: vec[int],
+    row_run_off: vec[int],
+    row_run_cnt: vec[int],
     styles: vec[ColdStyle],
     run_style: vec[int],
     run_len: vec[int],
@@ -22,13 +26,67 @@ typ[exp] ColdRow: rec = {
 };
 
 typ[exp] ColdScrollback: rec = {
-    rows: vec[ColdRow],
-    head: int,
+    chunks: vec[ColdChunk],
+    head_chunk: int,
+    head_off: int,
+    chunk_count: int,
     count: int,
+    live_used: vec[int],
+    sb_used: vec[int],
+};
+
+fun new_cold_chunk(): ColdChunk = {
+    return {
+        count = 0,
+        row_wrapped = {},
+        row_run_off = {},
+        row_run_cnt = {},
+        styles = {},
+        run_style = {},
+        run_len = {},
+        run_cp = {},
+        run_extra = {},
+        ascii_bytes = {},
+    };
 };
 
 fun[exp] new_cold_scrollback(): ColdScrollback = {
-    return { rows = {}, head = 0, count = 0 };
+    return { chunks = {}, head_chunk = 0, head_off = 0, chunk_count = 0, count = 0, live_used = {}, sb_used = {} };
+};
+
+fun (Screen[bor])cur_blank_is_default(): bol = {
+    return self.cur_fg == self.default_fg and self.cur_bg == self.default_bg
+        and self.cur_fg_pal == COLOR_TAG_DEFAULT and self.cur_bg_pal == COLOR_TAG_DEFAULT
+        and self.cur_link_id == 0 and self.cur_ul_color < 0
+        and self.opacity.cur_fg_op == 100 and self.opacity.cur_bg_op == 100
+        and self.ns_pal.cur_ns == 0;
+};
+
+fun (Screen[bor])live_used_at(pr: int): int = {
+    if (pr >= 0 and pr < .len(self.sb_cold.live_used)) {
+        var u: int = self.sb_cold.live_used[pr];
+        if (u >= 0 and u <= self.cols) { return u; } else {};
+    } else {};
+    return self.cols;
+};
+
+pro (Screen[mut, bor])bump_live_used(pr: int, end_col: int): non = {
+    if (pr >= 0 and pr < .len(self.sb_cold.live_used)) {
+        if (end_col > self.sb_cold.live_used[pr]) {
+            self.sb_cold.live_used[pr] = .min(self.cols, end_col);
+        } else {};
+    } else {};
+    return;
+};
+
+pro (Screen[mut, bor])mark_all_live_used(): non = {
+    self.sb_cold.live_used = make_dirty(self.rows, self.cols);
+    return;
+};
+
+pro (Screen[mut, bor])reset_live_used_zero(): non = {
+    self.sb_cold.live_used = make_dirty(self.rows, 0);
+    return;
 };
 
 fun cold_is_default_blank(c: Cell, def_fg: int, def_bg: int): bol = {
@@ -37,7 +95,7 @@ fun cold_is_default_blank(c: Cell, def_fg: int, def_bg: int): bol = {
     var bg_tag: int = .bit_and(.shr(c.color_meta, 9), 511);
     var fg_ok: bol = c.fg == def_fg or fg_tag == COLOR_TAG_DEFAULT;
     var bg_ok: bol = c.bg == def_bg or bg_tag == COLOR_TAG_DEFAULT;
-    return fg_ok and bg_ok and color_meta_ns(c.color_meta) == 0 and color_meta_bg_trans(c.color_meta) == 0 and color_meta_fg_trans(c.color_meta) == 0;
+    return fg_ok and bg_ok and .shr(c.color_meta, 18) == 0;
 };
 
 fun cold_same_style(a: ColdStyle, c: Cell): bol = {
@@ -45,91 +103,151 @@ fun cold_same_style(a: ColdStyle, c: Cell): bol = {
         and a.ul_color == c.ul_color and a.link_id == c.link_id and a.color_meta == c.color_meta;
 };
 
-fun[exp] encode_cold_row(cells[bor]: vec[Cell], start: int, cols: int, wrapped: int, def_fg: int, def_bg: int): ColdRow = {
+fun cold_same_cell_style(a: Cell, b: Cell): bol = {
+    return a.fg == b.fg and a.bg == b.bg and a.flags == b.flags
+        and a.ul_color == b.ul_color and a.link_id == b.link_id and a.color_meta == b.color_meta;
+};
+
+pro cold_chunk_find_or_add_style(ch[mut, bor]: ColdChunk, c: Cell): int = {
+    var sn: int = .len(ch.styles);
+    var[mut] si: int = 0;
+    loop (si < sn) {
+        if (cold_same_style(ch.styles[si], c)) { return si; } else {};
+        si = si + 1;
+    };
+    ch.styles.push({
+        fg = c.fg, bg = c.bg, flags = c.flags,
+        ul_color = c.ul_color, link_id = c.link_id, color_meta = c.color_meta,
+    });
+    return sn;
+};
+
+pro encode_row_into_chunk(
+    ch[mut, bor]: ColdChunk,
+    cells[bor]: vec[Cell],
+    start: int,
+    cols: int,
+    wrapped: int,
+    def_fg: int,
+    def_bg: int,
+): non = {
     var total_n: int = .len(cells);
     var lim: int = .min(cols, .max(0, total_n - start));
+    var def_meta: int = pack_color_meta(COLOR_TAG_DEFAULT, COLOR_TAG_DEFAULT);
     var[mut] end_c: int = lim;
-    loop (end_c > 0 and cold_is_default_blank(cells[start + end_c - 1], def_fg, def_bg)) {
-        end_c = end_c - 1;
+    loop (end_c > 0) {
+        var tc: Cell = cells[start + end_c - 1];
+        if (tc.cp == 32 and tc.flags == 0 and tc.cluster_id == 0 and tc.link_id == 0 and tc.ul_color < 0) {
+            if (tc.color_meta == def_meta or cold_is_default_blank(tc, def_fg, def_bg)) {
+                end_c = end_c - 1;
+            } else { break; };
+        } else { break; };
     };
-    var[mut] styles: vec[ColdStyle] = {};
-    var[mut] run_style: vec[int] = {};
-    var[mut] run_len: vec[int] = {};
-    var[mut] run_cp: vec[int] = {};
-    var[mut] run_extra: vec[int] = {};
-    var[mut] ascii_bytes: vec[u8] = {};
+
+    var run_start: int = .len(ch.run_len);
+    if (end_c == 0) {
+        ch.row_wrapped.push(wrapped);
+        ch.row_run_off.push(run_start);
+        ch.row_run_cnt.push(0);
+        ch.count = ch.count + 1;
+        return;
+    } else {};
+
+    // Fast path: uniform-style printable ASCII row (common for logs, seq, compilers, shells).
+    var first: Cell = cells[start];
+    if (first.cp >= 32 and first.cp < 127 and first.cluster_id == 0) {
+        var[mut] all_plain: bol = true;
+        var[mut] k: int = 1;
+        loop (k < end_c) {
+            var kc: Cell = cells[start + k];
+            if (kc.cp < 32 or kc.cp >= 127 or kc.cluster_id != 0 or not cold_same_cell_style(first, kc)) {
+                all_plain = false;
+                break;
+            } else {};
+            k = k + 1;
+        };
+        if (all_plain) {
+            var sidx: int = cold_chunk_find_or_add_style(ch, first);
+            var aoff: int = .len(ch.ascii_bytes);
+            ch.ascii_bytes.reserve(aoff + end_c);
+            var[mut] ai: int = 0;
+            loop (ai < end_c) {
+                var b: u8 = .narrow(cells[start + ai].cp) || 32;
+                ch.ascii_bytes.push(b);
+                ai = ai + 1;
+            };
+            ch.run_style.push(sidx);
+            ch.run_len.push(end_c);
+            ch.run_cp.push(0 - 1);
+            ch.run_extra.push(aoff);
+            ch.row_wrapped.push(wrapped);
+            ch.row_run_off.push(run_start);
+            ch.row_run_cnt.push(1);
+            ch.count = ch.count + 1;
+            return;
+        } else {};
+    } else {};
+
+    // General path: multi-style + RLE + 1-byte ASCII spans.
     var[mut] c: int = 0;
     loop (c < end_c) {
         var cell: Cell = cells[start + c];
-        var sn: int = .len(styles);
-        var[mut] sidx: int = 0 - 1;
-        var[mut] si: int = 0;
-        loop (si < sn) {
-            if (cold_same_style(styles[si], cell)) { sidx = si; break; } else {};
-            si = si + 1;
-        };
-        if (sidx < 0) {
-            sidx = sn;
-            styles.push({
-                fg = cell.fg, bg = cell.bg, flags = cell.flags,
-                ul_color = cell.ul_color, link_id = cell.link_id, color_meta = cell.color_meta,
-            });
-        } else {};
-        // Check for repeated identical cell (RLE, e.g., spaces or box borders).
+        var sidx: int = cold_chunk_find_or_add_style(ch, cell);
         var[mut] rep: int = 1;
         loop (c + rep < end_c) {
             var nxt: Cell = cells[start + c + rep];
-            if (nxt.cp == cell.cp and nxt.cluster_id == cell.cluster_id and cold_same_style(styles[sidx], nxt)) {
+            if (nxt.cp == cell.cp and nxt.cluster_id == cell.cluster_id and cold_same_cell_style(cell, nxt)) {
                 rep = rep + 1;
             } else { break; };
         };
         if (rep >= 3 or cell.cp < 32 or cell.cp >= 127 or cell.cluster_id != 0) {
-            run_style.push(sidx);
-            run_len.push(rep);
-            run_cp.push(cell.cp);
-            run_extra.push(cell.cluster_id);
+            ch.run_style.push(sidx);
+            ch.run_len.push(rep);
+            ch.run_cp.push(cell.cp);
+            ch.run_extra.push(cell.cluster_id);
             c = c + rep;
         } else {
-            // Pack contiguous printable ASCII with same style into 1-byte-per-char span.
-            var aoff: int = .len(ascii_bytes);
+            var aoff: int = .len(ch.ascii_bytes);
             var[mut] span: int = 0;
             loop (c + span < end_c) {
                 var ac: Cell = cells[start + c + span];
-                if (ac.cp >= 32 and ac.cp < 127 and ac.cluster_id == 0 and cold_same_style(styles[sidx], ac)) {
+                if (ac.cp >= 32 and ac.cp < 127 and ac.cluster_id == 0 and cold_same_cell_style(cell, ac)) {
                     var b: u8 = .narrow(ac.cp) || 32;
-                    ascii_bytes.push(b);
+                    ch.ascii_bytes.push(b);
                     span = span + 1;
                 } else { break; };
             };
-            run_style.push(sidx);
-            run_len.push(span);
-            run_cp.push(0 - 1);
-            run_extra.push(aoff);
+            ch.run_style.push(sidx);
+            ch.run_len.push(span);
+            ch.run_cp.push(0 - 1);
+            ch.run_extra.push(aoff);
             c = c + span;
         };
     };
-    return {
-        wrapped = wrapped, styles = styles,
-        run_style = run_style, run_len = run_len, run_cp = run_cp, run_extra = run_extra,
-        ascii_bytes = ascii_bytes,
-    };
+    ch.row_wrapped.push(wrapped);
+    ch.row_run_off.push(run_start);
+    ch.row_run_cnt.push(.len(ch.run_len) - run_start);
+    ch.count = ch.count + 1;
+    return;
 };
 
-fun[exp] decode_cold_cell(row[bor]: ColdRow, col: int, def_fg: int, def_bg: int): Cell = {
-    if (col < 0) { return blank_cell(def_fg, def_bg); } else {};
-    var rn: int = .len(row.run_len);
+fun decode_chunk_cell(ch[bor]: ColdChunk, row_i: int, col: int, def_fg: int, def_bg: int): Cell = {
+    if (col < 0 or row_i < 0 or row_i >= ch.count) { return blank_cell(def_fg, def_bg); } else {};
+    var roff: int = ch.row_run_off[row_i];
+    var rcnt: int = ch.row_run_cnt[row_i];
     var[mut] pos: int = 0;
     var[mut] i: int = 0;
-    loop (i < rn) {
-        var rlen: int = row.run_len[i];
+    loop (i < rcnt) {
+        var ri: int = roff + i;
+        var rlen: int = ch.run_len[ri];
         if (col < pos + rlen) {
-            var st: ColdStyle = row.styles[row.run_style[i]];
-            var rcp: int = row.run_cp[i];
+            var st: ColdStyle = ch.styles[ch.run_style[ri]];
+            var rcp: int = ch.run_cp[ri];
             if (rcp < 0) {
-                var aidx: int = row.run_extra[i] + (col - pos);
+                var aidx: int = ch.run_extra[ri] + (col - pos);
                 var[mut] cp: int = 32;
-                if (aidx >= 0 and aidx < .len(row.ascii_bytes)) {
-                    cp = .widen(row.ascii_bytes[aidx]);
+                if (aidx >= 0 and aidx < .len(ch.ascii_bytes)) {
+                    cp = .widen(ch.ascii_bytes[aidx]);
                 } else {};
                 return {
                     cp = cp, fg = st.fg, bg = st.bg, flags = st.flags,
@@ -138,7 +256,7 @@ fun[exp] decode_cold_cell(row[bor]: ColdRow, col: int, def_fg: int, def_bg: int)
             } else {};
             return {
                 cp = rcp, fg = st.fg, bg = st.bg, flags = st.flags,
-                ul_color = st.ul_color, cluster_id = row.run_extra[i], link_id = st.link_id, color_meta = st.color_meta,
+                ul_color = st.ul_color, cluster_id = ch.run_extra[ri], link_id = st.link_id, color_meta = st.color_meta,
             };
         } else {};
         pos = pos + rlen;
@@ -147,62 +265,263 @@ fun[exp] decode_cold_cell(row[bor]: ColdRow, col: int, def_fg: int, def_bg: int)
     return blank_cell(def_fg, def_bg);
 };
 
-pro (ColdScrollback[mut, bor])push_row(row: ColdRow, max_cold: int): int = {
+pro (ColdScrollback[mut, bor])push_cells_row(
+    cells[bor]: vec[Cell],
+    start: int,
+    cols: int,
+    wrapped: int,
+    def_fg: int,
+    def_bg: int,
+    max_cold: int,
+): int = {
     if (max_cold <= 0) { return 1; } else {};
-    var cap: int = .len(self.rows);
-    if (self.count < max_cold) {
-        if (self.count < cap) {
-            var idx: int = (self.head + self.count) % cap;
-            self.rows[idx] = row;
+    var cap: int = .len(self.chunks);
+    var[mut] need_new: bol = self.chunk_count == 0;
+    var[mut] tail_idx: int = 0;
+    if (not need_new) {
+        tail_idx = (self.head_chunk + self.chunk_count - 1) % cap;
+        if (self.chunks[tail_idx].count >= COLD_CHUNK_ROWS) { need_new = true; } else {};
+    } else {};
+    if (need_new) {
+        if (self.chunk_count < cap) {
+            tail_idx = (self.head_chunk + self.chunk_count) % cap;
+            self.chunks[tail_idx] = new_cold_chunk();
         } else {
-            // Linearize only if head != 0 before growing.
-            if (self.head > 0 and cap > 0) {
-                var[mut] lin: vec[ColdRow] = {};
+            if (self.head_chunk > 0 and cap > 0) {
+                var[mut] lin: vec[ColdChunk] = {};
+                lin.reserve(self.chunk_count + 1);
                 var[mut] k: int = 0;
-                loop (k < self.count) { lin.push(self.rows[(self.head + k) % cap]); k = k + 1; };
-                lin.push(row);
-                self.rows = lin;
-                self.head = 0;
+                loop (k < self.chunk_count) {
+                    lin.push(self.chunks[(self.head_chunk + k) % cap]);
+                    k = k + 1;
+                };
+                lin.push(new_cold_chunk());
+                self.chunks = lin;
+                self.head_chunk = 0;
+                tail_idx = self.chunk_count;
             } else {
-                self.rows.push(row);
+                self.chunks.push(new_cold_chunk());
+                tail_idx = self.chunk_count;
             };
         };
-        self.count = self.count + 1;
-        return 0;
+        self.chunk_count = self.chunk_count + 1;
     } else {};
-    var rcap: int = .max(1, .len(self.rows));
-    self.rows[self.head % rcap] = row;
-    self.head = (self.head + 1) % rcap;
-    return 1;
+
+    encode_row_into_chunk([mut, bor]self.chunks[tail_idx], cells, start, cols, wrapped, def_fg, def_bg);
+    self.count = self.count + 1;
+
+    if (self.count > max_cold) {
+        self.count = self.count - 1;
+        self.head_off = self.head_off + 1;
+        if (self.head_off >= COLD_CHUNK_ROWS) {
+            self.head_off = 0;
+            var rcap: int = .max(1, .len(self.chunks));
+            self.chunks[self.head_chunk] = new_cold_chunk();
+            self.head_chunk = (self.head_chunk + 1) % rcap;
+            self.chunk_count = self.chunk_count - 1;
+        } else {};
+        return 1;
+    } else {};
+    return 0;
 };
 
 fun (ColdScrollback[bor])cell_at(idx: int, col: int, def_fg: int, def_bg: int): Cell = {
-    if (idx < 0 or idx >= self.count or .len(self.rows) == 0) {
+    if (idx < 0 or idx >= self.count or self.chunk_count == 0 or .len(self.chunks) == 0) {
         return blank_cell(def_fg, def_bg);
     } else {};
-    var phys: int = (self.head + idx) % .len(self.rows);
-    return decode_cold_cell([bor]self.rows[phys], col, def_fg, def_bg);
+    var abs_i: int = self.head_off + idx;
+    var ci: int = abs_i / COLD_CHUNK_ROWS;
+    var ri: int = abs_i % COLD_CHUNK_ROWS;
+    if (ci >= self.chunk_count) { return blank_cell(def_fg, def_bg); } else {};
+    var phys: int = (self.head_chunk + ci) % .len(self.chunks);
+    return decode_chunk_cell([bor]self.chunks[phys], ri, col, def_fg, def_bg);
 };
 
 fun (ColdScrollback[bor])wrapped_at(idx: int): int = {
-    if (idx < 0 or idx >= self.count or .len(self.rows) == 0) { return 0; } else {};
-    var phys: int = (self.head + idx) % .len(self.rows);
-    return self.rows[phys].wrapped;
+    if (idx < 0 or idx >= self.count or self.chunk_count == 0 or .len(self.chunks) == 0) { return 0; } else {};
+    var abs_i: int = self.head_off + idx;
+    var ci: int = abs_i / COLD_CHUNK_ROWS;
+    var ri: int = abs_i % COLD_CHUNK_ROWS;
+    if (ci >= self.chunk_count) { return 0; } else {};
+    var phys: int = (self.head_chunk + ci) % .len(self.chunks);
+    if (ri < .len(self.chunks[phys].row_wrapped)) { return self.chunks[phys].row_wrapped[ri]; } else {};
+    return 0;
+};
+
+fun (ColdScrollback[bor])row_is_blank(idx: int): bol = {
+    if (idx < 0 or idx >= self.count or self.chunk_count == 0 or .len(self.chunks) == 0) { return true; } else {};
+    var abs_i: int = self.head_off + idx;
+    var ci: int = abs_i / COLD_CHUNK_ROWS;
+    var ri: int = abs_i % COLD_CHUNK_ROWS;
+    if (ci >= self.chunk_count) { return true; } else {};
+    var phys: int = (self.head_chunk + ci) % .len(self.chunks);
+    if (ri < .len(self.chunks[phys].row_run_cnt)) { return self.chunks[phys].row_run_cnt[ri] == 0; } else {};
+    return true;
 };
 
 fun[exp] (ColdScrollback[bor])approx_bytes(): int = {
     var[mut] total: int = 0;
-    var n: int = self.count;
-    var rlen: int = .len(self.rows);
-    if (rlen == 0) { return 0; } else {};
+    var clen: int = .len(self.chunks);
+    if (clen == 0 or self.chunk_count == 0) { return 0; } else {};
     var[mut] i: int = 0;
-    loop (i < n) {
-        var phys: int = (self.head + i) % rlen;
-        total = total + .len(self.rows[phys].ascii_bytes)
-            + (.len(self.rows[phys].styles) * 48)
-            + (.len(self.rows[phys].run_len) * 32)
-            + 32;
+    loop (i < self.chunk_count) {
+        var phys: int = (self.head_chunk + i) % clen;
+        total = total + .len(self.chunks[phys].ascii_bytes)
+            + (.len(self.chunks[phys].styles) * 48)
+            + (.len(self.chunks[phys].run_len) * 32)
+            + (self.chunks[phys].count * 24)
+            + 64;
         i = i + 1;
     };
     return total;
+};
+
+pro (Screen[mut, bor])spill_hot_slot_to_cold(dst: int, used_lim: int, wrapped: int, cold_cap: int): int = {
+    if (cold_cap <= 0) { return 1; } else {};
+    var def_fg: int = self.default_fg;
+    var def_bg: int = self.default_bg;
+    var cap: int = .len(self.sb_cold.chunks);
+    var[mut] need_new: bol = self.sb_cold.chunk_count == 0;
+    var[mut] tail_idx: int = 0;
+    if (not need_new) {
+        tail_idx = (self.sb_cold.head_chunk + self.sb_cold.chunk_count - 1) % cap;
+        if (self.sb_cold.chunks[tail_idx].count >= COLD_CHUNK_ROWS) { need_new = true; } else {};
+    } else {};
+    if (need_new) {
+        if (self.sb_cold.chunk_count < cap) {
+            tail_idx = (self.sb_cold.head_chunk + self.sb_cold.chunk_count) % cap;
+            self.sb_cold.chunks[tail_idx] = new_cold_chunk();
+        } else {
+            if (self.sb_cold.head_chunk > 0 and cap > 0) {
+                var[mut] lin: vec[ColdChunk] = {};
+                lin.reserve(self.sb_cold.chunk_count + 1);
+                var[mut] k: int = 0;
+                loop (k < self.sb_cold.chunk_count) {
+                    lin.push(self.sb_cold.chunks[(self.sb_cold.head_chunk + k) % cap]);
+                    k = k + 1;
+                };
+                lin.push(new_cold_chunk());
+                self.sb_cold.chunks = lin;
+                self.sb_cold.head_chunk = 0;
+                tail_idx = self.sb_cold.chunk_count;
+            } else {
+                self.sb_cold.chunks.push(new_cold_chunk());
+                tail_idx = self.sb_cold.chunk_count;
+            };
+        };
+        self.sb_cold.chunk_count = self.sb_cold.chunk_count + 1;
+    } else {};
+
+    var total_n: int = .len(self.sb_cells);
+    var lim: int = .min(used_lim, .max(0, total_n - dst));
+    var def_meta: int = pack_color_meta(COLOR_TAG_DEFAULT, COLOR_TAG_DEFAULT);
+    var[mut] end_c: int = lim;
+    loop (end_c > 0) {
+        var tc: Cell = self.sb_cells[dst + end_c - 1];
+        if (tc.cp == 32 and tc.flags == 0 and tc.cluster_id == 0 and tc.link_id == 0 and tc.ul_color < 0) {
+            if (tc.color_meta == def_meta or cold_is_default_blank(tc, def_fg, def_bg)) {
+                end_c = end_c - 1;
+            } else { break; };
+        } else { break; };
+    };
+
+    var run_start: int = .len(self.sb_cold.chunks[tail_idx].run_len);
+    if (end_c == 0) {
+        self.sb_cold.chunks[tail_idx].row_wrapped.push(wrapped);
+        self.sb_cold.chunks[tail_idx].row_run_off.push(run_start);
+        self.sb_cold.chunks[tail_idx].row_run_cnt.push(0);
+        self.sb_cold.chunks[tail_idx].count = self.sb_cold.chunks[tail_idx].count + 1;
+    } else {
+        var first: Cell = self.sb_cells[dst];
+        var[mut] did_fast: bol = false;
+        if (first.cp >= 32 and first.cp < 127 and first.cluster_id == 0) {
+            var[mut] all_plain: bol = true;
+            var[mut] k: int = 1;
+            loop (k < end_c) {
+                var kc: Cell = self.sb_cells[dst + k];
+                if (kc.cp < 32 or kc.cp >= 127 or kc.cluster_id != 0 or not cold_same_cell_style(first, kc)) {
+                    all_plain = false;
+                    break;
+                } else {};
+                k = k + 1;
+            };
+            if (all_plain) {
+                var sidx: int = cold_chunk_find_or_add_style([mut, bor]self.sb_cold.chunks[tail_idx], first);
+                var aoff: int = .len(self.sb_cold.chunks[tail_idx].ascii_bytes);
+                self.sb_cold.chunks[tail_idx].ascii_bytes.reserve(aoff + end_c);
+                var[mut] ai: int = 0;
+                loop (ai < end_c) {
+                    var b: u8 = .narrow(self.sb_cells[dst + ai].cp) || 32;
+                    self.sb_cold.chunks[tail_idx].ascii_bytes.push(b);
+                    ai = ai + 1;
+                };
+                self.sb_cold.chunks[tail_idx].run_style.push(sidx);
+                self.sb_cold.chunks[tail_idx].run_len.push(end_c);
+                self.sb_cold.chunks[tail_idx].run_cp.push(0 - 1);
+                self.sb_cold.chunks[tail_idx].run_extra.push(aoff);
+                self.sb_cold.chunks[tail_idx].row_wrapped.push(wrapped);
+                self.sb_cold.chunks[tail_idx].row_run_off.push(run_start);
+                self.sb_cold.chunks[tail_idx].row_run_cnt.push(1);
+                self.sb_cold.chunks[tail_idx].count = self.sb_cold.chunks[tail_idx].count + 1;
+                did_fast = true;
+            } else {};
+        } else {};
+        if (not did_fast) {
+            var[mut] c: int = 0;
+            loop (c < end_c) {
+                var cell: Cell = self.sb_cells[dst + c];
+                var sidx: int = cold_chunk_find_or_add_style([mut, bor]self.sb_cold.chunks[tail_idx], cell);
+                var[mut] rep: int = 1;
+                loop (c + rep < end_c) {
+                    var nxt: Cell = self.sb_cells[dst + c + rep];
+                    if (nxt.cp == cell.cp and nxt.cluster_id == cell.cluster_id and cold_same_cell_style(cell, nxt)) {
+                        rep = rep + 1;
+                    } else { break; };
+                };
+                if (rep >= 3 or cell.cp < 32 or cell.cp >= 127 or cell.cluster_id != 0) {
+                    self.sb_cold.chunks[tail_idx].run_style.push(sidx);
+                    self.sb_cold.chunks[tail_idx].run_len.push(rep);
+                    self.sb_cold.chunks[tail_idx].run_cp.push(cell.cp);
+                    self.sb_cold.chunks[tail_idx].run_extra.push(cell.cluster_id);
+                    c = c + rep;
+                } else {
+                    var aoff: int = .len(self.sb_cold.chunks[tail_idx].ascii_bytes);
+                    var[mut] span: int = 0;
+                    loop (c + span < end_c) {
+                        var ac: Cell = self.sb_cells[dst + c + span];
+                        if (ac.cp >= 32 and ac.cp < 127 and ac.cluster_id == 0 and cold_same_cell_style(cell, ac)) {
+                            var b: u8 = .narrow(ac.cp) || 32;
+                            self.sb_cold.chunks[tail_idx].ascii_bytes.push(b);
+                            span = span + 1;
+                        } else { break; };
+                    };
+                    self.sb_cold.chunks[tail_idx].run_style.push(sidx);
+                    self.sb_cold.chunks[tail_idx].run_len.push(span);
+                    self.sb_cold.chunks[tail_idx].run_cp.push(0 - 1);
+                    self.sb_cold.chunks[tail_idx].run_extra.push(aoff);
+                    c = c + span;
+                };
+            };
+            var rcnt: int = .len(self.sb_cold.chunks[tail_idx].run_len) - run_start;
+            self.sb_cold.chunks[tail_idx].row_wrapped.push(wrapped);
+            self.sb_cold.chunks[tail_idx].row_run_off.push(run_start);
+            self.sb_cold.chunks[tail_idx].row_run_cnt.push(rcnt);
+            self.sb_cold.chunks[tail_idx].count = self.sb_cold.chunks[tail_idx].count + 1;
+        } else {};
+    };
+
+    self.sb_cold.count = self.sb_cold.count + 1;
+    if (self.sb_cold.count > cold_cap) {
+        self.sb_cold.count = self.sb_cold.count - 1;
+        self.sb_cold.head_off = self.sb_cold.head_off + 1;
+        if (self.sb_cold.head_off >= COLD_CHUNK_ROWS) {
+            self.sb_cold.head_off = 0;
+            var rcap: int = .max(1, .len(self.sb_cold.chunks));
+            self.sb_cold.chunks[self.sb_cold.head_chunk] = new_cold_chunk();
+            self.sb_cold.head_chunk = (self.sb_cold.head_chunk + 1) % rcap;
+            self.sb_cold.chunk_count = self.sb_cold.chunk_count - 1;
+        } else {};
+        return 1;
+    } else {};
+    return 0;
 };

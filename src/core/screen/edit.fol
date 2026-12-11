@@ -10,6 +10,7 @@ fun[exp] (Screen[bor])phys_row(r: int): int = {
 pro[exp] (Screen[mut, bor])normalize_live_ring(): non = {
     if (self.live_head == 0 or self.rows <= 1) {
         self.live_head = 0;
+        self.mark_all_live_used();
         return;
     } else {};
     var cols: int = self.cols;
@@ -32,6 +33,7 @@ pro[exp] (Screen[mut, bor])normalize_live_ring(): non = {
     self.cells = out_c;
     self.wrapped = out_w;
     self.live_head = 0;
+    self.mark_all_live_used();
     return;
 };
 
@@ -95,15 +97,21 @@ pro (Screen[mut, bor])scroll_up_region(top: int, bottom: int, count: int, push_s
         if (push_sb) {
             self.push_scrollback_rows(n);
         } else {};
+        var is_def_b: bol = self.cur_blank_is_default();
         var[mut] cr: int = 0;
         loop (cr < n) {
             var pr: int = self.phys_row(cr);
             var base: int = pr * cols;
+            var[mut] clim: int = cols;
+            if (is_def_b) { clim = self.live_used_at(pr); } else {};
             var[mut] c: int = 0;
-            loop (c < cols) {
+            loop (c < clim) {
                 self.cells[base + c] = blank;
                 c = c + 1;
             };
+            if (pr < .len(self.sb_cold.live_used)) {
+                if (is_def_b) { self.sb_cold.live_used[pr] = 0; } else { self.sb_cold.live_used[pr] = cols; };
+            } else {};
             self.wrapped[pr] = 0;
             cr = cr + 1;
         };
@@ -116,10 +124,10 @@ pro (Screen[mut, bor])scroll_up_region(top: int, bottom: int, count: int, push_s
             if (.len(self.sized_alt) > 0) {
                 self.sized_on_scroll_up(top, bottom, n, push_sb);
             } else {};
-            self.layers_on_scroll_up(top, bottom, n, push_sb);
-            self.borders_on_scroll_up(top, bottom, n, push_sb);
-            self.canvas_on_scroll_up(top, bottom, n);
-            self.stretch_on_scroll_up(top, bottom, n, push_sb);
+            if (.len(self.layers_alt.entries) > 0) { self.layers_on_scroll_up(top, bottom, n, push_sb); } else {};
+            if (.len(self.borders_alt.entries) > 0) { self.borders_on_scroll_up(top, bottom, n, push_sb); } else {};
+            if (.len(self.canvas_alt.shapes) > 0) { self.canvas_on_scroll_up(top, bottom, n); } else {};
+            if (.len(self.stretch_alt.rows) > 0) { self.stretch_on_scroll_up(top, bottom, n, push_sb); } else {};
         } else {
             var did_sb: bol = push_sb and self.sb_cap > 0;
             if (.len(self.kitty_main.placements) > 0) {
@@ -128,10 +136,10 @@ pro (Screen[mut, bor])scroll_up_region(top: int, bottom: int, count: int, push_s
             if (.len(self.sized_main) > 0) {
                 self.sized_on_scroll_up(top, bottom, n, did_sb);
             } else {};
-            self.layers_on_scroll_up(top, bottom, n, did_sb);
-            self.borders_on_scroll_up(top, bottom, n, did_sb);
-            self.canvas_on_scroll_up(top, bottom, n);
-            self.stretch_on_scroll_up(top, bottom, n, did_sb);
+            if (.len(self.layers_main.entries) > 0) { self.layers_on_scroll_up(top, bottom, n, did_sb); } else {};
+            if (.len(self.borders_main.entries) > 0) { self.borders_on_scroll_up(top, bottom, n, did_sb); } else {};
+            if (.len(self.canvas_main.shapes) > 0) { self.canvas_on_scroll_up(top, bottom, n); } else {};
+            if (.len(self.stretch_main.rows) > 0) { self.stretch_on_scroll_up(top, bottom, n, did_sb); } else {};
         };
         return;
     } else {};
@@ -328,6 +336,7 @@ pro[exp] (Screen[mut, bor])put_char(cp: int): non = {
     if (self.try_attach_grapheme(cp)) { return; } else {};
     var w: int = char_width(cp);
     if (w == 0) { return; } else {};
+    if (not self.shell.has_bidi_any and bidi_is_rtl_or_ctrl(cp)) { self.shell.has_bidi_any = true; } else {};
     self.last_cp = cp;
     if (self.view_offset > 0) {
         self.view_offset = 0;
@@ -367,14 +376,18 @@ pro[exp] (Screen[mut, bor])put_char(cp: int): non = {
         self.insert_chars(w);
     } else {};
 
-    var base: int = self.phys_row(self.cur_row) * self.cols;
+    var pr: int = self.phys_row(self.cur_row);
+    var base: int = pr * self.cols;
     var written_col: int = self.cur_col;
     var idx: int = base + written_col;
+    self.bump_live_used(pr, written_col + w);
     var prev: Cell = self.cells[idx];
     if (.bit_and(prev.flags, FLAG_SIZED_TEXT) != 0) {
         self.sized_on_overwrite(self.cur_row, written_col);
     } else {};
-    self.layers_on_overwrite(self.cur_row, written_col);
+    if (.len(self.layers_main.entries) > 0 or .len(self.layers_alt.entries) > 0) {
+        self.layers_on_overwrite(self.cur_row, written_col);
+    } else {};
     if (self.border_pen.active) { self.borders_on_print(self.cur_row, written_col); } else {};
     if (.bit_and(prev.flags, FLAG_WIDE_TAIL) != 0 and written_col > 0) {
         self.cells[idx - 1] = self.cur_blank_cell();
@@ -506,6 +519,7 @@ pro[exp] (Screen[mut, bor])insert_chars(count: int): non = {
     if (.bit_and(self.cells[base + rm].flags, FLAG_WIDE_LEAD) != 0) { self.cells[base + rm] = blank; } else {};
     if (rm + 1 < cols and .bit_and(self.cells[base + rm + 1].flags, FLAG_WIDE_TAIL) != 0) { self.cells[base + rm + 1] = blank; } else {};
     self.wrapped[pr] = 0;
+    self.bump_live_used(pr, cols);
     self.dirty[self.cur_row] = 1;
     return;
 };
@@ -534,6 +548,7 @@ pro[exp] (Screen[mut, bor])delete_chars(count: int): non = {
         self.cells[base + k] = blank;
         k = k + 1;
     };
+    self.bump_live_used(pr, cols);
     var sc: int = self.cur_col;
     if (sc > 0 and .bit_and(self.cells[base + sc - 1].flags, FLAG_WIDE_LEAD) != 0) { self.cells[base + sc - 1] = blank; } else {};
     if (.bit_and(self.cells[base + sc].flags, FLAG_WIDE_TAIL) != 0) { self.cells[base + sc] = blank; } else {};

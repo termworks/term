@@ -493,7 +493,8 @@ pro (Screen[mut, bor])feed_ascii_run(bytes[bor]: vec[int], start: int, n: int): 
     var bg: int = self.cur_bg;
     var ul: int = self.cur_ul_color;
     var lid: int = self.cur_link_id;
-    var base: int = self.phys_row(row) * cols;
+    var pr: int = self.phys_row(row);
+    var base: int = pr * cols;
     var[mut] i: int = start;
     var[mut] stamped: int = 0;
     var[mut] last_col: int = col;
@@ -524,6 +525,7 @@ pro (Screen[mut, bor])feed_ascii_run(bytes[bor]: vec[int], start: int, n: int): 
         self.last_cell_row = row;
         self.last_cell_col = last_col;
         self.dirty[row] = 1;
+        self.bump_live_used(pr, last_col + 1);
     } else {};
     return i;
 };
@@ -550,7 +552,9 @@ pro (Screen[mut, bor])feed_ascii_run_u8(bytes[bor]: vec[u8], start: int, n: int)
     var bg: int = self.cur_bg;
     var ul: int = self.cur_ul_color;
     var lid: int = self.cur_link_id;
-    var base: int = self.phys_row(row) * cols;
+    var pr: int = self.phys_row(row);
+    var base: int = pr * cols;
+    var wide_or_sized: int = FLAG_SIZED_TEXT + FLAG_WIDE_TAIL + FLAG_WIDE_LEAD;
     var[mut] i: int = start;
     var[mut] stamped: int = 0;
     var[mut] last_col: int = col;
@@ -560,9 +564,11 @@ pro (Screen[mut, bor])feed_ascii_run_u8(bytes[bor]: vec[u8], start: int, n: int)
         if (b < 32 or b >= 127) { break; } else {};
         var idx: int = base + col;
         var pf: int = self.cells[idx].flags;
-        if (.bit_and(pf, FLAG_SIZED_TEXT) != 0) { break; } else {};
-        if (.bit_and(pf, FLAG_WIDE_TAIL) != 0 and col > 0) { self.cells[idx - 1] = blank; } else {};
-        if (.bit_and(pf, FLAG_WIDE_LEAD) != 0 and col + 1 < cols) { self.cells[idx + 1] = blank; } else {};
+        if (.bit_and(pf, wide_or_sized) != 0) {
+            if (.bit_and(pf, FLAG_SIZED_TEXT) != 0) { break; } else {};
+            if (.bit_and(pf, FLAG_WIDE_TAIL) != 0 and col > 0) { self.cells[idx - 1] = blank; } else {};
+            if (.bit_and(pf, FLAG_WIDE_LEAD) != 0 and col + 1 < cols) { self.cells[idx + 1] = blank; } else {};
+        } else {};
         self.cells[idx] = { cp = b, fg = fg, bg = bg, flags = cell_flags, ul_color = ul, cluster_id = 0, link_id = lid, color_meta = cmeta };
         last_col = col;
         last_cp = b;
@@ -581,8 +587,192 @@ pro (Screen[mut, bor])feed_ascii_run_u8(bytes[bor]: vec[u8], start: int, n: int)
         self.last_cell_row = row;
         self.last_cell_col = last_col;
         self.dirty[row] = 1;
+        self.bump_live_used(pr, last_col + 1);
     } else {};
     return i;
+};
+
+pro (Screen[mut, bor])feed_bmp_sym_run_u8(bytes[bor]: vec[u8], start: int, n: int): int = {
+    if (self.view_offset > 0) {
+        self.view_offset = 0;
+        self.mark_all_dirty();
+    } else {};
+    var cols: int = self.cols;
+    var row: int = self.cur_row;
+    var[mut] col: int = self.cur_col;
+    var rm: int = self.eff_right();
+    var[mut] rlim: int = rm;
+    if (col > rm) { rlim = cols - 1; } else {};
+    var[mut] cell_flags: int = self.cur_flags;
+    if (self.char_protected) { cell_flags = .bit_or(cell_flags, FLAG_PROTECTED); } else {};
+    if (self.cur_fg_idx >= 0 and self.cur_fg_idx <= 7) {
+        cell_flags = .bit_or(cell_flags, FLAG_FG_ANSI8 + .shl(self.cur_fg_idx, FLAG_FG_IDX_SHIFT));
+    } else {};
+    var cmeta: int = self.cur_color_meta();
+    var blank: Cell = self.cur_blank_cell();
+    var fg: int = self.cur_fg;
+    var bg: int = self.cur_bg;
+    var ul: int = self.cur_ul_color;
+    var lid: int = self.cur_link_id;
+    var pr: int = self.phys_row(row);
+    var base: int = pr * cols;
+    var wide_or_sized: int = FLAG_SIZED_TEXT + FLAG_WIDE_TAIL + FLAG_WIDE_LEAD;
+    var[mut] i: int = start;
+    var[mut] stamped: int = 0;
+    var[mut] last_col: int = col;
+    var[mut] last_cp: int = self.last_cp;
+    loop (i + 2 < n) {
+        var b0: int = .widen(bytes[i]);
+        if (b0 != 0xE2) { break; } else {};
+        var b1: int = .widen(bytes[i + 1]);
+        var b2: int = .widen(bytes[i + 2]);
+        if (b1 < 0x94 or b1 > 0xA3 or b2 < 0x80 or b2 > 0xBF) { break; } else {};
+        var cp: int = 0x2000 + .shl(b1 - 0x80, 6) + (b2 - 0x80);
+        if (cp < 0x2500 or cp > 0x28FF) { break; } else {};
+        var idx: int = base + col;
+        var pf: int = self.cells[idx].flags;
+        if (.bit_and(pf, wide_or_sized) != 0) {
+            if (.bit_and(pf, FLAG_SIZED_TEXT) != 0) { break; } else {};
+            if (.bit_and(pf, FLAG_WIDE_TAIL) != 0 and col > 0) { self.cells[idx - 1] = blank; } else {};
+            if (.bit_and(pf, FLAG_WIDE_LEAD) != 0 and col + 1 < cols) { self.cells[idx + 1] = blank; } else {};
+        } else {};
+        self.cells[idx] = { cp = cp, fg = fg, bg = bg, flags = cell_flags, ul_color = ul, cluster_id = 0, link_id = lid, color_meta = cmeta };
+        last_col = col;
+        last_cp = cp;
+        stamped = stamped + 1;
+        i = i + 3;
+        if (col + 1 > rlim) {
+            if (self.auto_wrap) { self.wrap_next = true; } else {};
+            break;
+        } else {
+            col = col + 1;
+        };
+    };
+    if (stamped > 0) {
+        self.cur_col = col;
+        self.last_cp = last_cp;
+        self.last_cell_row = row;
+        self.last_cell_col = last_col;
+        self.dirty[row] = 1;
+        self.bump_live_used(pr, last_col + 1);
+    } else {};
+    return i;
+};
+
+pro (Screen[mut, bor])apply_fast_sgr_u8(bytes[bor]: vec[u8], start: int, fin: int): non = {
+    if (start >= fin) {
+        self.reset_attrs();
+        return;
+    } else {};
+    // Streaming SGR state: ext_kind=0 normal, 38/48/58 expecting mode(2/5), 138/148/158 expecting 256-idx,
+    // 238/248/258 expecting R, 338/348/358 expecting G, 438/448/458 expecting B.
+    var[mut] ext_st: int = 0;
+    var[mut] rgb_r: int = 0;
+    var[mut] rgb_g: int = 0;
+    var[mut] cur: int = 0;
+    var[mut] j: int = start;
+    loop (j <= fin) {
+        var[mut] is_sep: bol = (j == fin);
+        if (not is_sep) {
+            var b: int = .widen(bytes[j]);
+            if (b >= 48 and b <= 57) {
+                if (cur < 65535) { cur = (cur * 10) + (b - 48); } else {};
+                j = j + 1;
+            } else {
+                is_sep = true;
+            };
+        } else {};
+        if (is_sep) {
+            var p: int = cur;
+            cur = 0;
+            if (ext_st == 0) {
+                if (p == 0) { self.reset_attrs(); }
+                else if (p == 38 or p == 48 or p == 58) { ext_st = p; }
+                else if (p == 1) { self.cur_flags = .bit_or(self.cur_flags, FLAG_BOLD); }
+                else if (p == 2) { self.cur_flags = .bit_or(self.cur_flags, FLAG_DIM); }
+                else if (p == 3) { self.cur_flags = .bit_or(self.cur_flags, FLAG_ITALIC); }
+                else if (p == 4) { self.apply_ul_sub(1); }
+                else if (p == 5 or p == 6) { self.cur_flags = .bit_or(self.cur_flags, FLAG_BLINK); }
+                else if (p == 7) { self.cur_flags = .bit_or(self.cur_flags, FLAG_INVERSE); }
+                else if (p == 8) { self.cur_flags = .bit_or(self.cur_flags, FLAG_CONCEAL); }
+                else if (p == 9) { self.cur_flags = .bit_or(self.cur_flags, FLAG_STRIKE); }
+                else if (p == 21) { self.apply_ul_sub(2); }
+                else if (p == 22) { self.cur_flags = .bit_and(self.cur_flags, .bit_not(FLAG_BOLD + FLAG_DIM)); }
+                else if (p == 221) { self.cur_flags = .bit_and(self.cur_flags, .bit_not(FLAG_BOLD)); }
+                else if (p == 222) { self.cur_flags = .bit_and(self.cur_flags, .bit_not(FLAG_DIM)); }
+                else if (p == 23) { self.cur_flags = .bit_and(self.cur_flags, .bit_not(FLAG_ITALIC)); }
+                else if (p == 24) { self.cur_flags = .bit_and(self.cur_flags, .bit_not(FLAG_UL_MASK)); }
+                else if (p == 25) { self.cur_flags = .bit_and(self.cur_flags, .bit_not(FLAG_BLINK)); }
+                else if (p == 27) { self.cur_flags = .bit_and(self.cur_flags, .bit_not(FLAG_INVERSE)); }
+                else if (p == 28) { self.cur_flags = .bit_and(self.cur_flags, .bit_not(FLAG_CONCEAL)); }
+                else if (p == 29) { self.cur_flags = .bit_and(self.cur_flags, .bit_not(FLAG_STRIKE)); }
+                else if (p >= 30 and p <= 37) {
+                    var pi: int = p - 30;
+                    self.cur_fg = self.resolve_palette(pi);
+                    self.cur_fg_idx = pi;
+                    self.cur_fg_sgr_idx = pi;
+                    self.cur_fg_pal = pi + 1;
+                } else if (p == 39) {
+                    self.cur_fg = self.default_fg;
+                    self.cur_fg_idx = 0 - 1;
+                    self.cur_fg_sgr_idx = 0 - 1;
+                    self.cur_fg_pal = COLOR_TAG_DEFAULT;
+                } else if (p >= 40 and p <= 47) {
+                    var bi: int = p - 40;
+                    self.cur_bg = self.resolve_palette(bi);
+                    self.cur_bg_pal = bi + 1;
+                } else if (p == 49) {
+                    self.cur_bg = self.default_bg;
+                    self.cur_bg_pal = COLOR_TAG_DEFAULT;
+                } else if (p == 53) { self.cur_flags = .bit_or(self.cur_flags, FLAG_OVERLINE); }
+                else if (p == 55) { self.cur_flags = .bit_and(self.cur_flags, .bit_not(FLAG_OVERLINE)); }
+                else if (p == 59) { self.cur_ul_color = 0 - 1; self.cur_ul_sgr_idx = 0 - 1; }
+                else if (p >= 90 and p <= 97) {
+                    var hi: int = 8 + (p - 90);
+                    self.cur_fg = self.resolve_palette(hi);
+                    self.cur_fg_idx = 0 - 1;
+                    self.cur_fg_sgr_idx = hi;
+                    self.cur_fg_pal = hi + 1;
+                } else if (p >= 100 and p <= 107) {
+                    var hbi: int = 8 + (p - 100);
+                    self.cur_bg = self.resolve_palette(hbi);
+                    self.cur_bg_pal = hbi + 1;
+                } else {};
+            } else if (ext_st < 100) {
+                if (p == 5) { ext_st = ext_st + 100; }
+                else if (p == 2) { ext_st = ext_st + 200; }
+                else { ext_st = 0; };
+            } else if (ext_st < 200) {
+                var ci: int = .bit_and(p, 255);
+                self.set_sgr_color(ext_st - 100, self.resolve_palette(ci), ci);
+                ext_st = 0;
+            } else if (ext_st < 300) {
+                rgb_r = .bit_and(p, 255);
+                ext_st = ext_st + 100;
+            } else if (ext_st < 400) {
+                rgb_g = .bit_and(p, 255);
+                ext_st = ext_st + 100;
+            } else {
+                var rgb: int = (rgb_r * 65536) + (rgb_g * 256) + .bit_and(p, 255);
+                var kind: int = ext_st - 400;
+                if (kind == 38) {
+                    self.cur_fg = rgb;
+                    self.cur_fg_idx = 0 - 1;
+                    self.cur_fg_sgr_idx = 0 - 1;
+                    self.cur_fg_pal = COLOR_TAG_RGB;
+                } else if (kind == 48) {
+                    self.cur_bg = rgb;
+                    self.cur_bg_pal = COLOR_TAG_RGB;
+                } else {
+                    self.cur_ul_color = rgb;
+                    self.cur_ul_sgr_idx = 0 - 1;
+                };
+                ext_st = 0;
+            };
+            j = j + 1;
+        } else {};
+    };
+    return;
 };
 
 pro (Screen[mut, bor])try_fast_csi_u8(bytes[bor]: vec[u8], start: int, n: int): int = {
@@ -590,9 +780,6 @@ pro (Screen[mut, bor])try_fast_csi_u8(bytes[bor]: vec[u8], start: int, n: int): 
     var[mut] j: int = start + 2;
     var[mut] p0: int = 0;
     var[mut] p1: int = 0;
-    var[mut] p2: int = 0;
-    var[mut] p3: int = 0;
-    var[mut] p4: int = 0;
     var[mut] pcount: int = 0;
     var[mut] cur: int = 0;
     var[mut] has_d: bol = false;
@@ -602,82 +789,87 @@ pro (Screen[mut, bor])try_fast_csi_u8(bytes[bor]: vec[u8], start: int, n: int): 
             if (cur < 65535) { cur = (cur * 10) + (b - 48); } else {};
             has_d = true;
             j = j + 1;
-        } else {
-            if (b == 59) {
-                if (pcount >= 5) { return start; } else {};
-                if (pcount == 0) { p0 = cur; } else {
-                    if (pcount == 1) { p1 = cur; } else {
-                        if (pcount == 2) { p2 = cur; } else {
-                            if (pcount == 3) { p3 = cur; } else { p4 = cur; };
-                        };
-                    };
-                };
+        } else if (b == 59) {
+            if (pcount == 0) { p0 = cur; } else if (pcount == 1) { p1 = cur; } else {};
+            pcount = pcount + 1;
+            cur = 0;
+            has_d = true;
+            j = j + 1;
+        } else if (b == 109) {
+            if (self.hooks.wants_csi(109)) { return start; } else {};
+            self.apply_fast_sgr_u8(bytes, start + 2, j);
+            return j + 1;
+        } else if (b == 72 or b == 102 or b == 75 or b == 71 or b == 100 or b == 65 or b == 66 or b == 67 or b == 68) {
+            if (self.hooks.wants_csi(b)) { return start; } else {};
+            if (has_d) {
+                if (pcount == 0) { p0 = cur; } else if (pcount == 1) { p1 = cur; } else {};
                 pcount = pcount + 1;
-                cur = 0;
-                has_d = true;
-                j = j + 1;
-            } else {
-                if (b == 109 or b == 72 or b == 102 or b == 75) {
-                    if (self.hooks.wants_csi(b)) { return start; } else {};
-                    if (has_d) {
-                        if (pcount >= 5) { return start; } else {};
-                        if (pcount == 0) { p0 = cur; } else {
-                            if (pcount == 1) { p1 = cur; } else {
-                                if (pcount == 2) { p2 = cur; } else {
-                                    if (pcount == 3) { p3 = cur; } else { p4 = cur; };
-                                };
-                            };
-                        };
-                        pcount = pcount + 1;
-                    } else {};
-                    if (b == 72 or b == 102) {
-                        if (pcount > 2) { return start; } else {};
-                        var[mut] row: int = 0;
-                        if (pcount > 0 and p0 > 0) { row = p0 - 1; } else {};
-                        var[mut] col: int = 0;
-                        if (pcount > 1 and p1 > 0) { col = p1 - 1; } else {};
-                        if (self.origin_mode) {
-                            var lm: int = self.eff_left();
-                            self.move_to(clamp_range(lm + col, lm, self.eff_right()), clamp_range(self.scroll_top + row, self.scroll_top, self.scroll_bottom));
-                        } else {
-                            self.move_to(col, row);
-                        };
-                        return j + 1;
-                    } else {};
-                    if (b == 75) {
-                        if (pcount > 1) { return start; } else {};
-                        self.erase_line(p0);
-                        return j + 1;
-                    } else {};
-                    if (b == 109) {
-                        if (pcount == 0 or (pcount == 1 and p0 == 0)) {
-                            self.reset_attrs();
-                            return j + 1;
-                        } else {};
-                        if (pcount == 5 and (p0 == 38 or p0 == 48) and p1 == 2) {
-                            var rgb: int = (.bit_and(p2, 255) * 65536) + (.bit_and(p3, 255) * 256) + .bit_and(p4, 255);
-                            if (p0 == 38) {
-                                self.cur_fg = rgb;
-                                self.cur_fg_idx = 0 - 1;
-                                self.cur_fg_sgr_idx = 0 - 1;
-                                self.cur_fg_pal = COLOR_TAG_RGB;
-                            } else {
-                                self.cur_bg = rgb;
-                                self.cur_bg_pal = COLOR_TAG_RGB;
-                            };
-                            return j + 1;
-                        } else {};
-                        if (pcount == 3 and (p0 == 38 or p0 == 48) and p1 == 5) {
-                            var ci: int = .bit_and(p2, 255);
-                            self.set_sgr_color(p0, self.resolve_palette(ci), ci);
-                            return j + 1;
-                        } else {};
-                        return start;
-                    } else {};
+            } else {};
+            if (b == 72 or b == 102) {
+                if (pcount > 2) { return start; } else {};
+                var[mut] row: int = 0;
+                if (pcount > 0 and p0 > 0) { row = p0 - 1; } else {};
+                var[mut] col: int = 0;
+                if (pcount > 1 and p1 > 0) { col = p1 - 1; } else {};
+                if (self.origin_mode) {
+                    var lm: int = self.eff_left();
+                    self.move_to(clamp_range(lm + col, lm, self.eff_right()), clamp_range(self.scroll_top + row, self.scroll_top, self.scroll_bottom));
                 } else {
-                    return start;
+                    self.move_to(col, row);
                 };
+                return j + 1;
+            } else if (b == 75) {
+                if (pcount > 1) { return start; } else {};
+                self.erase_line(p0);
+                return j + 1;
+            } else if (b == 71) {
+                if (pcount > 1) { return start; } else {};
+                var[mut] col: int = 0;
+                if (pcount > 0 and p0 > 0) { col = p0 - 1; } else {};
+                if (self.origin_mode) {
+                    var lm: int = self.eff_left();
+                    self.move_to(clamp_range(lm + col, lm, self.eff_right()), self.cur_row);
+                } else {
+                    self.move_to(col, self.cur_row);
+                };
+                return j + 1;
+            } else if (b == 100) {
+                if (pcount > 1) { return start; } else {};
+                var[mut] row: int = 0;
+                if (pcount > 0 and p0 > 0) { row = p0 - 1; } else {};
+                if (self.origin_mode) {
+                    self.move_to(self.cur_col, clamp_range(self.scroll_top + row, self.scroll_top, self.scroll_bottom));
+                } else {
+                    self.move_to(self.cur_col, row);
+                };
+                return j + 1;
+            } else {
+                if (pcount > 1) { return start; } else {};
+                var[mut] step: int = 1;
+                if (pcount > 0 and p0 > 0) { step = p0; } else {};
+                if (b == 65) {
+                    var[mut] lim_u: int = 0;
+                    if (self.cur_row >= self.scroll_top) { lim_u = self.scroll_top; } else {};
+                    self.move_to(self.cur_col, .max(lim_u, self.cur_row - step));
+                } else if (b == 66) {
+                    var[mut] lim_d: int = self.rows - 1;
+                    if (self.cur_row <= self.scroll_bottom) { lim_d = self.scroll_bottom; } else {};
+                    self.move_to(self.cur_col, .min(lim_d, self.cur_row + step));
+                } else if (b == 67) {
+                    var rm: int = self.eff_right();
+                    var[mut] lim_r: int = self.cols - 1;
+                    if (self.cur_col <= rm) { lim_r = rm; } else {};
+                    self.move_to(.min(lim_r, self.cur_col + step), self.cur_row);
+                } else {
+                    var lm: int = self.eff_left();
+                    var[mut] lim_l: int = 0;
+                    if (self.cur_col >= lm) { lim_l = lm; } else {};
+                    self.move_to(.max(lim_l, self.cur_col - step), self.cur_row);
+                };
+                return j + 1;
             };
+        } else {
+            return start;
         };
     };
     return start;
@@ -713,7 +905,16 @@ pro[exp] (Screen[mut, bor])feed_u8(bytes[bor]: vec[u8]): non = {
                     };
                     i = i + 1;
                 } else {
-                    if (b0 == 13) {
+                    if (b0 == 0xE2 and i + 2 < n and not self.insert_mode and not self.grapheme_mode and not self.wrap_next
+                        and not self.ext_write_active() and not self.has_visible_layers()) {
+                        var next_u: int = self.feed_bmp_sym_run_u8(bytes, i, n);
+                        if (next_u > i) {
+                            i = next_u;
+                        } else {
+                            self.feed_byte(b0);
+                            i = i + 1;
+                        };
+                    } else if (b0 == 13) {
                         self.clear_last_cell();
                         var lm: int = self.eff_left();
                         if (self.cur_col >= lm) { self.cur_col = lm; } else { self.cur_col = 0; };
