@@ -77,6 +77,7 @@ pro (Screen[mut, bor])feed_byte(b: int): non = {
         self.vt_state = STATE_GROUND;
         self.osc_buf = {};
         self.apc_buf = {};
+        self.apc_overflow = false;
         self.dcs_buf = {};
         self.kitty_main.reset_chunk();
         self.kitty_alt.reset_chunk();
@@ -244,7 +245,11 @@ pro (Screen[mut, bor])feed_byte(b: int): non = {
                 self.vt_state = STATE_APC_ESC;
                 return;
             } else {};
-            if (.len(self.apc_buf) < 16777216) { self.apc_buf.push(b); } else {};
+            if (.len(self.apc_buf) < 16777216) {
+                self.apc_buf.push(.narrow(.bit_and(b, 255)) || 0);
+            } else {
+                self.apc_overflow = true;
+            };
             return;
         } else {};
 
@@ -255,6 +260,7 @@ pro (Screen[mut, bor])feed_byte(b: int): non = {
                 return;
             } else {};
             self.apc_buf = {};
+            self.apc_overflow = false;
             self.vt_state = STATE_ESC;
             self.esc_inter = 0;
         } else {};
@@ -321,7 +327,7 @@ pro (Screen[mut, bor])feed_byte(b: int): non = {
             } else {};
             if (b < 32 or b == 127) { return; } else {};
             if (b == 93) { self.vt_state = STATE_OSC; self.osc_buf = {}; return; } else {};
-            if (b == 95) { self.vt_state = STATE_APC; self.apc_buf = {}; return; } else {};
+            if (b == 95) { self.vt_state = STATE_APC; self.apc_buf = {}; self.apc_overflow = false; return; } else {};
             if (b == 80) { self.vt_state = STATE_DCS; self.dcs_buf = {}; return; } else {};
             if (b == 88 or b == 94) { self.vt_state = STATE_IGNORE_STR; return; } else {};
             if (b == 55) { self.save_cursor(); self.vt_state = STATE_GROUND; return; } else {};
@@ -716,6 +722,11 @@ pro[exp] (Screen[mut, bor])feed_u8(bytes[bor]: vec[u8]): non = {
                                     self.feed_byte(b0);
                                     i = i + 1;
                                 };
+                            } else if (b1 == 95) {
+                                self.vt_state = STATE_APC;
+                                self.apc_buf = {};
+                                self.apc_overflow = false;
+                                i = i + 2;
                             } else {
                                 self.feed_byte(b0);
                                 i = i + 1;
@@ -726,6 +737,35 @@ pro[exp] (Screen[mut, bor])feed_u8(bytes[bor]: vec[u8]): non = {
                         };
                     };
                 };
+            };
+        } else if (self.vt_state == STATE_APC) {
+            var[mut] scan: int = i;
+            loop (scan < n) {
+                var sb: int = .widen(bytes[scan]);
+                if (sb == 27 or sb == 24 or sb == 26) { break; } else {};
+                scan = scan + 1;
+            };
+            if (scan > i) {
+                var run_len: int = scan - i;
+                var cur_len: int = .len(self.apc_buf);
+                if (not self.apc_overflow) {
+                    var room: int = 16777216 - cur_len;
+                    if (run_len <= room) {
+                        self.apc_buf.reserve(cur_len + run_len);
+                        var[mut] k: int = i;
+                        loop (k < scan) {
+                            self.apc_buf.push(bytes[k]);
+                            k = k + 1;
+                        };
+                    } else {
+                        self.apc_overflow = true;
+                        self.apc_buf = {};
+                    };
+                } else {};
+                i = scan;
+            } else {
+                self.feed_byte(b0);
+                i = i + 1;
             };
         } else {
             self.feed_byte(b0);

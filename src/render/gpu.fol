@@ -102,23 +102,26 @@ pro draw_kitty_tier(
             } else {};
             var cd: kitty::KittyResolvedDraw = kitty::clip_draw_to_viewport(d, vp_x, vp_y, vp_w, vp_h);
             if (cd.dst_w > 0 and cd.dst_h > 0) {
-                var iw: int = store.frame_width(cd.storage_id);
-                var ih: int = store.frame_height(cd.storage_id);
-                var gen: int = store.frame_generation(cd.storage_id, cd.frame_idx);
-                if (iw > 0 and ih > 0) {
-                    var[mut] rgba: vec[u8] = {};
-                    var[mut] is_op: bol = false;
-                    if (pgpu::kitty_needs_upload([bor]gpu, cd.storage_id, cd.frame_idx, iw, ih, gen)) {
-                        rgba = store.frame_rgba(cd.storage_id, cd.frame_idx);
-                        is_op = store.frame_is_opaque(cd.storage_id, cd.frame_idx);
+                var img_idx: int = store.find_image_idx(cd.storage_id);
+                if (img_idx >= 0) {
+                    var iw: int = store.images[img_idx].width;
+                    var ih: int = store.images[img_idx].height;
+                    var fc: int = .len(store.images[img_idx].frames);
+                    if (iw > 0 and ih > 0 and fc > 0) {
+                        var[mut] fslot: int = cd.frame_idx - 1;
+                        if (fslot < 0 or fslot >= fc) { fslot = 0; } else {};
+                        var gen: int = store.images[img_idx].frames[fslot].generation;
+                        var is_op: bol = store.images[img_idx].frames[fslot].opaque;
+                        var[mut] bpp: int = 4;
+                        if (store.images[img_idx].frames[fslot].bpp == 3) { bpp = 3; } else {};
+                        pgpu::draw_kitty_ex(
+                            gpu,
+                            cd.storage_id, cd.frame_idx,
+                            iw, ih, gen, [bor]store.images[img_idx].frames[fslot].rgba, is_op, bpp,
+                            cd.src_x, cd.src_y, cd.src_w, cd.src_h,
+                            cd.dst_x, cd.dst_y, cd.dst_w, cd.dst_h,
+                        );
                     } else {};
-                    pgpu::draw_kitty_ex(
-                        gpu,
-                        cd.storage_id, cd.frame_idx,
-                        iw, ih, gen, [bor]rgba, is_op,
-                        cd.src_x, cd.src_y, cd.src_w, cd.src_h,
-                        cd.dst_x, cd.dst_y, cd.dst_w, cd.dst_h,
-                    );
                 } else {};
             } else {};
         } else {};
@@ -515,7 +518,7 @@ pro[exp] draw_screen_gpu_tabs_ui(
 
     var vp_w: int = cols * cw;
     var vp_h: int = rows * ch;
-    var draws: vec[kitty::KittyResolvedDraw] = screen.resolve_kitty_draws(scr_pr.left, scr_pr.top, cw, ch);
+    var draws: vec[kitty::KittyResolvedDraw] = screen.resolve_kitty_draws_unclipped(scr_pr.left, scr_pr.top, cw, ch);
     var trail_pass: bol = cfg.cursor_trail > 0 and (.bit_and(cur_mode, 15) != 0 or pgpu::needs_anim(gpu) != 0);
     var use_two_pass: bol = .len(draws) > 0 or pgpu::has_bg_image(gpu) != 0 or trail_pass;
     pgpu::begin_frame(gpu, slot, clear_bg, cfg.opacity);
@@ -526,9 +529,20 @@ pro[exp] draw_screen_gpu_tabs_ui(
         draw_layers_and_borders_gpu(gpu, face, row_off, cfg, screen, scale_120, blink_on);
         draw_sized_spans_gpu(gpu, face, scr_pr, cw, ch, cfg, screen);
     } else {
+        var[mut] has_tier0: bol = pgpu::has_bg_image(gpu) != 0;
+        if (not has_tier0) {
+            var z_bg_lim: int = 0 - kitty::KITTY_Z_BG_ABS;
+            var[mut] ti0: int = 0;
+            loop (ti0 < .len(draws)) {
+                if (draws[ti0].z_index < z_bg_lim) { has_tier0 = true; break; } else {};
+                ti0 = ti0 + 1;
+            };
+        } else {};
+        var[mut] bg_pass: int = 5;
+        if (has_tier0) { bg_pass = 0; } else {};
         draw_kitty_tier(gpu, store, [bor]draws, 0, scr_pr.left, scr_pr.top, vp_w, vp_h);
         pgpu::draw_cells_pass(
-            gpu, screen.cur_col, screen.cur_row + row_off, cur_rgb, cur_mode, 0,
+            gpu, screen.cur_col, screen.cur_row + row_off, cur_rgb, cur_mode, bg_pass,
         );
         draw_kitty_tier(gpu, store, [bor]draws, 1, scr_pr.left, scr_pr.top, vp_w, vp_h);
         pgpu::draw_cells_pass(
@@ -536,7 +550,17 @@ pro[exp] draw_screen_gpu_tabs_ui(
         );
         draw_layers_and_borders_gpu(gpu, face, row_off, cfg, screen, scale_120, blink_on);
         draw_sized_spans_gpu(gpu, face, scr_pr, cw, ch, cfg, screen);
-        draw_kitty_tier(gpu, store, [bor]draws, 2, scr_pr.left, scr_pr.top, vp_w, vp_h);
+        var[mut] t2_vp_h: int = vp_h;
+        if (has_bottom_bar) { t2_vp_h = .min(t2_vp_h, .max(0, (rows - 1) * ch)); } else {};
+        if (screen.inspector.active) { t2_vp_h = .min(t2_vp_h, .max(0, screen.inspector_split_row() * ch)); } else {};
+        draw_kitty_tier(gpu, store, [bor]draws, 2, scr_pr.left, scr_pr.top, vp_w, t2_vp_h);
+        if (screen.palette.active) {
+            var pg: vec[int] = grid::palette_box_geom(cols, rows);
+            pgpu::draw_cells_scissored(
+                gpu, screen.cur_col, screen.cur_row + row_off, cur_rgb, cur_mode,
+                scr_pr.left + (pg[0] * cw), scr_pr.top + (pg[1] * ch), pg[2] * cw, pg[3] * ch,
+            );
+        } else {};
     };
     draw_extra_cursors_gpu(gpu, pr, cw, ch, row_off, cfg, screen, focused, blink_on);
     draw_s8_post_rects_gpu(gpu, pr, fb_w, fb_h, cw, ch, cols, rows, row_off, screen);

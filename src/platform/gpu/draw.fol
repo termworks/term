@@ -226,6 +226,30 @@ pro[exp] draw_cells(g[mut, bor]: GpuRenderer, cur_col: int, cur_row: int, cur_rg
     return;
 };
 
+pro[exp] draw_cells_scissored(
+    g[mut, bor]: GpuRenderer,
+    cur_col: int,
+    cur_row: int,
+    cur_rgb: int,
+    cur_mode: int,
+    sx: int,
+    sy: int,
+    sw: int,
+    sh: int,
+): non = {
+    if (not g.ok or sw < 1 or sh < 1) { return; } else {};
+    var saved_sc: flt = g.ext.scroll_px_y;
+    g.ext.scroll_px_y = 0.0;
+    var[mut] gl_y: int = sy;
+    if (.len(g.shaders) > 0 and g.fbo_scene != 0) { gl_y = (g.height - sy) - sh; } else {};
+    gl::glEnable(GL_SCISSOR_TEST);
+    gl::glScissor(to_i32(.max(0, sx)), to_i32(.max(0, gl_y)), to_i32(sw), to_i32(sh));
+    draw_cells_pass(g, cur_col, cur_row, cur_rgb, cur_mode, 2);
+    gl::glDisable(GL_SCISSOR_TEST);
+    g.ext.scroll_px_y = saved_sc;
+    return;
+};
+
 pro[exp] draw_rect(g[mut, bor]: GpuRenderer, x: int, y: int, w: int, h: int, rgb: int, alpha_255: int): non = {
     if (not g.ok or w < 1 or h < 1) { return; } else {};
     var[mut] sy: int = y;
@@ -329,6 +353,19 @@ pro[exp] kitty_evict(g[mut, bor]: GpuRenderer, storage_id: int): non = {
     return;
 };
 
+pro[exp] kitty_evict_extra_frames(g[mut, bor]: GpuRenderer, storage_id: int): non = {
+    if (storage_id <= 0) { return; } else {};
+    var[mut] i: int = 0;
+    loop (i < GPU_KITTY_TEX_CAP) {
+        if (g.kitty_tex[i].storage_id == storage_id and g.kitty_tex[i].frame_idx > 1) {
+            if (g.kitty_tex[i].tex != 0) { del_one_tex(g.kitty_tex[i].tex); } else {};
+            g.kitty_tex[i] = empty_kitty_tex();
+        } else {};
+        i = i + 1;
+    };
+    return;
+};
+
 pro[exp] kitty_clear(g[mut, bor]: GpuRenderer): non = {
     var[mut] i: int = 0;
     loop (i < GPU_KITTY_TEX_CAP) {
@@ -398,6 +435,7 @@ pro[exp] draw_kitty_ex(
     generation: int,
     rgba[bor]: vec[u8],
     opaque: bol,
+    bpp: int,
     src_x: int,
     src_y: int,
     src_w: int,
@@ -407,7 +445,7 @@ pro[exp] draw_kitty_ex(
     dst_w: int,
     dst_h: int,
 ): non = {
-    if (not g.ok or storage_id <= 0 or img_w < 1 or img_h < 1 or src_w <= 0 or src_h <= 0 or dst_w <= 0 or dst_h <= 0) {
+    if (not g.ok or storage_id <= 0 or img_w < 1 or img_h < 1 or img_w > 16384 or img_h > 16384 or src_w <= 0 or src_h <= 0 or dst_w <= 0 or dst_h <= 0) {
         return;
     } else {};
     var fidx: int = .max(1, frame_idx);
@@ -438,19 +476,21 @@ pro[exp] draw_kitty_ex(
         i = i + 1;
     };
 
+    var eff_bpp: int = .max(3, .min(4, bpp));
     var need_upload: bol = (found < 0)
         or (g.kitty_tex[found].tex == 0)
         or (g.kitty_tex[found].generation != generation)
         or (g.kitty_tex[found].w != img_w)
-        or (g.kitty_tex[found].h != img_h);
-    var needed_bytes: int = img_w * img_h * 4;
+        or (g.kitty_tex[found].h != img_h)
+        or (g.kitty_tex[found].bpp != eff_bpp);
+    var needed_bytes: int = img_w * img_h * eff_bpp;
     if (need_upload and .len(rgba) < needed_bytes) { return; } else {};
 
     var[mut] idx: int = found;
     if (idx < 0) {
         if (free_i >= 0) { idx = free_i; } else { idx = lru_i; };
         if (g.kitty_tex[idx].tex != 0) { del_one_tex(g.kitty_tex[idx].tex); } else {};
-        g.kitty_tex[idx] = { storage_id = storage_id, frame_idx = fidx, w = 0, h = 0, generation = 0, last_use = 0, tex = 0 };
+        g.kitty_tex[idx] = { storage_id = storage_id, frame_idx = fidx, w = 0, h = 0, bpp = 0, generation = 0, last_use = 0, tex = 0 };
     } else {};
 
     g.kitty_use_clock = g.kitty_use_clock + 1;
@@ -458,18 +498,41 @@ pro[exp] draw_kitty_ex(
     slot.last_use = g.kitty_use_clock;
     gl::glActiveTexture(GL_TEXTURE0);
     if (need_upload) {
+        var can_sub: bol = (slot.tex != 0) and (slot.w == img_w) and (slot.h == img_h) and (slot.bpp == eff_bpp);
         if (slot.tex == 0) { slot.tex = gen_one_tex(); } else {};
-        set_tex_clamp(slot.tex, GL_LINEAR);
-        gl::glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-        if (opaque) {
-            gl::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, to_i32(img_w), to_i32(img_h), 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+        if (can_sub) {
+            gl::glBindTexture(GL_TEXTURE_2D, slot.tex);
         } else {
-            var premul: vec[u8] = premultiply_rgba_u8(rgba, needed_bytes);
-            gl::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, to_i32(img_w), to_i32(img_h), 0, GL_RGBA, GL_UNSIGNED_BYTE, [bor]premul);
+            set_tex_clamp(slot.tex, GL_LINEAR);
+        };
+        if (eff_bpp == 3) {
+            gl::glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            if (can_sub) {
+                gl::glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, to_i32(img_w), to_i32(img_h), GL_RGB, GL_UNSIGNED_BYTE, rgba);
+            } else {
+                gl::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, to_i32(img_w), to_i32(img_h), 0, GL_RGB, GL_UNSIGNED_BYTE, rgba);
+            };
+        } else {
+            gl::glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+            if (opaque) {
+                if (can_sub) {
+                    gl::glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, to_i32(img_w), to_i32(img_h), GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+                } else {
+                    gl::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, to_i32(img_w), to_i32(img_h), 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+                };
+            } else {
+                var premul: vec[u8] = premultiply_rgba_u8(rgba, needed_bytes);
+                if (can_sub) {
+                    gl::glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, to_i32(img_w), to_i32(img_h), GL_RGBA, GL_UNSIGNED_BYTE, [bor]premul);
+                } else {
+                    gl::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, to_i32(img_w), to_i32(img_h), 0, GL_RGBA, GL_UNSIGNED_BYTE, [bor]premul);
+                };
+            };
         };
         slot.generation = generation;
         slot.w = img_w;
         slot.h = img_h;
+        slot.bpp = eff_bpp;
     } else {
         gl::glBindTexture(GL_TEXTURE_2D, slot.tex);
     };
@@ -501,7 +564,7 @@ pro[exp] draw_kitty(
     dst_h: int,
 ): non = {
     draw_kitty_ex(
-        g, storage_id, frame_idx, img_w, img_h, generation, [bor]rgba, false,
+        g, storage_id, frame_idx, img_w, img_h, generation, [bor]rgba, false, 4,
         src_x, src_y, src_w, src_h, dst_x, dst_y, dst_w, dst_h,
     );
     return;

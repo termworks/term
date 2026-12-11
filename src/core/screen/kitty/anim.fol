@@ -1,7 +1,7 @@
 // Kitty animation engine: a=f (frames), a=a (control), a=c (compose), and timers.
 
 fun[exp] (KittyState[bor])find_image_for_cmd(cmd: KittyCmd): int = {
-    if (cmd.img_id > 0) { return self.find_image_idx(cmd.img_id); } else {};
+    if (cmd.img_id > 0) { return self.find_client_image_idx(cmd.img_id); } else {};
     if (cmd.img_num > 0) {
         var nid: int = self.find_newest_id_by_number(cmd.img_num);
         if (nid > 0) { return self.find_image_idx(nid); } else {};
@@ -17,7 +17,7 @@ fun unpack_bg_alpha(bg_val: int): int = {
     return .bit_and(bg_val, 255);
 };
 
-pro (KittyState[mut, bor])handle_frame_load(cmd: KittyCmd, data[bor]: vec[int]): str = {
+pro (KittyState[mut, bor])handle_frame_load(cmd: KittyCmd, data[bor]: vec[u8]): str = {
     if (cmd.img_id > 0 and cmd.img_num > 0) {
         return "EINVAL:cannot specify both i and I";
     } else {};
@@ -30,8 +30,11 @@ pro (KittyState[mut, bor])handle_frame_load(cmd: KittyCmd, data[bor]: vec[int]):
     var idx: int = self.find_image_for_cmd(cmd);
     if (idx < 0) { return "ENOENT:image not found"; } else {};
     var[mut] img: KittyImage = self.images[idx];
-    if (cmd.frame_c > .len(img.frames)) {
+    if (cmd.frame_c < 0 or cmd.frame_c > .len(img.frames)) {
         return "ENOENT:base frame not found";
+    } else {};
+    if (cmd.x < 0 or cmd.y < 0) {
+        return "EINVAL:invalid frame offset";
     } else {};
 
     var[mut] dec_w: int = cmd.s_w;
@@ -45,6 +48,12 @@ pro (KittyState[mut, bor])handle_frame_load(cmd: KittyCmd, data[bor]: vec[int]):
     } else {};
     if (dec_w <= 0) { dec_w = img.px_w; } else {};
     if (dec_h <= 0) { dec_h = img.px_h; } else {};
+    if (dec_w > 16384 or dec_h > 16384) {
+        return "EINVAL:frame dimensions exceed limit";
+    } else {};
+    if (not img.provisional_dims and (cmd.x + dec_w > img.px_w or cmd.y + dec_h > img.px_h)) {
+        return "EINVAL:frame rect exceeds image bounds";
+    } else {};
     if (cmd.fmt != 100 and .len(data) > 0 and not is_z) {
         var need_raw: int = dec_w * dec_h * (cmd.fmt / 8);
         if (.len(data) < need_raw) { return "ENODATA:insufficient frame pixel data"; } else {};
@@ -52,7 +61,8 @@ pro (KittyState[mut, bor])handle_frame_load(cmd: KittyCmd, data[bor]: vec[int]):
 
     var[mut] is_edit: int = 0;
     var[mut] frame_num: int = 0;
-    var frame_bytes: int = img.px_w * img.px_h * 4;
+    var frame_bytes: int = .max(img.px_w * img.px_h * 4, dec_w * dec_h * 4);
+    if (frame_bytes > KITTY_MAX_BYTES) { return "ENOMEM:frame exceeds quota"; } else {};
     if (cmd.frame_r > 0) {
         if (cmd.frame_r > .len(img.frames)) { return "ENOENT:frame not found"; } else {};
         is_edit = 1;
@@ -78,7 +88,7 @@ pro (KittyState[mut, bor])handle_frame_load(cmd: KittyCmd, data[bor]: vec[int]):
         frame_num = .len(img.frames);
         img.byte_size = img.byte_size + frame_bytes;
         self.total_bytes = self.total_bytes + frame_bytes;
-        if (img.anim_state == ANIM_LOADING) {
+        if (img.anim_state == ANIM_LOADING and img.next_frame_ms == 0) {
             img.next_frame_ms = 1;
         } else {};
     };
@@ -147,28 +157,36 @@ pro (KittyState[mut, bor])handle_anim_control(cmd: KittyCmd, now_ms: int): str =
         };
     } else {};
 
+    if (cmd.anim_s > 3) {
+        return "EINVAL:invalid animation state";
+    } else {};
     if (cmd.anim_s == 1) {
         img.anim_state = ANIM_STOPPED;
         img.loops_done = 0;
         img.next_frame_ms = 0;
     } else {
         if (cmd.anim_s == 2 or cmd.anim_s == 3) {
+            var was_loading: bol = img.anim_state == ANIM_LOADING;
             if (cmd.anim_s == 2) { img.anim_state = ANIM_LOADING; } else { img.anim_state = ANIM_RUNNING; };
-            img.loops_done = 0;
-            // Skip gapless starting frames immediately if a playable frame exists.
-            var[mut] cur_idx: int = .max(0, .min(fcount - 1, img.cur_frame - 1));
-            var[mut] tries: int = 0;
-            loop (tries < fcount and img.frames[cur_idx].gap_ms < 0) {
-                cur_idx = (cur_idx + 1) % fcount;
-                tries = tries + 1;
-            };
-            if (img.frames[cur_idx].gap_ms < 0) {
-                img.next_frame_ms = 0;
-            } else {
-                img.cur_frame = cur_idx + 1;
-                var gap: int = img.frames[cur_idx].gap_ms;
-                if (gap > 0) { img.next_frame_ms = now_ms + gap; } else { img.next_frame_ms = now_ms + 40; };
-            };
+            if (not (was_loading and cmd.anim_s == 3)) {
+                img.loops_done = 0;
+                // Skip gapless starting frames immediately if a playable frame exists.
+                var[mut] cur_idx: int = .max(0, .min(fcount - 1, img.cur_frame - 1));
+                var[mut] tries: int = 0;
+                loop (tries < fcount and img.frames[cur_idx].gap_ms < 0) {
+                    cur_idx = (cur_idx + 1) % fcount;
+                    tries = tries + 1;
+                };
+                if (img.frames[cur_idx].gap_ms < 0) {
+                    img.next_frame_ms = 0;
+                } else {
+                    img.cur_frame = cur_idx + 1;
+                    var gap: int = img.frames[cur_idx].gap_ms;
+                    if (gap > 0) { img.next_frame_ms = now_ms + gap; } else { img.next_frame_ms = now_ms + 40; };
+                };
+            } else if (img.next_frame_ms == 0) {
+                img.next_frame_ms = now_ms;
+            } else {};
         } else {};
     };
 
@@ -197,6 +215,11 @@ pro (KittyState[mut, bor])handle_compose(cmd: KittyCmd): str = {
     var[mut] ch: int = cmd.h;
     if (cw <= 0) { cw = img.px_w; } else {};
     if (ch <= 0) { ch = img.px_h; } else {};
+    if (cmd.off_x < 0 or cmd.off_y < 0 or cmd.x < 0 or cmd.y < 0
+        or cmd.off_x + cw > img.px_w or cmd.off_y + ch > img.px_h
+        or cmd.x + cw > img.px_w or cmd.y + ch > img.px_h) {
+        return "EINVAL:compose rect out of bounds";
+    } else {};
     self.lru_clock = self.lru_clock + 1;
     img.lru_tick = self.lru_clock;
     self.images[idx] = img;
@@ -224,21 +247,20 @@ pro (KittyState[mut, bor])handle_compose(cmd: KittyCmd): str = {
 };
 
 pro[exp] (KittyState[mut, bor])tick_animations(now_ms: int): bol = {
-    var[mut] imgs: vec[KittyImage] = self.images;
-    var n: int = .len(imgs);
+    var n: int = .len(self.images);
     var[mut] changed: bol = false;
     var[mut] i: int = 0;
     loop (i < n) {
-        var[mut] img: KittyImage = imgs[i];
-        var fcount: int = .len(img.frames);
-        if (img.anim_state != ANIM_STOPPED and fcount > 1 and img.next_frame_ms > 0 and now_ms >= img.next_frame_ms) {
+        var fcount: int = .len(self.images[i].frames);
+        if (self.images[i].anim_state != ANIM_STOPPED and fcount > 1 and self.images[i].next_frame_ms > 0 and now_ms >= self.images[i].next_frame_ms) {
+            var[mut] img: KittyImage = self.images[i];
             var[mut] next_f: int = img.cur_frame + 1;
             var[mut] steps: int = 0;
             var[mut] advanced: bol = false;
             loop (steps < fcount) {
                 if (next_f > fcount) {
                     if (img.anim_state == ANIM_LOADING) {
-                        img.next_frame_ms = now_ms + 100;
+                        img.next_frame_ms = 0;
                         break;
                     } else {};
                     img.loops_done = img.loops_done + 1;
@@ -270,23 +292,20 @@ pro[exp] (KittyState[mut, bor])tick_animations(now_ms: int): bol = {
             } else if (img.anim_state != ANIM_LOADING and img.next_frame_ms > 0 and now_ms >= img.next_frame_ms) {
                 img.next_frame_ms = 0;
             } else {};
-            imgs[i] = img;
+            self.images[i] = img;
         } else {};
         i = i + 1;
     };
-    self.images = imgs;
     return changed;
 };
 
 fun[exp] (KittyState[bor])next_timeout_ms(now_ms: int): int = {
-    var imgs: vec[KittyImage] = self.images;
-    var n: int = .len(imgs);
+    var n: int = .len(self.images);
     var[mut] best: int = 0 - 1;
     var[mut] i: int = 0;
     loop (i < n) {
-        var img: KittyImage = imgs[i];
-        if (img.anim_state != ANIM_STOPPED and .len(img.frames) > 1 and img.next_frame_ms > 0) {
-            var rem: int = .max(1, img.next_frame_ms - now_ms);
+        if (self.images[i].anim_state != ANIM_STOPPED and .len(self.images[i].frames) > 1 and self.images[i].next_frame_ms > 0) {
+            var rem: int = .max(1, self.images[i].next_frame_ms - now_ms);
             if (best < 0 or rem < best) { best = rem; } else {};
         } else {};
         i = i + 1;

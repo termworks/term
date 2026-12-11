@@ -8,6 +8,7 @@ fun io_u8_i(b: u8): int = {
 fun io_zero_u8(count: int): vec[u8] = {
     var z: u8 = .narrow(0) || 0;
     var[mut] out: vec[u8] = {};
+    if (count > 0) { out.reserve(count); } else {};
     var[mut] i: int = 0;
     loop (i < count) {
         out.push(z);
@@ -17,7 +18,7 @@ fun io_zero_u8(count: int): vec[u8] = {
 };
 
 fun io_invalid_image(): media::DecodedImage = {
-    return { ok = false, width = 0, height = 0, rgba = {} };
+    return { ok = false, width = 0, height = 0, rgba = {}, opaque = false };
 };
 
 pro[exp] inflate_zlib_bytes(src[bor]: vec[u8], known_len: int, max_bytes: int): vec[u8] = {
@@ -30,9 +31,12 @@ pro[exp] inflate_zlib_bytes(src[bor]: vec[u8], known_len: int, max_bytes: int): 
         var rc: i32 = zlib::uncompress([mut, bor]dst, src);
         var rc_i: int = .widen(rc);
         if (rc_i == 0) { return dst; } else {};
-        return {};
+        if (rc_i != (0 - 5) or known_len >= max_bytes) { return {}; } else {};
     } else {};
     var[mut] cap: int = .max(65536, .min(max_bytes, slen * 4));
+    if (known_len > 0) {
+        cap = .min(max_bytes, .max(known_len + 4096, known_len * 2));
+    } else {};
     if (cap > max_bytes) { cap = max_bytes; } else {};
     loop (cap <= max_bytes) {
         var[mut] dst: vec[u8] = io_zero_u8(cap);
@@ -182,7 +186,7 @@ pro[exp] decode_image_bytes(src[bor]: vec[u8]): media::DecodedImage = {
         var dr: i32 = tjpeg::tjDestroy([mov]h_tj);
         var rc_i: int = .widen(rc);
         if (rc_i != 0) { return io_invalid_image(); } else {};
-        return { ok = true, width = w, height = h, rgba = rgba };
+        return { ok = true, width = w, height = h, rgba = rgba, opaque = true };
     } else {};
     if (io_u8_i(src[0]) == 66 and io_u8_i(src[1]) == 77) {
         return decode_bmp_bytes(src);
@@ -215,7 +219,7 @@ pro[exp] unlink_temp_file(path: str): non = {
 
 pro sync_one_media_op_ex(store[mut, bor]: media::MediaStore, op[bor]: kitty::KittyGfxOp): non = {
     if (op.kind == kitty::GFX_OP_UPLOAD_FRAME) {
-        var[mut] bytes: vec[u8] = ints_to_u8([bor]op.payload);
+        var[mut] bytes: vec[u8] = op.payload;
         if (op.compressed != 0 and .len(bytes) > 0) {
             var[mut] expected: int = 0;
             if (op.fmt == 24 or op.fmt == 32) {
@@ -234,6 +238,22 @@ pro sync_one_media_op_ex(store[mut, bor]: media::MediaStore, op[bor]: kitty::Kit
         var[mut] dec_w: int = op.src_w;
         var[mut] dec_h: int = op.src_h;
         var[mut] dec_rgba: vec[u8] = {};
+        if (op.frame_idx == 1 and op.is_edit == 0 and .len(bytes) > 0) {
+            if (op.fmt == 24) {
+                var rc24: int = store.upload_root_raw(op.storage_id, dec_w, dec_h, bytes, 3, true);
+                return;
+            } else if (op.fmt == 32) {
+                var rc32: int = store.upload_root_raw(op.storage_id, dec_w, dec_h, bytes, 4, false);
+                return;
+            } else if (op.fmt == 100) {
+                var dec0: media::DecodedImage = decode_image_bytes([bor]bytes);
+                if (not dec0.ok) { return; } else {};
+                var rc100: int = store.upload_root_raw(op.storage_id, dec0.width, dec0.height, dec0.rgba, 4, dec0.opaque);
+                return;
+            } else {
+                return;
+            };
+        } else {};
         if (.len(bytes) > 0) {
             if (op.fmt == 100) {
                 var dec: media::DecodedImage = decode_image_bytes([bor]bytes);
@@ -291,6 +311,33 @@ pro sync_one_media_op_ex(store[mut, bor]: media::MediaStore, op[bor]: kitty::Kit
     return;
 };
 
+fun op_superseded_in_batch(ops[bor]: vec[kitty::KittyGfxOp], idx: int): bol = {
+    var n: int = .len(ops);
+    var k: int = ops[idx].kind;
+    if (k != kitty::GFX_OP_UPLOAD_FRAME and k != kitty::GFX_OP_COMPOSE_FRAME) { return false; } else {};
+    var sid: int = ops[idx].storage_id;
+    var is_root_replace: bol = (k == kitty::GFX_OP_UPLOAD_FRAME) and (ops[idx].frame_idx == 1) and (ops[idx].is_edit == 0);
+    var is_extra_frame: bol = ops[idx].frame_idx > 1;
+    var[mut] root_read: bol = false;
+    var[mut] j: int = idx + 1;
+    loop (j < n) {
+        if (ops[j].storage_id == sid) {
+            var jk: int = ops[j].kind;
+            if (jk == kitty::GFX_OP_DELETE_IMAGE) { return true; } else {};
+            if (jk == kitty::GFX_OP_DELETE_FRAMES and is_extra_frame) { return true; } else {};
+            if (is_root_replace) {
+                if (jk == kitty::GFX_OP_UPLOAD_FRAME and ops[j].frame_idx == 1 and ops[j].is_edit == 0 and not root_read) {
+                    return true;
+                } else {
+                    root_read = true;
+                };
+            } else {};
+        } else {};
+        j = j + 1;
+    };
+    return false;
+};
+
 pro[exp] sync_media_ops_ex(
     store[mut, bor]: media::MediaStore,
     ops[bor]: vec[kitty::KittyGfxOp],
@@ -298,7 +345,9 @@ pro[exp] sync_media_ops_ex(
     var n: int = .len(ops);
     var[mut] i: int = 0;
     loop (i < n) {
-        sync_one_media_op_ex(store, [bor]ops[i]);
+        if (not op_superseded_in_batch(ops, i)) {
+            sync_one_media_op_ex(store, [bor]ops[i]);
+        } else {};
         i = i + 1;
     };
     return;

@@ -76,7 +76,7 @@ fun[exp] decode_placeholder_cell(
     prev_col: int,
 ): PlaceholderCell = {
     var clen: int = .len(cluster_cps);
-    if (clen < 1 or cluster_cps[0] != KITTY_PLACEHOLDER_CP) {
+    if (clen < 1 or cluster_cps[0] != KITTY_PLACEHOLDER_CP or fg < 0) {
         return { valid = false, image_id = 0, placement_id = 0, tile_row = 0, tile_col = 0 };
     } else {};
     var id_lo: int = .bit_and(fg, 0xFFFFFF);
@@ -99,13 +99,18 @@ fun[exp] decode_placeholder_cell(
         i = i + 1;
     };
 
+    var prev_lo_match: bol = prev_valid and .bit_and(prev_id, 0xFFFFFF) == id_lo and prev_pid == pid;
     var[mut] full_id: int = id_lo;
     if (dcount >= 3 and d2 >= 0) {
         if (d2 >= 256) {
             return { valid = false, image_id = 0, placement_id = 0, tile_row = 0, tile_col = 0 };
         } else {};
         full_id = .bit_or(.shl(d2, 24), id_lo);
-    } else if (dcount == 0 and prev_valid and .bit_and(prev_id, 0xFFFFFF) == id_lo and prev_pid == pid) {
+    } else if (dcount == 0 and prev_lo_match) {
+        full_id = prev_id;
+    } else if (dcount == 1 and prev_lo_match and prev_row == d0) {
+        full_id = prev_id;
+    } else if (dcount == 2 and prev_lo_match and prev_row == d0 and prev_col + 1 == d1) {
         full_id = prev_id;
     } else {};
     if (full_id <= 0) {
@@ -178,6 +183,23 @@ fun[exp] merge_placeholder_runs(row_runs[bor]: vec[PlaceholderRun]): vec[Placeho
     return out;
 };
 
+typ VirtAnchor: rec = {
+    image_id: int,
+    placement_id: int,
+    orig_col: int,
+    orig_row: int,
+};
+
+fun find_virt_anchor(anchors[bor]: vec[VirtAnchor], img_id: int, pid: int): int = {
+    var n: int = .len(anchors);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (anchors[i].image_id == img_id and anchors[i].placement_id == pid) { return i; } else {};
+        i = i + 1;
+    };
+    return 0 - 1;
+};
+
 fun[exp] (KittyState[bor])resolve_placeholder_draws(
     runs[bor]: vec[PlaceholderRun],
     pad_left: int,
@@ -187,88 +209,139 @@ fun[exp] (KittyState[bor])resolve_placeholder_draws(
 ): vec[KittyResolvedDraw] = {
     var[mut] out: vec[KittyResolvedDraw] = {};
     if (cell_w < 1 or cell_h < 1) { return out; } else {};
-    var imgs: vec[KittyImage] = self.images;
-    var pls: vec[KittyPlacement] = self.placements;
+    var[mut] anchors: vec[VirtAnchor] = {};
     var n: int = .len(runs);
     var[mut] i: int = 0;
     loop (i < n) {
         var run: PlaceholderRun = runs[i];
-        var img_idx: int = find_image_in([bor]imgs, run.image_id);
-        var pl_idx: int = find_virtual_in([bor]pls, run.image_id, run.placement_id);
+        var img_idx: int = find_image_in([bor]self.images, run.image_id);
+        var pl_idx: int = find_virtual_in([bor]self.placements, run.image_id, run.placement_id);
         if (img_idx >= 0 and pl_idx >= 0) {
-            var img: KittyImage = imgs[img_idx];
-            var pl: KittyPlacement = pls[pl_idx];
-            var v_cols: int = .max(1, pl.cols);
-            var v_rows: int = .max(1, pl.rows);
-            var box_w: int = v_cols * cell_w;
-            var box_h: int = v_rows * cell_h;
-            var sw: int = .max(1, pl.src_w);
-            var sh: int = .max(1, pl.src_h);
-            var[mut] fit_w: int = box_w;
-            var[mut] fit_h: int = box_h;
-            if (sw * box_h > sh * box_w) {
-                fit_w = box_w;
-                fit_h = .max(1, (box_w * sh) / sw);
-            } else {
-                fit_h = box_h;
-                fit_w = .max(1, (box_h * sw) / sh);
-            };
-            var off_x: int = (box_w - fit_w) / 2;
-            var off_y: int = (box_h - fit_h) / 2;
+            var pl: KittyPlacement = self.placements[pl_idx];
+            if (pl.src_w > 0 and pl.src_h > 0) {
+                var sw: int = pl.src_w;
+                var sh: int = pl.src_h;
+                var[mut] v_cols: int = pl.cols;
+                var[mut] v_rows: int = pl.rows;
+                if (v_cols <= 0 and v_rows <= 0) {
+                    v_cols = .max(1, (sw + cell_w - 1) / cell_w);
+                    v_rows = .max(1, (sh + cell_h - 1) / cell_h);
+                } else if (v_cols > 0 and v_rows <= 0) {
+                    var est_h: int = .max(1, ((v_cols * cell_w * sh) + (sw / 2)) / sw);
+                    v_rows = .max(1, (est_h + cell_h - 1) / cell_h);
+                } else if (v_rows > 0 and v_cols <= 0) {
+                    var est_w: int = .max(1, ((v_rows * cell_h * sw) + (sh / 2)) / sh);
+                    v_cols = .max(1, (est_w + cell_w - 1) / cell_w);
+                } else {};
+                if (run.tile_col0 >= 0 and run.tile_row0 >= 0 and run.tile_col0 < v_cols and run.tile_row0 < v_rows) {
+                    var box_w: int = v_cols * cell_w;
+                    var box_h: int = v_rows * cell_h;
+                    var[mut] fit_w: int = box_w;
+                    var[mut] fit_h: int = box_h;
+                    if (sw * box_h > sh * box_w) {
+                        fit_w = box_w;
+                        fit_h = .max(1, (box_w * sh) / sw);
+                    } else {
+                        fit_h = box_h;
+                        fit_w = .max(1, (box_h * sw) / sh);
+                    };
+                    var off_x: int = (box_w - fit_w) / 2;
+                    var off_y: int = (box_h - fit_h) / 2;
 
-            var tile_x0: int = run.tile_col0 * cell_w;
-            var tile_y0: int = run.tile_row0 * cell_h;
-            var tile_x1: int = (run.tile_col0 + run.run_cols) * cell_w;
-            var tile_y1: int = (run.tile_row0 + run.run_rows) * cell_h;
+                    var tile_x0: int = run.tile_col0 * cell_w;
+                    var tile_y0: int = run.tile_row0 * cell_h;
+                    var tile_x1: int = (run.tile_col0 + run.run_cols) * cell_w;
+                    var tile_y1: int = (run.tile_row0 + run.run_rows) * cell_h;
 
-            var ix0: int = .max(tile_x0, off_x);
-            var iy0: int = .max(tile_y0, off_y);
-            var ix1: int = .min(tile_x1, off_x + fit_w);
-            var iy1: int = .min(tile_y1, off_y + fit_h);
-            if (ix1 > ix0 and iy1 > iy0) {
-                var rel_x0: int = ix0 - off_x;
-                var rel_y0: int = iy0 - off_y;
-                var rel_x1: int = ix1 - off_x;
-                var rel_y1: int = iy1 - off_y;
-                var sx0: int = pl.src_x + ((rel_x0 * sw) / fit_w);
-                var sy0: int = pl.src_y + ((rel_y0 * sh) / fit_h);
-                var sx1: int = pl.src_x + (((rel_x1 * sw) + fit_w - 1) / fit_w);
-                var sy1: int = pl.src_y + (((rel_y1 * sh) + fit_h - 1) / fit_h);
-                var csx1: int = .min(pl.src_x + sw, .max(sx0 + 1, sx1));
-                var csy1: int = .min(pl.src_y + sh, .max(sy0 + 1, sy1));
+                    var ix0: int = .max(tile_x0, off_x);
+                    var iy0: int = .max(tile_y0, off_y);
+                    var ix1: int = .min(tile_x1, off_x + fit_w);
+                    var iy1: int = .min(tile_y1, off_y + fit_h);
+                    if (ix1 > ix0 and iy1 > iy0) {
+                        var rel_x0: int = ix0 - off_x;
+                        var rel_y0: int = iy0 - off_y;
+                        var rel_x1: int = ix1 - off_x;
+                        var rel_y1: int = iy1 - off_y;
+                        var sx0: int = pl.src_x + ((rel_x0 * sw) / fit_w);
+                        var sy0: int = pl.src_y + ((rel_y0 * sh) / fit_h);
+                        var sx1: int = pl.src_x + (((rel_x1 * sw) + fit_w - 1) / fit_w);
+                        var sy1: int = pl.src_y + (((rel_y1 * sh) + fit_h - 1) / fit_h);
+                        var csx1: int = .min(pl.src_x + sw, .max(sx0 + 1, sx1));
+                        var csy1: int = .min(pl.src_y + sh, .max(sy0 + 1, sy1));
 
-                var screen_x: int = pad_left + (run.screen_col0 * cell_w) + (ix0 - tile_x0);
-                var screen_y: int = pad_top + (run.screen_row * cell_h) + (iy0 - tile_y0);
-                out.push({
-                    storage_id = img.storage_id,
-                    frame_idx = img.cur_frame,
-                    src_x = sx0,
-                    src_y = sy0,
-                    src_w = csx1 - sx0,
-                    src_h = csy1 - sy0,
-                    dst_x = screen_x,
-                    dst_y = screen_y,
-                    dst_w = ix1 - ix0,
-                    dst_h = iy1 - iy0,
-                    z_index = pl.z_index,
-                    image_id = img.id,
-                    placement_id = pl.placement_id,
-                    is_virtual = true,
-                });
+                        var screen_x: int = pad_left + (run.screen_col0 * cell_w) + (ix0 - tile_x0);
+                        var screen_y: int = pad_top + (run.screen_row * cell_h) + (iy0 - tile_y0);
+                        out.push({
+                            storage_id = self.images[img_idx].storage_id,
+                            frame_idx = self.images[img_idx].cur_frame,
+                            src_x = sx0,
+                            src_y = sy0,
+                            src_w = csx1 - sx0,
+                            src_h = csy1 - sy0,
+                            dst_x = screen_x,
+                            dst_y = screen_y,
+                            dst_w = ix1 - ix0,
+                            dst_h = iy1 - iy0,
+                            z_index = pl.z_index,
+                            image_id = self.images[img_idx].id,
+                            placement_id = pl.placement_id,
+                            is_virtual = true,
+                        });
+                    } else {};
+                    if (find_virt_anchor([bor]anchors, pl.image_id, pl.placement_id) < 0) {
+                        anchors.push({
+                            image_id = pl.image_id,
+                            placement_id = pl.placement_id,
+                            orig_col = run.screen_col0 - run.tile_col0,
+                            orig_row = run.screen_row - run.tile_row0,
+                        });
+                    } else {};
+                } else {};
             } else {};
-            // Resolve any relative child placements anchored to this virtual placement.
-            var orig_col: int = run.screen_col0 - run.tile_col0;
-            var orig_row: int = run.screen_row - run.tile_row0;
-            var[mut] ci: int = 0;
-            loop (ci < .len(pls)) {
-                var cpl: KittyPlacement = pls[ci];
-                if (not cpl.is_virtual and cpl.parent_img_id == pl.image_id and cpl.parent_pid == pl.placement_id
-                    and cpl.src_w > 0 and cpl.src_h > 0) {
-                    var cimg_i: int = find_image_in([bor]imgs, cpl.image_id);
+        } else {};
+        i = i + 1;
+    };
+
+    // Resolve deduplicated relative child and descendant chains anchored to visible virtual placements.
+    if (.len(anchors) > 0) {
+        var pn: int = .len(self.placements);
+        var[mut] ci: int = 0;
+        loop (ci < pn) {
+            var cpl: KittyPlacement = self.placements[ci];
+            if (not cpl.is_virtual and cpl.parent_img_id > 0 and cpl.src_w > 0 and cpl.src_h > 0) {
+                var[mut] acc_c: int = cpl.rel_h;
+                var[mut] acc_r: int = cpl.rel_v;
+                var[mut] cur_img: int = cpl.parent_img_id;
+                var[mut] cur_pid: int = cpl.parent_pid;
+                var[mut] depth: int = 0;
+                var[mut] matched: bol = false;
+                var[mut] base_col: int = 0;
+                var[mut] base_row: int = 0;
+                loop (depth < 8) {
+                    var pidx: int = find_placement_in([bor]self.placements, cur_img, cur_pid);
+                    if (pidx < 0) { break; } else {};
+                    var par: KittyPlacement = self.placements[pidx];
+                    if (par.is_virtual) {
+                        var ai: int = find_virt_anchor([bor]anchors, par.image_id, par.placement_id);
+                        if (ai >= 0) {
+                            matched = true;
+                            base_col = anchors[ai].orig_col;
+                            base_row = anchors[ai].orig_row;
+                        } else {};
+                        break;
+                    } else {};
+                    if (par.parent_img_id <= 0) { break; } else {};
+                    acc_c = acc_c + par.rel_h;
+                    acc_r = acc_r + par.rel_v;
+                    cur_img = par.parent_img_id;
+                    cur_pid = par.parent_pid;
+                    depth = depth + 1;
+                };
+                if (matched) {
+                    var cimg_i: int = find_image_in([bor]self.images, cpl.image_id);
                     if (cimg_i >= 0) {
-                        var cimg: KittyImage = imgs[cimg_i];
-                        var csw: int = .max(1, cpl.src_w);
-                        var csh: int = .max(1, cpl.src_h);
+                        var csw: int = cpl.src_w;
+                        var csh: int = cpl.src_h;
                         var[mut] cdw: int = csw;
                         var[mut] cdh: int = csh;
                         if (cpl.cols > 0 and cpl.rows > 0) {
@@ -284,27 +357,26 @@ fun[exp] (KittyState[bor])resolve_placeholder_draws(
                         var cox: int = .max(0, .min(cpl.off_x, cell_w - 1));
                         var coy: int = .max(0, .min(cpl.off_y, cell_h - 1));
                         out.push({
-                            storage_id = cimg.storage_id,
-                            frame_idx = cimg.cur_frame,
+                            storage_id = self.images[cimg_i].storage_id,
+                            frame_idx = self.images[cimg_i].cur_frame,
                             src_x = cpl.src_x,
                             src_y = cpl.src_y,
                             src_w = cpl.src_w,
                             src_h = cpl.src_h,
-                            dst_x = pad_left + ((orig_col + cpl.rel_h) * cell_w) + cox,
-                            dst_y = pad_top + ((orig_row + cpl.rel_v) * cell_h) + coy,
+                            dst_x = pad_left + ((base_col + acc_c) * cell_w) + cox,
+                            dst_y = pad_top + ((base_row + acc_r) * cell_h) + coy,
                             dst_w = cdw,
                             dst_h = cdh,
                             z_index = cpl.z_index,
-                            image_id = cimg.id,
+                            image_id = self.images[cimg_i].id,
                             placement_id = cpl.placement_id,
                             is_virtual = false,
                         });
                     } else {};
                 } else {};
-                ci = ci + 1;
-            };
-        } else {};
-        i = i + 1;
-    };
+            } else {};
+            ci = ci + 1;
+        };
+    } else {};
     return out;
 };

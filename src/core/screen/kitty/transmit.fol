@@ -7,11 +7,21 @@ pro[exp] (KittyState[mut, bor])take_gfx_ops(): vec[KittyGfxOp] = {
 };
 
 fun[exp] (KittyState[bor])find_image_idx(img_id: int): int = {
-    var imgs: vec[KittyImage] = self.images;
-    var n: int = .len(imgs);
+    var n: int = .len(self.images);
     var[mut] i: int = 0;
     loop (i < n) {
-        if (imgs[i].id == img_id) { return i; } else {};
+        if (self.images[i].id == img_id) { return i; } else {};
+        i = i + 1;
+    };
+    return 0 - 1;
+};
+
+fun[exp] (KittyState[bor])find_client_image_idx(img_id: int): int = {
+    if (img_id <= 0) { return 0 - 1; } else {};
+    var n: int = .len(self.images);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (not self.images[i].is_anon and self.images[i].id == img_id) { return i; } else {};
         i = i + 1;
     };
     return 0 - 1;
@@ -19,10 +29,9 @@ fun[exp] (KittyState[bor])find_image_idx(img_id: int): int = {
 
 fun[exp] (KittyState[bor])find_newest_id_by_number(img_num: int): int = {
     if (img_num <= 0) { return 0; } else {};
-    var imgs: vec[KittyImage] = self.images;
-    var[mut] i: int = .len(imgs) - 1;
+    var[mut] i: int = .len(self.images) - 1;
     loop (i >= 0) {
-        if (imgs[i].number == img_num) { return imgs[i].id; } else {};
+        if (self.images[i].number == img_num) { return self.images[i].id; } else {};
         i = i - 1;
     };
     return 0;
@@ -100,6 +109,7 @@ pro[exp] (KittyState[mut, bor])sync_image_dims(storage_id: int, real_w: int, rea
     if (idx < 0) { return false; } else {};
     var[mut] img: KittyImage = imgs[idx];
     if (not img.provisional_dims and img.px_w == real_w and img.px_h == real_h) { return false; } else {};
+    var was_prov: bol = img.provisional_dims;
     var old_w: int = img.px_w;
     var old_h: int = img.px_h;
     var new_bs: int = real_w * real_h * 4 * .max(1, .len(img.frames));
@@ -109,26 +119,39 @@ pro[exp] (KittyState[mut, bor])sync_image_dims(storage_id: int, real_w: int, rea
     img.provisional_dims = false;
     img.byte_size = new_bs;
     self.images[idx] = img;
-    var pls: vec[KittyPlacement] = self.placements;
     var[mut] pi: int = 0;
-    loop (pi < .len(pls)) {
-        var[mut] pl: KittyPlacement = pls[pi];
-        if (pl.image_id == img.id and pl.src_x == 0 and pl.src_y == 0 and pl.src_w == old_w and pl.src_h == old_h) {
-            pl.src_w = real_w;
-            pl.src_h = real_h;
-            self.placements[pi] = pl;
+    loop (pi < .len(self.placements)) {
+        var[mut] pl: KittyPlacement = self.placements[pi];
+        if (pl.image_id == img.id) {
+            if (pl.src_x == 0 and pl.src_y == 0 and pl.src_w == old_w and pl.src_h == old_h) {
+                pl.src_w = real_w;
+                pl.src_h = real_h;
+                self.placements[pi] = pl;
+            } else if (was_prov) {
+                if (pl.src_x < real_w and pl.src_y < real_h) {
+                    if (pl.src_w <= 0 or pl.src_x + pl.src_w > real_w) { pl.src_w = real_w - pl.src_x; } else {};
+                    if (pl.src_h <= 0 or pl.src_y + pl.src_h > real_h) { pl.src_h = real_h - pl.src_y; } else {};
+                    self.placements[pi] = pl;
+                } else {};
+            } else {};
         } else {};
         pi = pi + 1;
     };
+    self.evict_lru_for(0, storage_id);
     return true;
 };
 
 pro (KittyState[mut, bor])alloc_auto_id(): int = {
     var[mut] cand: int = self.next_auto_id;
-    loop (self.find_image_idx(cand) >= 0) {
+    var[mut] guard: int = 0;
+    loop (self.find_image_idx(cand) >= 0 and guard < 65536) {
         cand = cand + 1;
+        if (cand > U32_MAX or cand < 1) { cand = 1; } else {};
+        guard = guard + 1;
     };
-    self.next_auto_id = cand + 1;
+    var[mut] nxt: int = cand + 1;
+    if (nxt > U32_MAX or nxt < 1) { nxt = 1; } else {};
+    self.next_auto_id = nxt;
     return cand;
 };
 
@@ -158,6 +181,8 @@ pro (KittyState[mut, bor])finish_placement(
     cur_row: int,
     sb_rows: int,
     screen_rows: int,
+    scroll_top: int,
+    scroll_bot: int,
     cell_w: int,
     cell_h: int,
     in_alt: bol,
@@ -190,10 +215,13 @@ pro (KittyState[mut, bor])finish_placement(
         self.images[cur_idx].lru_tick = self.lru_clock;
     } else {};
 
-    var do_move: bol = (cmd.no_cursor_move == 0 and cmd.is_virtual == 0 and cmd.parent_id == 0);
+    var do_move: bol = (cmd.no_cursor_move == 0 and cmd.is_virtual == 0 and cmd.parent_id == 0 and po.span_cols > 0 and po.span_rows > 0);
     var[mut] need_scroll: int = 0;
-    if (do_move and cur_row + po.span_rows > screen_rows) {
-        need_scroll = .min(cur_row, cur_row + po.span_rows - screen_rows);
+    if (do_move and cur_row >= scroll_top and cur_row <= scroll_bot) {
+        var lim_rows: int = scroll_bot + 1;
+        if (cur_row + po.span_rows > lim_rows) {
+            need_scroll = .min(cur_row - scroll_top, cur_row + po.span_rows - lim_rows);
+        } else {};
     } else {};
     return {
         reply = format_reply(cmd.quiet, out_id, cmd.img_num, cmd.pid, 0, "OK", false),
@@ -208,11 +236,13 @@ pro (KittyState[mut, bor])finish_placement(
 
 pro (KittyState[mut, bor])handle_transmit(
     cmd: KittyCmd,
-    data[bor]: vec[int],
+    data: vec[u8],
     cur_col: int,
     cur_row: int,
     sb_rows: int,
     screen_rows: int,
+    scroll_top: int,
+    scroll_bot: int,
     cell_w: int,
     cell_h: int,
     in_alt: bol,
@@ -246,7 +276,7 @@ pro (KittyState[mut, bor])handle_transmit(
     var[mut] prov_dims: bol = false;
     if (cmd.fmt == 100) {
         if (not is_z) {
-            var ihdr: PngDims = parse_png_ihdr(data);
+            var ihdr: PngDims = parse_png_ihdr([bor]data);
             if (ihdr.ok) {
                 w = ihdr.w;
                 h = ihdr.h;
@@ -290,14 +320,187 @@ pro (KittyState[mut, bor])handle_transmit(
         };
     } else {};
 
+    var[mut] comp_flag: int = 0;
+    if (is_z) { comp_flag = 1; } else {};
+
+    // In-place reuse for anonymous streaming frames (mpv --vo=kitty, f=24/32/100) keeping 1 GL texture via glTexSubImage2D.
+    if (cmd.action == "T" and cmd.img_id == 0 and cmd.img_num == 0 and cmd.is_virtual == 0 and cmd.parent_id == 0 and cmd.pid == 0 and not prov_dims) {
+        var[mut] base_row_r: int = sb_rows;
+        if (in_alt) { base_row_r = 0; } else {};
+        var abs_row_r: int = base_row_r + cur_row;
+        var cw_r: int = .max(1, cell_w);
+        var ch_r: int = .max(1, cell_h);
+        var ox_r: int = .max(0, .min(cw_r - 1, cmd.off_x));
+        var oy_r: int = .max(0, .min(ch_r - 1, cmd.off_y));
+        var sx_r: int = .max(0, cmd.x);
+        var sy_r: int = .max(0, cmd.y);
+        var[mut] sw_r: int = cmd.w;
+        var[mut] sh_r: int = cmd.h;
+        if (sw_r <= 0) { sw_r = w - sx_r; } else { sw_r = .min(sw_r, w - sx_r); };
+        if (sh_r <= 0) { sh_r = h - sy_r; } else { sh_r = .min(sh_r, h - sy_r); };
+        if (sw_r > 0 and sh_r > 0) {
+            var[mut] max_z_id: int = 0;
+            var[mut] zi: int = 0;
+            loop (zi < .len(self.placements)) {
+                if (not self.placements[zi].is_virtual and self.placements[zi].z_index == cmd.z and self.placements[zi].image_id > max_z_id) {
+                    max_z_id = self.placements[zi].image_id;
+                } else {};
+                zi = zi + 1;
+            };
+            var[mut] ri: int = 0;
+            loop (ri < .len(self.placements)) {
+                var rp: KittyPlacement = self.placements[ri];
+                if (not rp.is_virtual and rp.placement_id == 0 and rp.parent_img_id == 0
+                    and rp.image_id == max_z_id
+                    and rp.abs_row == abs_row_r and rp.col == cur_col
+                    and rp.off_x == ox_r and rp.off_y == oy_r
+                    and rp.z_index == cmd.z and rp.cols == .max(0, cmd.cols) and rp.rows == .max(0, cmd.rows)
+                    and rp.src_x == sx_r and rp.src_y == sy_r and rp.src_w == sw_r and rp.src_h == sh_r) {
+                    var ridx: int = self.find_image_idx(rp.image_id);
+                    if (ridx >= 0 and self.images[ridx].is_anon
+                        and self.images[ridx].px_w == w and self.images[ridx].px_h == h
+                        and not self.has_child_placements(rp.image_id, 0)) {
+                        var reuse_sid: int = self.images[ridx].storage_id;
+                        self.lru_clock = self.lru_clock + 1;
+                        self.images[ridx].lru_tick = self.lru_clock;
+                        self.images[ridx].is_opaque = (cmd.fmt == 24);
+                        self.gfx_ops.push({
+                            kind = GFX_OP_UPLOAD_FRAME,
+                            storage_id = reuse_sid,
+                            frame_idx = 1,
+                            is_edit = 0,
+                            src_w = w,
+                            src_h = h,
+                            fmt = cmd.fmt,
+                            compressed = comp_flag,
+                            src_x = 0,
+                            src_y = 0,
+                            dst_x = 0,
+                            dst_y = 0,
+                            base_frame = 0,
+                            comp_mode = 1,
+                            bg_rgb = 0,
+                            bg_alpha = 0,
+                            payload = data,
+                            path = "",
+                        });
+                        var[mut] sp_c: int = .max(0, cmd.cols);
+                        var[mut] sp_r: int = .max(0, cmd.rows);
+                        if (sp_c == 0 and sp_r == 0) {
+                            sp_c = .max(1, (sw_r + ox_r + cw_r - 1) / cw_r);
+                            sp_r = .max(1, (sh_r + oy_r + ch_r - 1) / ch_r);
+                        } else if (sp_c == 0) {
+                            var th_r: int = sp_r * ch_r;
+                            var tw_r: int = ((th_r * sw_r) + (sh_r / 2)) / sh_r;
+                            sp_c = .max(1, (tw_r + ox_r + cw_r - 1) / cw_r);
+                        } else if (sp_r == 0) {
+                            var tw_r2: int = sp_c * cw_r;
+                            var th_r2: int = ((tw_r2 * sh_r) + (sw_r / 2)) / sw_r;
+                            sp_r = .max(1, (th_r2 + oy_r + ch_r - 1) / ch_r);
+                        } else {};
+                        var do_mv: bol = cmd.no_cursor_move == 0;
+                        var[mut] nscr: int = 0;
+                        if (do_mv and cur_row >= scroll_top and cur_row <= scroll_bot) {
+                            var lim_r: int = scroll_bot + 1;
+                            if (cur_row + sp_r > lim_r) {
+                                nscr = .min(cur_row - scroll_top, cur_row + sp_r - lim_r);
+                            } else {};
+                        } else {};
+                        return {
+                            reply = format_reply(cmd.quiet, 0, 0, 0, 0, "OK", false),
+                            dirty = true,
+                            move_cursor = do_mv,
+                            placed_cols = sp_c,
+                            placed_rows = sp_r,
+                            need_scroll = nscr,
+                            next_storage_id = next_storage_id,
+                        };
+                    } else {};
+                } else {};
+                ri = ri + 1;
+            };
+        } else {};
+    } else {};
+
     var[mut] img_id: int = cmd.img_id;
-    var[mut] replaced_placed: bol = false;
     if (img_id > 0) {
-        var old_idx: int = self.find_image_idx(img_id);
+        var old_idx: int = self.find_client_image_idx(img_id);
         if (old_idx >= 0) {
-            replaced_placed = self.image_has_placements(img_id);
-            self.remove_placements_of(img_id);
-            self.delete_image_at(old_idx);
+            // In-place update of existing explicit i=: preserves placements & reuses storage_id/GL texture.
+            var old_sid: int = self.images[old_idx].storage_id;
+            var old_w_e: int = self.images[old_idx].px_w;
+            var old_h_e: int = self.images[old_idx].px_h;
+            var old_bs: int = self.images[old_idx].byte_size;
+            var had_extra: bol = .len(self.images[old_idx].frames) > 1;
+            var had_pls: bol = self.image_has_placements(img_id);
+            if (byte_size > old_bs) {
+                self.evict_lru_for(byte_size - old_bs, old_sid);
+                old_idx = self.find_client_image_idx(img_id);
+            } else {};
+            if (old_idx >= 0) {
+                self.total_bytes = .max(0, self.total_bytes - old_bs) + byte_size;
+                self.lru_clock = self.lru_clock + 1;
+                self.images[old_idx] = {
+                    id = img_id,
+                    number = cmd.img_num,
+                    storage_id = old_sid,
+                    px_w = w,
+                    px_h = h,
+                    provisional_dims = prov_dims,
+                    is_anon = false,
+                    is_opaque = (cmd.fmt == 24),
+                    byte_size = byte_size,
+                    lru_tick = self.lru_clock,
+                    frames = { { gap_ms = 40 } },
+                    cur_frame = 1,
+                    anim_state = ANIM_STOPPED,
+                    max_loops = 0,
+                    loops_done = 0,
+                    next_frame_ms = 0,
+                };
+                if (had_extra) { self.push_delete_frames_op(old_sid); } else {};
+                var[mut] upi: int = 0;
+                loop (upi < .len(self.placements)) {
+                    if (self.placements[upi].image_id == img_id and self.placements[upi].src_x == 0 and self.placements[upi].src_y == 0
+                        and self.placements[upi].src_w == old_w_e and self.placements[upi].src_h == old_h_e) {
+                        self.placements[upi].src_w = w;
+                        self.placements[upi].src_h = h;
+                    } else {};
+                    upi = upi + 1;
+                };
+                self.gfx_ops.push({
+                    kind = GFX_OP_UPLOAD_FRAME,
+                    storage_id = old_sid,
+                    frame_idx = 1,
+                    is_edit = 0,
+                    src_w = w,
+                    src_h = h,
+                    fmt = cmd.fmt,
+                    compressed = comp_flag,
+                    src_x = 0,
+                    src_y = 0,
+                    dst_x = 0,
+                    dst_y = 0,
+                    base_frame = 0,
+                    comp_mode = 1,
+                    bg_rgb = 0,
+                    bg_alpha = 0,
+                    payload = data,
+                    path = "",
+                });
+                if (cmd.action == "T") {
+                    return self.finish_placement(old_idx, cmd, cur_col, cur_row, sb_rows, screen_rows, scroll_top, scroll_bot, cell_w, cell_h, in_alt, next_storage_id);
+                } else {};
+                return {
+                    reply = format_reply(cmd.quiet, img_id, cmd.img_num, 0, 0, "OK", false),
+                    dirty = had_pls,
+                    move_cursor = false,
+                    placed_cols = 0,
+                    placed_rows = 0,
+                    need_scroll = 0,
+                    next_storage_id = next_storage_id,
+                };
+            } else {};
         } else {};
     } else {
         img_id = self.alloc_auto_id();
@@ -327,8 +530,6 @@ pro (KittyState[mut, bor])handle_transmit(
     });
     self.total_bytes = self.total_bytes + byte_size;
 
-    var[mut] comp_flag: int = 0;
-    if (is_z) { comp_flag = 1; } else {};
     self.gfx_ops.push({
         kind = GFX_OP_UPLOAD_FRAME,
         storage_id = sid,
@@ -352,14 +553,14 @@ pro (KittyState[mut, bor])handle_transmit(
 
     var new_idx: int = .len(self.images) - 1;
     if (cmd.action == "T") {
-        return self.finish_placement(new_idx, cmd, cur_col, cur_row, sb_rows, screen_rows, cell_w, cell_h, in_alt, next_sid);
+        return self.finish_placement(new_idx, cmd, cur_col, cur_row, sb_rows, screen_rows, scroll_top, scroll_bot, cell_w, cell_h, in_alt, next_sid);
     } else {};
 
     var[mut] out_id: int = 0;
     if (cmd.img_id > 0 or cmd.img_num > 0) { out_id = img_id; } else {};
     return {
         reply = format_reply(cmd.quiet, out_id, cmd.img_num, 0, 0, "OK", false),
-        dirty = replaced_placed,
+        dirty = false,
         move_cursor = false,
         placed_cols = 0,
         placed_rows = 0,

@@ -1,7 +1,23 @@
 // Screen-to-Kitty bridge: APC dispatch, cursor movement, animation ticks, and placeholder scanning.
 
 pro (Screen[mut, bor])dispatch_apc(): non = {
-    var raw: str = str_from_int_bytes([bor]self.apc_buf);
+    if (self.apc_overflow) {
+        self.apc_buf = {};
+        self.apc_overflow = false;
+        return;
+    } else {};
+    if (not self.inspector.active and not self.hooks.wants_apc()) {
+        var raw_u8: vec[u8] = self.apc_buf;
+        self.apc_buf = {};
+        if (.len(raw_u8) > 0) {
+            var b0: int = .widen(raw_u8[0]);
+            if (b0 == 71) {
+                self.dispatch_apc_bytes([bor]raw_u8);
+            } else {};
+        } else {};
+        return;
+    } else {};
+    var raw: str = .str_from_bytes(self.apc_buf);
     self.apc_buf = {};
     if (self.inspector.active) {
         self.inspector_log_event(VT_EV_APC, "APC", insp_trunc(raw, 80), "");
@@ -15,11 +31,21 @@ pro (Screen[mut, bor])dispatch_apc(): non = {
     return;
 };
 
-pro[exp] (Screen[mut, bor])dispatch_apc_raw(raw: str): non = {
-    if (not std::strn::starts_with(raw, "G")) { return; } else {};
+pro[exp] (Screen[mut, bor])dispatch_apc_bytes(raw[bor]: vec[u8]): non = {
+    if (.len(raw) < 1) { return; } else {};
+    var b0: int = .widen(raw[0]);
+    if (b0 != 71) { return; } else {};
     var now_ms: int = std::time::now_ms();
+    var[mut] will_place: bol = false;
     if (self.wrap_next and self.auto_wrap) {
-        self.cur_col = 0;
+        if (self.in_alt) {
+            will_place = self.kitty_alt.will_place_at_cursor(raw);
+        } else {
+            will_place = self.kitty_main.will_place_at_cursor(raw);
+        };
+    } else {};
+    if (will_place) {
+        self.cur_col = self.eff_left();
         self.linefeed();
         self.wrap_next = false;
     } else {};
@@ -30,16 +56,14 @@ pro[exp] (Screen[mut, bor])dispatch_apc_raw(raw: str): non = {
     };
     var scroll_bot: int = .min(self.rows - 1, self.scroll_bottom);
     var scroll_top: int = .max(0, .min(scroll_bot, self.scroll_top));
-    var[mut] eff_rows: int = self.rows;
-    if (self.cur_row >= scroll_top and self.cur_row <= scroll_bot) { eff_rows = scroll_bot + 1; } else {};
     if (self.in_alt) {
-        res = self.kitty_alt.dispatch_apc_raw(
-            raw, self.cur_col, self.cur_row, 0, eff_rows,
+        res = self.kitty_alt.dispatch_apc_bytes(
+            raw, self.cur_col, self.cur_row, 0, self.rows, scroll_top, scroll_bot,
             self.cell_w, self.cell_h, true, self.kitty_next_storage_id, now_ms,
         );
     } else {
-        res = self.kitty_main.dispatch_apc_raw(
-            raw, self.cur_col, self.cur_row, self.sb_rows, eff_rows,
+        res = self.kitty_main.dispatch_apc_bytes(
+            raw, self.cur_col, self.cur_row, self.sb_rows, self.rows, scroll_top, scroll_bot,
             self.cell_w, self.cell_h, false, self.kitty_next_storage_id, now_ms,
         );
     };
@@ -51,49 +75,63 @@ pro[exp] (Screen[mut, bor])dispatch_apc_raw(raw: str): non = {
         if (res.need_scroll > 0) {
             self.scroll_up(scroll_top, scroll_bot, res.need_scroll);
         } else {};
-        var placed_row: int = .max(scroll_top, start_row - res.need_scroll);
-        var next_row: int = .min(eff_rows - 1, placed_row + res.placed_rows - 1);
+        var[mut] max_r: int = self.rows - 1;
+        var[mut] min_r: int = 0;
+        if (start_row >= scroll_top and start_row <= scroll_bot) {
+            min_r = scroll_top;
+            max_r = scroll_bot;
+        } else {};
+        var placed_row: int = .max(min_r, start_row - res.need_scroll);
+        var next_row: int = .min(max_r, placed_row + res.placed_rows - 1);
         var next_col: int = start_col + res.placed_cols;
         self.clear_last_cell();
         self.wrap_next = false;
         self.cur_row = next_row;
-        if (next_col >= self.cols) {
+        var right_lim: int = self.eff_right() + 1;
+        if (next_col >= right_lim) {
             if (self.auto_wrap) {
-                self.cur_col = 0;
+                self.cur_col = self.eff_left();
                 self.linefeed();
             } else {
-                self.cur_col = .max(0, self.cols - 1);
+                self.cur_col = .max(self.eff_left(), right_lim - 1);
             };
         } else {
             self.cur_col = next_col;
         };
     } else {};
-    if (res.dirty) { self.mark_all_dirty(); } else {};
+    if (res.dirty) { self.mark_gfx_dirty(); } else {};
+    return;
+};
+
+pro[exp] (Screen[mut, bor])dispatch_apc_raw(raw: str): non = {
+    if (not std::strn::starts_with(raw, "G")) { return; } else {};
+    var bs: vec[u8] = .str_bytes(raw);
+    self.dispatch_apc_bytes([bor]bs);
     return;
 };
 
 pro[exp] (Screen[mut, bor])sync_kitty_image_dims(storage_id: int, real_w: int, real_h: int): non = {
     var m_chg: bol = self.kitty_main.sync_image_dims(storage_id, real_w, real_h);
     var a_chg: bol = self.kitty_alt.sync_image_dims(storage_id, real_w, real_h);
-    if (m_chg or a_chg) { self.mark_all_dirty(); } else {};
+    if (m_chg or a_chg) { self.mark_gfx_dirty(); } else {};
     return;
 };
 
 pro[exp] (Screen[mut, bor])clear_kitty_all(): non = {
     self.kitty_main.clear_all();
     self.kitty_alt.clear_all();
-    self.mark_all_dirty();
+    self.mark_gfx_dirty();
     return;
 };
 
 pro[exp] (Screen[mut, bor])take_gfx_ops(): vec[kitty::KittyGfxOp] = {
-    var[mut] out: vec[kitty::KittyGfxOp] = {};
     var m_ops: vec[kitty::KittyGfxOp] = self.kitty_main.take_gfx_ops();
     var a_ops: vec[kitty::KittyGfxOp] = self.kitty_alt.take_gfx_ops();
     var mn: int = .len(m_ops);
-    var[mut] i: int = 0;
-    loop (i < mn) { out.push(m_ops[i]); i = i + 1; };
     var an: int = .len(a_ops);
+    if (an == 0) { return m_ops; } else {};
+    if (mn == 0) { return a_ops; } else {};
+    var[mut] out: vec[kitty::KittyGfxOp] = m_ops;
     var[mut] j: int = 0;
     loop (j < an) { out.push(a_ops[j]); j = j + 1; };
     return out;
@@ -106,7 +144,7 @@ pro[exp] (Screen[mut, bor])tick_kitty_animations(now_ms: int): bol = {
     } else {
         changed = self.kitty_main.tick_animations(now_ms);
     };
-    if (changed) { self.mark_all_dirty(); } else {};
+    if (changed) { self.mark_gfx_dirty(); } else {};
     return changed;
 };
 
@@ -137,9 +175,16 @@ fun[exp] (Screen[bor])scan_placeholder_runs(): vec[kitty::PlaceholderRun] = {
         loop (c < cols) {
             var cell: Cell = self.cell_at(c, r);
             if (cell.cp == kitty::KITTY_PLACEHOLDER_CP) {
+                var fg_tag: int = .bit_and(cell.color_meta, 511);
+                var[mut] fg_val: int = 0 - 1;
+                if (fg_tag == COLOR_TAG_RGB) {
+                    fg_val = .bit_and(cell.fg, 0xFFFFFF);
+                } else if (fg_tag >= 1 and fg_tag <= 256) {
+                    fg_val = fg_tag - 1;
+                } else {};
                 var cps: vec[int] = self.cluster_cps_of(cell);
                 var pc: kitty::PlaceholderCell = kitty::decode_placeholder_cell(
-                    cell.fg, cell.ul_color, [bor]cps,
+                    fg_val, cell.ul_color, [bor]cps,
                     prev_valid, prev_id, prev_pid, prev_row, prev_col,
                 );
                 if (pc.valid) {
@@ -199,35 +244,25 @@ fun[exp] (Screen[bor])scan_placeholder_runs(): vec[kitty::PlaceholderRun] = {
     return kitty::merge_placeholder_runs([bor]row_runs);
 };
 
-fun[exp] (Screen[bor])resolve_kitty_draws(pad_left: int, pad_top: int, cw: int, ch: int): vec[kitty::KittyResolvedDraw] = {
+fun[exp] (Screen[bor])resolve_kitty_draws_unclipped(pad_left: int, pad_top: int, cw: int, ch: int): vec[kitty::KittyResolvedDraw] = {
     var[mut] out: vec[kitty::KittyResolvedDraw] = {};
     var[mut] view_off: int = 0;
     if (not self.in_alt) { view_off = self.view_offset; } else {};
-    var[mut] direct: vec[kitty::KittyResolvedDraw] = {};
     if (self.in_alt) {
-        direct = self.kitty_alt.resolve_visible_placements(0, 0, self.rows, pad_left, pad_top, cw, ch, true);
+        out = self.kitty_alt.resolve_visible_placements(0, 0, self.rows, pad_left, pad_top, cw, ch, true);
     } else {
-        direct = self.kitty_main.resolve_visible_placements(self.sb_rows, view_off, self.rows, pad_left, pad_top, cw, ch, false);
-    };
-    var vp_w: int = self.cols * .max(1, cw);
-    var vp_h: int = self.rows * .max(1, ch);
-    var dn: int = .len(direct);
-    var[mut] i: int = 0;
-    loop (i < dn) {
-        var cd: kitty::KittyResolvedDraw = kitty::clip_draw_to_viewport(direct[i], pad_left, pad_top, vp_w, vp_h);
-        if (cd.dst_w > 0 and cd.dst_h > 0) { out.push(cd); } else {};
-        i = i + 1;
+        out = self.kitty_main.resolve_visible_placements(self.sb_rows, view_off, self.rows, pad_left, pad_top, cw, ch, false);
     };
 
     var[mut] has_virt: bol = false;
-    var pls: vec[kitty::KittyPlacement] = self.kitty_main.placements;
-    var a_pls: vec[kitty::KittyPlacement] = self.kitty_alt.placements;
     if (self.in_alt) {
         var[mut] k: int = 0;
-        loop (k < .len(a_pls)) { if (a_pls[k].is_virtual) { has_virt = true; break; } else {}; k = k + 1; };
+        var an: int = .len(self.kitty_alt.placements);
+        loop (k < an) { if (self.kitty_alt.placements[k].is_virtual) { has_virt = true; break; } else {}; k = k + 1; };
     } else {
         var[mut] k: int = 0;
-        loop (k < .len(pls)) { if (pls[k].is_virtual) { has_virt = true; break; } else {}; k = k + 1; };
+        var mn: int = .len(self.kitty_main.placements);
+        loop (k < mn) { if (self.kitty_main.placements[k].is_virtual) { has_virt = true; break; } else {}; k = k + 1; };
     };
     if (has_virt) {
         var runs: vec[kitty::PlaceholderRun] = self.scan_placeholder_runs();
@@ -240,11 +275,25 @@ fun[exp] (Screen[bor])resolve_kitty_draws(pad_left: int, pad_top: int, cw: int, 
         var vn: int = .len(vdraws);
         var[mut] vi: int = 0;
         loop (vi < vn) {
-            var vd: kitty::KittyResolvedDraw = kitty::clip_draw_to_viewport(vdraws[vi], pad_left, pad_top, vp_w, vp_h);
-            if (vd.dst_w > 0 and vd.dst_h > 0) { out.push(vd); } else {};
+            out.push(vdraws[vi]);
             vi = vi + 1;
         };
         return kitty::sort_resolved_draws([bor]out);
     } else {};
+    return out;
+};
+
+fun[exp] (Screen[bor])resolve_kitty_draws(pad_left: int, pad_top: int, cw: int, ch: int): vec[kitty::KittyResolvedDraw] = {
+    var raw: vec[kitty::KittyResolvedDraw] = self.resolve_kitty_draws_unclipped(pad_left, pad_top, cw, ch);
+    var vp_w: int = self.cols * .max(1, cw);
+    var vp_h: int = self.rows * .max(1, ch);
+    var[mut] out: vec[kitty::KittyResolvedDraw] = {};
+    var n: int = .len(raw);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var cd: kitty::KittyResolvedDraw = kitty::clip_draw_to_viewport(raw[i], pad_left, pad_top, vp_w, vp_h);
+        if (cd.dst_w > 0 and cd.dst_h > 0) { out.push(cd); } else {};
+        i = i + 1;
+    };
     return out;
 };
