@@ -1,0 +1,208 @@
+// Compressed cold scrollback archive using trailing-blank trim, style dedup, RLE, and 1-byte ASCII spans.
+
+con[exp] SB_HOT_CAP: int = 1024;
+
+typ[exp] ColdStyle: rec = {
+    fg: int,
+    bg: int,
+    flags: int,
+    ul_color: int,
+    link_id: int,
+    color_meta: int,
+};
+
+typ[exp] ColdRow: rec = {
+    wrapped: int,
+    styles: vec[ColdStyle],
+    run_style: vec[int],
+    run_len: vec[int],
+    run_cp: vec[int],
+    run_extra: vec[int],
+    ascii_bytes: vec[u8],
+};
+
+typ[exp] ColdScrollback: rec = {
+    rows: vec[ColdRow],
+    head: int,
+    count: int,
+};
+
+fun[exp] new_cold_scrollback(): ColdScrollback = {
+    return { rows = {}, head = 0, count = 0 };
+};
+
+fun cold_is_default_blank(c: Cell, def_fg: int, def_bg: int): bol = {
+    if (c.cp != 32 or c.flags != 0 or c.cluster_id != 0 or c.link_id != 0 or c.ul_color >= 0) { return false; } else {};
+    var fg_tag: int = .bit_and(c.color_meta, 511);
+    var bg_tag: int = .bit_and(.shr(c.color_meta, 9), 511);
+    var fg_ok: bol = c.fg == def_fg or fg_tag == COLOR_TAG_DEFAULT;
+    var bg_ok: bol = c.bg == def_bg or bg_tag == COLOR_TAG_DEFAULT;
+    return fg_ok and bg_ok and color_meta_ns(c.color_meta) == 0 and color_meta_bg_trans(c.color_meta) == 0 and color_meta_fg_trans(c.color_meta) == 0;
+};
+
+fun cold_same_style(a: ColdStyle, c: Cell): bol = {
+    return a.fg == c.fg and a.bg == c.bg and a.flags == c.flags
+        and a.ul_color == c.ul_color and a.link_id == c.link_id and a.color_meta == c.color_meta;
+};
+
+fun[exp] encode_cold_row(cells[bor]: vec[Cell], start: int, cols: int, wrapped: int, def_fg: int, def_bg: int): ColdRow = {
+    var total_n: int = .len(cells);
+    var lim: int = .min(cols, .max(0, total_n - start));
+    var[mut] end_c: int = lim;
+    loop (end_c > 0 and cold_is_default_blank(cells[start + end_c - 1], def_fg, def_bg)) {
+        end_c = end_c - 1;
+    };
+    var[mut] styles: vec[ColdStyle] = {};
+    var[mut] run_style: vec[int] = {};
+    var[mut] run_len: vec[int] = {};
+    var[mut] run_cp: vec[int] = {};
+    var[mut] run_extra: vec[int] = {};
+    var[mut] ascii_bytes: vec[u8] = {};
+    var[mut] c: int = 0;
+    loop (c < end_c) {
+        var cell: Cell = cells[start + c];
+        var sn: int = .len(styles);
+        var[mut] sidx: int = 0 - 1;
+        var[mut] si: int = 0;
+        loop (si < sn) {
+            if (cold_same_style(styles[si], cell)) { sidx = si; break; } else {};
+            si = si + 1;
+        };
+        if (sidx < 0) {
+            sidx = sn;
+            styles.push({
+                fg = cell.fg, bg = cell.bg, flags = cell.flags,
+                ul_color = cell.ul_color, link_id = cell.link_id, color_meta = cell.color_meta,
+            });
+        } else {};
+        // Check for repeated identical cell (RLE, e.g., spaces or box borders).
+        var[mut] rep: int = 1;
+        loop (c + rep < end_c) {
+            var nxt: Cell = cells[start + c + rep];
+            if (nxt.cp == cell.cp and nxt.cluster_id == cell.cluster_id and cold_same_style(styles[sidx], nxt)) {
+                rep = rep + 1;
+            } else { break; };
+        };
+        if (rep >= 3 or cell.cp < 32 or cell.cp >= 127 or cell.cluster_id != 0) {
+            run_style.push(sidx);
+            run_len.push(rep);
+            run_cp.push(cell.cp);
+            run_extra.push(cell.cluster_id);
+            c = c + rep;
+        } else {
+            // Pack contiguous printable ASCII with same style into 1-byte-per-char span.
+            var aoff: int = .len(ascii_bytes);
+            var[mut] span: int = 0;
+            loop (c + span < end_c) {
+                var ac: Cell = cells[start + c + span];
+                if (ac.cp >= 32 and ac.cp < 127 and ac.cluster_id == 0 and cold_same_style(styles[sidx], ac)) {
+                    var b: u8 = .narrow(ac.cp) || 32;
+                    ascii_bytes.push(b);
+                    span = span + 1;
+                } else { break; };
+            };
+            run_style.push(sidx);
+            run_len.push(span);
+            run_cp.push(0 - 1);
+            run_extra.push(aoff);
+            c = c + span;
+        };
+    };
+    return {
+        wrapped = wrapped, styles = styles,
+        run_style = run_style, run_len = run_len, run_cp = run_cp, run_extra = run_extra,
+        ascii_bytes = ascii_bytes,
+    };
+};
+
+fun[exp] decode_cold_cell(row[bor]: ColdRow, col: int, def_fg: int, def_bg: int): Cell = {
+    if (col < 0) { return blank_cell(def_fg, def_bg); } else {};
+    var rn: int = .len(row.run_len);
+    var[mut] pos: int = 0;
+    var[mut] i: int = 0;
+    loop (i < rn) {
+        var rlen: int = row.run_len[i];
+        if (col < pos + rlen) {
+            var st: ColdStyle = row.styles[row.run_style[i]];
+            var rcp: int = row.run_cp[i];
+            if (rcp < 0) {
+                var aidx: int = row.run_extra[i] + (col - pos);
+                var[mut] cp: int = 32;
+                if (aidx >= 0 and aidx < .len(row.ascii_bytes)) {
+                    cp = .widen(row.ascii_bytes[aidx]);
+                } else {};
+                return {
+                    cp = cp, fg = st.fg, bg = st.bg, flags = st.flags,
+                    ul_color = st.ul_color, cluster_id = 0, link_id = st.link_id, color_meta = st.color_meta,
+                };
+            } else {};
+            return {
+                cp = rcp, fg = st.fg, bg = st.bg, flags = st.flags,
+                ul_color = st.ul_color, cluster_id = row.run_extra[i], link_id = st.link_id, color_meta = st.color_meta,
+            };
+        } else {};
+        pos = pos + rlen;
+        i = i + 1;
+    };
+    return blank_cell(def_fg, def_bg);
+};
+
+pro (ColdScrollback[mut, bor])push_row(row: ColdRow, max_cold: int): int = {
+    if (max_cold <= 0) { return 1; } else {};
+    var cap: int = .len(self.rows);
+    if (self.count < max_cold) {
+        if (self.count < cap) {
+            var idx: int = (self.head + self.count) % cap;
+            self.rows[idx] = row;
+        } else {
+            // Linearize only if head != 0 before growing.
+            if (self.head > 0 and cap > 0) {
+                var[mut] lin: vec[ColdRow] = {};
+                var[mut] k: int = 0;
+                loop (k < self.count) { lin.push(self.rows[(self.head + k) % cap]); k = k + 1; };
+                lin.push(row);
+                self.rows = lin;
+                self.head = 0;
+            } else {
+                self.rows.push(row);
+            };
+        };
+        self.count = self.count + 1;
+        return 0;
+    } else {};
+    var rcap: int = .max(1, .len(self.rows));
+    self.rows[self.head % rcap] = row;
+    self.head = (self.head + 1) % rcap;
+    return 1;
+};
+
+fun (ColdScrollback[bor])cell_at(idx: int, col: int, def_fg: int, def_bg: int): Cell = {
+    if (idx < 0 or idx >= self.count or .len(self.rows) == 0) {
+        return blank_cell(def_fg, def_bg);
+    } else {};
+    var phys: int = (self.head + idx) % .len(self.rows);
+    return decode_cold_cell([bor]self.rows[phys], col, def_fg, def_bg);
+};
+
+fun (ColdScrollback[bor])wrapped_at(idx: int): int = {
+    if (idx < 0 or idx >= self.count or .len(self.rows) == 0) { return 0; } else {};
+    var phys: int = (self.head + idx) % .len(self.rows);
+    return self.rows[phys].wrapped;
+};
+
+fun[exp] (ColdScrollback[bor])approx_bytes(): int = {
+    var[mut] total: int = 0;
+    var n: int = self.count;
+    var rlen: int = .len(self.rows);
+    if (rlen == 0) { return 0; } else {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var phys: int = (self.head + i) % rlen;
+        total = total + .len(self.rows[phys].ascii_bytes)
+            + (.len(self.rows[phys].styles) * 48)
+            + (.len(self.rows[phys].run_len) * 32)
+            + 32;
+        i = i + 1;
+    };
+    return total;
+};

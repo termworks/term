@@ -12,12 +12,15 @@ fun is_def_blank(c: Cell, def_fg: int, def_bg: int): bol = {
 fun phys_wrap_at(
     live_w[bor]: vec[int],
     sb_w[bor]: vec[int],
+    sb_cold[bor]: ColdScrollback,
     sb_rows: int,
     sb_head: int,
     r: int,
 ): int = {
     if (r < sb_rows) {
-        var phys: int = (sb_head + r) % .max(1, .len(sb_w));
+        if (r < sb_cold.count) { return sb_cold.wrapped_at(r); } else {};
+        var hot_i: int = r - sb_cold.count;
+        var phys: int = (sb_head + hot_i) % .max(1, .len(sb_w));
         if (phys >= 0 and phys < .len(sb_w)) { return sb_w[phys]; } else {};
         return 0;
     } else {};
@@ -26,9 +29,31 @@ fun phys_wrap_at(
     return 0;
 };
 
+fun phys_sb_cell(
+    sb[bor]: vec[Cell],
+    sb_cold[bor]: ColdScrollback,
+    sb_cols: int,
+    sb_head: int,
+    sb_ring_n: int,
+    r: int,
+    c: int,
+    def_fg: int,
+    def_bg: int,
+): Cell = {
+    if (r < sb_cold.count) {
+        return sb_cold.cell_at(r, c, def_fg, def_bg);
+    } else {};
+    var hot_i: int = r - sb_cold.count;
+    var phys: int = (sb_head + hot_i) % sb_ring_n;
+    var off: int = (phys * sb_cols) + c;
+    if (off >= 0 and off < .len(sb)) { return sb[off]; } else {};
+    return blank_cell(def_fg, def_bg);
+};
+
 fun phys_row_blank(
     live[bor]: vec[Cell],
     sb[bor]: vec[Cell],
+    sb_cold[bor]: ColdScrollback,
     old_cols: int,
     sb_cols: int,
     sb_rows: int,
@@ -38,8 +63,15 @@ fun phys_row_blank(
     def_bg: int,
 ): bol = {
     if (r < sb_rows) {
+        if (r < sb_cold.count) {
+            var rlen: int = .len(sb_cold.rows);
+            if (rlen == 0) { return true; } else {};
+            var phys_c: int = (sb_cold.head + r) % rlen;
+            return .len(sb_cold.rows[phys_c].run_len) == 0;
+        } else {};
         var ring_n: int = .max(1, .len(sb) / .max(1, sb_cols));
-        var phys: int = (sb_head + r) % ring_n;
+        var hot_i: int = r - sb_cold.count;
+        var phys: int = (sb_head + hot_i) % ring_n;
         var base: int = phys * sb_cols;
         var[mut] c: int = 0;
         loop (c < sb_cols) {
@@ -72,6 +104,8 @@ pro (Screen[mut, bor])reflow_resize(nc: int, nr: int): non = {
     var live_wrap: vec[int] = self.wrapped;
     var sb_cells: vec[Cell] = self.sb_cells;
     var sb_wrap: vec[int] = self.sb_wrapped;
+    var sb_cold: ColdScrollback = self.sb_cold;
+    var sb_ring_n: int = .max(1, .len(sb_wrap));
     var old_marks: vec[int] = self.prompt_marks;
     var old_tabs: vec[int] = self.tab_stops;
     var old_stretch_rows: vec[StretchRow] = self.stretch_main.rows;
@@ -88,12 +122,12 @@ pro (Screen[mut, bor])reflow_resize(nc: int, nr: int): non = {
 
     var[mut] last_active: int = total_old - 1;
     loop (last_active > cur_abs_row) {
-        var w_cur: int = phys_wrap_at([bor]live_wrap, [bor]sb_wrap, old_sb_rows, old_sb_head, last_active);
+        var w_cur: int = phys_wrap_at([bor]live_wrap, [bor]sb_wrap, [bor]sb_cold, old_sb_rows, old_sb_head, last_active);
         var[mut] w_prev: int = 0;
         if (last_active > 0) {
-            w_prev = phys_wrap_at([bor]live_wrap, [bor]sb_wrap, old_sb_rows, old_sb_head, last_active - 1);
+            w_prev = phys_wrap_at([bor]live_wrap, [bor]sb_wrap, [bor]sb_cold, old_sb_rows, old_sb_head, last_active - 1);
         } else {};
-        if (w_cur == 0 and w_prev == 0 and phys_row_blank([bor]live_cells, [bor]sb_cells, old_cols, old_sb_cols, old_sb_rows, old_sb_head, last_active, def_fg, def_bg)) {
+        if (w_cur == 0 and w_prev == 0 and phys_row_blank([bor]live_cells, [bor]sb_cells, [bor]sb_cold, old_cols, old_sb_cols, old_sb_rows, old_sb_head, last_active, def_fg, def_bg)) {
             last_active = last_active - 1;
         } else {
             break;
@@ -116,7 +150,7 @@ pro (Screen[mut, bor])reflow_resize(nc: int, nr: int): non = {
     var[mut] line_start: int = 0;
     loop (line_start < active_rows) {
         var[mut] line_end: int = line_start;
-        loop (line_end + 1 < active_rows and phys_wrap_at([bor]live_wrap, [bor]sb_wrap, old_sb_rows, old_sb_head, line_end) == 1) {
+        loop (line_end + 1 < active_rows and phys_wrap_at([bor]live_wrap, [bor]sb_wrap, [bor]sb_cold, old_sb_rows, old_sb_head, line_end) == 1) {
             line_end = line_end + 1;
         };
         var log_start_out: int = out_rows;
@@ -164,22 +198,20 @@ pro (Screen[mut, bor])reflow_resize(nc: int, nr: int): non = {
             var[mut] r_cols: int = old_cols;
             var[mut] base: int = (r - old_sb_rows) * old_cols;
             if (is_sb) {
-                var phys: int = (old_sb_head + r) % .max(1, .len(sb_wrap));
                 r_cols = old_sb_cols;
-                base = phys * old_sb_cols;
             } else {};
             var[mut] r_len: int = r_cols;
             if (r < line_end) {
                 if (r_cols > 0) {
                     var[mut] last_c: Cell = def_blank;
-                    if (is_sb) { last_c = sb_cells[base + r_cols - 1]; } else { last_c = live_cells[base + r_cols - 1]; };
+                    if (is_sb) { last_c = phys_sb_cell([bor]sb_cells, [bor]sb_cold, old_sb_cols, old_sb_head, sb_ring_n, r, r_cols - 1, def_fg, def_bg); } else { last_c = live_cells[base + r_cols - 1]; };
                     if (.bit_and(last_c.flags, FLAG_WIDE_SPACER) != 0) { r_len = r_cols - 1; } else {};
                 } else {};
             } else {
                 var[mut] k: int = r_cols - 1;
                 loop (k >= 0) {
                     var[mut] kc: Cell = def_blank;
-                    if (is_sb) { kc = sb_cells[base + k]; } else { kc = live_cells[base + k]; };
+                    if (is_sb) { kc = phys_sb_cell([bor]sb_cells, [bor]sb_cold, old_sb_cols, old_sb_head, sb_ring_n, r, k, def_fg, def_bg); } else { kc = live_cells[base + k]; };
                     if (not is_def_blank(kc, def_fg, def_bg)) { break; } else {};
                     k = k - 1;
                 };
@@ -196,7 +228,7 @@ pro (Screen[mut, bor])reflow_resize(nc: int, nr: int): non = {
             } else {};
             var[mut] c: int = 0;
             loop (c < r_len) {
-                if (is_sb) { line_cells.push(sb_cells[base + c]); } else { line_cells.push(live_cells[base + c]); };
+                if (is_sb) { line_cells.push(phys_sb_cell([bor]sb_cells, [bor]sb_cold, old_sb_cols, old_sb_head, sb_ring_n, r, c, def_fg, def_bg)); } else { line_cells.push(live_cells[base + c]); };
                 c = c + 1;
             };
             r = r + 1;
@@ -327,6 +359,8 @@ pro (Screen[mut, bor])reflow_resize(nc: int, nr: int): non = {
     var[mut] raw_sb_rows: int = 0;
     var[mut] drop_rows: int = 0;
     var[mut] new_sb_rows: int = 0;
+    var[mut] new_hot_rows: int = 0;
+    var[mut] new_cold: ColdScrollback = new_cold_scrollback();
     if (out_rows <= nr) {
         var extra_rows: int = nr - out_rows;
         var extra_cells: int = extra_rows * nc;
@@ -338,16 +372,26 @@ pro (Screen[mut, bor])reflow_resize(nc: int, nr: int): non = {
         self.wrapped = out_wrap;
         self.sb_cells = {};
         self.sb_wrapped = {};
+        self.sb_cold = new_cold;
     } else {
         raw_sb_rows = out_rows - nr;
         drop_rows = .max(0, raw_sb_rows - .max(0, self.sb_cap));
         new_sb_rows = raw_sb_rows - drop_rows;
+        new_hot_rows = .min(new_sb_rows, SB_HOT_CAP);
+        var cold_n: int = new_sb_rows - new_hot_rows;
+        var hot_start_row: int = drop_rows + cold_n;
+        var[mut] cr: int = drop_rows;
+        loop (cr < hot_start_row) {
+            var crow: ColdRow = encode_cold_row([bor]out_cells, cr * nc, nc, out_wrap[cr], def_fg, def_bg);
+            new_cold.push_row(crow, .max(1, cold_n));
+            cr = cr + 1;
+        };
         var[mut] new_sb_cells: vec[Cell] = {};
         var[mut] new_sb_wrap: vec[int] = {};
-        var[mut] si: int = drop_rows * nc;
+        var[mut] si: int = hot_start_row * nc;
         var sb_cell_end: int = raw_sb_rows * nc;
         loop (si < sb_cell_end) { new_sb_cells.push(out_cells[si]); si = si + 1; };
-        var[mut] sr: int = drop_rows;
+        var[mut] sr: int = hot_start_row;
         loop (sr < raw_sb_rows) { new_sb_wrap.push(out_wrap[sr]); sr = sr + 1; };
         var[mut] new_live_cells: vec[Cell] = {};
         var[mut] new_live_wrap: vec[int] = {};
@@ -360,6 +404,7 @@ pro (Screen[mut, bor])reflow_resize(nc: int, nr: int): non = {
         self.wrapped = new_live_wrap;
         self.sb_cells = new_sb_cells;
         self.sb_wrapped = new_sb_wrap;
+        self.sb_cold = new_cold;
     };
 
     var[mut] new_marks: vec[int] = {};
@@ -390,6 +435,7 @@ pro (Screen[mut, bor])reflow_resize(nc: int, nr: int): non = {
     self.rows = nr;
     self.sb_cols = nc;
     self.sb_rows = new_sb_rows;
+    self.sb_hot_rows = new_hot_rows;
     self.sb_head = 0;
     self.cur_col = app::clamp_cursor(new_cur_col, nc);
     self.cur_row = app::clamp_cursor(new_cur_abs_row - raw_sb_rows, nr);
