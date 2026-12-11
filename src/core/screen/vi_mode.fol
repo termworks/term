@@ -1,0 +1,470 @@
+// Built-in Vi copy and scrollback navigation mode (Normal, Char/Line/Block Visual, motions, search, yank).
+
+con[exp] VI_NORMAL: int = 0;
+con[exp] VI_CHAR: int = 1;
+con[exp] VI_LINE: int = 2;
+con[exp] VI_BLOCK: int = 3;
+
+con[exp] VI_RES_NONE: int = 0;
+con[exp] VI_RES_STAY: int = 1;
+con[exp] VI_RES_EXIT: int = 2;
+con[exp] VI_RES_YANK: int = 3;
+con[exp] VI_RES_SEARCH: int = 4;
+
+typ[exp] ViState: rec = {
+    active: bol,
+    mode: int,
+    col: int,
+    abs_row: int,
+    anchor_col: int,
+    anchor_abs_row: int,
+    pending_g: bol,
+    pending_find: int,
+    last_find_kind: int,
+    last_find_cp: int,
+};
+
+fun[exp] new_vi_state(): ViState = {
+    return {
+        active = false, mode = VI_NORMAL, col = 0, abs_row = 0,
+        anchor_col = 0, anchor_abs_row = 0,
+        pending_g = false, pending_find = 0, last_find_kind = 0, last_find_cp = 0,
+    };
+};
+
+fun vi_is_space(cp: int): bol = {
+    return cp <= 32 or cp == 160;
+};
+
+fun vi_is_word(cp: int): bol = {
+    if (cp >= 48 and cp <= 57) { return true; } else {};
+    if (cp >= 65 and cp <= 90) { return true; } else {};
+    if (cp >= 97 and cp <= 122) { return true; } else {};
+    return cp == 95 or cp >= 128;
+};
+
+fun vi_char_class(cp: int, big_word: bol): int = {
+    if (vi_is_space(cp)) { return 0; } else {};
+    if (big_word) { return 1; } else {};
+    if (vi_is_word(cp)) { return 1; } else {};
+    return 2;
+};
+
+fun vi_match_bracket(cp: int): int = {
+    if (cp == 40) { return 41; } else {};
+    if (cp == 41) { return 40; } else {};
+    if (cp == 91) { return 93; } else {};
+    if (cp == 93) { return 91; } else {};
+    if (cp == 123) { return 125; } else {};
+    if (cp == 125) { return 123; } else {};
+    if (cp == 60) { return 62; } else {};
+    if (cp == 62) { return 60; } else {};
+    return 0;
+};
+
+fun vi_is_open_bracket(cp: int): bol = {
+    return cp == 40 or cp == 91 or cp == 123 or cp == 60;
+};
+
+fun[exp] (Screen[bor])vi_vis_row(): int = {
+    if (not self.vi.active) { return 0 - 1; } else {};
+    var top_abs: int = self.sb_rows - self.view_offset;
+    if (self.in_alt) { top_abs = 0; } else {};
+    var vr: int = self.vi.abs_row - top_abs;
+    if (vr < 0 or vr >= self.rows) { return 0 - 1; } else {};
+    return vr;
+};
+
+fun[exp] (Screen[bor])vi_status_text(): str = {
+    if (not self.vi.active) { return ""; } else {};
+    var[mut] tag: str = "-- VI NORMAL --";
+    if (self.vi.mode == VI_CHAR) { tag = "-- VI VISUAL --"; }
+    else if (self.vi.mode == VI_LINE) { tag = "-- VI LINE --"; }
+    else if (self.vi.mode == VI_BLOCK) { tag = "-- VI BLOCK --"; }
+    else {};
+    var total: int = self.sb_rows + self.rows;
+    if (self.in_alt) { total = self.rows; } else {};
+    return " " + tag + "  L" + std::fmt::int_to_str(self.vi.abs_row + 1) + "/" + std::fmt::int_to_str(total)
+        + " C" + std::fmt::int_to_str(self.vi.col + 1)
+        + "  [hjkl w/b/e 0/$ gg/G v/V/C-v y / q]";
+};
+
+pro (Screen[mut, bor])vi_sync_viewport_and_sel(): non = {
+    var max_abs: int = self.sb_rows + self.rows - 1;
+    if (self.in_alt) { max_abs = self.rows - 1; } else {};
+    if (self.vi.abs_row < 0) { self.vi.abs_row = 0; } else {};
+    if (self.vi.abs_row > max_abs) { self.vi.abs_row = max_abs; } else {};
+    if (self.vi.col < 0) { self.vi.col = 0; } else {};
+    if (self.vi.col >= self.cols) { self.vi.col = .max(0, self.cols - 1); } else {};
+    if (not self.in_alt) {
+        var top_abs: int = self.sb_rows - self.view_offset;
+        var bot_abs: int = top_abs + self.rows - 1;
+        if (self.vi.abs_row < top_abs) {
+            self.view_offset = .min(self.sb_rows, self.sb_rows - self.vi.abs_row);
+        } else if (self.vi.abs_row > bot_abs) {
+            var want_top: int = self.vi.abs_row - (self.rows - 1);
+            self.view_offset = .max(0, .min(self.sb_rows, self.sb_rows - want_top));
+        } else {};
+    } else {};
+    if (self.vi.mode == VI_NORMAL) {
+        self.sel_active = false;
+        self.sel_rect = false;
+    } else {
+        var top_now: int = self.sb_rows - self.view_offset;
+        if (self.in_alt) { top_now = 0; } else {};
+        var r0: int = .max(0, .min(self.rows - 1, self.vi.anchor_abs_row - top_now));
+        var r1: int = .max(0, .min(self.rows - 1, self.vi.abs_row - top_now));
+        self.sel_active = true;
+        if (self.vi.mode == VI_LINE) {
+            self.sel_rect = false;
+            if (self.vi.anchor_abs_row <= self.vi.abs_row) {
+                self.sel_start_col = 0;
+                self.sel_start_row = r0;
+                self.sel_end_col = .max(0, self.cols - 1);
+                self.sel_end_row = r1;
+            } else {
+                self.sel_start_col = 0;
+                self.sel_start_row = r1;
+                self.sel_end_col = .max(0, self.cols - 1);
+                self.sel_end_row = r0;
+            };
+        } else {
+            self.sel_rect = self.vi.mode == VI_BLOCK;
+            self.sel_start_col = self.vi.anchor_col;
+            self.sel_start_row = r0;
+            self.sel_end_col = self.vi.col;
+            self.sel_end_row = r1;
+        };
+    };
+    self.mark_all_dirty();
+    return;
+};
+
+pro[exp] (Screen[mut, bor])vi_enter(): non = {
+    var top_abs: int = self.sb_rows - self.view_offset;
+    if (self.in_alt) { top_abs = 0; } else {};
+    var[mut] r: int = self.cur_row;
+    if (self.view_offset > 0) { r = self.rows / 2; } else {};
+    self.vi = {
+        active = true, mode = VI_NORMAL, col = self.cur_col, abs_row = top_abs + r,
+        anchor_col = self.cur_col, anchor_abs_row = top_abs + r,
+        pending_g = false, pending_find = 0, last_find_kind = 0, last_find_cp = 0,
+    };
+    self.vi_sync_viewport_and_sel();
+    return;
+};
+
+pro[exp] (Screen[mut, bor])vi_exit(): non = {
+    self.vi.active = false;
+    self.vi.mode = VI_NORMAL;
+    self.vi.pending_g = false;
+    self.vi.pending_find = 0;
+    self.sel_active = false;
+    self.sel_rect = false;
+    self.mark_all_dirty();
+    return;
+};
+
+fun (Screen[bor])vi_row_last_nonblank(abs_r: int): int = {
+    var[mut] c: int = self.cols - 1;
+    loop (c > 0) {
+        if (not vi_is_space(self.abs_row_cp(abs_r, c))) { return c; } else {};
+        c = c - 1;
+    };
+    return 0;
+};
+
+fun (Screen[bor])vi_row_first_nonblank(abs_r: int): int = {
+    var[mut] c: int = 0;
+    loop (c < self.cols) {
+        if (not vi_is_space(self.abs_row_cp(abs_r, c))) { return c; } else {};
+        c = c + 1;
+    };
+    return 0;
+};
+
+pro (Screen[mut, bor])vi_move_word_fwd(big_word: bol, to_end: bol): non = {
+    var max_abs: int = self.sb_rows + self.rows - 1;
+    if (self.in_alt) { max_abs = self.rows - 1; } else {};
+    var[mut] r: int = self.vi.abs_row;
+    var[mut] c: int = self.vi.col;
+    if (to_end) {
+        c = c + 1;
+        if (c >= self.cols) { r = r + 1; c = 0; } else {};
+        loop (r <= max_abs and vi_is_space(self.abs_row_cp(r, c))) {
+            c = c + 1;
+            if (c >= self.cols) { r = r + 1; c = 0; } else {};
+        };
+        if (r > max_abs) { self.vi.abs_row = max_abs; self.vi.col = .max(0, self.cols - 1); return; } else {};
+        var cls: int = vi_char_class(self.abs_row_cp(r, c), big_word);
+        loop (c + 1 < self.cols and vi_char_class(self.abs_row_cp(r, c + 1), big_word) == cls) {
+            c = c + 1;
+        };
+        self.vi.abs_row = r;
+        self.vi.col = c;
+        return;
+    } else {};
+    var start_cls: int = vi_char_class(self.abs_row_cp(r, c), big_word);
+    if (start_cls != 0) {
+        loop (c < self.cols and vi_char_class(self.abs_row_cp(r, c), big_word) == start_cls) {
+            c = c + 1;
+        };
+    } else {};
+    loop (r <= max_abs) {
+        if (c >= self.cols) { r = r + 1; c = 0; } else {};
+        if (r > max_abs) { break; } else {};
+        if (not vi_is_space(self.abs_row_cp(r, c))) {
+            self.vi.abs_row = r;
+            self.vi.col = c;
+            return;
+        } else {};
+        c = c + 1;
+    };
+    self.vi.abs_row = max_abs;
+    self.vi.col = .max(0, self.cols - 1);
+    return;
+};
+
+pro (Screen[mut, bor])vi_move_word_back(big_word: bol): non = {
+    var[mut] r: int = self.vi.abs_row;
+    var[mut] c: int = self.vi.col - 1;
+    if (c < 0) { r = r - 1; c = self.cols - 1; } else {};
+    loop (r >= 0 and vi_is_space(self.abs_row_cp(r, c))) {
+        c = c - 1;
+        if (c < 0) { r = r - 1; c = self.cols - 1; } else {};
+    };
+    if (r < 0) { self.vi.abs_row = 0; self.vi.col = 0; return; } else {};
+    var cls: int = vi_char_class(self.abs_row_cp(r, c), big_word);
+    loop (c > 0 and vi_char_class(self.abs_row_cp(r, c - 1), big_word) == cls) {
+        c = c - 1;
+    };
+    self.vi.abs_row = r;
+    self.vi.col = c;
+    return;
+};
+
+pro (Screen[mut, bor])vi_find_inline(kind: int, target_cp: int): non = {
+    var r: int = self.vi.abs_row;
+    if (kind == 1 or kind == 3) {
+        var[mut] c: int = self.vi.col + 1;
+        loop (c < self.cols) {
+            if (self.abs_row_cp(r, c) == target_cp) {
+                if (kind == 3) { self.vi.col = .max(0, c - 1); } else { self.vi.col = c; };
+                return;
+            } else {};
+            c = c + 1;
+        };
+    } else if (kind == 2 or kind == 4) {
+        var[mut] c: int = self.vi.col - 1;
+        loop (c >= 0) {
+            if (self.abs_row_cp(r, c) == target_cp) {
+                if (kind == 4) { self.vi.col = .min(self.cols - 1, c + 1); } else { self.vi.col = c; };
+                return;
+            } else {};
+            c = c - 1;
+        };
+    } else {};
+    return;
+};
+
+pro (Screen[mut, bor])vi_jump_bracket(): non = {
+    var r: int = self.vi.abs_row;
+    var cp0: int = self.abs_row_cp(r, self.vi.col);
+    var mate: int = vi_match_bracket(cp0);
+    if (mate == 0) { return; } else {};
+    var fwd: bol = vi_is_open_bracket(cp0);
+    var[mut] depth: int = 0;
+    if (fwd) {
+        var[mut] c: int = self.vi.col + 1;
+        loop (c < self.cols) {
+            var ch: int = self.abs_row_cp(r, c);
+            if (ch == cp0) { depth = depth + 1; }
+            else if (ch == mate) {
+                if (depth == 0) { self.vi.col = c; return; } else { depth = depth - 1; };
+            } else {};
+            c = c + 1;
+        };
+    } else {
+        var[mut] c: int = self.vi.col - 1;
+        loop (c >= 0) {
+            var ch: int = self.abs_row_cp(r, c);
+            if (ch == cp0) { depth = depth + 1; }
+            else if (ch == mate) {
+                if (depth == 0) { self.vi.col = c; return; } else { depth = depth - 1; };
+            } else {};
+            c = c - 1;
+        };
+    };
+    return;
+};
+
+fun[exp] (Screen[bor])vi_yank_text(trim_trailing: bol): str = {
+    if (self.vi.mode != VI_NORMAL) {
+        var sel: str = self.selected_text_ext(trim_trailing);
+        if (.len(sel) > 0) { return sel; } else {};
+    } else {};
+    var r: int = self.vi.abs_row;
+    var c0_cp: int = self.abs_row_cp(r, self.vi.col);
+    if (vi_is_space(c0_cp)) { return ""; } else {};
+    var[mut] lo: int = self.vi.col;
+    var[mut] hi: int = self.vi.col;
+    loop (lo > 0 and not vi_is_space(self.abs_row_cp(r, lo - 1))) { lo = lo - 1; };
+    loop (hi + 1 < self.cols and not vi_is_space(self.abs_row_cp(r, hi + 1))) { hi = hi + 1; };
+    var[mut] bs: vec[u8] = {};
+    var[mut] c: int = lo;
+    loop (c <= hi) {
+        var ub: vec[u8] = encode_utf8_cp_u8(self.abs_row_cp(r, c));
+        var[mut] ui: int = 0;
+        loop (ui < .len(ub)) { bs.push(ub[ui]); ui = ui + 1; };
+        c = c + 1;
+    };
+    return .str_from_bytes(bs);
+};
+
+pro[exp] (Screen[mut, bor])vi_handle_key(evdev: int, mods: int, utf32: int): int = {
+    if (not self.vi.active) { return VI_RES_NONE; } else {};
+    var ctrl: bol = .bit_and(mods, 4) != 0;
+    var max_abs: int = self.sb_rows + self.rows - 1;
+    if (self.in_alt) { max_abs = self.rows - 1; } else {};
+    var top_abs: int = self.sb_rows - self.view_offset;
+    if (self.in_alt) { top_abs = 0; } else {};
+
+    if (self.vi.pending_find > 0) {
+        var fk: int = self.vi.pending_find;
+        self.vi.pending_find = 0;
+        if (evdev != 1 and utf32 >= 32) {
+            self.vi.last_find_kind = fk;
+            self.vi.last_find_cp = utf32;
+            self.vi_find_inline(fk, utf32);
+            self.vi_sync_viewport_and_sel();
+        } else {};
+        return VI_RES_STAY;
+    } else {};
+
+    if (self.vi.pending_g) {
+        self.vi.pending_g = false;
+        if (utf32 == 103) {
+            self.vi.abs_row = 0;
+            self.vi.col = 0;
+            self.vi_sync_viewport_and_sel();
+            return VI_RES_STAY;
+        } else {};
+    } else {};
+
+    if (evdev == 1 or (not ctrl and utf32 == 113)) {
+        if (evdev == 1 and self.vi.mode != VI_NORMAL) {
+            self.vi.mode = VI_NORMAL;
+            self.vi_sync_viewport_and_sel();
+            return VI_RES_STAY;
+        } else {};
+        self.vi_exit();
+        return VI_RES_EXIT;
+    } else {};
+
+    if (ctrl) {
+        var half_p: int = .max(1, self.rows / 2);
+        var full_p: int = .max(1, self.rows - 1);
+        if (evdev == 22 or utf32 == 21) { self.vi.abs_row = self.vi.abs_row - half_p; self.vi_sync_viewport_and_sel(); return VI_RES_STAY; } else {};
+        if (evdev == 32 or utf32 == 4) { self.vi.abs_row = self.vi.abs_row + half_p; self.vi_sync_viewport_and_sel(); return VI_RES_STAY; } else {};
+        if (evdev == 48 or utf32 == 2) { self.vi.abs_row = self.vi.abs_row - full_p; self.vi_sync_viewport_and_sel(); return VI_RES_STAY; } else {};
+        if (evdev == 33 or utf32 == 6) { self.vi.abs_row = self.vi.abs_row + full_p; self.vi_sync_viewport_and_sel(); return VI_RES_STAY; } else {};
+        if (evdev == 47 or utf32 == 22) {
+            if (self.vi.mode == VI_BLOCK) { self.vi.mode = VI_NORMAL; }
+            else {
+                if (self.vi.mode == VI_NORMAL) { self.vi.anchor_col = self.vi.col; self.vi.anchor_abs_row = self.vi.abs_row; } else {};
+                self.vi.mode = VI_BLOCK;
+            };
+            self.vi_sync_viewport_and_sel();
+            return VI_RES_STAY;
+        } else {};
+        return VI_RES_STAY;
+    } else {};
+
+    if (evdev == 105 or utf32 == 104) { self.vi.col = self.vi.col - 1; self.vi_sync_viewport_and_sel(); return VI_RES_STAY; } else {};
+    if (evdev == 106 or utf32 == 108) { self.vi.col = self.vi.col + 1; self.vi_sync_viewport_and_sel(); return VI_RES_STAY; } else {};
+    if (evdev == 103 or utf32 == 107) { self.vi.abs_row = self.vi.abs_row - 1; self.vi_sync_viewport_and_sel(); return VI_RES_STAY; } else {};
+    if (evdev == 108 or utf32 == 106) { self.vi.abs_row = self.vi.abs_row + 1; self.vi_sync_viewport_and_sel(); return VI_RES_STAY; } else {};
+    if (utf32 == 48 or evdev == 102) { self.vi.col = 0; self.vi_sync_viewport_and_sel(); return VI_RES_STAY; } else {};
+    if (utf32 == 94) { self.vi.col = self.vi_row_first_nonblank(self.vi.abs_row); self.vi_sync_viewport_and_sel(); return VI_RES_STAY; } else {};
+    if (utf32 == 36 or evdev == 107) { self.vi.col = self.vi_row_last_nonblank(self.vi.abs_row); self.vi_sync_viewport_and_sel(); return VI_RES_STAY; } else {};
+    if (utf32 == 119) { self.vi_move_word_fwd(false, false); self.vi_sync_viewport_and_sel(); return VI_RES_STAY; } else {};
+    if (utf32 == 87) { self.vi_move_word_fwd(true, false); self.vi_sync_viewport_and_sel(); return VI_RES_STAY; } else {};
+    if (utf32 == 101) { self.vi_move_word_fwd(false, true); self.vi_sync_viewport_and_sel(); return VI_RES_STAY; } else {};
+    if (utf32 == 69) { self.vi_move_word_fwd(true, true); self.vi_sync_viewport_and_sel(); return VI_RES_STAY; } else {};
+    if (utf32 == 98) { self.vi_move_word_back(false); self.vi_sync_viewport_and_sel(); return VI_RES_STAY; } else {};
+    if (utf32 == 66) { self.vi_move_word_back(true); self.vi_sync_viewport_and_sel(); return VI_RES_STAY; } else {};
+    if (utf32 == 103) { self.vi.pending_g = true; return VI_RES_STAY; } else {};
+    if (utf32 == 71) { self.vi.abs_row = max_abs; self.vi.col = 0; self.vi_sync_viewport_and_sel(); return VI_RES_STAY; } else {};
+    if (utf32 == 72) { self.vi.abs_row = top_abs; self.vi_sync_viewport_and_sel(); return VI_RES_STAY; } else {};
+    if (utf32 == 77) { self.vi.abs_row = top_abs + (self.rows / 2); self.vi_sync_viewport_and_sel(); return VI_RES_STAY; } else {};
+    if (utf32 == 76) { self.vi.abs_row = top_abs + self.rows - 1; self.vi_sync_viewport_and_sel(); return VI_RES_STAY; } else {};
+    if (utf32 == 37) { self.vi_jump_bracket(); self.vi_sync_viewport_and_sel(); return VI_RES_STAY; } else {};
+    if (utf32 == 102) { self.vi.pending_find = 1; return VI_RES_STAY; } else {};
+    if (utf32 == 70) { self.vi.pending_find = 2; return VI_RES_STAY; } else {};
+    if (utf32 == 116) { self.vi.pending_find = 3; return VI_RES_STAY; } else {};
+    if (utf32 == 84) { self.vi.pending_find = 4; return VI_RES_STAY; } else {};
+    if (utf32 == 59 and self.vi.last_find_kind > 0) {
+        self.vi_find_inline(self.vi.last_find_kind, self.vi.last_find_cp);
+        self.vi_sync_viewport_and_sel();
+        return VI_RES_STAY;
+    } else {};
+    if (utf32 == 44 and self.vi.last_find_kind > 0) {
+        var[mut] rk: int = 1;
+        if (self.vi.last_find_kind == 1) { rk = 2; }
+        else if (self.vi.last_find_kind == 2) { rk = 1; }
+        else if (self.vi.last_find_kind == 3) { rk = 4; }
+        else { rk = 3; };
+        self.vi_find_inline(rk, self.vi.last_find_cp);
+        self.vi_sync_viewport_and_sel();
+        return VI_RES_STAY;
+    } else {};
+    if (utf32 == 118) {
+        if (self.vi.mode == VI_CHAR) { self.vi.mode = VI_NORMAL; }
+        else {
+            if (self.vi.mode == VI_NORMAL) { self.vi.anchor_col = self.vi.col; self.vi.anchor_abs_row = self.vi.abs_row; } else {};
+            self.vi.mode = VI_CHAR;
+        };
+        self.vi_sync_viewport_and_sel();
+        return VI_RES_STAY;
+    } else {};
+    if (utf32 == 86) {
+        if (self.vi.mode == VI_LINE) { self.vi.mode = VI_NORMAL; }
+        else {
+            if (self.vi.mode == VI_NORMAL) { self.vi.anchor_col = self.vi.col; self.vi.anchor_abs_row = self.vi.abs_row; } else {};
+            self.vi.mode = VI_LINE;
+        };
+        self.vi_sync_viewport_and_sel();
+        return VI_RES_STAY;
+    } else {};
+    if (utf32 == 111 and self.vi.mode != VI_NORMAL) {
+        var tc: int = self.vi.col;
+        var tr: int = self.vi.abs_row;
+        self.vi.col = self.vi.anchor_col;
+        self.vi.abs_row = self.vi.anchor_abs_row;
+        self.vi.anchor_col = tc;
+        self.vi.anchor_abs_row = tr;
+        self.vi_sync_viewport_and_sel();
+        return VI_RES_STAY;
+    } else {};
+    if (utf32 == 121 or evdev == 28) {
+        return VI_RES_YANK;
+    } else {};
+    if (utf32 == 47) {
+        return VI_RES_SEARCH;
+    } else {};
+    if (utf32 == 91) {
+        self.jump_prompt(0 - 1);
+        self.vi.abs_row = self.sb_rows - self.view_offset;
+        self.vi.col = 0;
+        self.vi_sync_viewport_and_sel();
+        return VI_RES_STAY;
+    } else {};
+    if (utf32 == 93) {
+        self.jump_prompt(1);
+        self.vi.abs_row = self.sb_rows - self.view_offset;
+        self.vi.col = 0;
+        self.vi_sync_viewport_and_sel();
+        return VI_RES_STAY;
+    } else {};
+    return VI_RES_STAY;
+};

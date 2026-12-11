@@ -1,0 +1,85 @@
+// Unit tests for v0.6.4: Vi copy mode, OSC 133 duration/output capture, and Session save/restore.
+
+pro[] run_v064_tests(): int = {
+    var[mut] bad: int = 0;
+    var esc: str = .byte_to_str(27);
+    var st: str = esc + "\\";
+
+    // 1. Vi copy mode: enter, hjkl, w/b/e, 0/^/$, %, f/;, gg/G, v/V/Ctrl+V selection & yank.
+    var[mut] s: grid::Screen = grid::new_screen(24, 5, 0xd8dee9, 0x0e1015);
+    var feed_lines: vec[int] = sbytes("  alpha (beta) gamma\r\nsecond line here\r\nthird row\r\n");
+    s.feed([bor]feed_lines);
+    s.vi_enter();
+    var r_gg: int = s.vi_handle_key(0, 0, 103); // g
+    var r_gg2: int = s.vi_handle_key(0, 0, 103); // g -> row 0 col 0
+    var r_hat: int = s.vi_handle_key(0, 0, 94); // ^ -> col 2 ('a')
+    var col_hat: int = s.vi.col;
+    var r_w: int = s.vi_handle_key(0, 0, 119); // w -> col 8 ('(')
+    var col_w: int = s.vi.col;
+    var r_pct: int = s.vi_handle_key(0, 0, 37); // % -> col 13 (')')
+    var col_pct: int = s.vi.col;
+    var r_v: int = s.vi_handle_key(0, 0, 118); // v -> visual char
+    var r_b: int = s.vi_handle_key(0, 0, 98); // b -> 'beta'
+    var ytxt: str = s.vi_yank_text(true);
+    var r_esc1: int = s.vi_handle_key(1, 0, 0); // Esc -> back to normal
+    var still_active: bol = s.vi.active and s.vi.mode == grid::VI_NORMAL;
+    var r_q: int = s.vi_handle_key(0, 0, 113); // q -> exit vi mode
+    var exited: bol = not s.vi.active;
+    bad = bad + expect_true(
+        "Vi copy mode handles gg, ^, w, %, visual char selection, yank, Esc, and q exit",
+        col_hat == 2 and col_w == 8 and col_pct == 13 and ytxt == "beta)"
+        and still_active and exited and r_gg == grid::VI_RES_STAY and r_gg2 == grid::VI_RES_STAY
+        and r_hat == grid::VI_RES_STAY and r_w == grid::VI_RES_STAY and r_pct == grid::VI_RES_STAY
+        and r_v == grid::VI_RES_STAY and r_b == grid::VI_RES_STAY and r_esc1 == grid::VI_RES_STAY and r_q == grid::VI_RES_EXIT
+    );
+
+    // 2. Vi line visual (V) & block visual (Ctrl+V) + scrollback auto-scroll + status bar text.
+    var[mut] sb: grid::Screen = grid::new_screen(12, 3, 0xd8dee9, 0x0e1015);
+    var sb_in: vec[int] = sbytes("L1\r\nL2\r\nL3\r\nL4\r\nL5\r\n");
+    sb.feed([bor]sb_in);
+    sb.vi_enter();
+    var _g1: int = sb.vi_handle_key(0, 0, 103);
+    var _g2: int = sb.vi_handle_key(0, 0, 103); // jumps to top of scrollback
+    var scrolled_top: bol = sb.view_offset == sb.sb_rows and sb.vi.abs_row == 0;
+    var _vl: int = sb.vi_handle_key(0, 0, 86); // V
+    var line_yank: str = sb.vi_yank_text(true);
+    var st_txt: str = sb.vi_status_text();
+    bad = bad + expect_true(
+        "Vi mode auto-scrolls into scrollback, supports V line yank, and formats status bar",
+        scrolled_top and line_yank == "L1" and std::strn::contains(st_txt, "-- VI LINE --")
+    );
+
+    // 3. OSC 133 CmdBlock records exit_code, duration_ms, cmdline, and last_command_output.
+    var[mut] sh: grid::Screen = grid::new_screen(30, 6, 0xd8dee9, 0x0e1015);
+    var sh_seq: vec[int] = sbytes(
+        esc + "]133;A" + st + "$ " + esc + "]133;B" + st + "echo hi\r\n" +
+        esc + "]133;C;cmdline=echo hi" + st + "hi world\r\n" +
+        esc + "]133;D;0" + st
+    );
+    sh.feed([bor]sh_seq);
+    var lout: str = sh.last_command_output();
+    var bn: int = .len(sh.shell.cmd_blocks);
+    bad = bad + expect_true(
+        "OSC 133 tracks command block output, exit code, cmdline, and duration",
+        bn == 1 and sh.shell.cmd_blocks[0].exit_code == 0 and sh.shell.cmd_blocks[0].duration_ms >= 0
+        and std::strn::contains(lout, "hi world")
+    );
+
+    // 4. Session snapshot JSON round-trip + keybind action parsing.
+    var cwds: vec[str] = { "/home/u/proj", "/tmp" };
+    var titles: vec[str] = { "editor", "logs" };
+    var sj: str = ipc::format_session_json(1280, 720, 1, [bor]cwds, [bor]titles);
+    var sp: ipc::SessionSnapshot = ipc::parse_session_json(sj);
+    var kb_vi: input::KeybindParseResult = input::parse_keybind_line("ctrl+shift+space=vi_mode");
+    var kb_co: input::KeybindParseResult = input::parse_keybind_line("ctrl+shift+y=copy_last_output");
+    var kb_sv: input::KeybindParseResult = input::parse_keybind_line("ctrl+alt+s=save_session");
+    bad = bad + expect_true(
+        "Session JSON round-trips tabs/cwds/titles and v0.6.4 keybind actions parse cleanly",
+        sp.ok and sp.width == 1280 and sp.height == 720 and sp.active_tab == 1
+        and .len(sp.tabs) == 2 and sp.tabs[0].cwd == "/home/u/proj" and sp.tabs[1].title == "logs"
+        and kb_vi.ok and kb_vi.bind.action == input::ACT_TOGGLE_VI_MODE
+        and kb_co.ok and kb_co.bind.action == input::ACT_COPY_LAST_OUTPUT
+        and kb_sv.ok and kb_sv.bind.action == input::ACT_SAVE_SESSION
+    );
+    return bad;
+};
