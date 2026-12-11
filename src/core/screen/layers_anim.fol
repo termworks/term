@@ -1,0 +1,467 @@
+// OSC 1335 v2 length expression evaluation, transform/parent resolution, and smooth animations.
+
+typ[exp] ResolvedLayerPass: rec = {
+    layer: int,
+    z: int,
+    visible: bol,
+    pin: bol,
+    opacity_pct: int,
+    tx_px: flt,
+    ty_px: flt,
+    panel_x: flt,
+    panel_y: flt,
+    panel_w: flt,
+    panel_h: flt,
+    sx: flt,
+    sy: flt,
+    has_clip: bol,
+    clip_x: int,
+    clip_y: int,
+    clip_w: int,
+    clip_h: int,
+    radius_px: int,
+    blend: int,
+    backdrop_dim: int,
+    backdrop_rgb: int,
+    backdrop_a: int,
+    backdrop_blur: int,
+    panel_bg: int,
+    panel_a: int,
+    shadow_blur: int,
+    shadow_rgb: int,
+    shadow_a: int,
+    shadow_dx: int,
+    shadow_dy: int,
+    pointer: int,
+    local: bol,
+    has_region: bol,
+};
+
+fun eval_length_term_px(val_x100: int, unit: int, cell_dim: flt, vp_dim: flt, parent_dim: flt, scale_120: int): flt = {
+    if (unit == osc::UNIT_NONE or val_x100 == 0) { return 0.0; } else {};
+    var v: flt = .int_to_flt(val_x100) / 100.0;
+    if (unit == osc::UNIT_CELL_PCT) { return (v / 100.0) * cell_dim; } else {};
+    if (unit == osc::UNIT_CELL) { return v * cell_dim; } else {};
+    if (unit == osc::UNIT_VW or unit == osc::UNIT_VH) { return (v / 100.0) * vp_dim; } else {};
+    if (unit == osc::UNIT_PW or unit == osc::UNIT_PH) { return (v / 100.0) * parent_dim; } else {};
+    if (unit == osc::UNIT_DP) { return v * (.int_to_flt(.max(120, scale_120)) / 120.0); } else {};
+    return v;
+};
+
+fun[exp] eval_length_px(expr: osc::LengthExpr, cell_dim: flt, vp_dim: flt, parent_dim: flt, scale_120: int): flt = {
+    if (not expr.valid) { return 0.0; } else {};
+    var a: flt = eval_length_term_px(expr.v1, expr.u1, cell_dim, vp_dim, parent_dim, scale_120);
+    var b: flt = eval_length_term_px(expr.v2, expr.u2, cell_dim, vp_dim, parent_dim, scale_120);
+    return a + b;
+};
+
+fun[exp] eval_length_str_px(spec: str, def_u: int, cell_dim: flt, vp_dim: flt, parent_dim: flt, scale_120: int): flt = {
+    var e: osc::LengthExpr = osc::parse_length_expr(spec, def_u);
+    return eval_length_px(e, cell_dim, vp_dim, parent_dim, scale_120);
+};
+
+fun eval_length_px_xy(expr: osc::LengthExpr, cw: flt, ch: flt, vw: flt, vh: flt, pw: flt, ph: flt, is_y: bol, scale_120: int): flt = {
+    if (not expr.valid) { return 0.0; } else {};
+    var[mut] c1: flt = cw;
+    var[mut] v1d: flt = vw;
+    var[mut] p1d: flt = pw;
+    if (is_y) { c1 = ch; v1d = vh; p1d = ph; } else {};
+    if (expr.u1 == osc::UNIT_VW) { v1d = vw; } else if (expr.u1 == osc::UNIT_VH) { v1d = vh; } else {};
+    if (expr.u1 == osc::UNIT_PW) { p1d = pw; } else if (expr.u1 == osc::UNIT_PH) { p1d = ph; } else {};
+    var a: flt = eval_length_term_px(expr.v1, expr.u1, c1, v1d, p1d, scale_120);
+
+    var[mut] v2d: flt = vw;
+    var[mut] p2d: flt = pw;
+    if (is_y) { v2d = vh; p2d = ph; } else {};
+    if (expr.u2 == osc::UNIT_VW) { v2d = vw; } else if (expr.u2 == osc::UNIT_VH) { v2d = vh; } else {};
+    if (expr.u2 == osc::UNIT_PW) { p2d = pw; } else if (expr.u2 == osc::UNIT_PH) { p2d = ph; } else {};
+    var b: flt = eval_length_term_px(expr.v2, expr.u2, c1, v2d, p2d, scale_120);
+    return a + b;
+};
+
+fun layer_lerp(a: flt, b: flt, t: flt): flt = {
+    return a + ((b - a) * t);
+};
+
+fun layer_anim_t(m: LayerMeta, now_ms: int): flt = {
+    if (m.anim_dur_ms <= 0) { return 1.0; } else {};
+    var el: int = now_ms - m.anim_start_ms;
+    if (el <= 0) { return 0.0; } else {};
+    if (el >= m.anim_dur_ms) { return 1.0; } else {};
+    var raw: flt = .int_to_flt(el) / .int_to_flt(m.anim_dur_ms);
+    return app::eval_easing(app::parse_easing(m.anim_ease), raw);
+};
+
+fun anchor_offset_x(anchor: int, parent_w: flt, box_w: flt): flt = {
+    var col_a: int = anchor % 3;
+    if (col_a == 1) { return (parent_w - box_w) * 0.5; } else {};
+    if (col_a == 2) { return parent_w - box_w; } else {};
+    return 0.0;
+};
+
+fun anchor_offset_y(anchor: int, parent_h: flt, box_h: flt): flt = {
+    var row_a: int = anchor / 3;
+    if (row_a == 1) { return (parent_h - box_h) * 0.5; } else {};
+    if (row_a == 2) { return parent_h - box_h; } else {};
+    return 0.0;
+};
+
+fun empty_resolved_pass(layer: int): ResolvedLayerPass = {
+    return {
+        layer = layer, z = layer, visible = false, pin = false, opacity_pct = 0,
+        tx_px = 0.0, ty_px = 0.0, panel_x = 0.0, panel_y = 0.0, panel_w = 0.0, panel_h = 0.0,
+        sx = 1.0, sy = 1.0, has_clip = false, clip_x = 0, clip_y = 0, clip_w = 0, clip_h = 0,
+        radius_px = 0, blend = osc::BLEND_OVER,
+        backdrop_dim = 0, backdrop_rgb = 0, backdrop_a = 0, backdrop_blur = 0,
+        panel_bg = 0, panel_a = 0,
+        shadow_blur = 0, shadow_rgb = 0, shadow_a = 0, shadow_dx = 0, shadow_dy = 0,
+        pointer = osc::PTR_AUTO, local = false, has_region = false,
+    };
+};
+
+// Resolve one layer's full transform, parent chain, anchor, clip intersection, and animation state.
+fun[exp] (Screen[bor])resolve_single_layer_pass(
+    st[bor]: LayerStore,
+    layer: int,
+    pad_l: int,
+    pad_t: int,
+    cw: int,
+    ch: int,
+    scale_120: int,
+    now_ms: int,
+): ResolvedLayerPass = {
+    if (layer < 1 or layer >= MAX_LAYERS) { return empty_resolved_pass(layer); } else {};
+    // Collect ancestor chain root -> ... -> layer (cycle-safe, max depth 8).
+    var[mut] chain: vec[int] = {};
+    var[mut] cur: int = layer;
+    var[mut] depth: int = 0;
+    loop (cur >= 1 and cur < MAX_LAYERS and depth < 8) {
+        var[mut] seen: bol = false;
+        var[mut] si: int = 0;
+        loop (si < .len(chain)) {
+            if (chain[si] == cur) { seen = true; break; } else {};
+            si = si + 1;
+        };
+        if (seen) { break; } else {};
+        chain.push(cur);
+        cur = st.meta[cur].parent;
+        depth = depth + 1;
+    };
+
+    var cw_f: flt = .int_to_flt(.max(1, cw));
+    var ch_f: flt = .int_to_flt(.max(1, ch));
+    var vp_w: flt = .int_to_flt(.max(1, self.cols)) * cw_f;
+    var vp_h: flt = .int_to_flt(.max(1, self.rows)) * ch_f;
+    var pad_lf: flt = .int_to_flt(pad_l);
+    var pad_tf: flt = .int_to_flt(pad_t);
+
+    var[mut] p_x: flt = pad_lf;
+    var[mut] p_y: flt = pad_tf;
+    var[mut] p_w: flt = vp_w;
+    var[mut] p_h: flt = vp_h;
+    var[mut] acc_tx: flt = 0.0;
+    var[mut] acc_ty: flt = 0.0;
+    var[mut] acc_vis: bol = true;
+    var[mut] acc_op: flt = 100.0;
+    var[mut] acc_sx: flt = 1.0;
+    var[mut] acc_sy: flt = 1.0;
+    var[mut] has_clip: bol = false;
+    var[mut] cx0: int = 0;
+    var[mut] cy0: int = 0;
+    var[mut] cx1: int = 0;
+    var[mut] cy1: int = 0;
+    var[mut] final_cell_tx: flt = 0.0;
+    var[mut] final_cell_ty: flt = 0.0;
+
+    var[mut] ci: int = .len(chain) - 1;
+    loop (ci >= 0) {
+        var lid: int = chain[ci];
+        var m: LayerMeta = st.meta[lid];
+        if (not m.visible) { acc_vis = false; } else {};
+        var t: flt = layer_anim_t(m, now_ms);
+
+        var tgt_tx: flt = eval_length_px_xy(m.tx, cw_f, ch_f, vp_w, vp_h, p_w, p_h, false, scale_120);
+        var tgt_ty: flt = eval_length_px_xy(m.ty, cw_f, ch_f, vp_w, vp_h, p_w, p_h, true, scale_120);
+        var tgt_scx: flt = eval_length_px_xy(m.scroll_x, cw_f, ch_f, vp_w, vp_h, p_w, p_h, false, scale_120);
+        var tgt_scy: flt = eval_length_px_xy(m.scroll_y, cw_f, ch_f, vp_w, vp_h, p_w, p_h, true, scale_120);
+        var tgt_a: flt = .int_to_flt(m.opacity);
+        var tgt_sx: flt = .int_to_flt(.max(10, m.sx_pct)) / 100.0;
+        var tgt_sy: flt = .int_to_flt(.max(10, m.sy_pct)) / 100.0;
+
+        var[mut] cur_tx: flt = tgt_tx;
+        var[mut] cur_ty: flt = tgt_ty;
+        var[mut] cur_scx: flt = tgt_scx;
+        var[mut] cur_scy: flt = tgt_scy;
+        var[mut] cur_a: flt = tgt_a;
+        var[mut] cur_sx: flt = tgt_sx;
+        var[mut] cur_sy: flt = tgt_sy;
+        if (m.anim_dur_ms > 0 and t < 1.0) {
+            cur_tx = layer_lerp(m.anim_from_tx, tgt_tx, t);
+            cur_ty = layer_lerp(m.anim_from_ty, tgt_ty, t);
+            cur_scx = layer_lerp(m.anim_from_scx, tgt_scx, t);
+            cur_scy = layer_lerp(m.anim_from_scy, tgt_scy, t);
+            cur_a = layer_lerp(m.anim_from_a, tgt_a, t);
+            cur_sx = layer_lerp(m.anim_from_sx, tgt_sx, t);
+            cur_sy = layer_lerp(m.anim_from_sy, tgt_sy, t);
+        } else {};
+
+        acc_op = (acc_op * cur_a) / 100.0;
+        acc_sx = acc_sx * cur_sx;
+        acc_sy = acc_sy * cur_sy;
+
+        var[mut] box_x: flt = p_x + cur_tx;
+        var[mut] box_y: flt = p_y + cur_ty;
+        var[mut] box_w: flt = p_w;
+        var[mut] box_h: flt = p_h;
+        if (m.has_region) {
+            var rx_px: flt = eval_length_px_xy(m.rx, cw_f, ch_f, vp_w, vp_h, p_w, p_h, false, scale_120);
+            var ry_px: flt = eval_length_px_xy(m.ry, cw_f, ch_f, vp_w, vp_h, p_w, p_h, true, scale_120);
+            var rw_px: flt = eval_length_px_xy(m.rw, cw_f, ch_f, vp_w, vp_h, p_w, p_h, false, scale_120);
+            var rh_px: flt = eval_length_px_xy(m.rh, cw_f, ch_f, vp_w, vp_h, p_w, p_h, true, scale_120);
+            if (rw_px >= 1.0) { box_w = rw_px; } else {};
+            if (rh_px >= 1.0) { box_h = rh_px; } else {};
+            var adx: flt = anchor_offset_x(m.anchor, p_w, box_w);
+            var ady: flt = anchor_offset_y(m.anchor, p_h, box_h);
+            box_x = p_x + adx + rx_px + cur_tx;
+            box_y = p_y + ady + ry_px + cur_ty;
+        } else {};
+
+        if (m.clip and m.has_region) {
+            var nx0: int = .flt_to_int(box_x);
+            var ny0: int = .flt_to_int(box_y);
+            var nx1: int = .flt_to_int(box_x + box_w + 0.5);
+            var ny1: int = .flt_to_int(box_y + box_h + 0.5);
+            if (not has_clip) {
+                has_clip = true;
+                cx0 = nx0; cy0 = ny0; cx1 = nx1; cy1 = ny1;
+            } else {
+                cx0 = .max(cx0, nx0);
+                cy0 = .max(cy0, ny0);
+                cx1 = .min(cx1, nx1);
+                cy1 = .min(cy1, ny1);
+            };
+        } else {};
+
+        acc_tx = acc_tx + cur_tx;
+        acc_ty = acc_ty + cur_ty;
+        if (m.local and m.has_region) {
+            final_cell_tx = (box_x - pad_lf) - cur_scx;
+            final_cell_ty = (box_y - pad_tf) - cur_scy;
+        } else {
+            final_cell_tx = acc_tx - cur_scx;
+            final_cell_ty = acc_ty - cur_scy;
+        };
+        p_x = box_x;
+        p_y = box_y;
+        p_w = box_w;
+        p_h = box_h;
+        ci = ci - 1;
+    };
+
+    var leaf: LayerMeta = st.meta[layer];
+    var op_i: int = .max(0, .min(100, .flt_to_int(acc_op + 0.5)));
+    var[mut] clip_w: int = 0;
+    var[mut] clip_h: int = 0;
+    if (has_clip) {
+        clip_w = .max(0, cx1 - cx0);
+        clip_h = .max(0, cy1 - cy0);
+    } else {};
+    var[mut] b_rgb: int = leaf.backdrop_rgb;
+    var[mut] b_a: int = leaf.backdrop_a;
+    if (leaf.backdrop_dim > 0 and b_a == 0) {
+        b_rgb = 0x000000;
+        b_a = leaf.backdrop_dim;
+    } else {};
+    var eff_ba: int = (b_a * op_i + 50) / 100;
+    var eff_pa: int = (leaf.panel_a * op_i + 50) / 100;
+    var eff_sha: int = (leaf.shadow_a * op_i + 50) / 100;
+
+    return {
+        layer = layer,
+        z = leaf.z,
+        visible = acc_vis and op_i > 0,
+        pin = leaf.pin,
+        opacity_pct = op_i,
+        tx_px = final_cell_tx,
+        ty_px = final_cell_ty,
+        panel_x = p_x,
+        panel_y = p_y,
+        panel_w = p_w,
+        panel_h = p_h,
+        sx = acc_sx,
+        sy = acc_sy,
+        has_clip = has_clip,
+        clip_x = cx0,
+        clip_y = cy0,
+        clip_w = clip_w,
+        clip_h = clip_h,
+        radius_px = leaf.radius_px,
+        blend = leaf.blend,
+        backdrop_dim = leaf.backdrop_dim,
+        backdrop_rgb = b_rgb,
+        backdrop_a = eff_ba,
+        backdrop_blur = leaf.backdrop_blur,
+        panel_bg = leaf.panel_bg,
+        panel_a = eff_pa,
+        shadow_blur = leaf.shadow_blur,
+        shadow_rgb = leaf.shadow_rgb,
+        shadow_a = eff_sha,
+        shadow_dx = leaf.shadow_dx,
+        shadow_dy = leaf.shadow_dy,
+        pointer = leaf.pointer,
+        local = leaf.local,
+        has_region = leaf.has_region,
+    };
+};
+
+// Return all active/visible layers sorted by (z ASC, layer ASC), filtered by underlay (z < 0) vs overlay (z >= 0).
+fun[exp] (Screen[bor])resolve_layer_passes(
+    pad_l: int,
+    pad_t: int,
+    cw: int,
+    ch: int,
+    scale_120: int,
+    now_ms: int,
+    underlays: bol,
+): vec[ResolvedLayerPass] = {
+    var[mut] out: vec[ResolvedLayerPass] = {};
+    var st: LayerStore = self.active_layer_store_ref();
+    var bst: BorderStore = self.active_border_store_ref();
+    var vst: CanvasStore = self.active_canvas_store_ref();
+    var[mut] l: int = 1;
+    loop (l < MAX_LAYERS) {
+        var m: LayerMeta = st.meta[l];
+        var is_u: bol = m.z < 0;
+        if (is_u == underlays) {
+            var has_content: bol = st.layer_counts[l] > 0 or bst.layer_counts[l] > 0
+                or m.panel_a > 0 or m.backdrop_a > 0 or m.backdrop_dim > 0 or m.backdrop_blur > 0
+                or vst.has_layer(l);
+            if (has_content) {
+                var rp: ResolvedLayerPass = self.resolve_single_layer_pass([bor]st, l, pad_l, pad_t, cw, ch, scale_120, now_ms);
+                if (rp.visible) {
+                    if (not rp.has_clip or (rp.clip_w > 0 and rp.clip_h > 0)) {
+                        out.push(rp);
+                    } else {};
+                } else {};
+            } else {};
+        } else {};
+        l = l + 1;
+    };
+    // Insertion sort by (z ASC, layer ASC) — N <= 63.
+    var n: int = .len(out);
+    var[mut] i: int = 1;
+    loop (i < n) {
+        var key: ResolvedLayerPass = out[i];
+        var[mut] j: int = i - 1;
+        loop (j >= 0) {
+            var cur: ResolvedLayerPass = out[j];
+            var after: bol = (cur.z > key.z) or (cur.z == key.z and cur.layer > key.layer);
+            if (not after) { break; } else {};
+            out[j + 1] = cur;
+            j = j - 1;
+        };
+        out[j + 1] = key;
+        i = i + 1;
+    };
+    return out;
+};
+
+fun[exp] (Screen[bor])has_underlay_layers(): bol = {
+    var st: LayerStore = self.active_layer_store_ref();
+    var bst: BorderStore = self.active_border_store_ref();
+    var[mut] l: int = 1;
+    loop (l < MAX_LAYERS) {
+        var m: LayerMeta = st.meta[l];
+        if (m.z < 0 and m.visible and m.opacity > 0) {
+            if (st.layer_counts[l] > 0 or bst.layer_counts[l] > 0 or m.panel_a > 0 or m.backdrop_a > 0 or m.backdrop_dim > 0) {
+                return true;
+            } else {};
+        } else {};
+        l = l + 1;
+    };
+    return false;
+};
+
+fun[exp] (Screen[bor])has_active_layer_anims(): bol = {
+    if (self.in_alt) { return self.layers_alt.active_anims > 0; } else {};
+    return self.layers_main.active_anims > 0;
+};
+
+pro[exp] (Screen[mut, bor])tick_layer_animations(now_ms: int): bol = {
+    var[mut] st: LayerStore = self.layers_main;
+    if (self.in_alt) { st = self.layers_alt; } else {};
+    if (st.active_anims <= 0) { return false; } else {};
+    var[mut] still: int = 0;
+    var[mut] l: int = 1;
+    loop (l < MAX_LAYERS) {
+        var[mut] m: LayerMeta = st.meta[l];
+        if (m.anim_dur_ms > 0) {
+            var el: int = now_ms - m.anim_start_ms;
+            if (el >= m.anim_dur_ms) {
+                m.anim_dur_ms = 0;
+                st.meta[l] = m;
+            } else {
+                still = still + 1;
+            };
+        } else {};
+        l = l + 1;
+    };
+    st.active_anims = still;
+    st.dirty = true;
+    if (self.in_alt) { self.layers_alt = st; } else { self.layers_main = st; };
+    self.mark_all_dirty();
+    return true;
+};
+
+// Snapshot current visual values into anim_from_* before mutating targets for smooth mid-flight retargeting.
+pro (Screen[bor])begin_layer_anim_snapshot(
+    st[bor]: LayerStore,
+    m[mut, bor]: LayerMeta,
+    layer: int,
+    dur_ms: int,
+    ease: str,
+    now_ms: int,
+): non = {
+    var cw: int = .max(1, self.cell_w);
+    var ch: int = .max(1, self.cell_h);
+    var cw_f: flt = .int_to_flt(cw);
+    var ch_f: flt = .int_to_flt(ch);
+    var vp_w: flt = .int_to_flt(.max(1, self.cols)) * cw_f;
+    var vp_h: flt = .int_to_flt(.max(1, self.rows)) * ch_f;
+    var[mut] p_w: flt = vp_w;
+    var[mut] p_h: flt = vp_h;
+    if (m.parent >= 1 and m.parent < MAX_LAYERS) {
+        var pr: ResolvedLayerPass = self.resolve_single_layer_pass(st, m.parent, 0, 0, cw, ch, 120, now_ms);
+        if (pr.panel_w >= 1.0) { p_w = pr.panel_w; } else {};
+        if (pr.panel_h >= 1.0) { p_h = pr.panel_h; } else {};
+    } else {};
+    var t: flt = layer_anim_t(m, now_ms);
+    var cur_tx_t: flt = eval_length_px_xy(m.tx, cw_f, ch_f, vp_w, vp_h, p_w, p_h, false, 120);
+    var cur_ty_t: flt = eval_length_px_xy(m.ty, cw_f, ch_f, vp_w, vp_h, p_w, p_h, true, 120);
+    var cur_scx_t: flt = eval_length_px_xy(m.scroll_x, cw_f, ch_f, vp_w, vp_h, p_w, p_h, false, 120);
+    var cur_scy_t: flt = eval_length_px_xy(m.scroll_y, cw_f, ch_f, vp_w, vp_h, p_w, p_h, true, 120);
+    var cur_a_t: flt = .int_to_flt(m.opacity);
+    var cur_sx_t: flt = .int_to_flt(.max(10, m.sx_pct)) / 100.0;
+    var cur_sy_t: flt = .int_to_flt(.max(10, m.sy_pct)) / 100.0;
+    if (m.anim_dur_ms > 0 and t < 1.0) {
+        m.anim_from_tx = layer_lerp(m.anim_from_tx, cur_tx_t, t);
+        m.anim_from_ty = layer_lerp(m.anim_from_ty, cur_ty_t, t);
+        m.anim_from_scx = layer_lerp(m.anim_from_scx, cur_scx_t, t);
+        m.anim_from_scy = layer_lerp(m.anim_from_scy, cur_scy_t, t);
+        m.anim_from_a = layer_lerp(m.anim_from_a, cur_a_t, t);
+        m.anim_from_sx = layer_lerp(m.anim_from_sx, cur_sx_t, t);
+        m.anim_from_sy = layer_lerp(m.anim_from_sy, cur_sy_t, t);
+    } else {
+        m.anim_from_tx = cur_tx_t;
+        m.anim_from_ty = cur_ty_t;
+        m.anim_from_scx = cur_scx_t;
+        m.anim_from_scy = cur_scy_t;
+        m.anim_from_a = cur_a_t;
+        m.anim_from_sx = cur_sx_t;
+        m.anim_from_sy = cur_sy_t;
+    };
+    m.anim_start_ms = now_ms;
+    m.anim_dur_ms = dur_ms;
+    m.anim_ease = ease;
+    return;
+};

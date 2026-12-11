@@ -365,8 +365,13 @@ pro (Screen[mut, bor])borders_on_pin_change(layer: int, now_pin: bol): non = {
 };
 
 pro (Screen[mut, bor])apply_osc1336(body: str): non = {
-    var cmd: osc::Osc1336Cmd = osc::parse_osc1336(body);
+    var[mut] cmd: osc::Osc1336Cmd = osc::parse_osc1336(body);
     if (cmd.kind == osc::BRD_CMD_NONE) { return; } else {};
+    if (.len(cmd.layer_ref) > 0 and not cmd.all_layers) {
+        var rl: int = self.resolve_layer_ref(cmd.layer_ref, true);
+        if (rl < 0) { return; } else {};
+        cmd.layer = rl;
+    } else {};
     if (cmd.kind == osc::BRD_CMD_ASK) {
         self.push_reply(osc::format_osc1336_have(self.osc_term_bel));
         return;
@@ -648,6 +653,67 @@ fun resolve_edge_rgba(rgb: int, alpha_pct: int, layer_op: int): int = {
     var eff_a: int = (alpha_pct * layer_op + 50) / 100;
     var a_u8: int = (eff_a * 255 + 50) / 100;
     return .bit_or(.shl(a_u8, 24), .bit_and(rgb, 0xFFFFFF));
+};
+
+fun[exp] (Screen[bor])visible_cell_borders_for(
+    layer: int,
+    eff_opacity_pct: int,
+    allow_overscan: bol,
+    scale_120: int,
+): vec[VisibleCellBorder] = {
+    var[mut] out: vec[VisibleCellBorder] = {};
+    if (layer < 0 or layer >= MAX_LAYERS or eff_opacity_pct <= 0) { return out; } else {};
+    var[mut] st: BorderStore = self.borders_main;
+    var[mut] lst: LayerStore = self.layers_main;
+    var[mut] top_abs: int = self.sb_rows - self.view_offset;
+    if (self.in_alt) {
+        st = self.borders_alt;
+        lst = self.layers_alt;
+        top_abs = 0;
+    } else {};
+    if (st.layer_counts[layer] <= 0) { return out; } else {};
+    var[mut] pin: bol = false;
+    if (layer >= 1) { pin = lst.meta[layer].pin; } else {};
+    var n: int = .len(st.entries);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var e: CellBorder = st.entries[i];
+        if (e.layer == layer) {
+            var[mut] vr: int = e.row - top_abs;
+            if (pin) { vr = e.row; } else {};
+            var[mut] in_bounds: bol = vr >= 0 and vr < self.rows and e.col >= 0 and e.col < self.cols;
+            if (allow_overscan) {
+                in_bounds = vr >= (0 - 256) and vr < self.rows + 512 and e.col >= 0 and e.col < 4096;
+            } else {};
+            if (in_bounds) {
+                var wt: int = resolve_edge_w(e.top, scale_120);
+                var wr: int = resolve_edge_w(e.right, scale_120);
+                var wb: int = resolve_edge_w(e.bottom, scale_120);
+                var wl: int = resolve_edge_w(e.left, scale_120);
+                if (wt > 0 or wr > 0 or wb > 0 or wl > 0) {
+                    var ccol: int = .max(0, .min(self.cols - 1, e.col));
+                    var crow: int = .max(0, .min(self.rows - 1, vr));
+                    var[mut] rt: int = 0;
+                    if (wt > 0) { rt = resolve_edge_rgba(self.resolve_edge_rgb(e.top, ccol, crow), e.top.alpha, eff_opacity_pct); } else {};
+                    var[mut] rr: int = 0;
+                    if (wr > 0) { rr = resolve_edge_rgba(self.resolve_edge_rgb(e.right, ccol, crow), e.right.alpha, eff_opacity_pct); } else {};
+                    var[mut] rb: int = 0;
+                    if (wb > 0) { rb = resolve_edge_rgba(self.resolve_edge_rgb(e.bottom, ccol, crow), e.bottom.alpha, eff_opacity_pct); } else {};
+                    var[mut] rl: int = 0;
+                    if (wl > 0) { rl = resolve_edge_rgba(self.resolve_edge_rgb(e.left, ccol, crow), e.left.alpha, eff_opacity_pct); } else {};
+                    out.push({
+                        layer = layer, vis_row = vr, col = e.col, pin = pin,
+                        w_t = wt, s_t = e.top.style, rgba_t = rt,
+                        w_r = wr, s_r = e.right.style, rgba_r = rr,
+                        w_b = wb, s_b = e.bottom.style, rgba_b = rb,
+                        w_l = wl, s_l = e.left.style, rgba_l = rl,
+                    });
+                } else {};
+            } else {};
+        } else {};
+        i = i + 1;
+    };
+    return out;
 };
 
 fun[exp] (Screen[bor])visible_cell_borders(scale_120: int): vec[VisibleCellBorder] = {

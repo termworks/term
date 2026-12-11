@@ -1,0 +1,171 @@
+// Comprehensive unit tests for OSC 1335 v2 multi-layer compositing.
+
+pro run_osc1335_v2_tests(): int = {
+    var[mut] bad: int = 0;
+    var esc: str = .byte_to_str(27);
+    var st: str = esc + "\\";
+
+    // 1. LengthExpr parsing & unit resolution (%, c, vw, vh, pw, ph, px, dp, compound).
+    var e_pct: osc::LengthExpr = osc::parse_length_expr("50%", osc::UNIT_CELL_PCT);
+    var p1: flt = grid::eval_length_str_px("50%", osc::UNIT_CELL_PCT, 10.0, 800.0, 400.0, 120);
+    var p2: flt = grid::eval_length_str_px("-25%", osc::UNIT_CELL_PCT, 20.0, 800.0, 400.0, 120);
+    var p3: flt = grid::eval_length_str_px("50vw-10c", osc::UNIT_CELL_PCT, 10.0, 800.0, 400.0, 120);
+    var p4: flt = grid::eval_length_str_px("10dp", osc::UNIT_PX, 10.0, 800.0, 400.0, 240);
+    bad = bad + expect_true(
+        "osc1335 v2 LengthExpr resolves %, negative %, compound 50vw-10c, and 2x dp",
+        e_pct.valid and .flt_to_int(p1) == 5 and .flt_to_int(p2) == (0 - 5) and .flt_to_int(p3) == 300 and .flt_to_int(p4) == 20
+    );
+
+    // 2. 64-layer capacity (layers up to 63) without 6-bit key collisions.
+    var[mut] s: grid::Screen = grid::new_screen(40, 12, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    s.set_pixel_size(400, 240, 10, 20);
+    ext_feed([mut, bor]s, esc + "]1335;put;layer=1;x=2;y=2;text=A" + st);
+    ext_feed([mut, bor]s, esc + "]1335;put;layer=17;x=2;y=2;text=B" + st);
+    ext_feed([mut, bor]s, esc + "]1335;put;layer=63;x=2;y=2;text=C" + st);
+    var i1: int = s.layers_main.find_idx(1, 2, 2);
+    var i17: int = s.layers_main.find_idx(17, 2, 2);
+    var i63: int = s.layers_main.find_idx(63, 2, 2);
+    bad = bad + expect_true(
+        "osc1335 v2 stores layers 1, 17, and 63 at same cell without hash collision",
+        i1 >= 0 and i17 >= 0 and i63 >= 0
+        and s.layers_main.entries[i1].cp == 65
+        and s.layers_main.entries[i17].cp == 66
+        and s.layers_main.entries[i63].cp == 67
+    );
+
+    // 3. Named alloc, parent inheritance (vis, opacity product, offset sum, clip intersect), and cascade free.
+    var[mut] ns: grid::Screen = grid::new_screen(40, 12, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    ns.set_pixel_size(400, 240, 10, 20);
+    ext_feed([mut, bor]ns, esc + "]1335;alloc;name=modal;z=20;pin=1;a=80" + st);
+    var r_alloc: str = ext_reply_str([mut, bor]ns);
+    ext_feed([mut, bor]ns, esc + "]1335;alloc;name=badge;parent=modal;z=25;pin=1;a=50" + st);
+    var _r2: str = ext_reply_str([mut, bor]ns);
+    ext_feed([mut, bor]ns, esc + "]1335;cfg;layer=modal;rx=2c;ry=1c;rw=20c;rh=6c;clip=1;local=1;tx=50%;ty=25%" + st);
+    ext_feed([mut, bor]ns, esc + "]1335;cfg;layer=badge;rx=1c;ry=1c;rw=30c;rh=10c;clip=1;tx=5px" + st);
+    ext_feed([mut, bor]ns, esc + "]1335;put;layer=modal;x=0;y=0;text=Title" + st);
+    ext_feed([mut, bor]ns, esc + "]1335;put;layer=badge;x=0;y=0;text=NEW" + st);
+    ext_feed([mut, bor]ns, esc + "]1336;box;layer=modal;x=0;y=0;w=4;h=2;c=#ffffff" + st);
+    ext_feed([mut, bor]ns, esc + "]1339;rect;id=m_bg;layer=modal;x=0;y=0;w=4;h=2;fill=#112233;fa=80" + st);
+    var mid: int = ns.resolve_layer_ref("modal", false);
+    var bid: int = ns.resolve_layer_ref("badge", false);
+    var rp_b: grid::ResolvedLayerPass = ns.resolve_single_layer_pass([bor]ns.layers_main, bid, 0, 0, 10, 20, 120, 0);
+    // modal opacity 80 * badge opacity 50 = 40; clip intersected with modal (25..225 x 25..145).
+    var parent_ok: bol = std::strn::contains(r_alloc, "1335;alloc;id=1;name=modal")
+        and mid == 1 and bid == 2 and rp_b.opacity_pct == 40
+        and rp_b.has_clip and rp_b.clip_w > 0 and rp_b.clip_w <= 200;
+    ext_feed([mut, bor]ns, esc + "]1335;free;layer=modal" + st);
+    bad = bad + expect_true(
+        "osc1335 v2 named alloc, parent chain (opacity/clip), and cascade free work",
+        parent_ok and ns.resolve_layer_ref("modal", false) < 0 and ns.resolve_layer_ref("badge", false) < 0
+        and .len(ns.layers_main.entries) == 0 and .len(ns.borders_main.entries) == 0 and .len(ns.canvas_main.shapes) == 0
+    );
+
+    // 4. Signed z-ordering: underlays (z < 0) vs overlays (z >= 0) sorted ascending.
+    var[mut] zs: grid::Screen = grid::new_screen(20, 8, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    zs.set_pixel_size(200, 160, 10, 20);
+    ext_feed([mut, bor]zs, esc + "]1335;cfg;layer=1;z=30" + st);
+    ext_feed([mut, bor]zs, esc + "]1335;cfg;layer=2;z=-5" + st);
+    ext_feed([mut, bor]zs, esc + "]1335;cfg;layer=3;z=10" + st);
+    ext_feed([mut, bor]zs, esc + "]1335;put;layer=1;x=0;y=0;text=A" + st);
+    ext_feed([mut, bor]zs, esc + "]1335;put;layer=2;x=0;y=0;text=U" + st);
+    ext_feed([mut, bor]zs, esc + "]1335;put;layer=3;x=0;y=0;text=B" + st);
+    var u_passes: vec[grid::ResolvedLayerPass] = zs.resolve_layer_passes(0, 0, 10, 20, 120, 0, true);
+    var o_passes: vec[grid::ResolvedLayerPass] = zs.resolve_layer_passes(0, 0, 10, 20, 120, 0, false);
+    bad = bad + expect_true(
+        "osc1335 v2 splits underlays (z<0) and sorts overlays by (z ASC, id ASC)",
+        zs.has_underlay_layers() and .len(u_passes) == 1 and u_passes[0].layer == 2
+        and .len(o_passes) == 2 and o_passes[0].layer == 3 and o_passes[1].layer == 1
+    );
+
+    // 5. local=1 region wrapping/scrolling & own_cursor=1 save/restore.
+    var[mut] cs: grid::Screen = grid::new_screen(20, 8, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    cs.set_pixel_size(200, 160, 10, 20);
+    ext_feed([mut, bor]cs, esc + "[3;6HBASE");
+    var base_col_before: int = cs.cur_col;
+    var base_row_before: int = cs.cur_row;
+    ext_feed([mut, bor]cs, esc + "]1335;cfg;layer=2;pin=1;rw=4c;rh=2c;local=1;own_cursor=1" + st);
+    ext_feed([mut, bor]cs, esc + "]1335;use;layer=2" + st + "1234\r\n5678\r\n90" + esc + "]1335;end" + st);
+    // After 3 lines in 2-row local region, line 1 ("1234") scrolled out; row 0 = "5678", row 1 = "90".
+    var l2_r0c0: int = cs.layers_main.find_idx(2, 0, 0);
+    var l2_r1c0: int = cs.layers_main.find_idx(2, 1, 0);
+    bad = bad + expect_true(
+        "osc1335 v2 local=1 scrolls inside region and own_cursor=1 restores layer 0 cursor",
+        cs.cur_col == base_col_before and cs.cur_row == base_row_before
+        and l2_r0c0 >= 0 and cs.layers_main.entries[l2_r0c0].cp == 53
+        and l2_r1c0 >= 0 and cs.layers_main.entries[l2_r1c0].cp == 57
+    );
+
+    // 6. Bulk ops: copy from layer 0, overlapping move, style, scroll, swap, merge.
+    var[mut] os: grid::Screen = grid::new_screen(20, 8, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    ext_feed([mut, bor]os, esc + "[1;1HHELLO");
+    ext_feed([mut, bor]os, esc + "]1335;copy;src=0;dst=1;x=0;y=0;w=5;h=1;dx=2;dy=1;fa=75;ba=40" + st);
+    var c1: int = os.layers_main.find_idx(1, 1, 2);
+    var copy_ok: bol = c1 >= 0 and os.layers_main.entries[c1].cp == 72 and os.layers_main.entries[c1].fg_alpha == 75;
+    ext_feed([mut, bor]os, esc + "]1335;move;layer=1;x=2;y=1;w=5;h=1;dx=3;dy=1" + st);
+    var m_old: int = os.layers_main.find_idx(1, 1, 2);
+    var m_new: int = os.layers_main.find_idx(1, 1, 3);
+    var m_last: int = os.layers_main.find_idx(1, 1, 7);
+    var move_ok: bol = m_old < 0 and m_new >= 0 and os.layers_main.entries[m_new].cp == 72 and m_last >= 0 and os.layers_main.entries[m_last].cp == 79;
+    ext_feed([mut, bor]os, esc + "]1335;style;layer=1;x=3;y=1;w=5;h=1;fg=#ff0000;fa=55" + st);
+    var st_i: int = os.layers_main.find_idx(1, 1, 3);
+    var style_ok: bol = st_i >= 0 and os.layers_main.entries[st_i].cp == 72 and os.layers_main.entries[st_i].fg == 0xff0000 and os.layers_main.entries[st_i].fg_alpha == 55;
+    ext_feed([mut, bor]os, esc + "]1335;swap;a=1;b=2" + st);
+    var sw_ok: bol = os.layers_main.layer_counts[1] == 0 and os.layers_main.layer_counts[2] == 5;
+    ext_feed([mut, bor]os, esc + "]1335;merge;src=2;dst=3" + st);
+    var mg_ok: bol = os.layers_main.layer_counts[2] == 0 and os.layers_main.layer_counts[3] == 5;
+    bad = bad + expect_true(
+        "osc1335 v2 bulk ops (copy from layer 0, overlapping move, style, swap, merge) work",
+        copy_ok and move_ok and style_ok and sw_ok and mg_ok
+    );
+
+    // 7. Grapheme cluster preservation on upper layers & cluster compaction survival.
+    var[mut] gs: grid::Screen = grid::new_screen(20, 6, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    // "e" + combining acute accent U+0301 via UTF-8 bytes (0x65, 0xCC, 0x81).
+    var acc_str: str = .str_from_bytes({ .narrow(0x65) || 0, .narrow(0xCC) || 0, .narrow(0x81) || 0 });
+    ext_feed([mut, bor]gs, esc + "]1335;put;layer=1;x=1;y=1;text=" + acc_str + st);
+    var gi0: int = gs.layers_main.find_idx(1, 1, 1);
+    var cid_before: int = gs.layers_main.entries[gi0].cluster_id;
+    gs.compact_clusters();
+    var gi1: int = gs.layers_main.find_idx(1, 1, 1);
+    var cid_after: int = gs.layers_main.entries[gi1].cluster_id;
+    bad = bad + expect_true(
+        "osc1335 v2 attaches grapheme clusters on upper layers and survives compaction",
+        gi0 >= 0 and cid_before > 0 and gi1 >= 0 and cid_after > 0
+    );
+
+    // 8. Introspection (list, info) & hit-testing (shifted, pointer=none passthrough).
+    var[mut] hs: grid::Screen = grid::new_screen(20, 10, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    hs.set_pixel_size(200, 200, 10, 20);
+    ext_feed([mut, bor]hs, esc + "]1335;cfg;layer=2;name=card;pin=1;z=10;rx=2c;ry=1c;rw=10c;rh=4c;panel_bg=#222233;panel_a=90" + st);
+    ext_feed([mut, bor]hs, esc + "]1335;cfg;layer=3;name=ghost;pin=1;z=20;rx=2c;ry=1c;rw=10c;rh=4c;panel_bg=#ffffff;panel_a=20;pointer=none" + st);
+    ext_feed([mut, bor]hs, esc + "]1335;list" + st);
+    var list_rep: str = ext_reply_str([mut, bor]hs);
+    ext_feed([mut, bor]hs, esc + "]1335;info;layer=card" + st);
+    var info_rep: str = ext_reply_str([mut, bor]hs);
+    ext_feed([mut, bor]hs, esc + "]1335;hit;x=4;y=2" + st);
+    var hit_rep: str = ext_reply_str([mut, bor]hs);
+    bad = bad + expect_true(
+        "osc1335 v2 list, info, and pointer=none hit-test work accurately",
+        std::strn::contains(list_rep, "name=card") and std::strn::contains(list_rep, "1335;list;end")
+        and std::strn::contains(info_rep, "1335;info;id=2;name=card;z=10")
+        and std::strn::contains(hit_rep, "1335;hit;layer=2;name=card;z=10")
+    );
+
+    // 9. Smooth layer animations (dur/ease, mid-curve interpolation, settle).
+    var[mut] ascr: grid::Screen = grid::new_screen(20, 10, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    ascr.set_pixel_size(200, 200, 10, 20);
+    ext_feed([mut, bor]ascr, esc + "]1335;put;layer=1;x=0;y=0;text=SLIDE" + st);
+    ext_feed([mut, bor]ascr, esc + "]1335;shift;layer=1;tx=100px;dur=200ms;ease=linear" + st);
+    var started_ok: bol = ascr.has_active_layer_anims();
+    var t0: int = ascr.layers_main.meta[1].anim_start_ms;
+    var rp_mid: grid::ResolvedLayerPass = ascr.resolve_single_layer_pass([bor]ascr.layers_main, 1, 0, 0, 10, 20, 120, t0 + 100);
+    var mid_tx: int = .flt_to_int(rp_mid.tx_px + 0.5);
+    var _tk: bol = ascr.tick_layer_animations(t0 + 250);
+    var settled_ok: bol = not ascr.has_active_layer_anims();
+    bad = bad + expect_true(
+        "osc1335 v2 animations interpolate mid-flight and settle cleanly",
+        started_ok and mid_tx >= 45 and mid_tx <= 55 and settled_ok
+    );
+
+    return bad;
+};

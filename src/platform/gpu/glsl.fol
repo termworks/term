@@ -8,7 +8,8 @@ fun cell_vs_src(): str = {
     s = s + "uniform vec4 u_default_bg;\nuniform vec4 u_sel_bg;\nuniform vec4 u_sel_fg;\nuniform vec4 u_mark_bg[3];\n";
     s = s + "uniform vec4 u_mark_fg[3];\nuniform vec4 u_trans_bg[7];\nuniform float u_trans_bg_alpha[7];\n";
     s = s + "uniform vec4 u_visual_opts;\nuniform vec4 u_cursor_text;\nuniform vec4 u_render_ext;\nuniform float u_scroll_px;\nuniform int u_pass;\n";
-    s = s + "out vec2 v_local;\nout vec2 v_atlas_origin;\nout vec2 v_cell_dim;\nout vec3 v_fg;\nout vec3 v_bg;\n";
+    s = s + "uniform vec4 u_layer_xform;\n";
+    s = s + "out vec2 v_local;\nout vec2 v_atlas_origin;\nout vec2 v_cell_dim;\nout vec2 v_atlas_dim;\nout vec2 v_px;\nout vec3 v_fg;\nout vec3 v_bg;\n";
     s = s + "out vec3 v_pad_bg;\nout vec3 v_ul;\nflat out float v_bg_alpha;\nflat out float v_pad_alpha;\nflat out float v_fg_alpha;\n";
     s = s + "flat out uint v_flags;\nflat out uint v_has_glyph;\nflat out int v_cur_mode;\nflat out int v_is_def_bg;\n";
     s = s + "vec3 unpack_rgb(uint c) {\n";
@@ -38,12 +39,18 @@ fun cell_vs_src(): str = {
     s = s + "  vec2 corner = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));\n";
     s = s + "  uint col = a_p0.x & 65535u;\n  uint row = (a_p0.x >> 16u) & 65535u;\n";
     s = s + "  float span = ((flags & 256u) != 0u) ? 2.0 : 1.0;\n";
-    s = s + "  vec2 cdim = vec2(u_cell_size.x * span, u_cell_size.y);\n";
+    s = s + "  vec2 atlas_dim = vec2(u_cell_size.x * span, u_cell_size.y);\n";
+    s = s + "  vec2 cdim = atlas_dim;\n";
     s = s + "  vec2 cell_origin = u_pad_origin + vec2(float(col) * u_cell_size.x, float(row) * u_cell_size.y + u_scroll_px);\n";
-    s = s + "  if (u_pass == 3 && a_p1.w != 0u) {\n";
-    s = s + "    int ox_raw = int(a_p1.w & 65535u); if (ox_raw >= 32768) ox_raw -= 65536;\n";
-    s = s + "    int oy_raw = int((a_p1.w >> 16u) & 65535u); if (oy_raw >= 32768) oy_raw -= 65536;\n";
-    s = s + "    cell_origin += vec2(float(ox_raw), float(oy_raw));\n  }\n";
+    s = s + "  if (u_pass == 3) {\n";
+    s = s + "    float lsx = (u_layer_xform.z > 0.01) ? u_layer_xform.z : 1.0;\n";
+    s = s + "    float lsy = (u_layer_xform.w > 0.01) ? u_layer_xform.w : 1.0;\n";
+    s = s + "    cdim = vec2(atlas_dim.x * lsx, atlas_dim.y * lsy);\n";
+    s = s + "    cell_origin = u_pad_origin + u_layer_xform.xy + vec2(float(col) * u_cell_size.x * lsx, float(row) * u_cell_size.y * lsy + u_scroll_px);\n";
+    s = s + "    if (a_p1.w != 0u) {\n";
+    s = s + "      int ox_raw = int(a_p1.w & 65535u); if (ox_raw >= 32768) ox_raw -= 65536;\n";
+    s = s + "      int oy_raw = int((a_p1.w >> 16u) & 65535u); if (oy_raw >= 32768) oy_raw -= 65536;\n";
+    s = s + "      cell_origin += vec2(float(ox_raw) * lsx, float(oy_raw) * lsy);\n    }\n  }\n";
     s = s + "  vec2 q0 = cell_origin;\n  vec2 q1 = cell_origin + cdim;\n";
     s = s + "  if (u_pass != 3 && u_render_opts.w > 0.5) {\n";
     s = s + "    if (col == 0u) q0.x = 0.0;\n";
@@ -54,7 +61,7 @@ fun cell_vs_src(): str = {
     s = s + "  float nx = (px.x / u_fb_size.x) * 2.0 - 1.0;\n";
     s = s + "  float ny = ((px.y / u_fb_size.y) * 2.0 - 1.0) * u_flip_y;\n";
     s = s + "  gl_Position = vec4(nx, ny, 0.0, 1.0);\n";
-    s = s + "  v_local = (px - cell_origin) / cdim;\n  v_cell_dim = cdim;\n";
+    s = s + "  v_local = (px - cell_origin) / cdim;\n  v_cell_dim = cdim;\n  v_atlas_dim = atlas_dim;\n  v_px = px;\n";
     s = s + "  v_atlas_origin = vec2(float(a_p0.y & 65535u), float((a_p0.y >> 16u) & 65535u));\n";
     s = s + "  vec3 fg = unpack_rgb(a_p0.z);\n  vec3 bg = unpack_rgb(a_p0.w);\n";
     s = s + "  float fg_op = (u_pass == 3) ? (float((a_p0.z >> 24u) & 255u) / 255.0) : (1.0 - float((a_p0.z >> 24u) & 255u) / 255.0);\n";
@@ -103,12 +110,13 @@ fun cell_vs_src(): str = {
 // Cell fragment shader with IEC 61966-2-1 linear-light glyph anti-aliasing.
 fun cell_fs_src(): str = {
     var[mut] s: str = "#version 300 es\nprecision highp float;\nprecision highp int;\n";
-    s = s + "in vec2 v_local;\nin vec2 v_atlas_origin;\nin vec2 v_cell_dim;\nin vec3 v_fg;\nin vec3 v_bg;\n";
+    s = s + "in vec2 v_local;\nin vec2 v_atlas_origin;\nin vec2 v_cell_dim;\nin vec2 v_atlas_dim;\nin vec2 v_px;\nin vec3 v_fg;\nin vec3 v_bg;\n";
     s = s + "in vec3 v_pad_bg;\nin vec3 v_ul;\nflat in float v_bg_alpha;\nflat in float v_pad_alpha;\nflat in float v_fg_alpha;\n";
     s = s + "flat in uint v_flags;\nflat in uint v_has_glyph;\nflat in int v_cur_mode;\nflat in int v_is_def_bg;\n";
     s = s + "uniform vec4 u_render_opts;\nuniform vec4 u_render_ext;\nuniform vec4 u_deco_opts;\nuniform vec4 u_deco_metrics;\n";
     s = s + "uniform vec4 u_cursor_metrics;\nuniform vec4 u_visual_opts;\nuniform vec4 u_cursor;\nuniform vec4 u_cursor_rgb;\n";
-    s = s + "uniform sampler2D u_atlas_tex;\nuniform sampler2D u_color_atlas_tex;\nuniform int u_pass;\nout vec4 o_color;\n";
+    s = s + "uniform sampler2D u_atlas_tex;\nuniform sampler2D u_color_atlas_tex;\nuniform int u_pass;\n";
+    s = s + "uniform vec4 u_layer_clip;\nuniform float u_layer_radius;\nout vec4 o_color;\n";
     s = s + "vec3 srgb_to_lin(vec3 c) {\n  vec3 lo = c / 12.92;\n";
     s = s + "  vec3 hi = pow((max(c, vec3(0.0)) + 0.055) / 1.055, vec3(2.4));\n";
     s = s + "  return mix(lo, hi, step(vec3(0.04045), c));\n}\n";
@@ -164,8 +172,15 @@ fun cell_fs_src(): str = {
     s = s + "  float beam_w = max(1.0, u_cursor_metrics.x);\n  float cur_ul_h = max(1.0, u_cursor_metrics.y);\n";
     s = s + "  float st_y = (u_deco_metrics.z > 0.5) ? u_deco_metrics.z : floor(v_cell_dim.y * 0.5);\n";
     s = s + "  float st_h = max(1.0, u_deco_metrics.w);\n";
-    s = s + "  if (u_pass == 3) {\n    if (!in_cell) discard;\n    vec2 p = v_local * v_cell_dim;\n";
-    s = s + "    ivec2 max_p = max(ivec2(v_cell_dim) - ivec2(1), ivec2(0));\n";
+    s = s + "  if (u_pass == 3) {\n    if (!in_cell) discard;\n    float clip_m = 1.0;\n";
+    s = s + "    if (u_layer_clip.z > 0.0 && u_layer_clip.w > 0.0) {\n";
+    s = s + "      vec2 chalf = u_layer_clip.zw * 0.5;\n      vec2 cctr = u_layer_clip.xy + chalf;\n";
+    s = s + "      float cr = min(u_layer_radius, min(chalf.x, chalf.y));\n";
+    s = s + "      vec2 cq = abs(v_px - cctr) - (chalf - vec2(cr));\n";
+    s = s + "      float cd = length(max(cq, vec2(0.0))) + min(max(cq.x, cq.y), 0.0) - cr;\n";
+    s = s + "      clip_m = smoothstep(0.55, -0.55, cd);\n      if (clip_m <= 0.001) discard;\n    }\n";
+    s = s + "    vec2 p = v_local * v_atlas_dim;\n";
+    s = s + "    ivec2 max_p = max(ivec2(v_atlas_dim) - ivec2(1), ivec2(0));\n";
     s = s + "    ivec2 tc = ivec2(v_atlas_origin) + clamp(ivec2(floor(p)), ivec2(0), max_p);\n";
     s = s + "    vec3 res_rgb = v_bg * v_bg_alpha;\n    float res_a = v_bg_alpha;\n";
     s = s + "    bool conceal = (v_flags & 65536u) != 0u;\n";
@@ -185,6 +200,7 @@ fun cell_fs_src(): str = {
     s = s + "    if ((v_flags & 8u) != 0u && !conceal && hit_underline(p, tc, max_p) && eff_t > 0.0) { res_rgb = v_ul * eff_t + res_rgb * (1.0 - eff_t); res_a = eff_t + res_a * (1.0 - eff_t); }\n";
     s = s + "    if ((v_flags & 32u) != 0u && !conceal && p.y >= st_y && p.y < st_y + st_h && eff_t > 0.0) { res_rgb = v_fg * eff_t + res_rgb * (1.0 - eff_t); res_a = eff_t + res_a * (1.0 - eff_t); }\n";
     s = s + "    if ((v_flags & 131072u) != 0u && !conceal && p.y < 1.0 && eff_t > 0.0) { res_rgb = v_fg * eff_t + res_rgb * (1.0 - eff_t); res_a = eff_t + res_a * (1.0 - eff_t); }\n";
+    s = s + "    res_rgb *= clip_m;\n    res_a *= clip_m;\n";
     s = s + "    if (res_a <= 0.0001) discard;\n    o_color = vec4(res_rgb, res_a);\n    return;\n  }\n";
     s = s + "  if (u_pass == 0 || u_pass == 5) {\n    if (v_is_def_bg != 0) discard;\n";
     s = s + "    o_color = vec4(v_pad_bg * v_pad_alpha, v_pad_alpha);\n    return;\n  }\n";
@@ -380,23 +396,27 @@ fun border_vs_src(): str = {
     var[mut] s: str = "#version 300 es\nprecision highp float;\nprecision highp int;\n";
     s = s + "layout(location=0) in uvec4 a_b0;\nlayout(location=1) in uvec4 a_b1;\n";
     s = s + "uniform vec2 u_bd_fb;\nuniform vec2 u_bd_cell;\nuniform vec2 u_bd_pad;\nuniform float u_bd_flip;\nuniform float u_bd_scroll;\n";
-    s = s + "out vec2 v_local;\nflat out uint v_ws;\nflat out uint v_rt;\nflat out uint v_rr;\nflat out uint v_rb;\nflat out uint v_rl;\n";
+    s = s + "uniform vec4 u_bd_xform;\n";
+    s = s + "out vec2 v_local;\nout vec2 v_px;\nout vec2 v_csz;\nflat out uint v_ws;\nflat out uint v_rt;\nflat out uint v_rr;\nflat out uint v_rb;\nflat out uint v_rl;\n";
     s = s + "void main() {\n";
     s = s + "  vec2 corner = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));\n";
     s = s + "  uint col = a_b0.x & 65535u;\n  uint row = (a_b0.x >> 16u) & 65535u;\n";
-    s = s + "  vec2 org = u_bd_pad + vec2(float(col) * u_bd_cell.x, float(row) * u_bd_cell.y + u_bd_scroll);\n";
-    s = s + "  vec2 px = org + corner * u_bd_cell;\n";
+    s = s + "  float sx = (u_bd_xform.z > 0.01) ? u_bd_xform.z : 1.0;\n";
+    s = s + "  float sy = (u_bd_xform.w > 0.01) ? u_bd_xform.w : 1.0;\n";
+    s = s + "  vec2 csz = vec2(u_bd_cell.x * sx, u_bd_cell.y * sy);\n";
+    s = s + "  vec2 org = u_bd_pad + u_bd_xform.xy + vec2(float(col) * csz.x, float(row) * csz.y + u_bd_scroll);\n";
+    s = s + "  vec2 px = org + corner * csz;\n";
     s = s + "  float nx = (px.x / u_bd_fb.x) * 2.0 - 1.0;\n";
     s = s + "  float ny = ((px.y / u_bd_fb.y) * 2.0 - 1.0) * u_bd_flip;\n";
     s = s + "  gl_Position = vec4(nx, ny, 0.0, 1.0);\n";
-    s = s + "  v_local = corner;\n  v_ws = a_b0.y;\n  v_rt = a_b0.z;\n  v_rr = a_b0.w;\n  v_rb = a_b1.x;\n  v_rl = a_b1.y;\n}\n";
+    s = s + "  v_local = corner;\n  v_px = px;\n  v_csz = csz;\n  v_ws = a_b0.y;\n  v_rt = a_b0.z;\n  v_rr = a_b0.w;\n  v_rb = a_b1.x;\n  v_rl = a_b1.y;\n}\n";
     return s;
 };
 
 fun border_fs_src(): str = {
     var[mut] s: str = "#version 300 es\nprecision highp float;\nprecision highp int;\n";
-    s = s + "in vec2 v_local;\nflat in uint v_ws;\nflat in uint v_rt;\nflat in uint v_rr;\nflat in uint v_rb;\nflat in uint v_rl;\n";
-    s = s + "uniform vec2 u_bd_cell;\nout vec4 o_color;\n";
+    s = s + "in vec2 v_local;\nin vec2 v_px;\nin vec2 v_csz;\nflat in uint v_ws;\nflat in uint v_rt;\nflat in uint v_rr;\nflat in uint v_rb;\nflat in uint v_rl;\n";
+    s = s + "uniform vec2 u_bd_cell;\nuniform vec4 u_bd_clip;\nuniform float u_bd_radius;\nout vec4 o_color;\n";
     s = s + "vec4 unpack_rgba(uint c) {\n";
     s = s + "  return vec4(float((c >> 16u) & 255u), float((c >> 8u) & 255u), float(c & 255u), float((c >> 24u) & 255u)) / 255.0;\n}\n";
     s = s + "bool edge_hit(float d, float along, int w, int st) {\n";
@@ -407,12 +427,19 @@ fun border_fs_src(): str = {
     s = s + "  if (st == 2) return mod(floor(along), 2.0) < 1.0;\n";
     s = s + "  return true;\n}\n";
     s = s + "void main() {\n";
-    s = s + "  vec2 p = v_local * u_bd_cell;\n";
+    s = s + "  float clip_m = 1.0;\n";
+    s = s + "  if (u_bd_clip.z > 0.0 && u_bd_clip.w > 0.0) {\n";
+    s = s + "    vec2 chalf = u_bd_clip.zw * 0.5;\n    vec2 cctr = u_bd_clip.xy + chalf;\n";
+    s = s + "    float cr = min(u_bd_radius, min(chalf.x, chalf.y));\n";
+    s = s + "    vec2 cq = abs(v_px - cctr) - (chalf - vec2(cr));\n";
+    s = s + "    float cd = length(max(cq, vec2(0.0))) + min(max(cq.x, cq.y), 0.0) - cr;\n";
+    s = s + "    clip_m = smoothstep(0.55, -0.55, cd);\n    if (clip_m <= 0.001) discard;\n  }\n";
+    s = s + "  vec2 p = v_local * v_csz;\n";
     s = s + "  int wt = int(v_ws & 15u); int st = int((v_ws >> 4u) & 3u);\n";
     s = s + "  int wr = int((v_ws >> 6u) & 15u); int sr = int((v_ws >> 10u) & 3u);\n";
     s = s + "  int wb = int((v_ws >> 12u) & 15u); int sb = int((v_ws >> 16u) & 3u);\n";
     s = s + "  int wl = int((v_ws >> 18u) & 15u); int sl = int((v_ws >> 22u) & 3u);\n";
-    s = s + "  float dt = p.y; float dr = u_bd_cell.x - p.x; float db = u_bd_cell.y - p.y; float dl = p.x;\n";
+    s = s + "  float dt = p.y; float dr = v_csz.x - p.x; float db = v_csz.y - p.y; float dl = p.x;\n";
     s = s + "  float best_d = 1e9;\n  uint best_rgba = 0u;\n";
     s = s + "  if (edge_hit(dt, p.x, wt, st) && dt < best_d) { best_d = dt; best_rgba = v_rt; }\n";
     s = s + "  if (edge_hit(dr, p.y, wr, sr) && dr < best_d) { best_d = dr; best_rgba = v_rr; }\n";
@@ -420,8 +447,52 @@ fun border_fs_src(): str = {
     s = s + "  if (edge_hit(dl, p.y, wl, sl) && dl < best_d) { best_d = dl; best_rgba = v_rl; }\n";
     s = s + "  if (best_d > 1e8) discard;\n";
     s = s + "  vec4 c = unpack_rgba(best_rgba);\n";
-    s = s + "  if (c.a <= 0.001) discard;\n";
-    s = s + "  o_color = vec4(c.rgb * c.a, c.a);\n}\n";
+    s = s + "  float ea = c.a * clip_m;\n";
+    s = s + "  if (ea <= 0.001) discard;\n";
+    s = s + "  o_color = vec4(c.rgb * ea, ea);\n}\n";
+    return s;
+};
+
+// 13-tap rounded-rect frosted backdrop blur shader (reads blitted scene snapshot).
+fun blur_vs_src(): str = {
+    var[mut] s: str = "#version 300 es\nprecision highp float;\n";
+    s = s + "uniform vec4 u_blur_bounds;\nuniform vec2 u_blur_fb;\nuniform float u_blur_flip;\n";
+    s = s + "out vec2 v_px;\nout vec2 v_uv;\nvoid main() {\n";
+    s = s + "  vec2 c = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));\n";
+    s = s + "  vec2 px = u_blur_bounds.xy + c * u_blur_bounds.zw;\n";
+    s = s + "  float nx = (px.x / u_blur_fb.x) * 2.0 - 1.0;\n";
+    s = s + "  float ny = ((px.y / u_blur_fb.y) * 2.0 - 1.0) * u_blur_flip;\n";
+    s = s + "  gl_Position = vec4(nx, ny, 0.0, 1.0);\n  v_px = px;\n  v_uv = c;\n}\n";
+    return s;
+};
+
+fun blur_fs_src(): str = {
+    var[mut] s: str = "#version 300 es\nprecision highp float;\nin vec2 v_px;\nin vec2 v_uv;\n";
+    s = s + "uniform sampler2D u_blur_tex;\nuniform vec4 u_blur_bounds;\nuniform vec4 u_blur_params;\n";
+    s = s + "out vec4 o_color;\nvoid main() {\n";
+    s = s + "  vec2 chalf = u_blur_bounds.zw * 0.5;\n  vec2 cctr = u_blur_bounds.xy + chalf;\n";
+    s = s + "  float cr = min(u_blur_params.y, min(chalf.x, chalf.y));\n";
+    s = s + "  vec2 cq = abs(v_px - cctr) - (chalf - vec2(cr));\n";
+    s = s + "  float cd = length(max(cq, vec2(0.0))) + min(max(cq.x, cq.y), 0.0) - cr;\n";
+    s = s + "  float mask = smoothstep(0.55, -0.55, cd) * u_blur_params.z;\n";
+    s = s + "  if (mask <= 0.001) discard;\n";
+    s = s + "  vec2 texel = vec2(1.0) / max(u_blur_bounds.zw, vec2(1.0));\n";
+    s = s + "  float r = max(1.0, u_blur_params.x);\n";
+    s = s + "  vec2 o1 = texel * (r * 0.5);\n  vec2 o2 = texel * r;\n";
+    s = s + "  vec3 sum = texture(u_blur_tex, v_uv).rgb * 0.20;\n";
+    s = s + "  sum += texture(u_blur_tex, clamp(v_uv + vec2( o1.x, 0.0), 0.0, 1.0)).rgb * 0.09;\n";
+    s = s + "  sum += texture(u_blur_tex, clamp(v_uv + vec2(-o1.x, 0.0), 0.0, 1.0)).rgb * 0.09;\n";
+    s = s + "  sum += texture(u_blur_tex, clamp(v_uv + vec2(0.0,  o1.y), 0.0, 1.0)).rgb * 0.09;\n";
+    s = s + "  sum += texture(u_blur_tex, clamp(v_uv + vec2(0.0, -o1.y), 0.0, 1.0)).rgb * 0.09;\n";
+    s = s + "  sum += texture(u_blur_tex, clamp(v_uv + vec2( o2.x,  o2.y), 0.0, 1.0)).rgb * 0.055;\n";
+    s = s + "  sum += texture(u_blur_tex, clamp(v_uv + vec2(-o2.x,  o2.y), 0.0, 1.0)).rgb * 0.055;\n";
+    s = s + "  sum += texture(u_blur_tex, clamp(v_uv + vec2( o2.x, -o2.y), 0.0, 1.0)).rgb * 0.055;\n";
+    s = s + "  sum += texture(u_blur_tex, clamp(v_uv + vec2(-o2.x, -o2.y), 0.0, 1.0)).rgb * 0.055;\n";
+    s = s + "  sum += texture(u_blur_tex, clamp(v_uv + vec2( o2.x, 0.0), 0.0, 1.0)).rgb * 0.055;\n";
+    s = s + "  sum += texture(u_blur_tex, clamp(v_uv + vec2(-o2.x, 0.0), 0.0, 1.0)).rgb * 0.055;\n";
+    s = s + "  sum += texture(u_blur_tex, clamp(v_uv + vec2(0.0,  o2.y), 0.0, 1.0)).rgb * 0.055;\n";
+    s = s + "  sum += texture(u_blur_tex, clamp(v_uv + vec2(0.0, -o2.y), 0.0, 1.0)).rgb * 0.055;\n";
+    s = s + "  o_color = vec4(sum * mask, mask);\n}\n";
     return s;
 };
 
@@ -724,6 +795,9 @@ pro init_gl_objects(g[mut, bor]: GpuRenderer): bol = {
     g.ext.u_mark_fg = get_uloc(cp, "u_mark_fg");
     g.ext.u_trans_bg_alpha = get_uloc(cp, "u_trans_bg_alpha");
     g.ext.u_scroll_px = get_uloc(cp, "u_scroll_px");
+    g.ext.u_layer_xform = get_uloc(cp, "u_layer_xform");
+    g.ext.u_layer_clip = get_uloc(cp, "u_layer_clip");
+    g.ext.u_layer_radius = get_uloc(cp, "u_layer_radius");
 
     var ip: u32 = g.img_prog;
     g.u_img_rect = get_uloc(ip, "u_img_rect");
@@ -766,6 +840,18 @@ pro init_gl_objects(g[mut, bor]: GpuRenderer): bol = {
         g.ext.u_bd_pad = get_uloc(bp, "u_bd_pad");
         g.ext.u_bd_flip = get_uloc(bp, "u_bd_flip");
         g.ext.u_bd_scroll = get_uloc(bp, "u_bd_scroll");
+        g.ext.u_bd_xform = get_uloc(bp, "u_bd_xform");
+        g.ext.u_bd_clip = get_uloc(bp, "u_bd_clip");
+        g.ext.u_bd_radius = get_uloc(bp, "u_bd_radius");
+    } else {};
+    g.ext.blur_prog = build_program(blur_vs_src(), blur_fs_src(), "layer_blur");
+    if (g.ext.blur_prog != 0) {
+        var blp: u32 = g.ext.blur_prog;
+        g.ext.u_blur_bounds = get_uloc(blp, "u_blur_bounds");
+        g.ext.u_blur_fb = get_uloc(blp, "u_blur_fb");
+        g.ext.u_blur_flip = get_uloc(blp, "u_blur_flip");
+        g.ext.u_blur_tex = get_uloc(blp, "u_blur_tex");
+        g.ext.u_blur_params = get_uloc(blp, "u_blur_params");
     } else {};
     g.ext.vec_prog = build_program(vec_vs_src(), vec_fs_src(), "vec_canvas");
     if (g.ext.vec_prog != 0) {

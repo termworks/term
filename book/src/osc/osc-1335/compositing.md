@@ -1,0 +1,83 @@
+# Compositing, Blend Modes, Panel Chrome, Animations & KMS Parity
+
+OSC 1335 v2 brings GPU-grade visual compositing and smooth native animations to the terminal — while guaranteeing **identical behavior on bare-metal Linux KMS (before any desktop environment)** as well as Wayland.
+
+![OSC 1335 v2 blend modes and frosted glass card](../images/osc-1335/compositing.png)
+
+![OSC 1335 v2 eased native drawer and toast animation](../images/osc-1335/anim-drawer.webp)
+
+---
+
+## Blend Modes (`blend=`)
+
+Configure per-layer blending on `cfg` (applied to cells and bound OSC 1336 borders):
+
+| Value | Aliases | Visual Effect | Best Use Case |
+| --- | --- | --- | --- |
+| `over` | `normal`, `0` | Standard premultiplied Porter-Duff `source-over` (default) | Text overlays, modals, badges, overstrike |
+| `add` | `plus`, `1` | Additive RGB (`dst + src * a`) | Neon highlights, glow indicators, light beams |
+| `screen` | `2` | Photographic screen (`src + dst * (1 - src)`) | Soft bright accents without harsh clipping |
+| `multiply` | `mul`, `3` | Interpolated multiply (`mix(dst, dst * src, a)`) | Highlighter-pen tinting over text while preserving crisp readability |
+| `invert` | `xor`, `diff`, `4` | Inverted destination (`(1 - dst) * src * a + dst * (1 - a)`) | High-contrast crosshairs, rulers, XOR cursors |
+
+```bash
+# Yellow highlighter band behind/over text without washing out contrast:
+printf '\033]1335;cfg;layer=3;blend=multiply\033\\'
+printf '\033]1335;fill;layer=3;x=2;y=4;w=30;h=1;bg=#f9e2af;ba=90\033\\'
+```
+
+---
+
+## Panel Chrome & Backdrop Effects
+
+Give any layer region a polished card surface in a single `cfg` call — no space-filling hacks or Unicode box-drawing walls needed:
+
+| Key | Range / Format | Description |
+| --- | --- | --- |
+| `panel_bg` | `#RRGGBB`, `idx:N`, `default` | Background color of the layer's region box. |
+| `panel_a` | `0..100` | Opacity of the panel background (defaults to `100` when `panel_bg` is set). |
+| `radius` / `r` | `0..256` px | Rounded corner radius for the panel background, drop shadow, backdrop blur, **and** `clip=1` content clipping. |
+| `shadow` | `0..128` px | Soft SDF drop shadow blur radius around the panel box (`0` disables). |
+| `shadow_dx` / `shadow_dy` | `-128..128` px | Shadow pixel offset (default `0, 4`). |
+| `shadow_rgb` / `shadow_a` | `#RRGGBB`, `0..100` | Shadow tint color (default `#000000`) and opacity (default `45`). |
+| `backdrop_dim` / `dim` | `0..100` | Shorthand black scrim dimming everything behind this layer. |
+| `backdrop_rgb` / `backdrop_a` | `#RRGGBB`, `0..100` | Custom tinted backdrop scrim color and opacity. |
+| `backdrop_blur` / `blur` | `0..32` px | Frosted-glass blur behind the layer's region (13-tap GPU FBO blit shader on KMS GPU & Wayland GPU; software box-blur on `+screenshot`; translucent frosted tint on KMS/Wayland CPU `mmap`). |
+
+All chrome opacities automatically multiply with the layer's `a` (and ancestor opacities), so fading a modal (`a=0;dur=200ms`) fades its backdrop, shadow, panel, borders, vectors, and text together in lockstep!
+
+---
+
+## Native Smooth Animations (`dur=`, `ease=`)
+
+Attach `dur=` (`0..10000ms`, e.g. `200ms`, `0.3s`) and `ease=` (`linear`, `ease`, `ease-in`, `ease-out`, `ease-in-out`, or `cubic-bezier(...)`) to any `cfg` or `shift` command.
+
+### Animated Properties
+- Position shifts: `tx`, `ty`
+- Virtual scroll: `scroll_x`, `scroll_y`
+- Opacity: `a` (`0..100`)
+- Scale: `sx`, `sy`
+
+### Mid-Flight Retargeting & Idle Efficiency
+- If a new `cfg`/`shift` with `dur=` arrives while an animation is already running, `term` snapshots the **current interpolated values** as the new start point — preventing visual snaps or jumps.
+- While any layer animation is active, all 4 live backends (`KMS GPU`, `KMS CPU`, `Wayland GPU`, `Wayland SHM`) cap their poll timeout to `16ms` for smooth 60fps+ updates.
+- The instant every animation settles (`elapsed >= dur`), `has_active_layer_anims()` returns `false` and the terminal returns to zero-CPU idle sleep.
+
+---
+
+## Bare-Metal KMS & Backend Parity Matrix
+
+`term` is built to run both inside a Wayland compositor and **directly on bare-metal Linux DRM/KMS (pre-DE / raw TTY)**. Every OSC 1335 v2 feature works across both KMS paths:
+
+| Capability | KMS GPU (`GBM + EGL + GLES3`) | KMS Dumb-Buffer (`CPU mmap`) | Wayland GPU | Wayland SHM | `+screenshot` |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| 63 layers, signed `z`, underlays (`z < 0`) | Full | Full | Full | Full | Full |
+| `LengthExpr` shifts (`%`, `c`, `vw`, `vh`, `pw`, `ph`, `px`, `dp`) & anchors | Full | Full | Full | Full | Full |
+| Layer scaling (`10%..400%`) | Full | Full | Full | Full | Full |
+| Clipped regions, rounded SDF corners, `local=1`, sub-pixel scroll | Full | Full | Full | Full | Full |
+| All 5 blend modes (`over`, `add`, `screen`, `multiply`, `invert`) | Full | Full | Full | Full | Full |
+| `backdrop_dim` / `backdrop_tint`, `panel_bg`, drop shadows | Full | Full | Full | Full | Full |
+| `backdrop_blur` (frosted glass) | Full (13-tap FBO blit) | Frosted tint scrim | Full (13-tap FBO blit) | Frosted tint scrim | Software box blur |
+| Synced OSC 1336 borders & OSC 1339 vectors | Full | Full | Full | Full | Full |
+| Native `dur=`/`ease=` animations | Full (vsync DRM flip) | Full (16ms poll) | Full (frame cb) | Full (16ms poll) | Snapshot at `t` |
+| FreeType glyphs & grapheme clusters | Full | Full | Full | Full | Full |

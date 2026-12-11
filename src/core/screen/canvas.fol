@@ -29,6 +29,7 @@ typ[exp] CanvasShape: rec = {
     pct: int,
     start_deg: int,
     z: int,
+    layer: int,
     pin: bol,
     hit: bol,
 };
@@ -61,6 +62,7 @@ typ[exp] VisibleCanvasShape: rec = {
     pct: int,
     start_deg: int,
     z: int,
+    layer: int,
     pin: bol,
 };
 
@@ -114,6 +116,38 @@ pro (CanvasStore[mut, bor])delete_id(id: str): bol = {
     };
     self.shapes = next;
     return true;
+};
+
+fun[exp] (CanvasStore[bor])has_layer(layer: int): bol = {
+    if (layer <= 0) { return false; } else {};
+    var[mut] i: int = 0;
+    loop (i < .len(self.shapes)) {
+        if (self.shapes[i].layer == layer) { return true; } else {};
+        i = i + 1;
+    };
+    return false;
+};
+
+pro (CanvasStore[mut, bor])clear_layer(layer: int): non = {
+    var[mut] next: vec[CanvasShape] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(self.shapes)) {
+        if (self.shapes[i].layer != layer) { next.push(self.shapes[i]); } else {};
+        i = i + 1;
+    };
+    self.shapes = next;
+    return;
+};
+
+pro (CanvasStore[mut, bor])clear_upper(): non = {
+    var[mut] next: vec[CanvasShape] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(self.shapes)) {
+        if (self.shapes[i].layer <= 0) { next.push(self.shapes[i]); } else {};
+        i = i + 1;
+    };
+    self.shapes = next;
+    return;
 };
 
 pro (CanvasStore[mut, bor])clear_z(has_z: bol, z_target: int): non = {
@@ -184,6 +218,11 @@ pro (Screen[mut, bor])apply_osc1339(body: str): non = {
         if (ok) { self.mark_gfx_dirty(); } else {};
         return;
     } else {};
+    var[mut] sh_layer: int = 0;
+    if (.len(cmd.layer_ref) > 0) {
+        var rl: int = self.resolve_layer_ref(cmd.layer_ref, true);
+        if (rl > 0) { sh_layer = rl; } else {};
+    } else {};
     var sh: CanvasShape = {
         id = cmd.id, kind = cmd.kind, unit = cmd.unit,
         x = cmd.x, y = cmd.y, w = cmd.w, h = cmd.h, ox = cmd.ox, oy = cmd.oy,
@@ -193,11 +232,23 @@ pro (Screen[mut, bor])apply_osc1339(body: str): non = {
         radius = cmd.radius,
         shadow_blur = cmd.shadow_blur, shadow_rgb = cmd.shadow_rgb, shadow_a = cmd.shadow_a,
         shadow_dx = cmd.shadow_dx, shadow_dy = cmd.shadow_dy,
-        pct = cmd.pct, start_deg = cmd.start_deg, z = cmd.z, pin = cmd.pin, hit = cmd.hit,
+        pct = cmd.pct, start_deg = cmd.start_deg, z = cmd.z, layer = sh_layer, pin = cmd.pin, hit = cmd.hit,
     };
     if (self.in_alt) { self.canvas_alt.upsert(sh); }
     else { self.canvas_main.upsert(sh); };
     self.mark_gfx_dirty();
+    return;
+};
+
+pro (Screen[mut, bor])canvas_on_clear_layer(layer: int): non = {
+    if (self.in_alt) { self.canvas_alt.clear_layer(layer); }
+    else { self.canvas_main.clear_layer(layer); };
+    return;
+};
+
+pro (Screen[mut, bor])canvas_on_clear_upper(): non = {
+    if (self.in_alt) { self.canvas_alt.clear_upper(); }
+    else { self.canvas_main.clear_upper(); };
     return;
 };
 
@@ -260,7 +311,7 @@ fun resolve_shape_px(sh: CanvasShape, pad_left: int, pad_top: int, cw: int, ch: 
         radius = sh.radius,
         shadow_blur = sh.shadow_blur, shadow_rgb = sh.shadow_rgb, shadow_a_u8 = pct_to_u8(sh.shadow_a),
         shadow_dx = sh.shadow_dx, shadow_dy = sh.shadow_dy,
-        pct = sh.pct, start_deg = sh.start_deg, z = sh.z, pin = sh.pin,
+        pct = sh.pct, start_deg = sh.start_deg, z = sh.z, layer = sh.layer, pin = sh.pin,
     };
 };
 
@@ -290,7 +341,7 @@ fun[exp] (Screen[bor])visible_vectors(pad_left: int, pad_top: int, cw: int, ch: 
         var[mut] i: int = 0;
         loop (i < an) {
             var sh: CanvasShape = self.canvas_alt.shapes[i];
-            if (sh.kind != osc::VEC_KIND_HIT and ((below_text and sh.z < 0) or (not below_text and sh.z >= 0))) {
+            if (sh.layer <= 0 and sh.kind != osc::VEC_KIND_HIT and ((below_text and sh.z < 0) or (not below_text and sh.z >= 0))) {
                 out.push(resolve_shape_px(sh, pad_left, pad_top, cw, ch, 0));
             } else {};
             i = i + 1;
@@ -300,11 +351,50 @@ fun[exp] (Screen[bor])visible_vectors(pad_left: int, pad_top: int, cw: int, ch: 
         var[mut] i: int = 0;
         loop (i < mn) {
             var sh: CanvasShape = self.canvas_main.shapes[i];
-            if (sh.kind != osc::VEC_KIND_HIT and ((below_text and sh.z < 0) or (not below_text and sh.z >= 0))) {
+            if (sh.layer <= 0 and sh.kind != osc::VEC_KIND_HIT and ((below_text and sh.z < 0) or (not below_text and sh.z >= 0))) {
                 out.push(resolve_shape_px(sh, pad_left, pad_top, cw, ch, vo));
             } else {};
             i = i + 1;
         };
+    };
+    return sort_visible_vectors(out);
+};
+
+fun[exp] (Screen[bor])visible_vectors_for_layer(
+    rp: ResolvedLayerPass,
+    pad_left: int,
+    pad_top: int,
+    cw: int,
+    ch: int,
+): vec[VisibleCanvasShape] = {
+    var[mut] out: vec[VisibleCanvasShape] = {};
+    if (rp.layer <= 0 or not rp.visible or rp.opacity_pct <= 0) { return out; } else {};
+    var vst: CanvasStore = self.active_canvas_store_ref();
+    var n: int = .len(vst.shapes);
+    if (n == 0) { return out; } else {};
+    var[mut] vo: int = 0;
+    if (not self.in_alt and not rp.pin) { vo = self.view_offset; } else {};
+    var tx_i: int = .flt_to_int(rp.tx_px);
+    var ty_i: int = .flt_to_int(rp.ty_px);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var sh: CanvasShape = vst.shapes[i];
+        if (sh.layer == rp.layer and sh.kind != osc::VEC_KIND_HIT) {
+            var[mut] v: VisibleCanvasShape = resolve_shape_px(sh, pad_left, pad_top, cw, ch, vo);
+            v.px_x = v.px_x + tx_i;
+            v.px_y = v.px_y + ty_i;
+            if (sh.kind == osc::VEC_KIND_LINE) {
+                v.px_w = v.px_w + tx_i;
+                v.px_h = v.px_h + ty_i;
+            } else {};
+            v.fill_a_u8 = (v.fill_a_u8 * rp.opacity_pct + 50) / 100;
+            v.fill2_a_u8 = (v.fill2_a_u8 * rp.opacity_pct + 50) / 100;
+            v.stroke_a_u8 = (v.stroke_a_u8 * rp.opacity_pct + 50) / 100;
+            v.shadow_a_u8 = (v.shadow_a_u8 * rp.opacity_pct + 50) / 100;
+            v.pin = rp.pin;
+            out.push(v);
+        } else {};
+        i = i + 1;
     };
     return sort_visible_vectors(out);
 };

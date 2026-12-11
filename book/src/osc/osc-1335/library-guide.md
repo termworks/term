@@ -1,0 +1,119 @@
+# Building a UI / Widget Library on OSC 1335 v2
+
+This guide shows practical patterns for authoring a reusable TUI/GUI widget library (in Rust, FOL, Lua, Python, Zig, or C) on top of OSC 1335 v2.
+
+![OSC 1335 v2 sliding drawer and floating toast component demo](../images/osc-1335/anim-drawer.webp)
+
+---
+
+## 1. Feature Detection at Startup
+
+Check `$TERM_EXT_OSC` (zero latency) or send `1335;ask` once at startup:
+
+```text
+Send:  ESC ] 1335 ; ask ST
+Reply: ESC ] 1335 ; have ; 2 ; max=63,z,name,parent,shift,anchor,scale,region,clip,local,scroll,cursor,ops,blend,backdrop,chrome,anim,hit,grapheme,pin,vis,alpha,offset,stream,select ST
+```
+
+If version `>= 2`, your library can rely on named layers, `LengthExpr` shifts, underlays, local clipped regions, bulk ops, animations, and hit-testing across both KMS and Wayland.
+
+---
+
+## 2. Recommended Z-Order Bands for a Widget Framework
+
+Because `z` is any signed integer, reserve clean bands so components never fight over z-order:
+
+| Band | `z` Range | Usage |
+| --- | --- | --- |
+| Underlays | `-100 .. -1` | Selection highlights, diff bands, indent guides, watermarks (drawn behind base text) |
+| Base grid | `0` | Normal terminal output (layer `0`) |
+| Inline overlays | `1 .. 99` | Inline diagnostics, ghost text, overstrike glyphs, code lens badges |
+| Floating panels | `100 .. 499` | Hover popups, autocomplete menus, floating split panes |
+| Drawers & sidebars | `500 .. 699` | Sliding navigation drawers, command palettes |
+| Modals | `700 .. 899` | Centered dialogs with `backdrop_dim` + `pointer=capture` |
+| Toasts & HUD | `900 .. 999` | Corner notifications, live FPS/status HUDs (`pointer=none`) |
+
+---
+
+## 3. Pattern: Reusable Floating Modal Component
+
+```bash
+# 1. Allocate named layer in modal band
+printf '\033]1335;alloc;name=ui.confirm;z=750;pin=1\033\\'
+
+# 2. Configure centered rounded card + dimmed modal capture + start slightly above & transparent
+printf '\033]1335;cfg;layer=ui.confirm;rw=38c;rh=9c;anchor=cc;clip=1;local=1;own_cursor=1;pointer=capture;panel_bg=#1e1e2e;panel_a=96;radius=10;shadow=16;backdrop_dim=45;ty=-3c;a=0\033\\'
+
+# 3. Draw content in local (0,0)..(37,8) without disturbing layer 0 cursor
+printf '\033]1335;use;layer=ui.confirm\033\\'
+printf '\033[1;2H\033[1;38;2;243;139;168mDelete 3 files?\033[0m'
+printf '\033[3;2H\033[38;2;205;214;244mThis action cannot be undone.\033[0m'
+printf '\033[7;2H\033[48;2;49;50;68m [Cancel] \033[0m  \033[1;38;2;17;17;27;48;2;243;139;168m [Delete] \033[0m'
+printf '\033]1335;end\033\\'
+
+# 4. Crisp 1px accent border attached to the same layer (inherits animation & clip!)
+printf '\033]1336;box;layer=ui.confirm;x=0;y=0;w=38;h=9;c=#f38ba8;px=1;a=75\033\\'
+
+# 5. Animate smoothly into place in one escape sequence
+printf '\033]1335;cfg;layer=ui.confirm;ty=0px;a=100;dur=180ms;ease=ease-out\033\\'
+```
+
+To dismiss smoothly:
+```bash
+printf '\033]1335;cfg;layer=ui.confirm;ty=2c;a=0;dur=140ms;ease=ease-in\033\\'
+# After 150ms:
+printf '\033]1335;free;layer=ui.confirm\033\\'
+```
+
+---
+
+## 4. Pattern: Tear-Free Double-Buffered TUI Loop
+
+Pair `swap` with a hidden back-buffer layer (`vis=0`) and `select` (non-stacking) so complex multi-widget repaints never flicker:
+
+```bash
+# Setup once
+printf '\033]1335;alloc;name=ui.front;z=200;pin=1;vis=1\033\\'
+printf '\033]1335;alloc;name=ui.back;z=200;pin=1;vis=0\033\\'
+
+# Per-frame update:
+printf '\033]1335;clear;layer=ui.back\033\\'
+printf '\033]1335;select;layer=ui.back;fa=100;ba=90\033\\'
+# ... stream frame with standard ANSI CSI cursor + SGR ...
+printf '\033]1335;select;0\033\\'
+printf '\033]1335;swap;a=ui.front;b=ui.back\033\\'
+```
+
+---
+
+## 5. Pattern: Interactive Hover & Click Routing
+
+On mouse move/click `(col, row)` (from SGR mouse `?1006h` or pixel mouse `?1016h`):
+1. Query `ESC ] 1335 ; hit ; x=<col> ; y=<row> ST` (or `px=<x>;py=<y>`).
+2. Parse `1335;hit;layer=<id>;name=<widget>;z=<z>;lx=<lx>;ly=<ly>`.
+3. Route the event directly to `<widget>` with its local coordinates `(lx, ly)`!
+4. For instant hover highlights with zero text redraw, emit `1335;style;layer=<widget>;x=0;y=<ly>;w=<w>;h=1;bg=#313244;ba=100`.
+
+---
+
+## 6. Embedded Lua API (`term.cell_layers`)
+
+Plugins running inside `term`'s embedded Lua runtime have direct wrappers for every v2 subcommand:
+
+```lua
+local L = term.cell_layers
+
+-- Allocate and configure a frosted toast in the bottom-right corner
+L.alloc("toast", { z = 950, pin = true })
+L.cfg("toast", {
+  rw = "30c", rh = "3c", anchor = "br", rx = "-2c", ry = "-1c",
+  clip = true, ["local"] = true, pointer = "none",
+  panel_bg = "#1e1e2e", panel_a = 90, radius = 8,
+  shadow = 12, backdrop_blur = 6,
+  tx = "34c", a = 0,
+})
+L.put("toast", 1, 1, "Build succeeded (0 errors)", { fg = "#a6e3a1", flags = "b" })
+
+-- Slide in smoothly
+L.cfg("toast", { tx = "0px", a = 100, dur = "220ms", ease = "ease-out" })
+```

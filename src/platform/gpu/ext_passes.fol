@@ -1,17 +1,85 @@
 // GPU instanced draw passes for upper cell layers (OSC 1335) and pixel borders (OSC 1336).
 
-pro[exp] draw_layer_cells(
+typ[exp] LayerDrawParams: rec = {
+    tx_px: flt,
+    ty_px: flt,
+    sx: flt,
+    sy: flt,
+    has_clip: bol,
+    clip_x: int,
+    clip_y: int,
+    clip_w: int,
+    clip_h: int,
+    radius_px: int,
+    blend: int,
+    pinned: bol,
+};
+
+fun[exp] identity_layer_params(pinned: bol): LayerDrawParams = {
+    return {
+        tx_px = 0.0, ty_px = 0.0, sx = 1.0, sy = 1.0,
+        has_clip = false, clip_x = 0, clip_y = 0, clip_w = 0, clip_h = 0,
+        radius_px = 0, blend = 0, pinned = pinned,
+    };
+};
+
+pro set_layer_blend_func(blend: int): non = {
+    if (blend == 1) {
+        gl::glBlendFunc(GL_ONE, GL_ONE);
+    } else if (blend == 2) {
+        gl::glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_COLOR);
+    } else if (blend == 3) {
+        gl::glBlendFunc(GL_DST_COLOR, GL_ONE_MINUS_SRC_ALPHA);
+    } else if (blend == 4) {
+        gl::glBlendFunc(GL_ONE_MINUS_DST_COLOR, GL_ONE_MINUS_SRC_ALPHA);
+    } else {
+        gl::glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    };
+    return;
+};
+
+pro apply_clip_scissor(g[bor]: GpuRenderer, has_clip: bol, cx: int, cy: int, cw: int, ch: int, sc_clip: bol, pad_y: int): bol = {
+    if (not has_clip and not sc_clip) { return false; } else {};
+    var[mut] x0: int = 0;
+    var[mut] y0: int = 0;
+    var[mut] x1: int = g.width;
+    var[mut] y1: int = g.height;
+    if (sc_clip) {
+        var ch_sc: int = .max(1, g.rows * g.cell_h);
+        y0 = .max(y0, pad_y);
+        y1 = .min(y1, pad_y + ch_sc);
+    } else {};
+    if (has_clip) {
+        x0 = .max(x0, cx);
+        y0 = .max(y0, cy);
+        x1 = .min(x1, cx + cw);
+        y1 = .min(y1, cy + ch);
+    } else {};
+    var sw: int = .max(0, x1 - x0);
+    var sh: int = .max(0, y1 - y0);
+    var[mut] gl_y: int = y0;
+    if (.len(g.shaders) > 0 and g.fbo_scene != 0) {
+        gl_y = (g.height - y0) - sh;
+    } else {};
+    gl::glEnable(GL_SCISSOR_TEST);
+    gl::glScissor(to_i32(.max(0, x0)), to_i32(.max(0, gl_y)), to_i32(sw), to_i32(sh));
+    return true;
+};
+
+pro[exp] draw_layer_cells_ex(
     g[mut, bor]: GpuRenderer,
     f[mut, bor]: font::FontFace,
     items[bor]: vec[int],
+    cluster_tail[bor]: vec[int],
     count: int,
-    pinned: bol,
+    params: LayerDrawParams,
     blink_on: bol,
 ): non = {
     if (not g.ok or count <= 0 or g.ext.layer_vao == 0 or g.ext.layer_vbo == 0) { return; } else {};
     if (.len(items) < count * 10) { return; } else {};
 
     var[mut] staging: vec[u8] = {};
+    var ct_len: int = .len(cluster_tail);
     var[mut] i: int = 0;
     loop (i < count) {
         var o: int = i * 10;
@@ -30,7 +98,29 @@ pro[exp] draw_layer_cells(
         if (ul_raw < 0) { ul = 4294967295; } else {};
         var[mut] atlas_xy: int = 0;
         var[mut] has_glyph: int = 0;
-        if (cp > 32 and cp != 0x10EEEE) {
+        if (cp < 0) {
+            var tpos: int = (0 - cp) - 1;
+            if (tpos >= 0 and tpos < ct_len) {
+                var clen: int = cluster_tail[tpos];
+                if (clen >= 2 and tpos + clen < ct_len) {
+                    var[mut] cps: vec[int] = {};
+                    var[mut] ci: int = 0;
+                    loop (ci < clen) {
+                        cps.push(cluster_tail[tpos + 1 + ci]);
+                        ci = ci + 1;
+                    };
+                    var[mut] style: int = 0;
+                    if (.bit_and(flags, FLAG_BOLD) != 0) { style = .bit_or(style, 1); } else {};
+                    if (.bit_and(flags, FLAG_ITALIC) != 0) { style = .bit_or(style, 2); } else {};
+                    var wide: bol = .bit_and(flags, FLAG_WIDE_LEAD) != 0;
+                    var glk: GlyphLookup = ensure_cluster(g, f, cps, style, wide);
+                    if (glk.kind != font::GLYPH_NONE) {
+                        atlas_xy = pack_atlas_xy(glk.ax, glk.ay);
+                        has_glyph = glk.kind;
+                    } else {};
+                } else {};
+            } else {};
+        } else if (cp > 32 and cp != 0x10EEEE) {
             var[mut] style: int = 0;
             if (.bit_and(flags, FLAG_BOLD) != 0) { style = .bit_or(style, 1); } else {};
             if (.bit_and(flags, FLAG_ITALIC) != 0) { style = .bit_or(style, 2); } else {};
@@ -66,7 +156,7 @@ pro[exp] draw_layer_cells(
     gl::glBufferSubData(GL_ARRAY_BUFFER, 0, byte_len, [bor]staging);
 
     gl::glEnable(GL_BLEND);
-    gl::glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    set_layer_blend_func(params.blend);
     gl::glUseProgram(g.cell_prog);
 
     var extra_w: int = .max(0, g.width - (g.cols * g.cell_w));
@@ -99,8 +189,22 @@ pro[exp] draw_layer_cells(
     gl::glUniform4f(g.u_cursor, to_f32(0.0 - 1.0), to_f32(0.0 - 1.0), to_f32(0.0), blink_vis);
     gl::glUniform1f(g.u_flip_y, effective_flip_y(g));
 
+    if (g.ext.u_layer_xform >= 0) {
+        gl::glUniform4f(g.ext.u_layer_xform, to_f32(params.tx_px), to_f32(params.ty_px), to_f32(params.sx), to_f32(params.sy));
+    } else {};
+    if (g.ext.u_layer_clip >= 0) {
+        if (params.has_clip) {
+            gl::glUniform4f(g.ext.u_layer_clip, i_to_f32(params.clip_x), i_to_f32(params.clip_y), i_to_f32(params.clip_w), i_to_f32(params.clip_h));
+        } else {
+            gl::glUniform4f(g.ext.u_layer_clip, to_f32(0.0), to_f32(0.0), to_f32(0.0), to_f32(0.0));
+        };
+    } else {};
+    if (g.ext.u_layer_radius >= 0) {
+        gl::glUniform1f(g.ext.u_layer_radius, i_to_f32(params.radius_px));
+    } else {};
+
     var[mut] eff_scroll: flt = g.ext.scroll_px_y;
-    if (pinned) { eff_scroll = 0.0; } else {};
+    if (params.pinned) { eff_scroll = 0.0; } else {};
     if (g.ext.u_scroll_px >= 0) {
         gl::glUniform1f(g.ext.u_scroll_px, to_f32(eff_scroll));
     } else {};
@@ -111,28 +215,34 @@ pro[exp] draw_layer_cells(
     gl::glBindTexture(GL_TEXTURE_2D, g.color_atlas_tex);
     gl::glActiveTexture(GL_TEXTURE0);
 
-    var sc_clip: bol = (not pinned) and (eff_scroll > 0.01 or eff_scroll < (0.0 - 0.01));
-    if (sc_clip) {
-        var clip_h: int = .max(1, g.rows * g.cell_h);
-        var[mut] clip_y: int = pad_y;
-        if (.len(g.shaders) > 0 and g.fbo_scene != 0) {
-            clip_y = (g.height - pad_y) - clip_h;
-        } else {};
-        gl::glEnable(GL_SCISSOR_TEST);
-        gl::glScissor(to_i32(0), to_i32(.max(0, clip_y)), to_i32(g.width), to_i32(clip_h));
-    } else {};
+    var sc_clip: bol = (not params.pinned) and (eff_scroll > 0.01 or eff_scroll < (0.0 - 0.01));
+    var used_sc: bol = apply_clip_scissor([bor]g, params.has_clip, params.clip_x, params.clip_y, params.clip_w, params.clip_h, sc_clip, pad_y);
     gl::glBindVertexArray(g.ext.layer_vao);
     gl::glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, to_i32(count));
-    if (sc_clip) { gl::glDisable(GL_SCISSOR_TEST); } else {};
+    if (used_sc) { gl::glDisable(GL_SCISSOR_TEST); } else {};
+    gl::glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     gl::glDisable(GL_BLEND);
     return;
 };
 
-pro[exp] draw_border_cells(
+pro[exp] draw_layer_cells(
     g[mut, bor]: GpuRenderer,
+    f[mut, bor]: font::FontFace,
     items[bor]: vec[int],
     count: int,
     pinned: bol,
+    blink_on: bol,
+): non = {
+    var empty_ct: vec[int] = {};
+    draw_layer_cells_ex(g, f, items, [bor]empty_ct, count, identity_layer_params(pinned), blink_on);
+    return;
+};
+
+pro[exp] draw_border_cells_ex(
+    g[mut, bor]: GpuRenderer,
+    items[bor]: vec[int],
+    count: int,
+    params: LayerDrawParams,
 ): non = {
     if (not g.ok or count <= 0 or g.ext.border_prog == 0 or g.ext.border_vao == 0 or g.ext.border_vbo == 0) {
         return;
@@ -187,30 +297,123 @@ pro[exp] draw_border_cells(
     };
 
     var[mut] eff_scroll: flt = g.ext.scroll_px_y;
-    if (pinned) { eff_scroll = 0.0; } else {};
+    if (params.pinned) { eff_scroll = 0.0; } else {};
 
     gl::glEnable(GL_BLEND);
-    gl::glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    set_layer_blend_func(params.blend);
     gl::glUseProgram(g.ext.border_prog);
     gl::glUniform2f(g.ext.u_bd_fb, i_to_f32(g.width), i_to_f32(g.height));
     gl::glUniform2f(g.ext.u_bd_cell, i_to_f32(g.cell_w), i_to_f32(g.cell_h));
     gl::glUniform2f(g.ext.u_bd_pad, i_to_f32(pad_x), i_to_f32(pad_y));
     gl::glUniform1f(g.ext.u_bd_flip, effective_flip_y(g));
     gl::glUniform1f(g.ext.u_bd_scroll, to_f32(eff_scroll));
-
-    var sc_clip: bol = (not pinned) and (eff_scroll > 0.01 or eff_scroll < (0.0 - 0.01));
-    if (sc_clip) {
-        var clip_h: int = .max(1, g.rows * g.cell_h);
-        var[mut] clip_y: int = pad_y;
-        if (.len(g.shaders) > 0 and g.fbo_scene != 0) {
-            clip_y = (g.height - pad_y) - clip_h;
-        } else {};
-        gl::glEnable(GL_SCISSOR_TEST);
-        gl::glScissor(to_i32(0), to_i32(.max(0, clip_y)), to_i32(g.width), to_i32(clip_h));
+    if (g.ext.u_bd_xform >= 0) {
+        gl::glUniform4f(g.ext.u_bd_xform, to_f32(params.tx_px), to_f32(params.ty_px), to_f32(params.sx), to_f32(params.sy));
     } else {};
+    if (g.ext.u_bd_clip >= 0) {
+        if (params.has_clip) {
+            gl::glUniform4f(g.ext.u_bd_clip, i_to_f32(params.clip_x), i_to_f32(params.clip_y), i_to_f32(params.clip_w), i_to_f32(params.clip_h));
+        } else {
+            gl::glUniform4f(g.ext.u_bd_clip, to_f32(0.0), to_f32(0.0), to_f32(0.0), to_f32(0.0));
+        };
+    } else {};
+    if (g.ext.u_bd_radius >= 0) {
+        gl::glUniform1f(g.ext.u_bd_radius, i_to_f32(params.radius_px));
+    } else {};
+
+    var sc_clip: bol = (not params.pinned) and (eff_scroll > 0.01 or eff_scroll < (0.0 - 0.01));
+    var used_sc: bol = apply_clip_scissor([bor]g, params.has_clip, params.clip_x, params.clip_y, params.clip_w, params.clip_h, sc_clip, pad_y);
     gl::glBindVertexArray(g.ext.border_vao);
     gl::glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, to_i32(count));
-    if (sc_clip) { gl::glDisable(GL_SCISSOR_TEST); } else {};
+    if (used_sc) { gl::glDisable(GL_SCISSOR_TEST); } else {};
+    gl::glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    gl::glDisable(GL_BLEND);
+    return;
+};
+
+pro[exp] draw_border_cells(
+    g[mut, bor]: GpuRenderer,
+    items[bor]: vec[int],
+    count: int,
+    pinned: bol,
+): non = {
+    draw_border_cells_ex(g, items, count, identity_layer_params(pinned));
+    return;
+};
+
+// Blit active framebuffer region into lazy scratch FBO and draw 13-tap frosted backdrop blur.
+pro[exp] draw_layer_backdrop_blur(
+    g[mut, bor]: GpuRenderer,
+    slot: int,
+    px_x: int,
+    px_y: int,
+    px_w: int,
+    px_h: int,
+    blur_px: int,
+    radius_px: int,
+    opacity_pct: int,
+): non = {
+    if (not g.ok or g.ext.blur_prog == 0 or blur_px <= 0 or opacity_pct <= 0) { return; } else {};
+    var x0: int = .max(0, px_x);
+    var y0: int = .max(0, px_y);
+    var x1: int = .min(g.width, px_x + px_w);
+    var y1: int = .min(g.height, px_y + px_h);
+    var bw: int = x1 - x0;
+    var bh: int = y1 - y0;
+    if (bw < 2 or bh < 2) { return; } else {};
+
+    if (g.ext.blur_fbo == 0 or g.ext.blur_tex == 0 or g.ext.blur_w != bw or g.ext.blur_h != bh) {
+        if (g.ext.blur_fbo != 0) { del_one_fbo(g.ext.blur_fbo); g.ext.blur_fbo = 0; } else {};
+        if (g.ext.blur_tex != 0) { del_one_tex(g.ext.blur_tex); g.ext.blur_tex = 0; } else {};
+        var btex: u32 = gen_one_tex();
+        set_tex_clamp(btex, GL_LINEAR);
+        var z_empty: vec[u8] = {};
+        gl::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, to_i32(bw), to_i32(bh), 0, GL_RGBA, GL_UNSIGNED_BYTE, [bor]z_empty);
+        var bfbo: u32 = gen_one_fbo();
+        gl::glBindFramebuffer(GL_FRAMEBUFFER, bfbo);
+        gl::glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, btex, 0);
+        g.ext.blur_fbo = bfbo;
+        g.ext.blur_tex = btex;
+        g.ext.blur_w = bw;
+        g.ext.blur_h = bh;
+    } else {};
+
+    var[mut] src_fbo: u32 = slot_fbo(g, slot);
+    var flip_y_scene: bol = .len(g.shaders) > 0 and g.fbo_scene != 0;
+    if (flip_y_scene) { src_fbo = g.fbo_scene; } else {};
+
+    gl::glBindFramebuffer(GL_READ_FRAMEBUFFER, src_fbo);
+    gl::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g.ext.blur_fbo);
+    var gl_lin_u32: u32 = to_u32(.widen(GL_LINEAR));
+    if (flip_y_scene) {
+        gl::glBlitFramebuffer(
+            to_i32(x0), to_i32(g.height - y0), to_i32(x1), to_i32(g.height - y1),
+            0, 0, to_i32(bw), to_i32(bh), GL_COLOR_BUFFER_BIT, gl_lin_u32,
+        );
+    } else {
+        gl::glBlitFramebuffer(
+            to_i32(x0), to_i32(y0), to_i32(x1), to_i32(y1),
+            0, 0, to_i32(bw), to_i32(bh), GL_COLOR_BUFFER_BIT, gl_lin_u32,
+        );
+    };
+    gl::glBindFramebuffer(GL_FRAMEBUFFER, src_fbo);
+
+    gl::glEnable(GL_BLEND);
+    gl::glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    gl::glUseProgram(g.ext.blur_prog);
+    gl::glUniform4f(g.ext.u_blur_bounds, i_to_f32(x0), i_to_f32(y0), i_to_f32(bw), i_to_f32(bh));
+    gl::glUniform2f(g.ext.u_blur_fb, i_to_f32(g.width), i_to_f32(g.height));
+    gl::glUniform1f(g.ext.u_blur_flip, effective_flip_y(g));
+    gl::glUniform4f(
+        g.ext.u_blur_params,
+        i_to_f32(blur_px), i_to_f32(radius_px),
+        to_f32(.int_to_flt(clamp_i(opacity_pct, 0, 100)) / 100.0), to_f32(0.0),
+    );
+    gl::glUniform1i(g.ext.u_blur_tex, 0);
+    gl::glActiveTexture(GL_TEXTURE0);
+    gl::glBindTexture(GL_TEXTURE_2D, g.ext.blur_tex);
+    gl::glBindVertexArray(g.img_vao);
+    gl::glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     gl::glDisable(GL_BLEND);
     return;
 };
@@ -305,5 +508,110 @@ pro[exp] draw_vector_shape(
     gl::glBindVertexArray(g.img_vao);
     gl::glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     gl::glDisable(GL_BLEND);
+    return;
+};
+
+pro[exp] draw_panel_chrome_blend(
+    g[mut, bor]: GpuRenderer,
+    px_x: int,
+    px_y: int,
+    px_w: int,
+    px_h: int,
+    fill_rgb: int,
+    fill_a_u8: int,
+    radius: int,
+    shadow_blur: int,
+    shadow_rgb: int,
+    shadow_a_u8: int,
+    shadow_dx: int,
+    shadow_dy: int,
+    blend: int,
+    pinned: bol,
+): non = {
+    if (shadow_a_u8 > 0 and shadow_blur > 0) {
+        draw_vector_shape(
+            g, 1, px_x, px_y, px_w, px_h,
+            0, 0, 0, 0, 0,
+            0, 0, 0, radius,
+            shadow_blur, shadow_rgb, shadow_a_u8, shadow_dx, shadow_dy,
+            100, 0, pinned,
+        );
+    } else {};
+    if (fill_a_u8 <= 0) { return; } else {};
+    if (blend == 0) {
+        draw_vector_shape(
+            g, 1, px_x, px_y, px_w, px_h,
+            fill_rgb, fill_a_u8, 0, 0, 0,
+            0, 0, 0, radius,
+            0, 0, 0, 0, 0,
+            100, 0, pinned,
+        );
+        return;
+    } else {};
+    if (not g.ok or g.ext.vec_prog == 0 or px_w < 1 or px_h < 1) { return; } else {};
+    var[mut] sc_y: int = 0;
+    if (not pinned) { sc_y = .flt_to_int(g.ext.scroll_px_y); } else {};
+    var gx: int = px_x;
+    var gy: int = px_y + sc_y;
+    gl::glEnable(GL_BLEND);
+    set_layer_blend_func(blend);
+    gl::glUseProgram(g.ext.vec_prog);
+    gl::glUniform4f(g.ext.u_vec_bounds, i_to_f32(gx - 2), i_to_f32(gy - 2), i_to_f32(px_w + 4), i_to_f32(px_h + 4));
+    gl::glUniform4f(g.ext.u_vec_geom, i_to_f32(gx), i_to_f32(gy), i_to_f32(px_w), i_to_f32(px_h));
+    gl::glUniform2f(g.ext.u_vec_fb, i_to_f32(g.width), i_to_f32(g.height));
+    gl::glUniform1f(g.ext.u_vec_flip, effective_flip_y(g));
+    gl::glUniform4f(g.ext.u_vec_fill, rgb_ch_f32(fill_rgb, 16), rgb_ch_f32(fill_rgb, 8), rgb_ch_f32(fill_rgb, 0), to_f32(.int_to_flt(clamp_i(fill_a_u8, 0, 255)) / 255.0));
+    gl::glUniform4f(g.ext.u_vec_fill2, to_f32(0.0), to_f32(0.0), to_f32(0.0), to_f32(0.0));
+    gl::glUniform4f(g.ext.u_vec_stroke, to_f32(0.0), to_f32(0.0), to_f32(0.0), to_f32(0.0));
+    gl::glUniform4f(g.ext.u_vec_shadow, to_f32(0.0), to_f32(0.0), to_f32(0.0), to_f32(0.0));
+    gl::glUniform4f(g.ext.u_vec_params, to_f32(1.0), i_to_f32(radius), to_f32(0.0), to_f32(0.0));
+    gl::glUniform4f(g.ext.u_vec_extra, to_f32(0.0), to_f32(0.0), to_f32(0.0), to_f32(100.0));
+    gl::glUniform1f(g.ext.u_vec_start, to_f32(0.0));
+    gl::glBindVertexArray(g.img_vao);
+    gl::glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    gl::glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    gl::glDisable(GL_BLEND);
+    return;
+};
+
+pro[exp] draw_vector_shape_clipped(
+    g[mut, bor]: GpuRenderer,
+    kind: int,
+    px_x: int,
+    px_y: int,
+    px_w: int,
+    px_h: int,
+    fill_rgb: int,
+    fill_a_u8: int,
+    fill2_rgb: int,
+    fill2_a_u8: int,
+    grad: int,
+    stroke_rgb: int,
+    stroke_a_u8: int,
+    stroke_w: int,
+    radius: int,
+    shadow_blur: int,
+    shadow_rgb: int,
+    shadow_a_u8: int,
+    shadow_dx: int,
+    shadow_dy: int,
+    pct: int,
+    start_deg: int,
+    pinned: bol,
+    has_clip: bol,
+    clip_x: int,
+    clip_y: int,
+    clip_w: int,
+    clip_h: int,
+): non = {
+    var used_sc: bol = apply_clip_scissor([bor]g, has_clip, clip_x, clip_y, clip_w, clip_h, false, 0);
+    draw_vector_shape(
+        g, kind, px_x, px_y, px_w, px_h,
+        fill_rgb, fill_a_u8, fill2_rgb, fill2_a_u8, grad,
+        stroke_rgb, stroke_a_u8, stroke_w, radius,
+        shadow_blur, shadow_rgb, shadow_a_u8, shadow_dx, shadow_dy,
+        pct, start_deg, pinned,
+    );
+    if (used_sc) { gl::glDisable(GL_SCISSOR_TEST); } else {};
     return;
 };

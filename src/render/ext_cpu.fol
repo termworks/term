@@ -1,42 +1,114 @@
-// CPU software fallback compositing for OSC 1335 layers and OSC 1336 borders.
+// Unified CPU software compositor for OSC 1335 v2 layers, OSC 1336 borders, and panel chrome
+// across KMS dumb-buffer (mmap), Wayland SHM (mmap), and +screenshot (RGBA buffer).
 
-fun cpu_blend_rgb_u8(src: int, dst: int, a: int): int = {
+fun cpu_blend_mode_rgb(src: int, dst: int, a: int, blend: int): int = {
     if (a <= 0) { return dst; } else {};
-    if (a >= 255) { return src; } else {};
     var sr: int = .bit_and(.shr(src, 16), 255);
     var sg: int = .bit_and(.shr(src, 8), 255);
     var sb: int = .bit_and(src, 255);
     var dr: int = .bit_and(.shr(dst, 16), 255);
     var dg: int = .bit_and(.shr(dst, 8), 255);
     var db: int = .bit_and(dst, 255);
-    var inv: int = 255 - a;
-    var r: int = (sr * a + dr * inv + 127) / 255;
-    var g: int = (sg * a + dg * inv + 127) / 255;
-    var b: int = (sb * a + db * inv + 127) / 255;
-    return .shl(r, 16) + .shl(g, 8) + b;
+    if (blend == 0) {
+        if (a >= 255) { return src; } else {};
+        var inv: int = 255 - a;
+        var r: int = (sr * a + dr * inv + 127) / 255;
+        var g: int = (sg * a + dg * inv + 127) / 255;
+        var b: int = (sb * a + db * inv + 127) / 255;
+        return .shl(r, 16) + .shl(g, 8) + b;
+    } else {};
+    if (blend == 1) {
+        var r: int = .min(255, dr + ((sr * a + 127) / 255));
+        var g: int = .min(255, dg + ((sg * a + 127) / 255));
+        var b: int = .min(255, db + ((sb * a + 127) / 255));
+        return .shl(r, 16) + .shl(g, 8) + b;
+    } else {};
+    if (blend == 2) {
+        var pr: int = (sr * a + 127) / 255;
+        var pg: int = (sg * a + 127) / 255;
+        var pb: int = (sb * a + 127) / 255;
+        var r: int = .min(255, pr + ((dr * (255 - pr) + 127) / 255));
+        var g: int = .min(255, pg + ((dg * (255 - pg) + 127) / 255));
+        var b: int = .min(255, pb + ((db * (255 - pb) + 127) / 255));
+        return .shl(r, 16) + .shl(g, 8) + b;
+    } else {};
+    if (blend == 3) {
+        var inv: int = 255 - a;
+        var mr: int = (sr * dr + 127) / 255;
+        var mg: int = (sg * dg + 127) / 255;
+        var mb: int = (sb * db + 127) / 255;
+        var r: int = (mr * a + dr * inv + 127) / 255;
+        var g: int = (mg * a + dg * inv + 127) / 255;
+        var b: int = (mb * a + db * inv + 127) / 255;
+        return .shl(r, 16) + .shl(g, 8) + b;
+    } else {};
+    // BLEND_INVERT (4): (1 - dst) * src_pm + dst * (1 - a)
+    var inv2: int = 255 - a;
+    var ir: int = ((255 - dr) * sr + 127) / 255;
+    var ig: int = ((255 - dg) * sg + 127) / 255;
+    var ib: int = ((255 - db) * sb + 127) / 255;
+    var r4: int = .min(255, (ir * a + dr * inv2 + 127) / 255);
+    var g4: int = .min(255, (ig * a + dg * inv2 + 127) / 255);
+    var b4: int = .min(255, (ib * a + db * inv2 + 127) / 255);
+    return .shl(r4, 16) + .shl(g4, 8) + b4;
 };
 
-pro mmap_blend_px(map: int, stride: int, fb_w: int, fb_h: int, x: int, y: int, rgb: int, a: int): non = {
+fun cpu_blend_rgb_u8(src: int, dst: int, a: int): int = {
+    return cpu_blend_mode_rgb(src, dst, a, 0);
+};
+
+fun cpu_clip_cov_255(px: int, py: int, has_clip: bol, cx: int, cy: int, cw: int, ch: int, rad: int): int = {
+    if (not has_clip) { return 255; } else {};
+    if (px < cx or px >= cx + cw or py < cy or py >= cy + ch) { return 0; } else {};
+    if (rad <= 0) { return 255; } else {};
+    // Fast skip when safely outside corner squares.
+    if (px >= cx + rad and px < cx + cw - rad) { return 255; } else {};
+    if (py >= cy + rad and py < cy + ch - rad) { return 255; } else {};
+    var hx: flt = .int_to_flt(cw) * 0.5;
+    var hy: flt = .int_to_flt(ch) * 0.5;
+    var rf: flt = v_min_f(.int_to_flt(rad), v_min_f(hx, hy));
+    var d: flt = v_sd_rbox(.int_to_flt(px) + 0.5 - (.int_to_flt(cx) + hx), .int_to_flt(py) + 0.5 - (.int_to_flt(cy) + hy), hx, hy, rf);
+    var m: flt = v_smoothstep(0.55, 0.0 - 0.55, d);
+    return .max(0, .min(255, .flt_to_int(m * 255.0 + 0.5)));
+};
+
+pro mmap_blend_px_mode(map: int, stride: int, fb_w: int, fb_h: int, x: int, y: int, rgb: int, a: int, blend: int): non = {
     if (a <= 0 or x < 0 or y < 0 or x >= fb_w or y >= fb_h) { return; } else {};
     var off: int = (y * stride + x) * 4;
-    if (a >= 255) {
+    if (a >= 255 and blend == 0) {
         var _w: int = std::unix::mmap_write_u32(map, off, app::rgb_to_xrgb(rgb));
         return;
     } else {};
     var dp: int = std::unix::mmap_read_u32(map, off);
-    var blended: int = cpu_blend_rgb_u8(rgb, .bit_and(dp, 0xFFFFFF), a);
+    var blended: int = cpu_blend_mode_rgb(rgb, .bit_and(dp, 0xFFFFFF), a, blend);
     var _w2: int = std::unix::mmap_write_u32(map, off, app::rgb_to_xrgb(blended));
     return;
 };
 
-pro mmap_blend_rect(map: int, stride: int, fb_w: int, fb_h: int, x: int, y: int, w: int, h: int, rgb: int, a: int): non = {
+pro mmap_blend_px(map: int, stride: int, fb_w: int, fb_h: int, x: int, y: int, rgb: int, a: int): non = {
+    mmap_blend_px_mode(map, stride, fb_w, fb_h, x, y, rgb, a, 0);
+    return;
+};
+
+pro mmap_blend_rect_v2(
+    map: int, stride: int, fb_w: int, fb_h: int,
+    x: int, y: int, w: int, h: int,
+    rgb: int, a: int, blend: int,
+    has_clip: bol, cx: int, cy: int, cw: int, ch: int, rad: int,
+): non = {
     if (a <= 0 or w <= 0 or h <= 0) { return; } else {};
-    var x0: int = .max(0, x);
-    var y0: int = .max(0, y);
-    var x1: int = .min(fb_w, x + w);
-    var y1: int = .min(fb_h, y + h);
+    var[mut] x0: int = .max(0, x);
+    var[mut] y0: int = .max(0, y);
+    var[mut] x1: int = .min(fb_w, x + w);
+    var[mut] y1: int = .min(fb_h, y + h);
+    if (has_clip) {
+        x0 = .max(x0, cx);
+        y0 = .max(y0, cy);
+        x1 = .min(x1, cx + cw);
+        y1 = .min(y1, cy + ch);
+    } else {};
     if (x1 <= x0 or y1 <= y0) { return; } else {};
-    if (a >= 255) {
+    if (a >= 255 and blend == 0 and (not has_clip or rad <= 0)) {
         var _r: int = std::unix::mmap_fill_rect_u32(map, stride, x0, y0, x1 - x0, y1 - y0, app::rgb_to_xrgb(rgb));
         return;
     } else {};
@@ -44,7 +116,11 @@ pro mmap_blend_rect(map: int, stride: int, fb_w: int, fb_h: int, x: int, y: int,
     loop (py < y1) {
         var[mut] px: int = x0;
         loop (px < x1) {
-            mmap_blend_px(map, stride, fb_w, fb_h, px, py, rgb, a);
+            var cov: int = cpu_clip_cov_255(px, py, has_clip, cx, cy, cw, ch, rad);
+            if (cov > 0) {
+                var ea: int = (a * cov + 127) / 255;
+                if (ea > 0) { mmap_blend_px_mode(map, stride, fb_w, fb_h, px, py, rgb, ea, blend); } else {};
+            } else {};
             px = px + 1;
         };
         py = py + 1;
@@ -52,54 +128,67 @@ pro mmap_blend_rect(map: int, stride: int, fb_w: int, fb_h: int, x: int, y: int,
     return;
 };
 
-pro mmap_blend_glyph(map: int, stride: int, fb_w: int, fb_h: int, x: int, y: int, gw: int, gh: int, alpha[bor]: vec[u8], fg_rgb: int, fg_a: int): non = {
-    if (fg_a <= 0 or gw <= 0 or gh <= 0 or .len(alpha) < gw * gh) { return; } else {};
-    var[mut] ry: int = 0;
-    loop (ry < gh) {
-        var dy: int = y + ry;
-        if (dy >= 0 and dy < fb_h) {
-            var srow: int = ry * gw;
-            var[mut] rx: int = 0;
-            loop (rx < gw) {
-                var dx: int = x + rx;
-                if (dx >= 0 and dx < fb_w) {
-                    var raw_a: int = .widen(alpha[srow + rx]);
-                    if (raw_a > 0) {
-                        var ea: int = (raw_a * fg_a + 127) / 255;
-                        if (ea > 0) { mmap_blend_px(map, stride, fb_w, fb_h, dx, dy, fg_rgb, ea); } else {};
-                    } else {};
+pro mmap_blend_glyph_v2(
+    map: int, stride: int, fb_w: int, fb_h: int,
+    x: int, y: int, dw: int, dh: int,
+    gw: int, gh: int, alpha[bor]: vec[u8],
+    fg_rgb: int, fg_a: int, blend: int,
+    has_clip: bol, cx: int, cy: int, cw: int, ch: int, rad: int,
+): non = {
+    if (fg_a <= 0 or gw <= 0 or gh <= 0 or dw <= 0 or dh <= 0 or .len(alpha) < gw * gh) { return; } else {};
+    var[mut] x0: int = .max(0, x);
+    var[mut] y0: int = .max(0, y);
+    var[mut] x1: int = .min(fb_w, x + dw);
+    var[mut] y1: int = .min(fb_h, y + dh);
+    if (has_clip) {
+        x0 = .max(x0, cx);
+        y0 = .max(y0, cy);
+        x1 = .min(x1, cx + cw);
+        y1 = .min(y1, cy + ch);
+    } else {};
+    if (x1 <= x0 or y1 <= y0) { return; } else {};
+    var[mut] py: int = y0;
+    loop (py < y1) {
+        var sy: int = .min(gh - 1, ((py - y) * gh) / dh);
+        var srow: int = sy * gw;
+        var[mut] px: int = x0;
+        loop (px < x1) {
+            var sx: int = .min(gw - 1, ((px - x) * gw) / dw);
+            var raw_a: int = .widen(alpha[srow + sx]);
+            if (raw_a > 0) {
+                var cov: int = cpu_clip_cov_255(px, py, has_clip, cx, cy, cw, ch, rad);
+                if (cov > 0) {
+                    var a1: int = (raw_a * fg_a + 127) / 255;
+                    var ea: int = (a1 * cov + 127) / 255;
+                    if (ea > 0) { mmap_blend_px_mode(map, stride, fb_w, fb_h, px, py, fg_rgb, ea, blend); } else {};
                 } else {};
-                rx = rx + 1;
-            };
-        } else {};
-        ry = ry + 1;
+            } else {};
+            px = px + 1;
+        };
+        py = py + 1;
     };
     return;
 };
 
-pro mmap_draw_cell_border(
-    map: int,
-    stride: int,
-    fb_w: int,
-    fb_h: int,
-    px: int,
-    py: int,
-    cw: int,
-    ch: int,
-    b: grid::VisibleCellBorder,
+pro mmap_draw_cell_border_v2(
+    map: int, stride: int, fb_w: int, fb_h: int,
+    px: int, py: int, dw: int, dh: int,
+    b: grid::VisibleCellBorder, blend: int,
+    has_clip: bol, cx: int, cy: int, cw: int, ch: int, rad: int,
 ): non = {
+    if (dw <= 0 or dh <= 0) { return; } else {};
     var[mut] ry: int = 0;
-    loop (ry < ch) {
+    loop (ry < dh) {
         var dy: int = py + ry;
-        if (dy >= 0 and dy < fb_h) {
+        if (dy >= 0 and dy < fb_h and (not has_clip or (dy >= cy and dy < cy + ch))) {
             var dt: int = ry;
-            var db: int = (ch - 1) - ry;
+            var db: int = (dh - 1) - ry;
             var[mut] rx: int = 0;
-            loop (rx < cw) {
+            loop (rx < dw) {
                 var dx: int = px + rx;
-                if (dx >= 0 and dx < fb_w) {
+                if (dx >= 0 and dx < fb_w and (not has_clip or (dx >= cx and dx < cx + cw))) {
                     var dl: int = rx;
-                    var dr: int = (cw - 1) - rx;
+                    var dr: int = (dw - 1) - rx;
                     var[mut] best_d: int = 1000000;
                     var[mut] best_rgba: int = 0;
                     if (sc_edge_hit(dt, rx, b.w_t, b.s_t) and dt < best_d) { best_d = dt; best_rgba = b.rgba_t; } else {};
@@ -107,9 +196,11 @@ pro mmap_draw_cell_border(
                     if (sc_edge_hit(db, rx, b.w_b, b.s_b) and db < best_d) { best_d = db; best_rgba = b.rgba_b; } else {};
                     if (sc_edge_hit(dl, ry, b.w_l, b.s_l) and dl < best_d) { best_d = dl; best_rgba = b.rgba_l; } else {};
                     if (best_d < 1000000) {
-                        var ea: int = .bit_and(.shr(best_rgba, 24), 255);
+                        var ea0: int = .bit_and(.shr(best_rgba, 24), 255);
+                        var cov: int = cpu_clip_cov_255(dx, dy, has_clip, cx, cy, cw, ch, rad);
+                        var ea: int = (ea0 * cov + 127) / 255;
                         if (ea > 0) {
-                            mmap_blend_px(map, stride, fb_w, fb_h, dx, dy, .bit_and(best_rgba, 0xFFFFFF), ea);
+                            mmap_blend_px_mode(map, stride, fb_w, fb_h, dx, dy, .bit_and(best_rgba, 0xFFFFFF), ea, blend);
                         } else {};
                     } else {};
                 } else {};
@@ -121,7 +212,66 @@ pro mmap_draw_cell_border(
     return;
 };
 
-pro draw_ext_mmap_ft(
+// Rounded panel background, soft drop shadow, backdrop scrim, and frosted blur tint on mmap.
+pro mmap_draw_panel_chrome(
+    map: int, stride: int, fb_w: int, fb_h: int,
+    rp: grid::ResolvedLayerPass,
+): non = {
+    if (rp.backdrop_a > 0) {
+        var ba_u8: int = (rp.backdrop_a * 255 + 50) / 100;
+        mmap_blend_rect_v2(map, stride, fb_w, fb_h, 0, 0, fb_w, fb_h, rp.backdrop_rgb, ba_u8, 0, false, 0, 0, 0, 0, 0);
+    } else {};
+    var px_i: int = .flt_to_int(rp.panel_x);
+    var py_i: int = .flt_to_int(rp.panel_y);
+    var pw_i: int = .flt_to_int(rp.panel_w + 0.5);
+    var ph_i: int = .flt_to_int(rp.panel_h + 0.5);
+    if (pw_i <= 0 or ph_i <= 0) { return; } else {};
+
+    var hx: flt = .int_to_flt(pw_i) * 0.5;
+    var hy: flt = .int_to_flt(ph_i) * 0.5;
+    var ctr_x: flt = .int_to_flt(px_i) + hx;
+    var ctr_y: flt = .int_to_flt(py_i) + hy;
+    var eff_r: flt = v_min_f(.int_to_flt(rp.radius_px), v_min_f(hx, hy));
+
+    if (rp.shadow_a > 0 and rp.shadow_blur > 0) {
+        var sha_u8: int = (rp.shadow_a * 255 + 50) / 100;
+        var sb_f: flt = .int_to_flt(rp.shadow_blur);
+        var sm: int = rp.shadow_blur + 3;
+        var sx0: int = .max(0, px_i + rp.shadow_dx - sm);
+        var sy0: int = .max(0, py_i + rp.shadow_dy - sm);
+        var sx1: int = .min(fb_w, px_i + pw_i + rp.shadow_dx + sm);
+        var sy1: int = .min(fb_h, py_i + ph_i + rp.shadow_dy + sm);
+        var sdx_f: flt = .int_to_flt(rp.shadow_dx);
+        var sdy_f: flt = .int_to_flt(rp.shadow_dy);
+        var[mut] py: int = sy0;
+        loop (py < sy1) {
+            var[mut] px: int = sx0;
+            loop (px < sx1) {
+                var sd: flt = v_sd_rbox(.int_to_flt(px) + 0.5 - (ctr_x + sdx_f), .int_to_flt(py) + 0.5 - (ctr_y + sdy_f), hx, hy, eff_r);
+                var sh_m: flt = v_smoothstep(sb_f, 0.0 - sb_f * 0.35, sd);
+                var ea: int = .flt_to_int(sh_m * .int_to_flt(sha_u8) + 0.5);
+                if (ea > 0) { mmap_blend_px(map, stride, fb_w, fb_h, px, py, rp.shadow_rgb, ea); } else {};
+                px = px + 1;
+            };
+            py = py + 1;
+        };
+    } else {};
+
+    // Software frosted blur fallback: subtle translucent frost scrim when backdrop_blur > 0.
+    if (rp.backdrop_blur > 0) {
+        var frost_a: int = .min(90, 20 + rp.backdrop_blur * 2);
+        var fa_u8: int = ((frost_a * rp.opacity_pct + 50) / 100) * 255 / 100;
+        mmap_blend_rect_v2(map, stride, fb_w, fb_h, px_i, py_i, pw_i, ph_i, 0x1e2230, fa_u8, 0, true, px_i, py_i, pw_i, ph_i, rp.radius_px);
+    } else {};
+
+    if (rp.panel_a > 0) {
+        var pa_u8: int = (rp.panel_a * 255 + 50) / 100;
+        mmap_blend_rect_v2(map, stride, fb_w, fb_h, px_i, py_i, pw_i, ph_i, rp.panel_bg, pa_u8, rp.blend, true, px_i, py_i, pw_i, ph_i, rp.radius_px);
+    } else {};
+    return;
+};
+
+pro draw_layer_band_mmap_ft(
     map: int,
     stride: int,
     fb_w: int,
@@ -133,65 +283,83 @@ pro draw_ext_mmap_ft(
     screen[bor]: grid::Screen,
     atlas[bor]: FontAtlas,
     face[mut, bor]: pfont::FontFace,
+    underlays: bol,
 ): non = {
+    if (map <= 0 or stride <= 0) { return; } else {};
+    if (not underlays and screen.has_visible_borders()) {
+        var b0s: vec[grid::VisibleCellBorder] = screen.visible_cell_borders_for(0, 100, false, 120);
+        var[mut] bi0: int = 0;
+        loop (bi0 < .len(b0s)) {
+            var b0: grid::VisibleCellBorder = b0s[bi0];
+            mmap_draw_cell_border_v2(map, stride, fb_w, fb_h, app::cell_x(b0.col, pr.left, cw), app::cell_y(b0.vis_row, pr.top, ch), cw, ch, b0, 0, false, 0, 0, 0, 0, 0);
+            bi0 = bi0 + 1;
+        };
+    } else {};
     if (not screen.has_visible_layers() and not screen.has_visible_borders()) { return; } else {};
-    var lcells: vec[grid::VisibleLayerCell] = screen.visible_layer_cells(cfg.bold_is_bright, cfg.bold_color);
-    var borders: vec[grid::VisibleCellBorder] = screen.visible_cell_borders(120);
-    var nl: int = .len(lcells);
-    var nb: int = .len(borders);
-    if (nl == 0 and nb == 0) { return; } else {};
-    var[mut] layer: int = 0;
-    loop (layer < grid::MAX_LAYERS) {
-        if (layer > 0) {
-            var[mut] i: int = 0;
-            loop (i < nl) {
-                var lc: grid::VisibleLayerCell = lcells[i];
-                if (lc.layer == layer) {
-                    var px: int = app::cell_x(lc.col, pr.left, cw) + lc.ox;
-                    var py: int = app::cell_y(lc.vis_row, pr.top, ch) + lc.oy;
-                    if (lc.bg_a_u8 > 0) {
-                        mmap_blend_rect(map, stride, fb_w, fb_h, px, py, cw, ch, lc.bg_rgb, lc.bg_a_u8);
-                    } else {};
-                    if (lc.fg_a_u8 > 0 and lc.cp > 32 and lc.cp != kitty::KITTY_PLACEHOLDER_CP) {
-                        var bold: bol = .bit_and(lc.flags, grid::FLAG_BOLD) != 0;
-                        var italic: bol = .bit_and(lc.flags, grid::FLAG_ITALIC) != 0;
-                        if (not italic and lc.cp >= 32 and lc.cp <= 126) {
-                            var gidx: int = lc.cp - 32;
-                            if (bold) {
-                                mmap_blend_glyph(map, stride, fb_w, fb_h, px, py, cw, ch, [bor]atlas.bold_u8[gidx], lc.fg_rgb, lc.fg_a_u8);
-                            } else {
-                                mmap_blend_glyph(map, stride, fb_w, fb_h, px, py, cw, ch, [bor]atlas.regular_u8[gidx], lc.fg_rgb, lc.fg_a_u8);
-                            };
-                        } else {
-                            var[mut] st: int = 0;
-                            if (bold) { st = .bit_or(st, 1); } else {};
-                            if (italic) { st = .bit_or(st, 2); } else {};
-                            var rr: pfont::RasterResult = pfont::rasterize_cell(face, lc.cp, st, cw, ch, false, false);
-                            if (rr.kind == pfont::GLYPH_MONO and .len(rr.mono) >= cw * ch) {
-                                mmap_blend_glyph(map, stride, fb_w, fb_h, px, py, cw, ch, [bor]rr.mono, lc.fg_rgb, lc.fg_a_u8);
-                            } else {};
-                        };
-                    } else {};
-                } else {};
-                i = i + 1;
-            };
-        } else {};
-        var[mut] bi: int = 0;
-        loop (bi < nb) {
-            var b: grid::VisibleCellBorder = borders[bi];
-            if (b.layer == layer) {
-                var px: int = app::cell_x(b.col, pr.left, cw);
-                var py: int = app::cell_y(b.vis_row, pr.top, ch);
-                mmap_draw_cell_border(map, stride, fb_w, fb_h, px, py, cw, ch, b);
+    var[mut] now_ms: int = 0;
+    if (screen.has_active_layer_anims()) { now_ms = std::time::now_ms(); } else {};
+    var passes: vec[grid::ResolvedLayerPass] = screen.resolve_layer_passes(pr.left, pr.top, cw, ch, 120, now_ms, underlays);
+    var np: int = .len(passes);
+    var[mut] pi: int = 0;
+    loop (pi < np) {
+        var rp: grid::ResolvedLayerPass = passes[pi];
+        mmap_draw_panel_chrome(map, stride, fb_w, fb_h, rp);
+        var allow_ov: bol = rp.local or rp.has_region or rp.tx_px != 0.0 or rp.ty_px != 0.0 or rp.sx != 1.0 or rp.sy != 1.0;
+        var lcells: vec[grid::VisibleLayerCell] = screen.visible_layer_cells_for(rp.layer, rp.opacity_pct, allow_ov, cfg.bold_is_bright, cfg.bold_color);
+        var eff_cw_f: flt = .int_to_flt(cw) * rp.sx;
+        var eff_ch_f: flt = .int_to_flt(ch) * rp.sy;
+        var cell_dw: int = .max(1, .flt_to_int(eff_cw_f + 0.5));
+        var cell_dh: int = .max(1, .flt_to_int(eff_ch_f + 0.5));
+        var[mut] i: int = 0;
+        loop (i < .len(lcells)) {
+            var lc: grid::VisibleLayerCell = lcells[i];
+            var wide: bol = .bit_and(lc.flags, grid::FLAG_WIDE_LEAD) != 0;
+            var[mut] span: int = 1;
+            if (wide) { span = 2; } else {};
+            var dw: int = cell_dw * span;
+            var px: int = pr.left + .flt_to_int(rp.tx_px + (.int_to_flt(lc.col) * eff_cw_f) + (.int_to_flt(lc.ox) * rp.sx));
+            var py: int = pr.top + .flt_to_int(rp.ty_px + (.int_to_flt(lc.vis_row) * eff_ch_f) + (.int_to_flt(lc.oy) * rp.sy));
+            if (lc.bg_a_u8 > 0) {
+                mmap_blend_rect_v2(map, stride, fb_w, fb_h, px, py, dw, cell_dh, lc.bg_rgb, lc.bg_a_u8, rp.blend, rp.has_clip, rp.clip_x, rp.clip_y, rp.clip_w, rp.clip_h, rp.radius_px);
             } else {};
+            if (lc.fg_a_u8 > 0 and lc.cp > 32 and lc.cp != kitty::KITTY_PLACEHOLDER_CP) {
+                var bold: bol = .bit_and(lc.flags, grid::FLAG_BOLD) != 0;
+                var italic: bol = .bit_and(lc.flags, grid::FLAG_ITALIC) != 0;
+                if (lc.cluster_id == 0 and not wide and not italic and lc.cp >= 32 and lc.cp <= 126) {
+                    var gidx: int = lc.cp - 32;
+                    if (bold) {
+                        mmap_blend_glyph_v2(map, stride, fb_w, fb_h, px, py, dw, cell_dh, cw, ch, [bor]atlas.bold_u8[gidx], lc.fg_rgb, lc.fg_a_u8, rp.blend, rp.has_clip, rp.clip_x, rp.clip_y, rp.clip_w, rp.clip_h, rp.radius_px);
+                    } else {
+                        mmap_blend_glyph_v2(map, stride, fb_w, fb_h, px, py, dw, cell_dh, cw, ch, [bor]atlas.regular_u8[gidx], lc.fg_rgb, lc.fg_a_u8, rp.blend, rp.has_clip, rp.clip_x, rp.clip_y, rp.clip_w, rp.clip_h, rp.radius_px);
+                    };
+                } else {
+                    var[mut] st: int = 0;
+                    if (bold) { st = .bit_or(st, 1); } else {};
+                    if (italic) { st = .bit_or(st, 2); } else {};
+                    var gw_r: int = cw * span;
+                    var rr: pfont::RasterResult = pfont::rasterize_cell(face, lc.cp, st, gw_r, ch, wide, false);
+                    if (rr.kind == pfont::GLYPH_MONO and .len(rr.mono) >= gw_r * ch) {
+                        mmap_blend_glyph_v2(map, stride, fb_w, fb_h, px, py, dw, cell_dh, gw_r, ch, [bor]rr.mono, lc.fg_rgb, lc.fg_a_u8, rp.blend, rp.has_clip, rp.clip_x, rp.clip_y, rp.clip_w, rp.clip_h, rp.radius_px);
+                    } else {};
+                };
+            } else {};
+            i = i + 1;
+        };
+        var brds: vec[grid::VisibleCellBorder] = screen.visible_cell_borders_for(rp.layer, rp.opacity_pct, allow_ov, 120);
+        var[mut] bi: int = 0;
+        loop (bi < .len(brds)) {
+            var b: grid::VisibleCellBorder = brds[bi];
+            var bpx: int = pr.left + .flt_to_int(rp.tx_px + (.int_to_flt(b.col) * eff_cw_f));
+            var bpy: int = pr.top + .flt_to_int(rp.ty_px + (.int_to_flt(b.vis_row) * eff_ch_f));
+            mmap_draw_cell_border_v2(map, stride, fb_w, fb_h, bpx, bpy, cell_dw, cell_dh, b, rp.blend, rp.has_clip, rp.clip_x, rp.clip_y, rp.clip_w, rp.clip_h, rp.radius_px);
             bi = bi + 1;
         };
-        layer = layer + 1;
+        pi = pi + 1;
     };
     return;
 };
 
-pro draw_ext_mmap(
+pro draw_layer_band_mmap(
     map: int,
     stride: int,
     fb_w: int,
@@ -202,159 +370,400 @@ pro draw_ext_mmap(
     cfg: app::Config,
     screen[bor]: grid::Screen,
     atlas[bor]: FontAtlas,
+    underlays: bol,
 ): non = {
+    if (map <= 0 or stride <= 0) { return; } else {};
+    if (not underlays and screen.has_visible_borders()) {
+        var b0s: vec[grid::VisibleCellBorder] = screen.visible_cell_borders_for(0, 100, false, 120);
+        var[mut] bi0: int = 0;
+        loop (bi0 < .len(b0s)) {
+            var b0: grid::VisibleCellBorder = b0s[bi0];
+            mmap_draw_cell_border_v2(map, stride, fb_w, fb_h, app::cell_x(b0.col, pr.left, cw), app::cell_y(b0.vis_row, pr.top, ch), cw, ch, b0, 0, false, 0, 0, 0, 0, 0);
+            bi0 = bi0 + 1;
+        };
+    } else {};
     if (not screen.has_visible_layers() and not screen.has_visible_borders()) { return; } else {};
-    var lcells: vec[grid::VisibleLayerCell] = screen.visible_layer_cells(cfg.bold_is_bright, cfg.bold_color);
-    var borders: vec[grid::VisibleCellBorder] = screen.visible_cell_borders(120);
-    var nl: int = .len(lcells);
-    var nb: int = .len(borders);
-    if (nl == 0 and nb == 0) { return; } else {};
+    var[mut] now_ms: int = 0;
+    if (screen.has_active_layer_anims()) { now_ms = std::time::now_ms(); } else {};
+    var passes: vec[grid::ResolvedLayerPass] = screen.resolve_layer_passes(pr.left, pr.top, cw, ch, 120, now_ms, underlays);
+    var np: int = .len(passes);
     var reg: vec[vec[int]] = atlas.regular;
     var bld: vec[vec[int]] = atlas.bold;
     var bm: font::BitmapFont = atlas.fallback;
-    var[mut] layer: int = 0;
-    loop (layer < grid::MAX_LAYERS) {
-        if (layer > 0) {
-            var[mut] i: int = 0;
-            loop (i < nl) {
-                var lc: grid::VisibleLayerCell = lcells[i];
-                if (lc.layer == layer) {
-                    var px: int = app::cell_x(lc.col, pr.left, cw) + lc.ox;
-                    var py: int = app::cell_y(lc.vis_row, pr.top, ch) + lc.oy;
-                    if (lc.bg_a_u8 > 0) {
-                        mmap_blend_rect(map, stride, fb_w, fb_h, px, py, cw, ch, lc.bg_rgb, lc.bg_a_u8);
-                    } else {};
-                    if (lc.fg_a_u8 > 0 and lc.cp > 32 and lc.cp != kitty::KITTY_PLACEHOLDER_CP) {
-                        var bold: bol = .bit_and(lc.flags, grid::FLAG_BOLD) != 0;
-                        var alpha: vec[int] = lookup_glyph_vecs([bor]reg, [bor]bld, [bor]bm, cw, ch, lc.cp, bold);
-                        var a8: vec[u8] = ints_to_u8([bor]alpha);
-                        mmap_blend_glyph(map, stride, fb_w, fb_h, px, py, cw, ch, [bor]a8, lc.fg_rgb, lc.fg_a_u8);
-                    } else {};
-                } else {};
-                i = i + 1;
-            };
-        } else {};
-        var[mut] bi: int = 0;
-        loop (bi < nb) {
-            var b: grid::VisibleCellBorder = borders[bi];
-            if (b.layer == layer) {
-                var px: int = app::cell_x(b.col, pr.left, cw);
-                var py: int = app::cell_y(b.vis_row, pr.top, ch);
-                mmap_draw_cell_border(map, stride, fb_w, fb_h, px, py, cw, ch, b);
+    var[mut] pi: int = 0;
+    loop (pi < np) {
+        var rp: grid::ResolvedLayerPass = passes[pi];
+        mmap_draw_panel_chrome(map, stride, fb_w, fb_h, rp);
+        var allow_ov: bol = rp.local or rp.has_region or rp.tx_px != 0.0 or rp.ty_px != 0.0 or rp.sx != 1.0 or rp.sy != 1.0;
+        var lcells: vec[grid::VisibleLayerCell] = screen.visible_layer_cells_for(rp.layer, rp.opacity_pct, allow_ov, cfg.bold_is_bright, cfg.bold_color);
+        var eff_cw_f: flt = .int_to_flt(cw) * rp.sx;
+        var eff_ch_f: flt = .int_to_flt(ch) * rp.sy;
+        var cell_dw: int = .max(1, .flt_to_int(eff_cw_f + 0.5));
+        var cell_dh: int = .max(1, .flt_to_int(eff_ch_f + 0.5));
+        var[mut] i: int = 0;
+        loop (i < .len(lcells)) {
+            var lc: grid::VisibleLayerCell = lcells[i];
+            var px: int = pr.left + .flt_to_int(rp.tx_px + (.int_to_flt(lc.col) * eff_cw_f) + (.int_to_flt(lc.ox) * rp.sx));
+            var py: int = pr.top + .flt_to_int(rp.ty_px + (.int_to_flt(lc.vis_row) * eff_ch_f) + (.int_to_flt(lc.oy) * rp.sy));
+            if (lc.bg_a_u8 > 0) {
+                mmap_blend_rect_v2(map, stride, fb_w, fb_h, px, py, cell_dw, cell_dh, lc.bg_rgb, lc.bg_a_u8, rp.blend, rp.has_clip, rp.clip_x, rp.clip_y, rp.clip_w, rp.clip_h, rp.radius_px);
             } else {};
+            if (lc.fg_a_u8 > 0 and lc.cp > 32 and lc.cp != kitty::KITTY_PLACEHOLDER_CP) {
+                var bold: bol = .bit_and(lc.flags, grid::FLAG_BOLD) != 0;
+                var alpha: vec[int] = lookup_glyph_vecs([bor]reg, [bor]bld, [bor]bm, cw, ch, lc.cp, bold);
+                var a8: vec[u8] = ints_to_u8([bor]alpha);
+                mmap_blend_glyph_v2(map, stride, fb_w, fb_h, px, py, cell_dw, cell_dh, cw, ch, [bor]a8, lc.fg_rgb, lc.fg_a_u8, rp.blend, rp.has_clip, rp.clip_x, rp.clip_y, rp.clip_w, rp.clip_h, rp.radius_px);
+            } else {};
+            i = i + 1;
+        };
+        var brds: vec[grid::VisibleCellBorder] = screen.visible_cell_borders_for(rp.layer, rp.opacity_pct, allow_ov, 120);
+        var[mut] bi: int = 0;
+        loop (bi < .len(brds)) {
+            var b: grid::VisibleCellBorder = brds[bi];
+            var bpx: int = pr.left + .flt_to_int(rp.tx_px + (.int_to_flt(b.col) * eff_cw_f));
+            var bpy: int = pr.top + .flt_to_int(rp.ty_px + (.int_to_flt(b.vis_row) * eff_ch_f));
+            mmap_draw_cell_border_v2(map, stride, fb_w, fb_h, bpx, bpy, cell_dw, cell_dh, b, rp.blend, rp.has_clip, rp.clip_x, rp.clip_y, rp.clip_w, rp.clip_h, rp.radius_px);
             bi = bi + 1;
         };
-        layer = layer + 1;
+        pi = pi + 1;
     };
     return;
 };
 
-pro kms_draw_border_edge(
-    kms[mut, bor]: pkms::KmsSession,
-    x: int,
-    y: int,
-    w: int,
-    h: int,
-    horiz: bol,
-    style: int,
-    rgba: int,
-    dst_bg: int,
+// RGBA buffer (+screenshot) v2 layer compositor with full parity.
+
+pro rgba_blend_px_mode(buf[mut, bor]: vec[u8], fb_w: int, fb_h: int, x: int, y: int, rgb: int, a: int, blend: int): non = {
+    if (a <= 0 or x < 0 or y < 0 or x >= fb_w or y >= fb_h) { return; } else {};
+    var off: int = (y * fb_w + x) * 4;
+    var dr: int = .widen(buf[off]);
+    var dg: int = .widen(buf[off + 1]);
+    var db: int = .widen(buf[off + 2]);
+    var dst_rgb: int = .shl(dr, 16) + .shl(dg, 8) + db;
+    var out_rgb: int = cpu_blend_mode_rgb(rgb, dst_rgb, a, blend);
+    buf[off] = .narrow(.bit_and(.shr(out_rgb, 16), 255)) || 0;
+    buf[off + 1] = .narrow(.bit_and(.shr(out_rgb, 8), 255)) || 0;
+    buf[off + 2] = .narrow(.bit_and(out_rgb, 255)) || 0;
+    buf[off + 3] = .narrow(255) || 0;
+    return;
+};
+
+pro rgba_blend_rect_v2(
+    buf[mut, bor]: vec[u8], fb_w: int, fb_h: int,
+    x: int, y: int, w: int, h: int,
+    rgb: int, a: int, blend: int,
+    has_clip: bol, cx: int, cy: int, cw: int, ch: int, rad: int,
 ): non = {
-    var a: int = .bit_and(.shr(rgba, 24), 255);
     if (a <= 0 or w <= 0 or h <= 0) { return; } else {};
-    var rgb: int = cpu_blend_rgb_u8(.bit_and(rgba, 0xFFFFFF), dst_bg, a);
-    if (style == 0) {
-        pkms::fill_rect(kms, x, y, w, h, rgb);
-        return;
+    var[mut] x0: int = .max(0, x);
+    var[mut] y0: int = .max(0, y);
+    var[mut] x1: int = .min(fb_w, x + w);
+    var[mut] y1: int = .min(fb_h, y + h);
+    if (has_clip) {
+        x0 = .max(x0, cx);
+        y0 = .max(y0, cy);
+        x1 = .min(x1, cx + cw);
+        y1 = .min(y1, cy + ch);
     } else {};
-    if (style == 3) {
-        if (horiz) {
-            pkms::fill_rect(kms, x, y, w, 1, rgb);
-            if (h >= 3) { pkms::fill_rect(kms, x, y + h - 1, w, 1, rgb); } else {};
-        } else {
-            pkms::fill_rect(kms, x, y, 1, h, rgb);
-            if (w >= 3) { pkms::fill_rect(kms, x + w - 1, y, 1, h, rgb); } else {};
+    if (x1 <= x0 or y1 <= y0) { return; } else {};
+    var[mut] py: int = y0;
+    loop (py < y1) {
+        var[mut] px: int = x0;
+        loop (px < x1) {
+            var cov: int = cpu_clip_cov_255(px, py, has_clip, cx, cy, cw, ch, rad);
+            if (cov > 0) {
+                var ea: int = (a * cov + 127) / 255;
+                if (ea > 0) { rgba_blend_px_mode(buf, fb_w, fb_h, px, py, rgb, ea, blend); } else {};
+            } else {};
+            px = px + 1;
         };
-        return;
-    } else {};
-    var[mut] period: int = 6;
-    var[mut] on_len: int = 4;
-    if (style == 2) { period = 2; on_len = 1; } else {};
-    if (horiz) {
-        var[mut] dx: int = 0;
-        loop (dx < w) {
-            pkms::fill_rect(kms, x + dx, y, .min(on_len, w - dx), h, rgb);
-            dx = dx + period;
-        };
-    } else {
-        var[mut] dy: int = 0;
-        loop (dy < h) {
-            pkms::fill_rect(kms, x, y + dy, w, .min(on_len, h - dy), rgb);
-            dy = dy + period;
-        };
+        py = py + 1;
     };
     return;
 };
 
-pro draw_ext_kms(
-    kms[mut, bor]: pkms::KmsSession,
-    pr: app::PadRect,
+pro rgba_blend_glyph_v2(
+    buf[mut, bor]: vec[u8], fb_w: int, fb_h: int,
+    x: int, y: int, dw: int, dh: int,
+    gw: int, gh: int, alpha[bor]: vec[u8],
+    fg_rgb: int, fg_a: int, blend: int,
+    has_clip: bol, cx: int, cy: int, cw: int, ch: int, rad: int,
+): non = {
+    if (fg_a <= 0 or gw <= 0 or gh <= 0 or dw <= 0 or dh <= 0 or .len(alpha) < gw * gh) { return; } else {};
+    var[mut] x0: int = .max(0, x);
+    var[mut] y0: int = .max(0, y);
+    var[mut] x1: int = .min(fb_w, x + dw);
+    var[mut] y1: int = .min(fb_h, y + dh);
+    if (has_clip) {
+        x0 = .max(x0, cx);
+        y0 = .max(y0, cy);
+        x1 = .min(x1, cx + cw);
+        y1 = .min(y1, cy + ch);
+    } else {};
+    if (x1 <= x0 or y1 <= y0) { return; } else {};
+    var[mut] py: int = y0;
+    loop (py < y1) {
+        var sy: int = .min(gh - 1, ((py - y) * gh) / dh);
+        var srow: int = sy * gw;
+        var[mut] px: int = x0;
+        loop (px < x1) {
+            var sx: int = .min(gw - 1, ((px - x) * gw) / dw);
+            var raw_a: int = .widen(alpha[srow + sx]);
+            if (raw_a > 0) {
+                var cov: int = cpu_clip_cov_255(px, py, has_clip, cx, cy, cw, ch, rad);
+                if (cov > 0) {
+                    var a1: int = (raw_a * fg_a + 127) / 255;
+                    var ea: int = (a1 * cov + 127) / 255;
+                    if (ea > 0) { rgba_blend_px_mode(buf, fb_w, fb_h, px, py, fg_rgb, ea, blend); } else {};
+                } else {};
+            } else {};
+            px = px + 1;
+        };
+        py = py + 1;
+    };
+    return;
+};
+
+pro rgba_draw_border_v2(
+    buf[mut, bor]: vec[u8], fb_w: int, fb_h: int,
+    px: int, py: int, dw: int, dh: int,
+    b: grid::VisibleCellBorder, blend: int,
+    has_clip: bol, cx: int, cy: int, cw: int, ch: int, rad: int,
+): non = {
+    if (dw <= 0 or dh <= 0) { return; } else {};
+    var[mut] ry: int = 0;
+    loop (ry < dh) {
+        var dy: int = py + ry;
+        if (dy >= 0 and dy < fb_h and (not has_clip or (dy >= cy and dy < cy + ch))) {
+            var dt: int = ry;
+            var db: int = (dh - 1) - ry;
+            var[mut] rx: int = 0;
+            loop (rx < dw) {
+                var dx: int = px + rx;
+                if (dx >= 0 and dx < fb_w and (not has_clip or (dx >= cx and dx < cx + cw))) {
+                    var dl: int = rx;
+                    var dr: int = (dw - 1) - rx;
+                    var[mut] best_d: int = 1000000;
+                    var[mut] best_rgba: int = 0;
+                    if (sc_edge_hit(dt, rx, b.w_t, b.s_t) and dt < best_d) { best_d = dt; best_rgba = b.rgba_t; } else {};
+                    if (sc_edge_hit(dr, ry, b.w_r, b.s_r) and dr < best_d) { best_d = dr; best_rgba = b.rgba_r; } else {};
+                    if (sc_edge_hit(db, rx, b.w_b, b.s_b) and db < best_d) { best_d = db; best_rgba = b.rgba_b; } else {};
+                    if (sc_edge_hit(dl, ry, b.w_l, b.s_l) and dl < best_d) { best_d = dl; best_rgba = b.rgba_l; } else {};
+                    if (best_d < 1000000) {
+                        var ea0: int = .bit_and(.shr(best_rgba, 24), 255);
+                        var cov: int = cpu_clip_cov_255(dx, dy, has_clip, cx, cy, cw, ch, rad);
+                        var ea: int = (ea0 * cov + 127) / 255;
+                        if (ea > 0) {
+                            rgba_blend_px_mode(buf, fb_w, fb_h, dx, dy, .bit_and(best_rgba, 0xFFFFFF), ea, blend);
+                        } else {};
+                    } else {};
+                } else {};
+                rx = rx + 1;
+            };
+        } else {};
+        ry = ry + 1;
+    };
+    return;
+};
+
+pro rgba_draw_panel_chrome(
+    buf[mut, bor]: vec[u8], fb_w: int, fb_h: int,
+    rp: grid::ResolvedLayerPass,
+): non = {
+    if (rp.backdrop_a > 0) {
+        var ba_u8: int = (rp.backdrop_a * 255 + 50) / 100;
+        rgba_blend_rect_v2(buf, fb_w, fb_h, 0, 0, fb_w, fb_h, rp.backdrop_rgb, ba_u8, 0, false, 0, 0, 0, 0, 0);
+    } else {};
+    var px_i: int = .flt_to_int(rp.panel_x);
+    var py_i: int = .flt_to_int(rp.panel_y);
+    var pw_i: int = .flt_to_int(rp.panel_w + 0.5);
+    var ph_i: int = .flt_to_int(rp.panel_h + 0.5);
+    if (pw_i <= 0 or ph_i <= 0) { return; } else {};
+
+    var hx: flt = .int_to_flt(pw_i) * 0.5;
+    var hy: flt = .int_to_flt(ph_i) * 0.5;
+    var ctr_x: flt = .int_to_flt(px_i) + hx;
+    var ctr_y: flt = .int_to_flt(py_i) + hy;
+    var eff_r: flt = v_min_f(.int_to_flt(rp.radius_px), v_min_f(hx, hy));
+
+    if (rp.shadow_a > 0 and rp.shadow_blur > 0) {
+        var sha_u8: int = (rp.shadow_a * 255 + 50) / 100;
+        var sb_f: flt = .int_to_flt(rp.shadow_blur);
+        var sm: int = rp.shadow_blur + 3;
+        var sx0: int = .max(0, px_i + rp.shadow_dx - sm);
+        var sy0: int = .max(0, py_i + rp.shadow_dy - sm);
+        var sx1: int = .min(fb_w, px_i + pw_i + rp.shadow_dx + sm);
+        var sy1: int = .min(fb_h, py_i + ph_i + rp.shadow_dy + sm);
+        var sdx_f: flt = .int_to_flt(rp.shadow_dx);
+        var sdy_f: flt = .int_to_flt(rp.shadow_dy);
+        var[mut] py: int = sy0;
+        loop (py < sy1) {
+            var[mut] px: int = sx0;
+            loop (px < sx1) {
+                var sd: flt = v_sd_rbox(.int_to_flt(px) + 0.5 - (ctr_x + sdx_f), .int_to_flt(py) + 0.5 - (ctr_y + sdy_f), hx, hy, eff_r);
+                var sh_m: flt = v_smoothstep(sb_f, 0.0 - sb_f * 0.35, sd);
+                var ea: int = .flt_to_int(sh_m * .int_to_flt(sha_u8) + 0.5);
+                if (ea > 0) { rgba_blend_px_mode(buf, fb_w, fb_h, px, py, rp.shadow_rgb, ea, 0); } else {};
+                px = px + 1;
+            };
+            py = py + 1;
+        };
+    } else {};
+
+    // Software box blur over panel region when backdrop_blur > 0.
+    if (rp.backdrop_blur > 0) {
+        var bx0: int = .max(0, px_i);
+        var by0: int = .max(0, py_i);
+        var bx1: int = .min(fb_w, px_i + pw_i);
+        var by1: int = .min(fb_h, py_i + ph_i);
+        var bw: int = bx1 - bx0;
+        var bh: int = by1 - by0;
+        if (bw > 2 and bh > 2) {
+            var rad_b: int = .max(1, .min(12, rp.backdrop_blur / 2));
+            var[mut] snap: vec[int] = {};
+            var[mut] sy: int = by0;
+            loop (sy < by1) {
+                var[mut] sx: int = bx0;
+                loop (sx < bx1) {
+                    var o0: int = (sy * fb_w + sx) * 4;
+                    var r0: int = .widen(buf[o0]);
+                    var g0: int = .widen(buf[o0 + 1]);
+                    var b0: int = .widen(buf[o0 + 2]);
+                    snap.push(.shl(r0, 16) + .shl(g0, 8) + b0);
+                    sx = sx + 1;
+                };
+                sy = sy + 1;
+            };
+            var op_u8: int = (rp.opacity_pct * 255 + 50) / 100;
+            var[mut] y: int = 0;
+            loop (y < bh) {
+                var[mut] x: int = 0;
+                loop (x < bw) {
+                    var cov: int = cpu_clip_cov_255(bx0 + x, by0 + y, true, px_i, py_i, pw_i, ph_i, rp.radius_px);
+                    if (cov > 0) {
+                        var[mut] sr: int = 0;
+                        var[mut] sg: int = 0;
+                        var[mut] sb: int = 0;
+                        var[mut] cnt: int = 0;
+                        var[mut] ky: int = .max(0, y - rad_b);
+                        var ky_end: int = .min(bh - 1, y + rad_b);
+                        loop (ky <= ky_end) {
+                            var[mut] kx: int = .max(0, x - rad_b);
+                            var kx_end: int = .min(bw - 1, x + rad_b);
+                            var krow: int = ky * bw;
+                            loop (kx <= kx_end) {
+                                var p0: int = snap[krow + kx];
+                                sr = sr + .bit_and(.shr(p0, 16), 255);
+                                sg = sg + .bit_and(.shr(p0, 8), 255);
+                                sb = sb + .bit_and(p0, 255);
+                                cnt = cnt + 1;
+                                kx = kx + 2;
+                            };
+                            ky = ky + 2;
+                        };
+                        if (cnt > 0) {
+                            var brgb: int = .shl(sr / cnt, 16) + .shl(sg / cnt, 8) + (sb / cnt);
+                            var ea: int = (op_u8 * cov + 127) / 255;
+                            rgba_blend_px_mode(buf, fb_w, fb_h, bx0 + x, by0 + y, brgb, ea, 0);
+                        } else {};
+                    } else {};
+                    x = x + 1;
+                };
+                y = y + 1;
+            };
+        } else {};
+    } else {};
+
+    if (rp.panel_a > 0) {
+        var pa_u8: int = (rp.panel_a * 255 + 50) / 100;
+        rgba_blend_rect_v2(buf, fb_w, fb_h, px_i, py_i, pw_i, ph_i, rp.panel_bg, pa_u8, rp.blend, true, px_i, py_i, pw_i, ph_i, rp.radius_px);
+    } else {};
+    return;
+};
+
+pro draw_layer_band_rgba(
+    buf[mut, bor]: vec[u8],
+    fb_w: int,
+    fb_h: int,
+    pad: int,
     cw: int,
     ch: int,
     cfg: app::Config,
     screen[bor]: grid::Screen,
-    atlas[bor]: FontAtlas,
+    has_face: bol,
+    face[mut, bor]: pfont::FontFace,
+    bm[bor]: font::BitmapFont,
+    scale_120: int,
+    underlays: bol,
 ): non = {
-    if (not screen.has_visible_layers() and not screen.has_visible_borders()) { return; } else {};
-    var lcells: vec[grid::VisibleLayerCell] = screen.visible_layer_cells(cfg.bold_is_bright, cfg.bold_color);
-    var borders: vec[grid::VisibleCellBorder] = screen.visible_cell_borders(120);
-    var nl: int = .len(lcells);
-    var nb: int = .len(borders);
-    if (nl == 0 and nb == 0) { return; } else {};
-    var reg: vec[vec[int]] = atlas.regular;
-    var bld: vec[vec[int]] = atlas.bold;
-    var bm: font::BitmapFont = atlas.fallback;
-    var[mut] layer: int = 0;
-    loop (layer < grid::MAX_LAYERS) {
-        if (layer > 0) {
-            var[mut] i: int = 0;
-            loop (i < nl) {
-                var lc: grid::VisibleLayerCell = lcells[i];
-                if (lc.layer == layer) {
-                    var px: int = app::cell_x(lc.col, pr.left, cw) + lc.ox;
-                    var py: int = app::cell_y(lc.vis_row, pr.top, ch) + lc.oy;
-                    var base_cell: grid::Cell = screen.cell_at(lc.col, lc.vis_row);
-                    var[mut] eff_bg: int = screen.resolve_cell_bg_blended(base_cell);
-                    if (lc.bg_a_u8 > 0) {
-                        eff_bg = cpu_blend_rgb_u8(lc.bg_rgb, eff_bg, lc.bg_a_u8);
-                        pkms::fill_rect(kms, px, py, cw, ch, eff_bg);
-                    } else {};
-                    if (lc.fg_a_u8 > 0 and lc.cp > 32 and lc.cp != kitty::KITTY_PLACEHOLDER_CP) {
-                        var eff_fg: int = cpu_blend_rgb_u8(lc.fg_rgb, eff_bg, lc.fg_a_u8);
-                        var bold: bol = .bit_and(lc.flags, grid::FLAG_BOLD) != 0;
-                        var alpha: vec[int] = lookup_glyph_vecs([bor]reg, [bor]bld, [bor]bm, cw, ch, lc.cp, bold);
-                        pkms::blit_alpha(kms, px, py, cw, ch, alpha, eff_fg, eff_bg);
-                    } else {};
-                } else {};
-                i = i + 1;
-            };
-        } else {};
-        var[mut] bi: int = 0;
-        loop (bi < nb) {
-            var b: grid::VisibleCellBorder = borders[bi];
-            if (b.layer == layer) {
-                var px: int = app::cell_x(b.col, pr.left, cw);
-                var py: int = app::cell_y(b.vis_row, pr.top, ch);
-                var base_cell: grid::Cell = screen.cell_at(b.col, b.vis_row);
-                var dst_bg: int = screen.resolve_cell_bg_blended(base_cell);
-                if (b.w_t > 0) { kms_draw_border_edge(kms, px, py, cw, .min(b.w_t, ch), true, b.s_t, b.rgba_t, dst_bg); } else {};
-                if (b.w_b > 0) { var bh: int = .min(b.w_b, ch); kms_draw_border_edge(kms, px, py + ch - bh, cw, bh, true, b.s_b, b.rgba_b, dst_bg); } else {};
-                if (b.w_l > 0) { kms_draw_border_edge(kms, px, py, .min(b.w_l, cw), ch, false, b.s_l, b.rgba_l, dst_bg); } else {};
-                if (b.w_r > 0) { var rw: int = .min(b.w_r, cw); kms_draw_border_edge(kms, px + cw - rw, py, rw, ch, false, b.s_r, b.rgba_r, dst_bg); } else {};
+    if (not underlays and screen.has_visible_borders()) {
+        var b0s: vec[grid::VisibleCellBorder] = screen.visible_cell_borders_for(0, 100, false, scale_120);
+        var[mut] bi0: int = 0;
+        loop (bi0 < .len(b0s)) {
+            var b0: grid::VisibleCellBorder = b0s[bi0];
+            rgba_draw_border_v2(buf, fb_w, fb_h, pad + b0.col * cw, pad + b0.vis_row * ch, cw, ch, b0, 0, false, 0, 0, 0, 0, 0);
+            bi0 = bi0 + 1;
+        };
+    } else {};
+    if (not screen.has_visible_layers() and not screen.has_visible_borders() and not screen.has_visible_vectors()) { return; } else {};
+    var[mut] now_ms: int = 0;
+    if (screen.has_active_layer_anims()) { now_ms = std::time::now_ms(); } else {};
+    var passes: vec[grid::ResolvedLayerPass] = screen.resolve_layer_passes(pad, pad, cw, ch, scale_120, now_ms, underlays);
+    var np: int = .len(passes);
+    var[mut] pi: int = 0;
+    loop (pi < np) {
+        var rp: grid::ResolvedLayerPass = passes[pi];
+        rgba_draw_panel_chrome(buf, fb_w, fb_h, rp);
+        var allow_ov: bol = rp.local or rp.has_region or rp.tx_px != 0.0 or rp.ty_px != 0.0 or rp.sx != 1.0 or rp.sy != 1.0;
+        var lcells: vec[grid::VisibleLayerCell] = screen.visible_layer_cells_for(rp.layer, rp.opacity_pct, allow_ov, cfg.bold_is_bright, cfg.bold_color);
+        var eff_cw_f: flt = .int_to_flt(cw) * rp.sx;
+        var eff_ch_f: flt = .int_to_flt(ch) * rp.sy;
+        var cell_dw: int = .max(1, .flt_to_int(eff_cw_f + 0.5));
+        var cell_dh: int = .max(1, .flt_to_int(eff_ch_f + 0.5));
+        var[mut] li: int = 0;
+        loop (li < .len(lcells)) {
+            var lc: grid::VisibleLayerCell = lcells[li];
+            var wide: bol = .bit_and(lc.flags, grid::FLAG_WIDE_LEAD) != 0;
+            var[mut] span: int = 1;
+            if (wide) { span = 2; } else {};
+            var dw: int = cell_dw * span;
+            var px: int = pad + .flt_to_int(rp.tx_px + (.int_to_flt(lc.col) * eff_cw_f) + (.int_to_flt(lc.ox) * rp.sx));
+            var py: int = pad + .flt_to_int(rp.ty_px + (.int_to_flt(lc.vis_row) * eff_ch_f) + (.int_to_flt(lc.oy) * rp.sy));
+            if (lc.bg_a_u8 > 0) {
+                rgba_blend_rect_v2(buf, fb_w, fb_h, px, py, dw, cell_dh, lc.bg_rgb, lc.bg_a_u8, rp.blend, rp.has_clip, rp.clip_x, rp.clip_y, rp.clip_w, rp.clip_h, rp.radius_px);
             } else {};
+            if (lc.fg_a_u8 > 0 and lc.cp > 32 and lc.cp != kitty::KITTY_PLACEHOLDER_CP) {
+                var bold: bol = .bit_and(lc.flags, grid::FLAG_BOLD) != 0;
+                var italic: bol = .bit_and(lc.flags, grid::FLAG_ITALIC) != 0;
+                var[mut] st: int = 0;
+                if (bold) { st = .bit_or(st, 1); } else {};
+                if (italic) { st = .bit_or(st, 2); } else {};
+                if (lc.cluster_id == 0 and sprites::sprite_has(lc.cp)) {
+                    var sp: vec[u8] = sprites::sprite_rasterize_u8(lc.cp, cw, ch);
+                    rgba_blend_glyph_v2(buf, fb_w, fb_h, px, py, dw, cell_dh, cw, ch, [bor]sp, lc.fg_rgb, lc.fg_a_u8, rp.blend, rp.has_clip, rp.clip_x, rp.clip_y, rp.clip_w, rp.clip_h, rp.radius_px);
+                } else if (has_face) {
+                    var gw_r: int = cw * span;
+                    var rr: pfont::RasterResult = pfont::rasterize_cell(face, lc.cp, st, gw_r, ch, wide, false);
+                    if (rr.kind == pfont::GLYPH_MONO and .len(rr.mono) >= gw_r * ch) {
+                        rgba_blend_glyph_v2(buf, fb_w, fb_h, px, py, dw, cell_dh, gw_r, ch, [bor]rr.mono, lc.fg_rgb, lc.fg_a_u8, rp.blend, rp.has_clip, rp.clip_x, rp.clip_y, rp.clip_w, rp.clip_h, rp.radius_px);
+                    } else {};
+                } else {
+                    var ba: vec[int] = bm.glyph_alpha(lc.cp, bold);
+                    var ba8: vec[u8] = ints_to_u8([bor]ba);
+                    rgba_blend_glyph_v2(buf, fb_w, fb_h, px, py, dw, cell_dh, 8, 16, [bor]ba8, lc.fg_rgb, lc.fg_a_u8, rp.blend, rp.has_clip, rp.clip_x, rp.clip_y, rp.clip_w, rp.clip_h, rp.radius_px);
+                };
+            } else {};
+            li = li + 1;
+        };
+        var brds: vec[grid::VisibleCellBorder] = screen.visible_cell_borders_for(rp.layer, rp.opacity_pct, allow_ov, scale_120);
+        var[mut] bi: int = 0;
+        loop (bi < .len(brds)) {
+            var b: grid::VisibleCellBorder = brds[bi];
+            var bpx: int = pad + .flt_to_int(rp.tx_px + (.int_to_flt(b.col) * eff_cw_f));
+            var bpy: int = pad + .flt_to_int(rp.ty_px + (.int_to_flt(b.vis_row) * eff_ch_f));
+            rgba_draw_border_v2(buf, fb_w, fb_h, bpx, bpy, cell_dw, cell_dh, b, rp.blend, rp.has_clip, rp.clip_x, rp.clip_y, rp.clip_w, rp.clip_h, rp.radius_px);
             bi = bi + 1;
         };
-        layer = layer + 1;
+        pi = pi + 1;
     };
     return;
 };
