@@ -1,0 +1,93 @@
+// Unit tests for v0.6.3: OSC 1339 GPU vector/UI primitives & screenshot/selection clipboard actions.
+
+pro[] run_v063_tests(): int = {
+    var[mut] bad: int = 0;
+    var esc: str = .byte_to_str(27);
+    var st: str = esc + "\\";
+
+    // 1. TERM_EXT_OSC advertises 1339:1 and OSC 1339 ask replies with capabilities.
+    var penv: vec[str] = app::pty_env_overrides();
+    var[mut] has_1339_env: bol = false;
+    var[mut] ei: int = 0;
+    loop (ei < .len(penv)) {
+        if (std::strn::contains(penv[ei], "1339:1")) { has_1339_env = true; } else {};
+        ei = ei + 1;
+    };
+    var[mut] s: grid::Screen = grid::new_screen(40, 12, 0xd8dee9, 0x0e1015);
+    s.set_pixel_size(320, 192, 8, 16);
+    s.replies = {};
+    var ask_seq: vec[int] = sbytes(esc + "]1339;ask" + st);
+    s.feed([bor]ask_seq);
+    var ask_rep: str = bstr(s.replies);
+    bad = bad + expect_true(
+        "OSC 1339 advertised in TERM_EXT_OSC and ask replies have;1;...",
+        has_1339_env and std::strn::contains(ask_rep, "]1339;have;1;rect,line,circle,ring,shadow,gradient,hit")
+    );
+
+    // 2. Rect with gradient/shadow/stroke, line, circle, ring, hit upsert, z-ordering, and hit-test.
+    var draw_seq: vec[int] = sbytes(
+        esc + "]1339;rect;id=card;x=2;y=1;w=12;h=4;fill=#1e2433;fill2=#2e3440;fa=90;grad=v;stroke=#7aa2f7;sw=2;r=8;shadow=10;shx=2;shy=4;z=-1;hit=1" + st +
+        esc + "]1339;ring;id=prog;x=16;y=1;w=4;h=4;fill=#3b4252;fa=60;stroke=#9ece6a;sw=4;pct=75;z=2" + st +
+        esc + "]1339;line;id=div;x1=2;y1=6;x2=20;y2=6;stroke=#f7768e;sw=2;z=1" + st +
+        esc + "]1339;circle;id=dot;x=22;y=2;w=2;h=1;fill=#e0af68;z=3;pin=1;hit=1" + st
+    );
+    s.feed([bor]draw_seq);
+    var below = s.visible_vectors(0, 0, 8, 16, true);
+    var above = s.visible_vectors(0, 0, 8, 16, false);
+    var hit_card: str = s.hit_test_vector(24, 24, 0, 0, 8, 16);
+    var hit_dot: str = s.hit_test_vector(22 * 8 + 4, 2 * 16 + 4, 0, 0, 8, 16);
+    var hit_miss: str = s.hit_test_vector(0, 0, 0, 0, 8, 16);
+    bad = bad + expect_true(
+        "OSC 1339 parses rect/ring/line/circle, splits below/above text by z, and hit-tests cleanly",
+        .len(below) == 1 and below[0].id == "card" and below[0].radius == 8 and below[0].shadow_blur == 10
+        and below[0].grad == osc::VEC_GRAD_VERT and .len(above) == 3
+        and above[0].id == "div" and above[1].id == "prog" and above[1].pct == 75 and above[2].id == "dot"
+        and hit_card == "card" and hit_dot == "dot" and .len(hit_miss) == 0
+    );
+
+    // 3. Scroll shifts non-pinned shapes up while preserving pinned shapes; del & clear work; alt-screen isolates.
+    s.scroll_up(0, 11, 2);
+    var above_sc = s.visible_vectors(0, 0, 8, 16, false);
+    var[mut] div_y: int = 0;
+    var[mut] dot_y: int = 0;
+    var[mut] i: int = 0;
+    loop (i < .len(above_sc)) {
+        if (above_sc[i].id == "div") { div_y = above_sc[i].px_y; } else {};
+        if (above_sc[i].id == "dot") { dot_y = above_sc[i].px_y; } else {};
+        i = i + 1;
+    };
+    var del_seq: vec[int] = sbytes(
+        esc + "]1339;del;id=div" + st +
+        esc + "[?1049h" +
+        esc + "]1339;rect;id=altbox;x=0;y=0;w=4;h=2;fill=#ff0000" + st
+    );
+    s.feed([bor]del_seq);
+    var alt_n: int = .len(s.visible_vectors(0, 0, 8, 16, false));
+    var leave_seq: vec[int] = sbytes(esc + "[?1049l");
+    s.feed([bor]leave_seq);
+    var main_after_n: int = .len(s.visible_vectors(0, 0, 8, 16, false));
+    var clr_seq: vec[int] = sbytes(esc + "]1339;clear" + st);
+    s.feed([bor]clr_seq);
+    bad = bad + expect_true(
+        "OSC 1339 scroll shift, pin preservation, del, alt-screen isolation, and clear work",
+        div_y == (4 * 16 + 8) and dot_y == (2 * 16) and alt_n == 1 and main_after_n == 2 and (not s.has_visible_vectors())
+    );
+
+    // 4. Screenshot keybind actions parse cleanly & default ctrl+shift+s is bound.
+    var kb_def: input::KeybindTable = input::compile_keybinds([bor]input::default_keybind_specs());
+    var r_sc1: input::KeybindParseResult = input::parse_keybind_line("ctrl+shift+s=screenshot_clipboard");
+    var r_sc2: input::KeybindParseResult = input::parse_keybind_line("ctrl+alt+s=screenshot_last_command");
+    var[mut] has_def_sc: bol = false;
+    var[mut] ki: int = 0;
+    loop (ki < .len(kb_def.bindings)) {
+        if (kb_def.bindings[ki].action == input::ACT_SCREENSHOT_CLIPBOARD) { has_def_sc = true; } else {};
+        ki = ki + 1;
+    };
+    bad = bad + expect_true(
+        "Screenshot clipboard and last-command keybind actions parse and bind by default",
+        r_sc1.ok and r_sc1.bind.action == input::ACT_SCREENSHOT_CLIPBOARD
+        and r_sc2.ok and r_sc2.bind.action == input::ACT_SCREENSHOT_LAST_CMD
+        and has_def_sc
+    );
+    return bad;
+};

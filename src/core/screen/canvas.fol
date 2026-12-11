@@ -1,0 +1,347 @@
+// OSC 1339 GPU vector primitive storage, scrollback anchoring, visibility resolution, and hit-testing.
+
+con[exp] CANVAS_MAX_SHAPES: int = 512;
+
+typ[exp] CanvasShape: rec = {
+    id: str,
+    kind: int,
+    unit: int,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    ox: int,
+    oy: int,
+    fill_rgb: int,
+    fill_a: int,
+    fill2_rgb: int,
+    fill2_a: int,
+    grad: int,
+    stroke_rgb: int,
+    stroke_a: int,
+    stroke_w: int,
+    radius: int,
+    shadow_blur: int,
+    shadow_rgb: int,
+    shadow_a: int,
+    shadow_dx: int,
+    shadow_dy: int,
+    pct: int,
+    start_deg: int,
+    z: int,
+    pin: bol,
+    hit: bol,
+};
+
+typ[exp] CanvasStore: rec = {
+    shapes: vec[CanvasShape],
+};
+
+typ[exp] VisibleCanvasShape: rec = {
+    id: str,
+    kind: int,
+    px_x: int,
+    px_y: int,
+    px_w: int,
+    px_h: int,
+    fill_rgb: int,
+    fill_a_u8: int,
+    fill2_rgb: int,
+    fill2_a_u8: int,
+    grad: int,
+    stroke_rgb: int,
+    stroke_a_u8: int,
+    stroke_w: int,
+    radius: int,
+    shadow_blur: int,
+    shadow_rgb: int,
+    shadow_a_u8: int,
+    shadow_dx: int,
+    shadow_dy: int,
+    pct: int,
+    start_deg: int,
+    z: int,
+    pin: bol,
+};
+
+fun[exp] new_canvas_store(): CanvasStore = {
+    return { shapes = {} };
+};
+
+fun pct_to_u8(p: int): int = {
+    if (p <= 0) { return 0; } else {};
+    if (p >= 100) { return 255; } else {};
+    return (p * 255 + 50) / 100;
+};
+
+fun (CanvasStore[bor])find_id(id: str): int = {
+    if (.len(id) == 0) { return 0 - 1; } else {};
+    var n: int = .len(self.shapes);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (self.shapes[i].id == id) { return i; } else {};
+        i = i + 1;
+    };
+    return 0 - 1;
+};
+
+pro (CanvasStore[mut, bor])upsert(s: CanvasShape): non = {
+    var idx: int = self.find_id(s.id);
+    if (idx >= 0) {
+        self.shapes[idx] = s;
+        return;
+    } else {};
+    if (.len(self.shapes) >= CANVAS_MAX_SHAPES) {
+        var[mut] next: vec[CanvasShape] = {};
+        var[mut] i: int = 1;
+        loop (i < .len(self.shapes)) { next.push(self.shapes[i]); i = i + 1; };
+        next.push(s);
+        self.shapes = next;
+        return;
+    } else {};
+    self.shapes.push(s);
+    return;
+};
+
+pro (CanvasStore[mut, bor])delete_id(id: str): bol = {
+    var idx: int = self.find_id(id);
+    if (idx < 0) { return false; } else {};
+    var[mut] next: vec[CanvasShape] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(self.shapes)) {
+        if (i != idx) { next.push(self.shapes[i]); } else {};
+        i = i + 1;
+    };
+    self.shapes = next;
+    return true;
+};
+
+pro (CanvasStore[mut, bor])clear_z(has_z: bol, z_target: int): non = {
+    if (not has_z) {
+        self.shapes = {};
+        return;
+    } else {};
+    var[mut] next: vec[CanvasShape] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(self.shapes)) {
+        if (self.shapes[i].z != z_target) { next.push(self.shapes[i]); } else {};
+        i = i + 1;
+    };
+    self.shapes = next;
+    return;
+};
+
+pro (CanvasStore[mut, bor])shift_rows_up(top: int, bot: int, n: int): non = {
+    if (n <= 0 or .len(self.shapes) == 0) { return; } else {};
+    var[mut] next: vec[CanvasShape] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(self.shapes)) {
+        var[mut] sh: CanvasShape = self.shapes[i];
+        if (sh.pin or sh.unit == osc::VEC_UNIT_PX) {
+            next.push(sh);
+        } else {
+            if (sh.kind == osc::VEC_KIND_LINE) {
+                var in_r: bol = (sh.y >= top and sh.y <= bot) or (sh.h >= top and sh.h <= bot);
+                if (in_r) {
+                    sh.y = sh.y - n;
+                    sh.h = sh.h - n;
+                    if (sh.y >= top or sh.h >= top) { next.push(sh); } else {};
+                } else {
+                    next.push(sh);
+                };
+            } else {
+                if (sh.y >= top and sh.y <= bot) {
+                    sh.y = sh.y - n;
+                    if (sh.y + .max(1, sh.h) > top) { next.push(sh); } else {};
+                } else {
+                    next.push(sh);
+                };
+            };
+        };
+        i = i + 1;
+    };
+    self.shapes = next;
+    return;
+};
+
+pro (Screen[mut, bor])apply_osc1339(body: str): non = {
+    var cmd: osc::Osc1339Cmd = osc::parse_osc1339(body);
+    if (cmd.cmd == osc::VEC_CMD_NONE) { return; } else {};
+    if (cmd.cmd == osc::VEC_CMD_ASK) {
+        self.push_reply(osc::format_osc1339_have(self.osc_term_bel));
+        return;
+    } else {};
+    if (cmd.cmd == osc::VEC_CMD_CLEAR) {
+        if (self.in_alt) { self.canvas_alt.clear_z(cmd.has_z, cmd.z); }
+        else { self.canvas_main.clear_z(cmd.has_z, cmd.z); };
+        self.mark_gfx_dirty();
+        return;
+    } else {};
+    if (cmd.cmd == osc::VEC_CMD_DEL) {
+        var[mut] ok: bol = false;
+        if (self.in_alt) { ok = self.canvas_alt.delete_id(cmd.id); }
+        else { ok = self.canvas_main.delete_id(cmd.id); };
+        if (ok) { self.mark_gfx_dirty(); } else {};
+        return;
+    } else {};
+    var sh: CanvasShape = {
+        id = cmd.id, kind = cmd.kind, unit = cmd.unit,
+        x = cmd.x, y = cmd.y, w = cmd.w, h = cmd.h, ox = cmd.ox, oy = cmd.oy,
+        fill_rgb = cmd.fill_rgb, fill_a = cmd.fill_a,
+        fill2_rgb = cmd.fill2_rgb, fill2_a = cmd.fill2_a, grad = cmd.grad,
+        stroke_rgb = cmd.stroke_rgb, stroke_a = cmd.stroke_a, stroke_w = cmd.stroke_w,
+        radius = cmd.radius,
+        shadow_blur = cmd.shadow_blur, shadow_rgb = cmd.shadow_rgb, shadow_a = cmd.shadow_a,
+        shadow_dx = cmd.shadow_dx, shadow_dy = cmd.shadow_dy,
+        pct = cmd.pct, start_deg = cmd.start_deg, z = cmd.z, pin = cmd.pin, hit = cmd.hit,
+    };
+    if (self.in_alt) { self.canvas_alt.upsert(sh); }
+    else { self.canvas_main.upsert(sh); };
+    self.mark_gfx_dirty();
+    return;
+};
+
+pro (Screen[mut, bor])canvas_on_scroll_up(top: int, bot: int, n: int): non = {
+    if (self.in_alt) { self.canvas_alt.shift_rows_up(top, bot, n); }
+    else { self.canvas_main.shift_rows_up(top, bot, n); };
+    return;
+};
+
+pro (Screen[mut, bor])canvas_on_erase_display(mode: int): non = {
+    if (mode != 2) { return; } else {};
+    if (self.in_alt) { self.canvas_alt.clear_z(false, 0); }
+    else { self.canvas_main.clear_z(false, 0); };
+    return;
+};
+
+fun[exp] (Screen[bor])has_visible_vectors(): bol = {
+    if (self.in_alt) { return .len(self.canvas_alt.shapes) > 0; } else {};
+    return .len(self.canvas_main.shapes) > 0;
+};
+
+fun resolve_shape_px(sh: CanvasShape, pad_left: int, pad_top: int, cw: int, ch: int, view_off: int): VisibleCanvasShape = {
+    var[mut] px_x: int = 0;
+    var[mut] px_y: int = 0;
+    var[mut] px_w: int = 0;
+    var[mut] px_h: int = 0;
+    var[mut] row_shift: int = 0;
+    if (not sh.pin) { row_shift = view_off; } else {};
+    if (sh.unit == osc::VEC_UNIT_PX) {
+        px_x = pad_left + sh.x + sh.ox;
+        px_y = pad_top + sh.y + sh.oy + (row_shift * ch);
+        if (sh.kind == osc::VEC_KIND_LINE) {
+            px_w = pad_left + sh.w + sh.ox;
+            px_h = pad_top + sh.h + sh.oy + (row_shift * ch);
+        } else {
+            px_w = sh.w;
+            px_h = sh.h;
+        };
+    } else {
+        if (sh.kind == osc::VEC_KIND_LINE) {
+            px_x = pad_left + (sh.x * cw) + (cw / 2) + sh.ox;
+            px_y = pad_top + ((sh.y + row_shift) * ch) + (ch / 2) + sh.oy;
+            px_w = pad_left + (sh.w * cw) + (cw / 2) + sh.ox;
+            px_h = pad_top + ((sh.h + row_shift) * ch) + (ch / 2) + sh.oy;
+        } else {
+            px_x = pad_left + (sh.x * cw) + sh.ox;
+            px_y = pad_top + ((sh.y + row_shift) * ch) + sh.oy;
+            px_w = sh.w * cw;
+            px_h = sh.h * ch;
+            if (sh.kind == osc::VEC_KIND_RING and px_h <= 0) { px_h = px_w; } else {};
+        };
+    };
+    return {
+        id = sh.id, kind = sh.kind,
+        px_x = px_x, px_y = px_y, px_w = px_w, px_h = px_h,
+        fill_rgb = sh.fill_rgb, fill_a_u8 = pct_to_u8(sh.fill_a),
+        fill2_rgb = sh.fill2_rgb, fill2_a_u8 = pct_to_u8(sh.fill2_a),
+        grad = sh.grad,
+        stroke_rgb = sh.stroke_rgb, stroke_a_u8 = pct_to_u8(sh.stroke_a), stroke_w = sh.stroke_w,
+        radius = sh.radius,
+        shadow_blur = sh.shadow_blur, shadow_rgb = sh.shadow_rgb, shadow_a_u8 = pct_to_u8(sh.shadow_a),
+        shadow_dx = sh.shadow_dx, shadow_dy = sh.shadow_dy,
+        pct = sh.pct, start_deg = sh.start_deg, z = sh.z, pin = sh.pin,
+    };
+};
+
+fun sort_visible_vectors(items_in: vec[VisibleCanvasShape]): vec[VisibleCanvasShape] = {
+    var[mut] items: vec[VisibleCanvasShape] = items_in;
+    var n: int = .len(items);
+    var[mut] i: int = 1;
+    loop (i < n) {
+        var cur: VisibleCanvasShape = items[i];
+        var[mut] j: int = i - 1;
+        loop (j >= 0 and items[j].z > cur.z) {
+            items[j + 1] = items[j];
+            j = j - 1;
+        };
+        items[j + 1] = cur;
+        i = i + 1;
+    };
+    return items;
+};
+
+fun[exp] (Screen[bor])visible_vectors(pad_left: int, pad_top: int, cw: int, ch: int, below_text: bol): vec[VisibleCanvasShape] = {
+    var[mut] out: vec[VisibleCanvasShape] = {};
+    var[mut] vo: int = 0;
+    if (not self.in_alt) { vo = self.view_offset; } else {};
+    if (self.in_alt) {
+        var an: int = .len(self.canvas_alt.shapes);
+        var[mut] i: int = 0;
+        loop (i < an) {
+            var sh: CanvasShape = self.canvas_alt.shapes[i];
+            if (sh.kind != osc::VEC_KIND_HIT and ((below_text and sh.z < 0) or (not below_text and sh.z >= 0))) {
+                out.push(resolve_shape_px(sh, pad_left, pad_top, cw, ch, 0));
+            } else {};
+            i = i + 1;
+        };
+    } else {
+        var mn: int = .len(self.canvas_main.shapes);
+        var[mut] i: int = 0;
+        loop (i < mn) {
+            var sh: CanvasShape = self.canvas_main.shapes[i];
+            if (sh.kind != osc::VEC_KIND_HIT and ((below_text and sh.z < 0) or (not below_text and sh.z >= 0))) {
+                out.push(resolve_shape_px(sh, pad_left, pad_top, cw, ch, vo));
+            } else {};
+            i = i + 1;
+        };
+    };
+    return sort_visible_vectors(out);
+};
+
+fun[exp] (Screen[bor])hit_test_vector(px: int, py: int, pad_left: int, pad_top: int, cw: int, ch: int): str = {
+    var[mut] vo: int = 0;
+    if (not self.in_alt) { vo = self.view_offset; } else {};
+    var[mut] best_id: str = "";
+    var[mut] best_z: int = 0 - 2147483647;
+    if (self.in_alt) {
+        var an: int = .len(self.canvas_alt.shapes);
+        var[mut] i: int = 0;
+        loop (i < an) {
+            var sh: CanvasShape = self.canvas_alt.shapes[i];
+            if (sh.hit and .len(sh.id) > 0) {
+                var r: VisibleCanvasShape = resolve_shape_px(sh, pad_left, pad_top, cw, ch, 0);
+                if (px >= r.px_x and px < r.px_x + r.px_w and py >= r.px_y and py < r.px_y + r.px_h and r.z >= best_z) {
+                    best_z = r.z;
+                    best_id = sh.id;
+                } else {};
+            } else {};
+            i = i + 1;
+        };
+    } else {
+        var mn: int = .len(self.canvas_main.shapes);
+        var[mut] i: int = 0;
+        loop (i < mn) {
+            var sh: CanvasShape = self.canvas_main.shapes[i];
+            if (sh.hit and .len(sh.id) > 0) {
+                var r: VisibleCanvasShape = resolve_shape_px(sh, pad_left, pad_top, cw, ch, vo);
+                if (px >= r.px_x and px < r.px_x + r.px_w and py >= r.px_y and py < r.px_y + r.px_h and r.z >= best_z) {
+                    best_z = r.z;
+                    best_id = sh.id;
+                } else {};
+            } else {};
+            i = i + 1;
+        };
+    };
+    return best_id;
+};

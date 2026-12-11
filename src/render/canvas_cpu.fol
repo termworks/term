@@ -1,0 +1,196 @@
+// Software SDF rasterizer for OSC 1339 vector/UI primitives (screenshot, Wayland SHM, KMS).
+
+fun v_min_f(a: flt, b: flt): flt = { if (a < b) { return a; } else {}; return b; };
+fun v_max_f(a: flt, b: flt): flt = { if (a > b) { return a; } else {}; return b; };
+
+fun v_clamp01(x: flt): flt = {
+    if (x <= 0.0) { return 0.0; } else {};
+    if (x >= 1.0) { return 1.0; } else {};
+    return x;
+};
+
+fun v_smoothstep(e0: flt, e1: flt, x: flt): flt = {
+    var t: flt = v_clamp01((x - e0) / (e1 - e0));
+    return t * t * (3.0 - 2.0 * t);
+};
+
+fun v_sd_rbox(px: flt, py: flt, bx: flt, by: flt, r: flt): flt = {
+    var ax: flt = px;
+    if (ax < 0.0) { ax = 0.0 - ax; } else {};
+    var ay: flt = py;
+    if (ay < 0.0) { ay = 0.0 - ay; } else {};
+    var qx: flt = ax - bx + r;
+    var qy: flt = ay - by + r;
+    var mx: flt = qx;
+    if (mx < 0.0) { mx = 0.0; } else {};
+    var my: flt = qy;
+    if (my < 0.0) { my = 0.0; } else {};
+    var inner: flt = qx;
+    if (qy > inner) { inner = qy; } else {};
+    if (inner > 0.0) { inner = 0.0; } else {};
+    return inner + .sqrt(mx * mx + my * my) - r;
+};
+
+fun v_sd_seg(px: flt, py: flt, ax: flt, ay: flt, bx: flt, by: flt): flt = {
+    var pax: flt = px - ax;
+    var pay: flt = py - ay;
+    var bax: flt = bx - ax;
+    var bay: flt = by - ay;
+    var d2: flt = bax * bax + bay * bay;
+    var[mut] h: flt = 0.0;
+    if (d2 > 0.0001) { h = v_clamp01((pax * bax + pay * bay) / d2); } else {};
+    var dx: flt = pax - bax * h;
+    var dy: flt = pay - bay * h;
+    return .sqrt(dx * dx + dy * dy);
+};
+
+fun v_lerp_rgb(c1: int, c2: int, t: flt): int = {
+    var r1: flt = .int_to_flt(.bit_and(.shr(c1, 16), 255));
+    var g1: flt = .int_to_flt(.bit_and(.shr(c1, 8), 255));
+    var b1: flt = .int_to_flt(.bit_and(c1, 255));
+    var r2: flt = .int_to_flt(.bit_and(.shr(c2, 16), 255));
+    var g2: flt = .int_to_flt(.bit_and(.shr(c2, 8), 255));
+    var b2: flt = .int_to_flt(.bit_and(c2, 255));
+    var r: int = .min(255, .max(0, .flt_to_int(r1 + (r2 - r1) * t + 0.5)));
+    var g: int = .min(255, .max(0, .flt_to_int(g1 + (g2 - g1) * t + 0.5)));
+    var b: int = .min(255, .max(0, .flt_to_int(b1 + (b2 - b1) * t + 0.5)));
+    return .shl(r, 16) + .shl(g, 8) + b;
+};
+
+fun v_atan2_deg(dy: flt, dx: flt): flt = {
+    // Accurate atan2 approximation in degrees via octant polynomial.
+    var ax: flt = dx;
+    if (ax < 0.0) { ax = 0.0 - ax; } else {};
+    var ay: flt = dy;
+    if (ay < 0.0) { ay = 0.0 - ay; } else {};
+    if (ax < 0.00001 and ay < 0.00001) { return 0.0; } else {};
+    var[mut] a: flt = 0.0;
+    if (ax >= ay) {
+        var z: flt = ay / ax;
+        a = (z * (45.0 - (z - 1.0) * (14.0 + 3.83 * z)));
+    } else {
+        var z: flt = ax / ay;
+        a = 90.0 - (z * (45.0 - (z - 1.0) * (14.0 + 3.83 * z)));
+    };
+    if (dx < 0.0) { a = 180.0 - a; } else {};
+    if (dy < 0.0) { a = 0.0 - a; } else {};
+    return a;
+};
+
+pro draw_vectors_rgba(
+    buf[mut, bor]: vec[u8],
+    fb_w: int,
+    fb_h: int,
+    pad_left: int,
+    pad_top: int,
+    cw: int,
+    ch: int,
+    screen[bor]: grid::Screen,
+    below_text: bol,
+): non = {
+    if (not screen.has_visible_vectors()) { return; } else {};
+    var vecs: vec[grid::VisibleCanvasShape] = screen.visible_vectors(pad_left, pad_top, cw, ch, below_text);
+    var n: int = .len(vecs);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var s: grid::VisibleCanvasShape = vecs[i];
+        var[mut] x0: int = s.px_x;
+        var[mut] y0: int = s.px_y;
+        var[mut] x1: int = s.px_x + s.px_w;
+        var[mut] y1: int = s.px_y + s.px_h;
+        if (s.kind == osc::VEC_KIND_LINE) {
+            var pad_l: int = .max(2, s.stroke_w + 2);
+            x0 = .min(s.px_x, s.px_w) - pad_l;
+            y0 = .min(s.px_y, s.px_h) - pad_l;
+            x1 = .max(s.px_x, s.px_w) + pad_l;
+            y1 = .max(s.px_y, s.px_h) + pad_l;
+        } else {
+            var shm: int = s.shadow_blur + 3;
+            x0 = .min(s.px_x - 2, s.px_x + s.shadow_dx - shm);
+            y0 = .min(s.px_y - 2, s.px_y + s.shadow_dy - shm);
+            x1 = .max(s.px_x + s.px_w + 2, s.px_x + s.px_w + s.shadow_dx + shm);
+            y1 = .max(s.px_y + s.px_h + 2, s.px_y + s.px_h + s.shadow_dy + shm);
+        };
+        x0 = .max(0, x0);
+        y0 = .max(0, y0);
+        x1 = .min(fb_w, x1);
+        y1 = .min(fb_h, y1);
+        var half_w: flt = .int_to_flt(s.px_w) * 0.5;
+        var half_h: flt = .int_to_flt(s.px_h) * 0.5;
+        var cx: flt = .int_to_flt(s.px_x) + half_w;
+        var cy: flt = .int_to_flt(s.px_y) + half_h;
+        var min_h: flt = v_min_f(half_w, half_h);
+        var[mut] eff_r: flt = v_min_f(.int_to_flt(s.radius), min_h);
+        if (s.kind == osc::VEC_KIND_CIRCLE) { eff_r = min_h; } else {};
+        var sw_f: flt = .int_to_flt(s.stroke_w);
+        var sb_f: flt = .int_to_flt(s.shadow_blur);
+        var[mut] py: int = y0;
+        loop (py < y1) {
+            var pfy: flt = .int_to_flt(py) + 0.5;
+            var[mut] px: int = x0;
+            loop (px < x1) {
+                var pfx: flt = .int_to_flt(px) + 0.5;
+                if (s.kind == osc::VEC_KIND_LINE) {
+                    var d: flt = v_sd_seg(pfx, pfy, .int_to_flt(s.px_x), .int_to_flt(s.px_y), .int_to_flt(s.px_w), .int_to_flt(s.px_h)) - v_max_f(0.5, sw_f * 0.5);
+                    var a: int = .flt_to_int(v_smoothstep(0.6, 0.0 - 0.6, d) * .int_to_flt(s.stroke_a_u8) + 0.5);
+                    if (a > 0) { rgba_blend_px(buf, fb_w, fb_h, px, py, s.stroke_rgb, a); } else {};
+                } else if (s.kind == osc::VEC_KIND_RING) {
+                    var dx: flt = pfx - cx;
+                    var dy: flt = pfy - cy;
+                    var th: flt = v_max_f(1.0, sw_f);
+                    var dist: flt = .sqrt(dx * dx + dy * dy);
+                    var diff: flt = dist - (min_h - th * 0.5);
+                    if (diff < 0.0) { diff = 0.0 - diff; } else {};
+                    var rmask: flt = v_smoothstep(0.6, 0.0 - 0.6, diff - th * 0.5);
+                    if (rmask > 0.0) {
+                        if (s.fill_a_u8 > 0) {
+                            var ta: int = .flt_to_int(rmask * .int_to_flt(s.fill_a_u8) + 0.5);
+                            if (ta > 0) { rgba_blend_px(buf, fb_w, fb_h, px, py, s.fill_rgb, ta); } else {};
+                        } else {};
+                        if (s.pct > 0 and s.stroke_a_u8 > 0) {
+                            var[mut] rel: flt = v_atan2_deg(dy, dx) - .int_to_flt(s.start_deg);
+                            loop (rel < 0.0) { rel = rel + 360.0; };
+                            loop (rel >= 360.0) { rel = rel - 360.0; };
+                            if (s.pct >= 100 or rel <= .int_to_flt(s.pct) * 3.6) {
+                                var sa: int = .flt_to_int(rmask * .int_to_flt(s.stroke_a_u8) + 0.5);
+                                if (sa > 0) { rgba_blend_px(buf, fb_w, fb_h, px, py, s.stroke_rgb, sa); } else {};
+                            } else {};
+                        } else {};
+                    } else {};
+                } else {
+                    if (s.shadow_blur > 0 and s.shadow_a_u8 > 0) {
+                        var sd: flt = v_sd_rbox(pfx - (cx + .int_to_flt(s.shadow_dx)), pfy - (cy + .int_to_flt(s.shadow_dy)), half_w, half_h, eff_r);
+                        var sha: int = .flt_to_int(v_smoothstep(sb_f, 0.0 - sb_f * 0.35, sd) * .int_to_flt(s.shadow_a_u8) + 0.5);
+                        if (sha > 0) { rgba_blend_px(buf, fb_w, fb_h, px, py, s.shadow_rgb, sha); } else {};
+                    } else {};
+                    var d: flt = v_sd_rbox(pfx - cx, pfy - cy, half_w, half_h, eff_r);
+                    var fmask: flt = v_smoothstep(0.55, 0.0 - 0.55, d);
+                    if (fmask > 0.0) {
+                        var[mut] fcol: int = s.fill_rgb;
+                        var[mut] fa_base: flt = .int_to_flt(s.fill_a_u8);
+                        if (s.grad == osc::VEC_GRAD_VERT) {
+                            var t: flt = v_clamp01((pfy - .int_to_flt(s.px_y)) / v_max_f(1.0, .int_to_flt(s.px_h)));
+                            fcol = v_lerp_rgb(s.fill_rgb, s.fill2_rgb, t);
+                            fa_base = fa_base + (.int_to_flt(s.fill2_a_u8) - fa_base) * t;
+                        } else if (s.grad == osc::VEC_GRAD_HORIZ) {
+                            var t: flt = v_clamp01((pfx - .int_to_flt(s.px_x)) / v_max_f(1.0, .int_to_flt(s.px_w)));
+                            fcol = v_lerp_rgb(s.fill_rgb, s.fill2_rgb, t);
+                            fa_base = fa_base + (.int_to_flt(s.fill2_a_u8) - fa_base) * t;
+                        } else {};
+                        var fa: int = .flt_to_int(fmask * fa_base + 0.5);
+                        if (fa > 0) { rgba_blend_px(buf, fb_w, fb_h, px, py, fcol, fa); } else {};
+                        if (s.stroke_w > 0 and s.stroke_a_u8 > 0) {
+                            var smask: flt = fmask * v_smoothstep(0.0 - sw_f - 0.55, 0.0 - sw_f + 0.55, d);
+                            var sa: int = .flt_to_int(smask * .int_to_flt(s.stroke_a_u8) + 0.5);
+                            if (sa > 0) { rgba_blend_px(buf, fb_w, fb_h, px, py, s.stroke_rgb, sa); } else {};
+                        } else {};
+                    } else {};
+                };
+                px = px + 1;
+            };
+            py = py + 1;
+        };
+        i = i + 1;
+    };
+    return;
+};
