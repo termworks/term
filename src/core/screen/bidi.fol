@@ -1,0 +1,493 @@
+// UAX #9 Unicode Bidirectional Algorithm (fast-path O(N) on LTR/ASCII rows, full RTL/isolate/bracket reorder).
+
+con BIDI_L: int = 0;
+con BIDI_R: int = 1;
+con BIDI_AL: int = 2;
+con BIDI_EN: int = 3;
+con BIDI_AN: int = 4;
+con BIDI_ES: int = 5;
+con BIDI_ET: int = 6;
+con BIDI_CS: int = 7;
+con BIDI_WS: int = 8;
+con BIDI_ON: int = 9;
+con BIDI_LRI: int = 10;
+con BIDI_RLI: int = 11;
+con BIDI_FSI: int = 12;
+con BIDI_PDI: int = 13;
+con BIDI_LRO: int = 14;
+con BIDI_RLO: int = 15;
+con BIDI_LRE: int = 16;
+con BIDI_RLE: int = 17;
+con BIDI_PDF: int = 18;
+con BIDI_BN: int = 19;
+
+typ[exp] BidiRowMap: rec = {
+    active: bol,
+    para_rtl: bol,
+    vis_to_log: vec[int],
+    mirror: vec[int],
+};
+
+fun bidi_is_rtl_or_ctrl(cp: int): bol = {
+    if (cp < 0x0590) { return false; } else {};
+    if (cp <= 0x08FF) { return true; } else {};
+    if (cp == 0x200F or (cp >= 0x202A and cp <= 0x202E) or (cp >= 0x2066 and cp <= 0x2069)) { return true; } else {};
+    if (cp >= 0xFB1D and cp <= 0xFEFF) { return true; } else {};
+    return false;
+};
+
+fun[exp] bidi_mirror_cp(cp: int): int = {
+    if (cp == 40) { return 41; } else {};
+    if (cp == 41) { return 40; } else {};
+    if (cp == 91) { return 93; } else {};
+    if (cp == 93) { return 91; } else {};
+    if (cp == 123) { return 125; } else {};
+    if (cp == 125) { return 123; } else {};
+    if (cp == 60) { return 62; } else {};
+    if (cp == 62) { return 60; } else {};
+    if (cp == 0x00AB) { return 0x00BB; } else {};
+    if (cp == 0x00BB) { return 0x00AB; } else {};
+    if (cp == 0x2039) { return 0x203A; } else {};
+    if (cp == 0x203A) { return 0x2039; } else {};
+    return cp;
+};
+
+fun bidi_class(cp: int): int = {
+    if (cp == 32 or cp == 9 or cp == 12) { return BIDI_WS; } else {};
+    if (cp >= 48 and cp <= 57) { return BIDI_EN; } else {};
+    if (cp == 43 or cp == 45) { return BIDI_ES; } else {};
+    if (cp == 35 or cp == 36 or cp == 37) { return BIDI_ET; } else {};
+    if (cp == 44 or cp == 46 or cp == 47 or cp == 58) { return BIDI_CS; } else {};
+    if ((cp >= 65 and cp <= 90) or (cp >= 97 and cp <= 122)) { return BIDI_L; } else {};
+    if (cp < 128) { return BIDI_ON; } else {};
+    if (cp == 0x200E) { return BIDI_L; } else {};
+    if (cp == 0x200F) { return BIDI_R; } else {};
+    if (cp == 0x061C) { return BIDI_AL; } else {};
+    if (cp == 0x2066) { return BIDI_LRI; } else {};
+    if (cp == 0x2067) { return BIDI_RLI; } else {};
+    if (cp == 0x2068) { return BIDI_FSI; } else {};
+    if (cp == 0x2069) { return BIDI_PDI; } else {};
+    if (cp == 0x202A) { return BIDI_LRE; } else {};
+    if (cp == 0x202B) { return BIDI_RLE; } else {};
+    if (cp == 0x202C) { return BIDI_PDF; } else {};
+    if (cp == 0x202D) { return BIDI_LRO; } else {};
+    if (cp == 0x202E) { return BIDI_RLO; } else {};
+    if ((cp >= 0x0660 and cp <= 0x0669) or (cp >= 0x06F0 and cp <= 0x06F9)) { return BIDI_AN; } else {};
+    if ((cp >= 0x0590 and cp <= 0x05FF) or (cp >= 0xFB1D and cp <= 0xFB4F)) { return BIDI_R; } else {};
+    if ((cp >= 0x0600 and cp <= 0x06FF) or (cp >= 0x0750 and cp <= 0x077F) or (cp >= 0x08A0 and cp <= 0x08FF)
+        or (cp >= 0xFB50 and cp <= 0xFDFF) or (cp >= 0xFE70 and cp <= 0xFEFF)) { return BIDI_AL; } else {};
+    return BIDI_L;
+};
+
+fun bidi_first_strong(classes[bor]: vec[int], start: int, stop: int): int = {
+    var[mut] iso_depth: int = 0;
+    var[mut] i: int = start;
+    loop (i < stop) {
+        var cl: int = classes[i];
+        if (cl == BIDI_LRI or cl == BIDI_RLI or cl == BIDI_FSI) {
+            iso_depth = iso_depth + 1;
+        } else if (cl == BIDI_PDI) {
+            if (iso_depth > 0) { iso_depth = iso_depth - 1; } else { break; };
+        } else if (iso_depth == 0) {
+            if (cl == BIDI_L) { return 0; } else {};
+            if (cl == BIDI_R or cl == BIDI_AL) { return 1; } else {};
+        } else {};
+        i = i + 1;
+    };
+    return 0;
+};
+
+fun bidi_open_bracket_close(cp: int): int = {
+    if (cp == 40) { return 41; } else {};
+    if (cp == 91) { return 93; } else {};
+    if (cp == 123) { return 125; } else {};
+    if (cp == 60) { return 62; } else {};
+    return 0;
+};
+
+fun bidi_is_close_bracket(cp: int): bol = {
+    return cp == 41 or cp == 93 or cp == 125 or cp == 62;
+};
+
+fun bidi_n0_strong(cl: int): int = {
+    if (cl == BIDI_L) { return BIDI_L; } else {};
+    if (cl == BIDI_R or cl == BIDI_EN or cl == BIDI_AN) { return BIDI_R; } else {};
+    return 0 - 1;
+};
+
+fun[exp] bidi_reorder_cps(cps[bor]: vec[int]): BidiRowMap = {
+    var n: int = .len(cps);
+    var[mut] has_rtl: bol = false;
+    var[mut] si: int = 0;
+    loop (si < n) {
+        if (bidi_is_rtl_or_ctrl(cps[si])) { has_rtl = true; break; } else {};
+        si = si + 1;
+    };
+    if (not has_rtl) {
+        return { active = false, para_rtl = false, vis_to_log = {}, mirror = {} };
+    } else {};
+
+    var[mut] orig: vec[int] = {};
+    var[mut] cls: vec[int] = {};
+    orig.reserve(n);
+    cls.reserve(n);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var c: int = bidi_class(cps[i]);
+        orig.push(c);
+        cls.push(c);
+        i = i + 1;
+    };
+
+    // P2/P3: Paragraph embedding level from first strong character.
+    var para_level: int = bidi_first_strong([bor]cls, 0, n);
+    var[mut] levels: vec[int] = {};
+    levels.reserve(n);
+
+    // X1-X8: Explicit embeddings, overrides, and directional isolates.
+    var[mut] st_lvl: vec[int] = { para_level };
+    var[mut] st_ovr: vec[int] = { 0 }; // 0=neutral, 1=L, 2=R
+    var[mut] st_iso: vec[int] = { 0 };
+    i = 0;
+    loop (i < n) {
+        var top: int = .len(st_lvl) - 1;
+        var cur_lvl: int = st_lvl[top];
+        var cur_ovr: int = st_ovr[top];
+        var c: int = cls[i];
+        if (c == BIDI_RLE or c == BIDI_LRE or c == BIDI_RLO or c == BIDI_LRO) {
+            var[mut] nlvl: int = cur_lvl + 1;
+            if (c == BIDI_RLE or c == BIDI_RLO) {
+                if ((nlvl % 2) == 0) { nlvl = nlvl + 1; } else {};
+            } else {
+                if ((nlvl % 2) != 0) { nlvl = nlvl + 1; } else {};
+            };
+            if (nlvl <= 125) {
+                st_lvl.push(nlvl);
+                if (c == BIDI_LRO) { st_ovr.push(1); } else if (c == BIDI_RLO) { st_ovr.push(2); } else { st_ovr.push(0); };
+                st_iso.push(0);
+            } else {};
+            levels.push(cur_lvl);
+            cls[i] = BIDI_BN;
+        } else if (c == BIDI_PDF) {
+            if (.len(st_lvl) > 1 and st_iso[top] == 0) {
+                st_lvl.pop(); st_ovr.pop(); st_iso.pop();
+            } else {};
+            levels.push(st_lvl[.len(st_lvl) - 1]);
+            cls[i] = BIDI_BN;
+        } else if (c == BIDI_LRI or c == BIDI_RLI or c == BIDI_FSI) {
+            levels.push(cur_lvl);
+            if (cur_ovr == 1) { cls[i] = BIDI_L; } else if (cur_ovr == 2) { cls[i] = BIDI_R; } else { cls[i] = BIDI_ON; };
+            var[mut] want_r: bol = c == BIDI_RLI;
+            if (c == BIDI_FSI) { want_r = bidi_first_strong([bor]orig, i + 1, n) == 1; } else {};
+            var[mut] nlvl: int = cur_lvl + 1;
+            if (want_r) {
+                if ((nlvl % 2) == 0) { nlvl = nlvl + 1; } else {};
+            } else {
+                if ((nlvl % 2) != 0) { nlvl = nlvl + 1; } else {};
+            };
+            if (nlvl <= 125) {
+                st_lvl.push(nlvl);
+                st_ovr.push(0);
+                st_iso.push(1);
+            } else {};
+        } else if (c == BIDI_PDI) {
+            loop (.len(st_lvl) > 1 and st_iso[.len(st_iso) - 1] == 0) {
+                st_lvl.pop(); st_ovr.pop(); st_iso.pop();
+            };
+            if (.len(st_lvl) > 1 and st_iso[.len(st_iso) - 1] == 1) {
+                st_lvl.pop(); st_ovr.pop(); st_iso.pop();
+            } else {};
+            levels.push(st_lvl[.len(st_lvl) - 1]);
+            cls[i] = BIDI_ON;
+        } else {
+            levels.push(cur_lvl);
+            if (cur_ovr == 1) { cls[i] = BIDI_L; } else if (cur_ovr == 2) { cls[i] = BIDI_R; } else {};
+        };
+        i = i + 1;
+    };
+
+    // W2/W3/W4/W5/W6/W7: Weak types resolution.
+    var[mut] last_strong: int = BIDI_L;
+    if ((para_level % 2) != 0) { last_strong = BIDI_R; } else {};
+    i = 0;
+    loop (i < n) {
+        var c: int = cls[i];
+        if (c == BIDI_L or c == BIDI_R or c == BIDI_AL) {
+            last_strong = c;
+            if (c == BIDI_AL) { cls[i] = BIDI_R; } else {};
+        } else if (c == BIDI_EN and last_strong == BIDI_AL) {
+            cls[i] = BIDI_AN;
+        } else {};
+        i = i + 1;
+    };
+
+    // W4: single ES between EN, single CS between EN/AN.
+    i = 1;
+    loop (i + 1 < n) {
+        if (cls[i] == BIDI_ES and cls[i - 1] == BIDI_EN and cls[i + 1] == BIDI_EN) {
+            cls[i] = BIDI_EN;
+        } else if (cls[i] == BIDI_CS) {
+            if (cls[i - 1] == BIDI_EN and cls[i + 1] == BIDI_EN) { cls[i] = BIDI_EN; }
+            else if (cls[i - 1] == BIDI_AN and cls[i + 1] == BIDI_AN) { cls[i] = BIDI_AN; }
+            else {};
+        } else {};
+        i = i + 1;
+    };
+
+    // W5/W6: ET adjacent to EN becomes EN; remaining ES/ET/CS become ON.
+    i = 0;
+    loop (i < n) {
+        if (cls[i] == BIDI_ET) {
+            var[mut] adj_en: bol = (i > 0 and cls[i - 1] == BIDI_EN);
+            var[mut] k: int = i;
+            loop (k < n and cls[k] == BIDI_ET) { k = k + 1; };
+            if (k < n and cls[k] == BIDI_EN) { adj_en = true; } else {};
+            if (adj_en) {
+                var[mut] j: int = i;
+                loop (j < k) { cls[j] = BIDI_EN; j = j + 1; };
+            } else {};
+            i = k;
+        } else {
+            i = i + 1;
+        };
+    };
+    i = 0;
+    loop (i < n) {
+        if (cls[i] == BIDI_ES or cls[i] == BIDI_ET or cls[i] == BIDI_CS) { cls[i] = BIDI_ON; } else {};
+        i = i + 1;
+    };
+
+    // W7: EN following strong L becomes L.
+    var[mut] ls7: int = BIDI_L;
+    if ((para_level % 2) != 0) { ls7 = BIDI_R; } else {};
+    i = 0;
+    loop (i < n) {
+        if (cls[i] == BIDI_L or cls[i] == BIDI_R) { ls7 = cls[i]; }
+        else if (cls[i] == BIDI_EN and ls7 == BIDI_L) { cls[i] = BIDI_L; }
+        else {};
+        i = i + 1;
+    };
+
+    // N0: Paired bracket resolution (BD16).
+    var[mut] brk_stk_idx: vec[int] = {};
+    var[mut] brk_stk_exp: vec[int] = {};
+    var[mut] pair_o: vec[int] = {};
+    var[mut] pair_c: vec[int] = {};
+    i = 0;
+    loop (i < n) {
+        if (cls[i] == BIDI_ON) {
+            var close_cp: int = bidi_open_bracket_close(cps[i]);
+            if (close_cp != 0) {
+                if (.len(brk_stk_idx) < 63) {
+                    brk_stk_idx.push(i);
+                    brk_stk_exp.push(close_cp);
+                } else {};
+            } else if (bidi_is_close_bracket(cps[i])) {
+                var[mut] sp: int = .len(brk_stk_idx) - 1;
+                loop (sp >= 0) {
+                    if (brk_stk_exp[sp] == cps[i] and levels[brk_stk_idx[sp]] == levels[i]) {
+                        pair_o.push(brk_stk_idx[sp]);
+                        pair_c.push(i);
+                        loop (.len(brk_stk_idx) > sp) {
+                            brk_stk_idx.pop();
+                            brk_stk_exp.pop();
+                        };
+                        break;
+                    } else {};
+                    sp = sp - 1;
+                };
+            } else {};
+        } else {};
+        i = i + 1;
+    };
+    var pcnt: int = .len(pair_o);
+    var[mut] pi: int = 0;
+    loop (pi < pcnt) {
+        var oi: int = pair_o[pi];
+        var ci: int = pair_c[pi];
+        var rl: int = levels[oi];
+        var[mut] emb: int = BIDI_L;
+        if ((rl % 2) != 0) { emb = BIDI_R; } else {};
+        var[mut] has_emb: bol = false;
+        var[mut] has_opp: bol = false;
+        var[mut] k: int = oi + 1;
+        loop (k < ci) {
+            var st: int = bidi_n0_strong(cls[k]);
+            if (st == emb) { has_emb = true; }
+            else if (st >= 0) { has_opp = true; }
+            else {};
+            k = k + 1;
+        };
+        if (has_emb) {
+            cls[oi] = emb;
+            cls[ci] = emb;
+        } else if (has_opp) {
+            var[mut] ctx_t: int = emb;
+            var[mut] p: int = oi - 1;
+            loop (p >= 0 and levels[p] == rl) {
+                var st: int = bidi_n0_strong(cls[p]);
+                if (st >= 0) { ctx_t = st; break; } else {};
+                p = p - 1;
+            };
+            cls[oi] = ctx_t;
+            cls[ci] = ctx_t;
+        } else {};
+        pi = pi + 1;
+    };
+
+    // N1/N2: Resolve neutral runs (ON, WS, BN) to surrounding strong type or embedding direction.
+    i = 0;
+    loop (i < n) {
+        if (cls[i] == BIDI_ON or cls[i] == BIDI_WS or cls[i] == BIDI_BN) {
+            var run_s: int = i;
+            var rl: int = levels[i];
+            loop (i < n and levels[i] == rl and (cls[i] == BIDI_ON or cls[i] == BIDI_WS or cls[i] == BIDI_BN)) {
+                i = i + 1;
+            };
+            var run_e: int = i;
+            var[mut] emb: int = BIDI_L;
+            if ((rl % 2) != 0) { emb = BIDI_R; } else {};
+            var[mut] prev_t: int = emb;
+            if (run_s > 0 and levels[run_s - 1] == rl) {
+                var pt: int = cls[run_s - 1];
+                if (pt == BIDI_L) { prev_t = BIDI_L; }
+                else if (pt == BIDI_R or pt == BIDI_EN or pt == BIDI_AN) { prev_t = BIDI_R; }
+                else {};
+            } else {};
+            var[mut] next_t: int = emb;
+            if (run_e < n and levels[run_e] == rl) {
+                var nt: int = cls[run_e];
+                if (nt == BIDI_L) { next_t = BIDI_L; }
+                else if (nt == BIDI_R or nt == BIDI_EN or nt == BIDI_AN) { next_t = BIDI_R; }
+                else {};
+            } else {};
+            var[mut] resolved: int = emb;
+            if (prev_t == next_t) { resolved = prev_t; } else {};
+            var[mut] k: int = run_s;
+            loop (k < run_e) { cls[k] = resolved; k = k + 1; };
+        } else {
+            i = i + 1;
+        };
+    };
+
+    // I1/I2: Implicit levels.
+    var[mut] max_lvl: int = para_level;
+    i = 0;
+    loop (i < n) {
+        var lvl: int = levels[i];
+        var c: int = cls[i];
+        if ((lvl % 2) == 0) {
+            if (c == BIDI_R) { lvl = lvl + 1; }
+            else if (c == BIDI_AN or c == BIDI_EN) { lvl = lvl + 2; }
+            else {};
+        } else {
+            if (c == BIDI_L or c == BIDI_EN or c == BIDI_AN) { lvl = lvl + 1; } else {};
+        };
+        levels[i] = lvl;
+        if (lvl > max_lvl) { max_lvl = lvl; } else {};
+        i = i + 1;
+    };
+
+    // L1: Reset trailing whitespace / BN to paragraph embedding level.
+    var[mut] ti: int = n - 1;
+    loop (ti >= 0 and (orig[ti] == BIDI_WS or orig[ti] == BIDI_BN or orig[ti] == BIDI_LRI or orig[ti] == BIDI_RLI or orig[ti] == BIDI_FSI or orig[ti] == BIDI_PDI)) {
+        levels[ti] = para_level;
+        ti = ti - 1;
+    };
+
+    // L2: Reverse contiguous spans for each level from max_lvl down to 1.
+    var[mut] order: vec[int] = {};
+    order.reserve(n);
+    i = 0;
+    loop (i < n) { order.push(i); i = i + 1; };
+
+    var[mut] cur_l: int = max_lvl;
+    loop (cur_l >= 1) {
+        var[mut] p: int = 0;
+        loop (p < n) {
+            if (levels[order[p]] >= cur_l) {
+                var s: int = p;
+                loop (p < n and levels[order[p]] >= cur_l) { p = p + 1; };
+                var[mut] a: int = s;
+                var[mut] b: int = p - 1;
+                loop (a < b) {
+                    var tmp: int = order[a];
+                    order[a] = order[b];
+                    order[b] = tmp;
+                    a = a + 1;
+                    b = b - 1;
+                };
+            } else {
+                p = p + 1;
+            };
+        };
+        cur_l = cur_l - 1;
+    };
+
+    // L4: Mark visual positions needing bracket mirroring (odd resolved level).
+    var[mut] mirror: vec[int] = {};
+    mirror.reserve(n);
+    i = 0;
+    loop (i < n) {
+        var lc: int = order[i];
+        if ((levels[lc] % 2) != 0 and bidi_mirror_cp(cps[lc]) != cps[lc]) {
+            mirror.push(1);
+        } else {
+            mirror.push(0);
+        };
+        i = i + 1;
+    };
+
+    return {
+        active = true,
+        para_rtl = para_level == 1,
+        vis_to_log = order,
+        mirror = mirror,
+    };
+};
+
+fun[exp] (Screen[bor])row_bidi_map(view_off: int, r: int): BidiRowMap = {
+    if (not self.bidi_enabled or r < 0 or r >= self.rows or self.cols <= 0) {
+        return { active = false, para_rtl = false, vis_to_log = {}, mirror = {} };
+    } else {};
+    var cols: int = self.cols;
+    // Zero-alloc ASCII/LTR fast path.
+    var[mut] has_rtl: bol = false;
+    var[mut] c: int = 0;
+    if (view_off == 0 or self.in_alt) {
+        var base: int = self.phys_row(r) * cols;
+        loop (c < cols) {
+            if (bidi_is_rtl_or_ctrl(self.cells[base + c].cp)) { has_rtl = true; break; } else {};
+            c = c + 1;
+        };
+        if (not has_rtl) {
+            return { active = false, para_rtl = false, vis_to_log = {}, mirror = {} };
+        } else {};
+        var[mut] cps: vec[int] = {};
+        cps.reserve(cols);
+        c = 0;
+        loop (c < cols) { cps.push(self.cells[base + c].cp); c = c + 1; };
+        return bidi_reorder_cps([bor]cps);
+    } else {};
+
+    var[mut] cps2: vec[int] = {};
+    cps2.reserve(cols);
+    var hist_index: int = self.sb_rows - view_off + r;
+    c = 0;
+    loop (c < cols) {
+        var[mut] cp: int = 32;
+        if (hist_index >= 0 and hist_index < self.sb_rows) {
+            cp = self.sb_cell_at(hist_index, c).cp;
+        } else {
+            var lr: int = r - view_off;
+            if (lr >= 0 and lr < self.rows) { cp = self.cells[(self.phys_row(lr) * cols) + c].cp; } else {};
+        };
+        if (bidi_is_rtl_or_ctrl(cp)) { has_rtl = true; } else {};
+        cps2.push(cp);
+        c = c + 1;
+    };
+    if (not has_rtl) {
+        return { active = false, para_rtl = false, vis_to_log = {}, mirror = {} };
+    } else {};
+    return bidi_reorder_cps([bor]cps2);
+};

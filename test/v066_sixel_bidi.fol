@@ -1,0 +1,129 @@
+// Tests for v0.6.6: Sixel graphics (DCS q, RGB/HLS/RLE/transparency/DA1/modes) and UAX #9 BiDi.
+
+pro v066_feed(s[mut, bor]: grid::Screen, txt: str): non = {
+    var b: vec[u8] = .str_bytes(txt);
+    s.feed_u8([bor]b);
+    return;
+};
+
+pro[] run_v066_tests(): int = {
+    var[mut] bad: int = 0;
+    var esc: str = .byte_to_str(27);
+    var dcs: str = esc + "P";
+    var st: str = esc + "\\";
+
+    // 1. Sixel decoder: RGB, HLS, RLE (!), transparent P2=1, CR ($), LF (-).
+    var s1_raw: vec[u8] = .str_bytes("0;1;0q\"1;1;8;12#1;2;100;0;0!4~#2;2;0;100;0!4~-#3;1;240;50;100!8~");
+    var d1: grid::SixelDecoded = grid::decode_sixel_bytes([bor]s1_raw, 0x0e1015);
+    var p0_r: int = .widen(d1.rgba[0]);
+    var p0_g: int = .widen(d1.rgba[1]);
+    var p0_b: int = .widen(d1.rgba[2]);
+    var p0_a: int = .widen(d1.rgba[3]);
+    var p4_g: int = .widen(d1.rgba[(4 * 4) + 1]);
+    var r6_g: int = .widen(d1.rgba[(6 * 8 * 4) + 1]);
+    bad = bad + expect_true(
+        "v066 Sixel decodes RGB, HLS, RLE, and multi-band height",
+        d1.ok and d1.w == 8 and d1.h == 12 and p0_r == 255 and p0_g == 0 and p0_b == 0 and p0_a == 255 and p4_g == 255 and r6_g >= 250
+    );
+
+    // Transparent P2=1 leaves unset sixel bits with alpha == 0.
+    var s2_raw: vec[u8] = .str_bytes("0;1;0q#1;2;100;100;0@");
+    var d2: grid::SixelDecoded = grid::decode_sixel_bytes([bor]s2_raw, 0x0e1015);
+    var d2_y0_a: int = .widen(d2.rgba[3]);
+    var d2_y1_a: int = .widen(d2.rgba[(1 * d2.w * 4) + 3]);
+    bad = bad + expect_true(
+        "v066 Sixel P2=1 keeps unset pixels transparent",
+        d2.ok and d2.w == 1 and d2.h == 6 and d2_y0_a == 255 and d2_y1_a == 0
+    );
+
+    // Screen DCS dispatch places Sixel into KittyState, moves cursor, and advertises DA1 ;4.
+    var[mut] ss: grid::Screen = grid::new_screen(40, 12, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    v066_feed([mut, bor]ss, esc + "[c");
+    var da1: str = bstr(ss.take_replies());
+    bad = bad + expect_true(
+        "v066 DA1 advertises Sixel attribute 4",
+        std::strn::contains(da1, "[?62;4;")
+    );
+    v066_feed([mut, bor]ss, dcs + "0;1;0q#1;2;0;50;100!16~-!16~" + st);
+    bad = bad + expect_true(
+        "v066 Sixel DCS creates RGBA placement and advances cursor below image",
+        .len(ss.kitty_main.images) == 1 and .len(ss.kitty_main.placements) == 1 and ss.cur_row >= 1 and ss.cur_col == 0
+    );
+
+    // DECSET ?80 (DECSDM) and ?8452 (sixel cursor right) and ?2501 (BiDi).
+    v066_feed([mut, bor]ss, esc + "[?80h" + esc + "[?8452h" + esc + "[?2501l");
+    bad = bad + expect_true(
+        "v066 DECSET ?80/?8452/?2501 toggle Sixel and BiDi modes",
+        not ss.sixel_scrolling and ss.sixel_cursor_right and not ss.bidi_enabled
+    );
+    v066_feed([mut, bor]ss, esc + "[?80l" + esc + "[?8452l" + esc + "[?2501h");
+    bad = bad + expect_true(
+        "v066 DECRST ?80/?8452/?2501 restore defaults",
+        ss.sixel_scrolling and not ss.sixel_cursor_right and ss.bidi_enabled
+    );
+
+    // 2. UAX #9 BiDi engine tests.
+    // ASCII fast path returns active=false with zero allocations.
+    var ascii_cps: vec[int] = { 72, 101, 108, 108, 111, 32, 49, 50, 51 };
+    var bm_ascii: grid::BidiRowMap = grid::bidi_reorder_cps([bor]ascii_cps);
+    bad = bad + expect_true(
+        "v066 BiDi ASCII fast-path skips reordering",
+        not bm_ascii.active and .len(bm_ascii.vis_to_log) == 0
+    );
+
+    // Pure Hebrew word: Alef(0x05D0), Bet(0x05D1), Gimel(0x05D2) -> reversed visually.
+    var heb_cps: vec[int] = { 0x05D0, 0x05D1, 0x05D2 };
+    var bm_heb: grid::BidiRowMap = grid::bidi_reorder_cps([bor]heb_cps);
+    bad = bad + expect_true(
+        "v066 BiDi reverses Hebrew RTL run and detects RTL paragraph",
+        bm_heb.active and bm_heb.para_rtl and bm_heb.vis_to_log[0] == 2 and bm_heb.vis_to_log[1] == 1 and bm_heb.vis_to_log[2] == 0
+    );
+
+    // Mixed LTR + Hebrew + ASCII numbers: "hi " + Alef Bet + " 42" -> UAX #9 N1/I1/L2 gives "hi 42 " + Bet Alef.
+    var mix_cps: vec[int] = { 104, 105, 32, 0x05D0, 0x05D1, 32, 52, 50 };
+    var bm_mix: grid::BidiRowMap = grid::bidi_reorder_cps([bor]mix_cps);
+    bad = bad + expect_true(
+        "v066 BiDi preserves LTR numbers and reverses embedded Hebrew",
+        bm_mix.active and not bm_mix.para_rtl and bm_mix.vis_to_log[0] == 0 and bm_mix.vis_to_log[3] == 6 and bm_mix.vis_to_log[4] == 7 and bm_mix.vis_to_log[6] == 4 and bm_mix.vis_to_log[7] == 3
+    );
+
+    // Mixed LTR + Hebrew + LTR suffix: "hi " + Alef Bet + " x42" -> "hi " + Bet Alef + " x42".
+    var mix2_cps: vec[int] = { 104, 105, 32, 0x05D0, 0x05D1, 32, 120, 52, 50 };
+    var bm_mix2: grid::BidiRowMap = grid::bidi_reorder_cps([bor]mix2_cps);
+    bad = bad + expect_true(
+        "v066 BiDi reverses embedded Hebrew between LTR runs",
+        bm_mix2.active and not bm_mix2.para_rtl and bm_mix2.vis_to_log[3] == 4 and bm_mix2.vis_to_log[4] == 3 and bm_mix2.vis_to_log[6] == 6 and bm_mix2.vis_to_log[7] == 7 and bm_mix2.vis_to_log[8] == 8
+    );
+
+    // RTL paragraph with digits + paired parentheses mirroring: Alef '(' '1' '2' ')' Bet
+    var brk_cps: vec[int] = { 0x05D0, 40, 49, 50, 41, 0x05D1 };
+    var bm_brk: grid::BidiRowMap = grid::bidi_reorder_cps([bor]brk_cps);
+    // Visual order in RTL para: Bet(5), ')'(4, mirrored->'('), '1'(2), '2'(3), '('(1, mirrored->')'), Alef(0)
+    bad = bad + expect_true(
+        "v066 BiDi keeps numbers LTR inside RTL and mirrors brackets",
+        bm_brk.active and bm_brk.para_rtl and bm_brk.vis_to_log[0] == 5 and bm_brk.vis_to_log[2] == 2 and bm_brk.vis_to_log[3] == 3 and bm_brk.mirror[1] == 1 and bm_brk.mirror[4] == 1 and grid::bidi_mirror_cp(40) == 41
+    );
+
+    // N0 paired bracket test: "Hi " + Alef Bet + " (42) ok" -> "(42)" stays enclosed!
+    var n0_cps: vec[int] = { 72, 105, 32, 0x05D0, 0x05D1, 32, 40, 52, 50, 41, 32, 111, 107 };
+    var bm_n0: grid::BidiRowMap = grid::bidi_reorder_cps([bor]n0_cps);
+    // Visual: H(0) i(1) ' '(2) ')'->'('(9) '4'(7) '2'(8) '('->')'(6) ' '(5) Bet(4) Alef(3) ' '(10) o(11) k(12)
+    bad = bad + expect_true(
+        "v066 BiDi N0 keeps (42) enclosed beside RTL in LTR line",
+        bm_n0.active and bm_n0.vis_to_log[3] == 9 and bm_n0.mirror[3] == 1 and bm_n0.vis_to_log[4] == 7 and bm_n0.vis_to_log[5] == 8 and bm_n0.vis_to_log[6] == 6 and bm_n0.mirror[6] == 1
+    );
+
+    // Screen::row_bidi_map respects bidi_enabled toggle.
+    var[mut] bs: grid::Screen = grid::new_screen(12, 3, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    var heb_utf8: vec[u8] = { 215, 144, 215, 145, 215, 146 };
+    bs.feed_u8([bor]heb_utf8);
+    var rmap_on: grid::BidiRowMap = bs.row_bidi_map(0, 0);
+    v066_feed([mut, bor]bs, esc + "[?2501l");
+    var rmap_off: grid::BidiRowMap = bs.row_bidi_map(0, 0);
+    bad = bad + expect_true(
+        "v066 Screen::row_bidi_map activates on Hebrew and disables via ?2501l",
+        rmap_on.active and rmap_on.para_rtl and not rmap_off.active
+    );
+
+    return bad;
+};

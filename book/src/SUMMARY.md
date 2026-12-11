@@ -11,6 +11,7 @@
 # Architecture
 
 - [System Overview](architecture/overview.md)
+- [Font Engine (`buzz`) & Typography](architecture/font-engine.md)
 - [Rendering Pipeline (GPU, SHM, KMS)](architecture/rendering.md)
 - [Wayland & DRM/KMS Backends](architecture/wayland-and-kms.md)
 
@@ -24,6 +25,7 @@
 - [Keybindings & Built-in Actions](configuration/keybindings.md)
 - [Temporal Gesture Engine (Holds, Combos, Layers)](configuration/gestures.md)
 - [Mouse Maps & Selection](configuration/mouse.md)
+- [Vi Copy Mode, Command Output & Sessions](configuration/vi-mode-and-sessions.md)
 
 # Dynamic Lua API
 
@@ -39,12 +41,15 @@
 
 - [Remote Control IPC (`term @`)](remote-control/ipc.md)
 - [In-Band DCS Commands & `--match` Expressions](remote-control/dcs-and-matching.md)
+- [Native PNG Screenshots & Clipboard Capture](remote-control/screenshot.md)
 
 # Terminal Protocols
 
 - [VT Emulation, DECSET Modes & Queries](protocols/vt-and-modes.md)
 - [Kitty Keyboard Protocol (CSI u)](protocols/kitty-keyboard.md)
 - [Kitty Graphics Protocol (APC G)](protocols/kitty-graphics.md)
+- [Sixel Graphics (`DCS ... q`)](protocols/sixel.md)
+- [Bidirectional Text (UAX #9 BiDi)](protocols/bidi.md)
 - [SGR Attributes & Styled Underlines](protocols/sgr-and-underlines.md)
 
 # OSC Reference
@@ -84,6 +89,7 @@
   - [OSC 1336 — Per-Cell Pixel Borders](osc/osc-1336.md)
   - [OSC 1337 — iTerm2 User Variables](osc/osc-1337.md)
   - [OSC 1338 — Cell & Layer Introspection Query](osc/osc-1338.md)
+  - [OSC 1339 — GPU Vector & UI Primitives Canvas](osc/osc-1339.md)
   - [OSC 5113 — Kitty TTY File Transfer](osc/osc-5113.md)
   - [OSC 5522 — Kitty Rich Multi-MIME Clipboard](osc/osc-5522.md)
   - [OSC 7501 — Program Status](osc/osc-7501.md)

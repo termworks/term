@@ -1,0 +1,411 @@
+// VT340/xterm Sixel graphics decoder (DCS P1;P2;P3 q ... ST) bridging into KittyState RGBA storage.
+
+con SIXEL_MAX_DIM: int = 4096;
+
+typ[exp] SixelDecoded: rec = {
+    ok: bol,
+    w: int,
+    h: int,
+    rgba: vec[u8],
+};
+
+fun sixel_default_palette(def_bg: int): vec[int] = {
+    var[mut] pal: vec[int] = {};
+    pal.reserve(256);
+    var base16: vec[int] = {
+        def_bg,
+        0x3333cc,
+        0xcc3333,
+        0x33cc33,
+        0xcc33cc,
+        0x33cccc,
+        0xcccc33,
+        0x878787,
+        0x424242,
+        0x5454ff,
+        0xff5454,
+        0x54ff54,
+        0xff54ff,
+        0x54ffff,
+        0xffff54,
+        0xffffff,
+    };
+    var[mut] i: int = 0;
+    loop (i < 256) {
+        pal.push(base16[i % 16]);
+        i = i + 1;
+    };
+    return pal;
+};
+
+fun sixel_hls_to_rgb(h_deg: int, l_pct: int, s_pct: int): int = {
+    // VT340 HLS: Hue 0=blue, 120=red, 240=green -> shift +240 deg to standard HSL (0=red).
+    var h: int = ((h_deg % 360) + 600) % 360;
+    var l: int = .max(0, .min(100, l_pct));
+    var s: int = .max(0, .min(100, s_pct));
+    if (s == 0) {
+        var g: int = (l * 255) / 100;
+        return (g * 65536) + (g * 256) + g;
+    } else {};
+    var[mut] c_x100: int = 0;
+    var two_l_m100: int = (2 * l) - 100;
+    var abs_d: int = two_l_m100;
+    var[mut] ad: int = abs_d;
+    if (ad < 0) { ad = 0 - ad; } else {};
+    c_x100 = ((100 - ad) * s) / 100;
+    var m_x100: int = l - (c_x100 / 2);
+    var seg: int = h / 60;
+    var rem: int = h % 60;
+    var[mut] x_x100: int = 0;
+    if ((seg % 2) == 0) {
+        x_x100 = (c_x100 * rem) / 60;
+    } else {
+        x_x100 = (c_x100 * (60 - rem)) / 60;
+    };
+    var[mut] r1: int = 0;
+    var[mut] g1: int = 0;
+    var[mut] b1: int = 0;
+    if (seg == 0) { r1 = c_x100; g1 = x_x100; }
+    else if (seg == 1) { r1 = x_x100; g1 = c_x100; }
+    else if (seg == 2) { g1 = c_x100; b1 = x_x100; }
+    else if (seg == 3) { g1 = x_x100; b1 = c_x100; }
+    else if (seg == 4) { r1 = x_x100; b1 = c_x100; }
+    else { r1 = c_x100; b1 = x_x100; };
+    var rr: int = .max(0, .min(255, ((r1 + m_x100) * 255) / 100));
+    var gg: int = .max(0, .min(255, ((g1 + m_x100) * 255) / 100));
+    var bb: int = .max(0, .min(255, ((b1 + m_x100) * 255) / 100));
+    return (rr * 65536) + (gg * 256) + bb;
+};
+
+fun sixel_find_q(raw[bor]: vec[u8]): int = {
+    var n: int = .len(raw);
+    var[mut] i: int = 0;
+    loop (i < n and i < 64) {
+        var b: int = .widen(raw[i]);
+        if (b == 113) { return i; } else {};
+        if ((b >= 48 and b <= 57) or b == 59) {
+            i = i + 1;
+        } else {
+            return 0 - 1;
+        };
+    };
+    return 0 - 1;
+};
+
+fun sixel_parse_p2(raw[bor]: vec[u8], q_pos: int): int = {
+    var[mut] param_idx: int = 0;
+    var[mut] cur: int = 0;
+    var[mut] has_d: bol = false;
+    var[mut] i: int = 0;
+    loop (i < q_pos) {
+        var b: int = .widen(raw[i]);
+        if (b >= 48 and b <= 57) {
+            cur = (cur * 10) + (b - 48);
+            has_d = true;
+        } else if (b == 59) {
+            if (param_idx == 1) {
+                if (has_d) { return cur; } else { return 0; };
+            } else {};
+            param_idx = param_idx + 1;
+            cur = 0;
+            has_d = false;
+        } else {};
+        i = i + 1;
+    };
+    if (param_idx == 1 and has_d) { return cur; } else {};
+    return 0;
+};
+
+fun sixel_skip_params(raw[bor]: vec[u8], pos: int, n: int): int = {
+    var[mut] i: int = pos;
+    loop (i < n) {
+        var b: int = .widen(raw[i]);
+        if ((b >= 48 and b <= 57) or b == 59) { i = i + 1; } else { break; };
+    };
+    return i;
+};
+
+fun[exp] decode_sixel_bytes(raw[bor]: vec[u8], def_bg: int): SixelDecoded = {
+    var empty: SixelDecoded = { ok = false, w = 0, h = 0, rgba = {} };
+    var q_pos: int = sixel_find_q(raw);
+    if (q_pos < 0) { return empty; } else {};
+    var p2: int = sixel_parse_p2(raw, q_pos);
+    var n: int = .len(raw);
+    var body_start: int = q_pos + 1;
+
+    // Pass 1: measure bounding dimensions and optional raster attributes ("Pan;Pad;Ph;Pv).
+    var[mut] x: int = 0;
+    var[mut] y: int = 0;
+    var[mut] max_w: int = 0;
+    var[mut] max_h: int = 0;
+    var[mut] has_pixels: bol = false;
+    var[mut] i: int = body_start;
+    loop (i < n) {
+        var b: int = .widen(raw[i]);
+        if (b >= 63 and b <= 126) {
+            x = x + 1;
+            if (x > max_w) { max_w = x; } else {};
+            if (y + 6 > max_h) { max_h = y + 6; } else {};
+            has_pixels = true;
+            i = i + 1;
+        } else if (b == 33) {
+            i = i + 1;
+            var[mut] rep: int = 0;
+            loop (i < n) {
+                var db: int = .widen(raw[i]);
+                if (db >= 48 and db <= 57) {
+                    rep = (rep * 10) + (db - 48);
+                    i = i + 1;
+                } else { break; };
+            };
+            if (rep <= 0) { rep = 1; } else {};
+            if (i < n) {
+                var ch: int = .widen(raw[i]);
+                if (ch >= 63 and ch <= 126) {
+                    x = x + .min(rep, SIXEL_MAX_DIM);
+                    if (x > max_w) { max_w = x; } else {};
+                    if (y + 6 > max_h) { max_h = y + 6; } else {};
+                    has_pixels = true;
+                } else {};
+                i = i + 1;
+            } else {};
+        } else if (b == 36) {
+            x = 0;
+            i = i + 1;
+        } else if (b == 45) {
+            x = 0;
+            y = y + 6;
+            i = i + 1;
+        } else if (b == 34) {
+            // Raster attributes: "Pan;Pad;Ph;Pv
+            i = i + 1;
+            var[mut] rvals: vec[int] = {};
+            var[mut] rv: int = 0;
+            var[mut] rhas: bol = false;
+            loop (i < n) {
+                var rb: int = .widen(raw[i]);
+                if (rb >= 48 and rb <= 57) {
+                    rv = (rv * 10) + (rb - 48);
+                    rhas = true;
+                    i = i + 1;
+                } else if (rb == 59) {
+                    rvals.push(rv);
+                    rv = 0;
+                    rhas = false;
+                    i = i + 1;
+                } else { break; };
+            };
+            if (rhas or .len(rvals) > 0) { rvals.push(rv); } else {};
+            if (.len(rvals) >= 4) {
+                if (rvals[2] > max_w) { max_w = rvals[2]; } else {};
+                if (rvals[3] > max_h) { max_h = rvals[3]; } else {};
+            } else {};
+        } else if (b == 35) {
+            i = sixel_skip_params(raw, i + 1, n);
+        } else {
+            i = i + 1;
+        };
+    };
+
+    var w: int = .min(max_w, SIXEL_MAX_DIM);
+    var h: int = .min(max_h, SIXEL_MAX_DIM);
+    if (w <= 0 or h <= 0 or (not has_pixels and p2 == 1)) { return empty; } else {};
+
+    var[mut] pal: vec[int] = sixel_default_palette(def_bg);
+    var total_px: int = w * h;
+    var[mut] rgba: vec[u8] = {};
+    rgba.reserve(total_px * 4);
+    var bg_r: u8 = .narrow(.bit_and(.shr(def_bg, 16), 255)) || 0;
+    var bg_g: u8 = .narrow(.bit_and(.shr(def_bg, 8), 255)) || 0;
+    var bg_b: u8 = .narrow(.bit_and(def_bg, 255)) || 0;
+    var bg_a: u8 = 255;
+    var z0: u8 = 0;
+    var[mut] pi: int = 0;
+    if (p2 == 1) {
+        loop (pi < total_px) {
+            rgba.push(z0); rgba.push(z0); rgba.push(z0); rgba.push(z0);
+            pi = pi + 1;
+        };
+    } else {
+        loop (pi < total_px) {
+            rgba.push(bg_r); rgba.push(bg_g); rgba.push(bg_b); rgba.push(bg_a);
+            pi = pi + 1;
+        };
+    };
+
+    // Pass 2: rasterize sixels into RGBA8 buffer.
+    var[mut] color_idx: int = 1;
+    var[mut] cur_rgb: int = pal[1];
+    var[mut] cr: u8 = .narrow(.bit_and(.shr(cur_rgb, 16), 255)) || 0;
+    var[mut] cg: u8 = .narrow(.bit_and(.shr(cur_rgb, 8), 255)) || 0;
+    var[mut] cb: u8 = .narrow(.bit_and(cur_rgb, 255)) || 0;
+    var opaque_a: u8 = 255;
+    x = 0;
+    y = 0;
+    i = body_start;
+    loop (i < n) {
+        var b: int = .widen(raw[i]);
+        if (b >= 63 and b <= 126) {
+            var bits: int = b - 63;
+            if (bits != 0 and x < w) {
+                var[mut] bit: int = 0;
+                loop (bit < 6) {
+                    if (.bit_and(.shr(bits, bit), 1) != 0 and (y + bit) < h) {
+                        var off: int = (((y + bit) * w) + x) * 4;
+                        rgba[off] = cr;
+                        rgba[off + 1] = cg;
+                        rgba[off + 2] = cb;
+                        rgba[off + 3] = opaque_a;
+                    } else {};
+                    bit = bit + 1;
+                };
+            } else {};
+            x = x + 1;
+            i = i + 1;
+        } else if (b == 33) {
+            i = i + 1;
+            var[mut] rep: int = 0;
+            loop (i < n) {
+                var db: int = .widen(raw[i]);
+                if (db >= 48 and db <= 57) {
+                    rep = (rep * 10) + (db - 48);
+                    i = i + 1;
+                } else { break; };
+            };
+            if (rep <= 0) { rep = 1; } else {};
+            if (i < n) {
+                var ch: int = .widen(raw[i]);
+                if (ch >= 63 and ch <= 126) {
+                    var bits: int = ch - 63;
+                    var lim: int = .min(rep, .max(0, w - x));
+                    if (bits != 0 and lim > 0) {
+                        var[mut] bit: int = 0;
+                        loop (bit < 6) {
+                            if (.bit_and(.shr(bits, bit), 1) != 0 and (y + bit) < h) {
+                                var row_base: int = (y + bit) * w;
+                                var[mut] rx: int = 0;
+                                loop (rx < lim) {
+                                    var off: int = (row_base + x + rx) * 4;
+                                    rgba[off] = cr;
+                                    rgba[off + 1] = cg;
+                                    rgba[off + 2] = cb;
+                                    rgba[off + 3] = opaque_a;
+                                    rx = rx + 1;
+                                };
+                            } else {};
+                            bit = bit + 1;
+                        };
+                    } else {};
+                    x = x + .min(rep, SIXEL_MAX_DIM);
+                } else {};
+                i = i + 1;
+            } else {};
+        } else if (b == 36) {
+            x = 0;
+            i = i + 1;
+        } else if (b == 45) {
+            x = 0;
+            y = y + 6;
+            i = i + 1;
+        } else if (b == 34) {
+            i = sixel_skip_params(raw, i + 1, n);
+        } else if (b == 35) {
+            i = i + 1;
+            var[mut] cvals: vec[int] = {};
+            var[mut] cv: int = 0;
+            var[mut] chas: bol = false;
+            loop (i < n) {
+                var cb_i: int = .widen(raw[i]);
+                if (cb_i >= 48 and cb_i <= 57) {
+                    cv = (cv * 10) + (cb_i - 48);
+                    chas = true;
+                    i = i + 1;
+                } else if (cb_i == 59) {
+                    cvals.push(cv);
+                    cv = 0;
+                    chas = false;
+                    i = i + 1;
+                } else { break; };
+            };
+            if (chas or .len(cvals) > 0) { cvals.push(cv); } else {};
+            if (.len(cvals) >= 1) {
+                color_idx = cvals[0] % 256;
+                if (color_idx < 0) { color_idx = 0; } else {};
+                if (.len(cvals) >= 5) {
+                    if (cvals[1] == 2) {
+                        var r8: int = .max(0, .min(255, (cvals[2] * 255) / 100));
+                        var g8: int = .max(0, .min(255, (cvals[3] * 255) / 100));
+                        var b8: int = .max(0, .min(255, (cvals[4] * 255) / 100));
+                        pal[color_idx] = (r8 * 65536) + (g8 * 256) + b8;
+                    } else if (cvals[1] == 1) {
+                        pal[color_idx] = sixel_hls_to_rgb(cvals[2], cvals[3], cvals[4]);
+                    } else {};
+                } else {};
+                cur_rgb = pal[color_idx];
+                cr = .narrow(.bit_and(.shr(cur_rgb, 16), 255)) || 0;
+                cg = .narrow(.bit_and(.shr(cur_rgb, 8), 255)) || 0;
+                cb = .narrow(.bit_and(cur_rgb, 255)) || 0;
+            } else {};
+        } else {
+            i = i + 1;
+        };
+    };
+
+    return { ok = true, w = w, h = h, rgba = rgba };
+};
+
+pro[exp] (Screen[mut, bor])handle_sixel_bytes(raw[bor]: vec[u8]): non = {
+    var dec: SixelDecoded = decode_sixel_bytes(raw, self.default_bg);
+    if (not dec.ok) { return; } else {};
+
+    var[mut] place_col: int = self.cur_col;
+    var[mut] place_row: int = self.cur_row;
+    if (not self.sixel_scrolling) {
+        place_col = 0;
+        place_row = 0;
+    } else {};
+
+    var scroll_bot: int = .min(self.rows - 1, self.scroll_bottom);
+    var scroll_top: int = .max(0, .min(scroll_bot, self.scroll_top));
+    var[mut] res: kitty::KittyDispatchResult = {
+        reply = "", dirty = false, move_cursor = false,
+        placed_cols = 0, placed_rows = 0, need_scroll = 0,
+        next_storage_id = self.kitty_next_storage_id,
+    };
+    if (self.in_alt) {
+        res = self.kitty_alt.place_rgba_image(
+            dec.rgba, dec.w, dec.h, place_col, place_row, 0, self.rows, scroll_top, scroll_bot,
+            self.cell_w, self.cell_h, true, self.kitty_next_storage_id,
+        );
+    } else {
+        res = self.kitty_main.place_rgba_image(
+            dec.rgba, dec.w, dec.h, place_col, place_row, self.sb_rows, self.rows, scroll_top, scroll_bot,
+            self.cell_w, self.cell_h, false, self.kitty_next_storage_id,
+        );
+    };
+    self.kitty_next_storage_id = res.next_storage_id;
+    if (self.sixel_scrolling and res.move_cursor) {
+        if (res.need_scroll > 0) {
+            self.scroll_up(scroll_top, scroll_bot, res.need_scroll);
+        } else {};
+        var placed_row: int = .max(0, place_row - res.need_scroll);
+        self.clear_last_cell();
+        self.wrap_next = false;
+        if (self.sixel_cursor_right) {
+            self.cur_row = .min(self.rows - 1, placed_row + .max(0, res.placed_rows - 1));
+            self.cur_col = .min(self.cols - 1, place_col + res.placed_cols);
+        } else {
+            var below: int = placed_row + res.placed_rows;
+            if (below > scroll_bot) {
+                self.cur_row = scroll_bot;
+                self.cur_col = self.eff_left();
+                self.linefeed();
+            } else {
+                self.cur_row = .min(self.rows - 1, below);
+                self.cur_col = self.eff_left();
+            };
+        };
+    } else {};
+    if (res.dirty) { self.mark_gfx_dirty(); } else {};
+    return;
+};
