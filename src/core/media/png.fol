@@ -18,6 +18,7 @@ typ[exp] DecodedImage: rec = {
     height: int,
     rgba: vec[u8],
     opaque: bol,
+    bpp: int,
 };
 
 fun invalid_png_header(): PngHeader = {
@@ -28,7 +29,7 @@ fun invalid_png_header(): PngHeader = {
 };
 
 fun invalid_decoded_image(): DecodedImage = {
-    return { ok = false, width = 0, height = 0, rgba = {}, opaque = false };
+    return { ok = false, width = 0, height = 0, rgba = {}, opaque = false, bpp = 4 };
 };
 
 fun png_be16(src[bor]: vec[u8], off: int): int = {
@@ -115,6 +116,7 @@ fun[exp] png_parse_chunks(src[bor]: vec[u8]): PngHeader = {
     var[mut] ct: int = 0;
     var[mut] interlace: int = 0;
     var[mut] idat: vec[u8] = {};
+    idat.reserve(.min(n, MEDIA_MAX_BYTES));
     var[mut] plte: vec[u8] = {};
     var[mut] trns: vec[u8] = {};
 
@@ -256,6 +258,7 @@ fun png_unfilter_row(
     prev[bor]: vec[int],
 ): vec[int] = {
     var[mut] cur: vec[int] = {};
+    cur.reserve(stride);
     var[mut] x: int = 0;
     if (ftype == 0) {
         loop (x < stride) {
@@ -263,34 +266,28 @@ fun png_unfilter_row(
             x = x + 1;
         };
         return cur;
-    } else {};
-    loop (x < stride) {
-        var rb: int = media_u8_i(raw[row_off + x]);
-        var[mut] a: int = 0;
-        var[mut] c: int = 0;
-        if (x >= bpp) {
-            a = cur[x - bpp];
-            c = prev[x - bpp];
-        } else {};
-        var b: int = prev[x];
-        var[mut] pred: int = 0;
-        if (ftype == 1) {
-            pred = a;
-        } else {
-            if (ftype == 2) {
-                pred = b;
-            } else {
-                if (ftype == 3) {
-                    pred = (a + b) / 2;
-                } else {
-                    pred = png_paeth(a, b, c);
-                };
-            };
+    } else if (ftype == 1) {
+        var lim: int = .min(bpp, stride);
+        loop (x < lim) { cur.push(media_u8_i(raw[row_off + x])); x = x + 1; };
+        loop (x < stride) { cur.push(.bit_and(media_u8_i(raw[row_off + x]) + cur[x - bpp], 255)); x = x + 1; };
+        return cur;
+    } else if (ftype == 2) {
+        loop (x < stride) { cur.push(.bit_and(media_u8_i(raw[row_off + x]) + prev[x], 255)); x = x + 1; };
+        return cur;
+    } else if (ftype == 3) {
+        var lim3: int = .min(bpp, stride);
+        loop (x < lim3) { cur.push(.bit_and(media_u8_i(raw[row_off + x]) + .shr(prev[x], 1), 255)); x = x + 1; };
+        loop (x < stride) { cur.push(.bit_and(media_u8_i(raw[row_off + x]) + .shr(cur[x - bpp] + prev[x], 1), 255)); x = x + 1; };
+        return cur;
+    } else {
+        var lim4: int = .min(bpp, stride);
+        loop (x < lim4) { cur.push(.bit_and(media_u8_i(raw[row_off + x]) + prev[x], 255)); x = x + 1; };
+        loop (x < stride) {
+            cur.push(.bit_and(media_u8_i(raw[row_off + x]) + png_paeth(cur[x - bpp], prev[x], prev[x - bpp]), 255));
+            x = x + 1;
         };
-        cur.push(.bit_and(rb + pred, 255));
-        x = x + 1;
+        return cur;
     };
-    return cur;
 };
 
 fun png_subbyte_sample(cur[bor]: vec[int], px: int, bd: int): int = {
@@ -401,7 +398,166 @@ fun png_sample_rgba(
     return png_pack_rgba(gv, gv, gv, a);
 };
 
-fun[exp] png_decode_inflated(hdr[bor]: PngHeader, raw[bor]: vec[u8]): DecodedImage = {
+fun png_make_u8_lut(): vec[u8] = {
+    var[mut] t: vec[u8] = {};
+    t.reserve(256);
+    var[mut] i: int = 0;
+    loop (i < 256) {
+        var b: u8 = .narrow(i) || 0;
+        t.push(b);
+        i = i + 1;
+    };
+    return [mov]t;
+};
+
+// In-place scanline unfilter directly on the inflated zlib buffer (zero extra allocs, zero push, zero FolRecover).
+pro[exp] png_unfilter_inplace(raw[mut, bor]: vec[u8], w: int, h: int, bpp: int): bol = {
+    var stride: int = w * bpp;
+    var u8l: vec[u8] = png_make_u8_lut();
+    var[mut] raw_off: int = 0;
+    var[mut] y: int = 0;
+    loop (y < h) {
+        var ftype: int = media_u8_i(raw[raw_off]);
+        if (ftype < 0 or ftype > 4) { return false; } else {};
+        var r_in: int = raw_off + 1;
+        raw_off = r_in + stride;
+        var cur_base: int = y * stride;
+        var prev_base: int = cur_base - stride;
+        var[mut] x: int = 0;
+        if (ftype == 0) {
+            loop (x + 3 < stride) {
+                raw[cur_base + x] = raw[r_in + x];
+                raw[cur_base + x + 1] = raw[r_in + x + 1];
+                raw[cur_base + x + 2] = raw[r_in + x + 2];
+                raw[cur_base + x + 3] = raw[r_in + x + 3];
+                x = x + 4;
+            };
+            loop (x < stride) { raw[cur_base + x] = raw[r_in + x]; x = x + 1; };
+        } else if (ftype == 1) {
+            var lim1: int = .min(bpp, stride);
+            loop (x < lim1) { raw[cur_base + x] = raw[r_in + x]; x = x + 1; };
+            loop (x < stride) {
+                var a1: int = .widen(raw[cur_base + x - bpp]);
+                var s1: int = .widen(raw[r_in + x]);
+                raw[cur_base + x] = u8l[.bit_and(s1 + a1, 255)];
+                x = x + 1;
+            };
+        } else if (ftype == 2) {
+            if (y == 0) {
+                loop (x < stride) { raw[cur_base + x] = raw[r_in + x]; x = x + 1; };
+            } else {
+                loop (x < stride) {
+                    var b2: int = .widen(raw[prev_base + x]);
+                    var s2: int = .widen(raw[r_in + x]);
+                    raw[cur_base + x] = u8l[.bit_and(s2 + b2, 255)];
+                    x = x + 1;
+                };
+            };
+        } else if (ftype == 3) {
+            var lim3: int = .min(bpp, stride);
+            if (y == 0) {
+                loop (x < lim3) { raw[cur_base + x] = raw[r_in + x]; x = x + 1; };
+                loop (x < stride) {
+                    var a3: int = .widen(raw[cur_base + x - bpp]);
+                    var s3: int = .widen(raw[r_in + x]);
+                    raw[cur_base + x] = u8l[.bit_and(s3 + .shr(a3, 1), 255)];
+                    x = x + 1;
+                };
+            } else {
+                loop (x < lim3) {
+                    var b30: int = .widen(raw[prev_base + x]);
+                    var s30: int = .widen(raw[r_in + x]);
+                    raw[cur_base + x] = u8l[.bit_and(s30 + .shr(b30, 1), 255)];
+                    x = x + 1;
+                };
+                loop (x < stride) {
+                    var a3b: int = .widen(raw[cur_base + x - bpp]);
+                    var b3b: int = .widen(raw[prev_base + x]);
+                    var s3b: int = .widen(raw[r_in + x]);
+                    raw[cur_base + x] = u8l[.bit_and(s3b + .shr(a3b + b3b, 1), 255)];
+                    x = x + 1;
+                };
+            };
+        } else {
+            var lim4: int = .min(bpp, stride);
+            if (y == 0) {
+                loop (x < lim4) { raw[cur_base + x] = raw[r_in + x]; x = x + 1; };
+                loop (x < stride) {
+                    var a40: int = .widen(raw[cur_base + x - bpp]);
+                    var s40: int = .widen(raw[r_in + x]);
+                    raw[cur_base + x] = u8l[.bit_and(s40 + a40, 255)];
+                    x = x + 1;
+                };
+            } else {
+                loop (x < lim4) {
+                    var b40: int = .widen(raw[prev_base + x]);
+                    var s40b: int = .widen(raw[r_in + x]);
+                    raw[cur_base + x] = u8l[.bit_and(s40b + b40, 255)];
+                    x = x + 1;
+                };
+                loop (x < stride) {
+                    var a4: int = .widen(raw[cur_base + x - bpp]);
+                    var b4: int = .widen(raw[prev_base + x]);
+                    var c4: int = .widen(raw[prev_base + x - bpp]);
+                    var p4: int = a4 + b4 - c4;
+                    var pa4: int = p4 - a4;
+                    if (pa4 < 0) { pa4 = 0 - pa4; } else {};
+                    var pb4: int = p4 - b4;
+                    if (pb4 < 0) { pb4 = 0 - pb4; } else {};
+                    var pc4: int = p4 - c4;
+                    if (pc4 < 0) { pc4 = 0 - pc4; } else {};
+                    var[mut] pr4: int = c4;
+                    if (pa4 <= pb4 and pa4 <= pc4) { pr4 = a4; }
+                    else if (pb4 <= pc4) { pr4 = b4; } else {};
+                    var s4c: int = .widen(raw[r_in + x]);
+                    raw[cur_base + x] = u8l[.bit_and(s4c + pr4, 255)];
+                    x = x + 1;
+                };
+            };
+        };
+        y = y + 1;
+    };
+    var target: int = h * stride;
+    loop (.len(raw) > target) { raw.pop(); };
+    return true;
+};
+
+pro[exp] png_decode_inflated_owned(hdr[bor]: PngHeader, raw_in: vec[u8], allow_rgb24: bol): DecodedImage = {
+    if (not hdr.ok or hdr.width < 1 or hdr.height < 1) { return invalid_decoded_image(); } else {};
+    if (hdr.width > MEDIA_MAX_DIM or hdr.height > MEDIA_MAX_DIM) { return invalid_decoded_image(); } else {};
+    var w: int = hdr.width;
+    var h: int = hdr.height;
+    var total_out: int = w * h * 4;
+    if (total_out > MEDIA_MAX_BYTES) { return invalid_decoded_image(); } else {};
+    if (not png_valid_format(hdr.color_type, hdr.bit_depth)) { return invalid_decoded_image(); } else {};
+    if (hdr.color_type == 3 and .len(hdr.plte) < 3) { return invalid_decoded_image(); } else {};
+
+    var expected: int = png_expected_raw_len(hdr);
+    if (expected <= 0 or .len(raw_in) < expected) { return invalid_decoded_image(); } else {};
+
+    var ct: int = hdr.color_type;
+    var bd: int = hdr.bit_depth;
+    if (hdr.interlace == 0 and bd == 8) {
+        if (ct == 6) {
+            var[mut] buf4: vec[u8] = [mov]raw_in;
+            if (not png_unfilter_inplace([mut, bor]buf4, w, h, 4)) { return invalid_decoded_image(); } else {};
+            return { ok = true, width = w, height = h, rgba = [mov]buf4, opaque = false, bpp = 4 };
+        } else if (ct == 2 and .len(hdr.trns) == 0) {
+            var[mut] buf3: vec[u8] = [mov]raw_in;
+            if (not png_unfilter_inplace([mut, bor]buf3, w, h, 3)) { return invalid_decoded_image(); } else {};
+            if (allow_rgb24) {
+                return { ok = true, width = w, height = h, rgba = [mov]buf3, opaque = true, bpp = 3 };
+            } else {
+                var exp4: vec[u8] = rgb24_to_rgba32([bor]buf3, w, h);
+                if (.len(exp4) == 0) { return invalid_decoded_image(); } else {};
+                return { ok = true, width = w, height = h, rgba = [mov]exp4, opaque = true, bpp = 4 };
+            };
+        } else {};
+    } else {};
+    return png_decode_inflated_ex(hdr, [bor]raw_in, allow_rgb24);
+};
+
+fun[exp] png_decode_inflated_ex(hdr[bor]: PngHeader, raw[bor]: vec[u8], allow_rgb24: bol): DecodedImage = {
     if (not hdr.ok or hdr.width < 1 or hdr.height < 1) { return invalid_decoded_image(); } else {};
     if (hdr.width > MEDIA_MAX_DIM or hdr.height > MEDIA_MAX_DIM) { return invalid_decoded_image(); } else {};
     var w: int = hdr.width;
@@ -416,15 +572,16 @@ fun[exp] png_decode_inflated(hdr[bor]: PngHeader, raw[bor]: vec[u8]): DecodedIma
 
     var ct: int = hdr.color_type;
     var bd: int = hdr.bit_depth;
-    var bpp_bits: int = png_channels(ct) * bd;
-    var bpp_bytes: int = (bpp_bits + 7) / 8;
     var plte: vec[u8] = hdr.plte;
     var trns: vec[u8] = hdr.trns;
+    var bpp_bits: int = png_channels(ct) * bd;
+    var bpp_bytes: int = (bpp_bits + 7) / 8;
 
     if (hdr.interlace == 0) {
         var stride: int = png_row_bytes(w, bpp_bits);
         var[mut] prev: vec[int] = make_zero_ints(stride);
         var[mut] out: vec[u8] = {};
+        out.reserve(total_out);
         var[mut] raw_off: int = 0;
         var[mut] y: int = 0;
         loop (y < h) {
@@ -441,10 +598,10 @@ fun[exp] png_decode_inflated(hdr[bor]: PngHeader, raw[bor]: vec[u8]): DecodedIma
                 out.push(media_i_u8(px));
                 x = x + 1;
             };
-            prev = cur;
+            prev = [mov]cur;
             y = y + 1;
         };
-        return { ok = true, width = w, height = h, rgba = out, opaque = ((ct == 0 or ct == 2) and .len(trns) == 0) };
+        return { ok = true, width = w, height = h, rgba = [mov]out, opaque = ((ct == 0 or ct == 2) and .len(trns) == 0), bpp = 4 };
     } else {};
 
     if (hdr.interlace == 1) {
@@ -479,14 +636,18 @@ fun[exp] png_decode_inflated(hdr[bor]: PngHeader, raw[bor]: vec[u8]): DecodedIma
                         out[doff + 3] = media_i_u8(px);
                         rx = rx + 1;
                     };
-                    prev = cur;
+                    prev = [mov]cur;
                     ry = ry + 1;
                 };
             } else {};
             p = p + 1;
         };
-        return { ok = true, width = w, height = h, rgba = out, opaque = ((ct == 0 or ct == 2) and .len(trns) == 0) };
+        return { ok = true, width = w, height = h, rgba = [mov]out, opaque = ((ct == 0 or ct == 2) and .len(trns) == 0), bpp = 4 };
     } else {};
 
     return invalid_decoded_image();
+};
+
+fun[exp] png_decode_inflated(hdr[bor]: PngHeader, raw[bor]: vec[u8]): DecodedImage = {
+    return png_decode_inflated_ex(hdr, raw, false);
 };

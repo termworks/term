@@ -10,15 +10,32 @@ fun io_zero_u8(count: int): vec[u8] = {
     var[mut] out: vec[u8] = {};
     if (count > 0) { out.reserve(count); } else {};
     var[mut] i: int = 0;
+    loop (i + 7 < count) {
+        out.push(z); out.push(z); out.push(z); out.push(z);
+        out.push(z); out.push(z); out.push(z); out.push(z);
+        i = i + 8;
+    };
     loop (i < count) {
         out.push(z);
         i = i + 1;
     };
-    return out;
+    return [mov]out;
+};
+
+pro io_zero_u8_fast(count: int): vec[u8] = {
+    if (count >= 65536) {
+        var zfd: int = std::fs::open_read("/dev/zero");
+        if (zfd >= 0) {
+            var zbuf: vec[u8] = std::unix::read(zfd, count);
+            var _zc: int = std::fs::close(zfd);
+            if (.len(zbuf) == count) { return [mov]zbuf; } else {};
+        } else {};
+    } else {};
+    return io_zero_u8(count);
 };
 
 fun io_invalid_image(): media::DecodedImage = {
-    return { ok = false, width = 0, height = 0, rgba = {}, opaque = false };
+    return { ok = false, width = 0, height = 0, rgba = {}, opaque = false, bpp = 4 };
 };
 
 pro[exp] inflate_zlib_bytes(src[bor]: vec[u8], known_len: int, max_bytes: int): vec[u8] = {
@@ -27,10 +44,10 @@ pro[exp] inflate_zlib_bytes(src[bor]: vec[u8], known_len: int, max_bytes: int): 
     if (slen == 0 or max_bytes <= 0 or slen > max_bytes) { return {}; } else {};
     if (known_len > 0) {
         if (known_len > max_bytes) { return {}; } else {};
-        var[mut] dst: vec[u8] = io_zero_u8(known_len);
+        var[mut] dst: vec[u8] = io_zero_u8_fast(known_len);
         var rc: i32 = zlib::uncompress([mut, bor]dst, src);
         var rc_i: int = .widen(rc);
-        if (rc_i == 0) { return dst; } else {};
+        if (rc_i == 0) { return [mov]dst; } else {};
         if (rc_i != (0 - 5) or known_len >= max_bytes) { return {}; } else {};
     } else {};
     var[mut] cap: int = .max(65536, .min(max_bytes, slen * 4));
@@ -39,10 +56,10 @@ pro[exp] inflate_zlib_bytes(src[bor]: vec[u8], known_len: int, max_bytes: int): 
     } else {};
     if (cap > max_bytes) { cap = max_bytes; } else {};
     loop (cap <= max_bytes) {
-        var[mut] dst: vec[u8] = io_zero_u8(cap);
+        var[mut] dst: vec[u8] = io_zero_u8_fast(cap);
         var rc: i32 = zlib::uncompress([mut, bor]dst, src);
         var rc_i: int = .widen(rc);
-        if (rc_i == 0) { return dst; } else {};
+        if (rc_i == 0) { return [mov]dst; } else {};
         if (rc_i != (0 - 5)) { return {}; } else {};
         if (cap >= max_bytes) { break; } else {};
         cap = cap * 2;
@@ -56,10 +73,10 @@ pro[exp] compress_zlib_bytes(src[bor]: vec[u8]): vec[u8] = {
     var slen: int = .len(src);
     if (slen == 0) { return {}; } else {};
     var bound: int = slen + (slen / 100) + 128;
-    var[mut] dst: vec[u8] = io_zero_u8(bound);
+    var[mut] dst: vec[u8] = io_zero_u8_fast(bound);
     var rc: i32 = zlib::compress([mut, bor]dst, src);
     var rc_i: int = .widen(rc);
-    if (rc_i == 0 and .len(dst) > 0) { return dst; } else {};
+    if (rc_i == 0 and .len(dst) > 0) { return [mov]dst; } else {};
     return {};
 };
 
@@ -182,7 +199,7 @@ fun[exp] parse_jpeg_dims(src[bor]: vec[u8]): vec[int] = {
     return { 0, 0 };
 };
 
-pro[exp] decode_image_bytes(src[bor]: vec[u8]): media::DecodedImage = {
+pro decode_image_bytes_ex(src[bor]: vec[u8], allow_rgb24: bol): media::DecodedImage = {
     var n: int = .len(src);
     if (n < 8) { return io_invalid_image(); } else {};
     if (io_u8_i(src[0]) == 137 and io_u8_i(src[1]) == 80 and io_u8_i(src[2]) == 78 and io_u8_i(src[3]) == 71
@@ -191,10 +208,9 @@ pro[exp] decode_image_bytes(src[bor]: vec[u8]): media::DecodedImage = {
         if (not hdr.ok) { return io_invalid_image(); } else {};
         var exp_len: int = media::png_expected_raw_len([bor]hdr);
         if (exp_len <= 0 or exp_len > media::MEDIA_MAX_BYTES) { return io_invalid_image(); } else {};
-        var idat: vec[u8] = hdr.idat;
-        var raw: vec[u8] = inflate_zlib_bytes([bor]idat, exp_len, media::MEDIA_MAX_BYTES);
+        var raw: vec[u8] = inflate_zlib_bytes([bor]hdr.idat, exp_len, media::MEDIA_MAX_BYTES);
         if (.len(raw) < exp_len) { return io_invalid_image(); } else {};
-        return media::png_decode_inflated([bor]hdr, [bor]raw);
+        return media::png_decode_inflated_owned([bor]hdr, [mov]raw, allow_rgb24);
     } else {};
     if (io_u8_i(src[0]) == 0xFF and io_u8_i(src[1]) == 0xD8 and dynlib::ensure_tjpeg()) {
         var dims: vec[int] = parse_jpeg_dims(src);
@@ -204,15 +220,18 @@ pro[exp] decode_image_bytes(src[bor]: vec[u8]): media::DecodedImage = {
         if (w < 1 or h < 1 or w > media::MEDIA_MAX_DIM or h > media::MEDIA_MAX_DIM) {
             return io_invalid_image();
         } else {};
-        var total: int = w * h * 4;
-        if (total > media::MEDIA_MAX_BYTES) { return io_invalid_image(); } else {};
-        var[mut] rgba: vec[u8] = io_zero_u8(total);
+        var[mut] bpp_j: int = 4;
+        var[mut] tj_pf: int = 7;
+        if (allow_rgb24) { bpp_j = 3; tj_pf = 0; } else {};
+        var total: int = w * h * bpp_j;
+        if (w * h * 4 > media::MEDIA_MAX_BYTES) { return io_invalid_image(); } else {};
+        var[mut] rgba: vec[u8] = io_zero_u8_fast(total);
         var h_tj: tjpeg::TjHandle = tjpeg::tjInitDecompress();
-        var rc: i32 = tjpeg::tjDecompress2([bor]h_tj, src, [mut, bor]rgba, to_i32(w), 0, to_i32(h), 7, 0);
+        var rc: i32 = tjpeg::tjDecompress2([bor]h_tj, src, [mut, bor]rgba, to_i32(w), 0, to_i32(h), to_i32(tj_pf), 0);
         var dr: i32 = tjpeg::tjDestroy([mov]h_tj);
         var rc_i: int = .widen(rc);
         if (rc_i != 0) { return io_invalid_image(); } else {};
-        return { ok = true, width = w, height = h, rgba = rgba, opaque = true };
+        return { ok = true, width = w, height = h, rgba = [mov]rgba, opaque = true, bpp = bpp_j };
     } else {};
     if (io_u8_i(src[0]) == 66 and io_u8_i(src[1]) == 77) {
         return decode_bmp_bytes(src);
@@ -221,6 +240,10 @@ pro[exp] decode_image_bytes(src[bor]: vec[u8]): media::DecodedImage = {
         return decode_gif_bytes(src);
     } else {};
     return io_invalid_image();
+};
+
+pro[exp] decode_image_bytes(src[bor]: vec[u8]): media::DecodedImage = {
+    return decode_image_bytes_ex(src, false);
 };
 
 pro[exp] decode_image_file(path: str): media::DecodedImage = {
@@ -243,9 +266,10 @@ pro[exp] unlink_temp_file(path: str): non = {
     return;
 };
 
-pro sync_one_media_op_ex(store[mut, bor]: media::MediaStore, op[bor]: kitty::KittyGfxOp): non = {
+pro sync_one_media_op_ex(store[mut, bor]: media::MediaStore, op[mut, bor]: kitty::KittyGfxOp): non = {
     if (op.kind == kitty::GFX_OP_UPLOAD_FRAME) {
         var[mut] bytes: vec[u8] = op.payload;
+        op.payload = {};
         if (op.compressed != 0 and .len(bytes) > 0) {
             var[mut] expected: int = 0;
             if (op.fmt == 24 or op.fmt == 32) {
@@ -257,7 +281,7 @@ pro sync_one_media_op_ex(store[mut, bor]: media::MediaStore, op[bor]: kitty::Kit
                 expected = op.src_w * op.src_h * bpp;
             } else {};
             var inflated: vec[u8] = inflate_zlib_bytes([bor]bytes, expected, media::MEDIA_MAX_BYTES);
-            bytes = inflated;
+            bytes = [mov]inflated;
             if (.len(bytes) == 0) { return; } else {};
         } else {};
 
@@ -266,15 +290,15 @@ pro sync_one_media_op_ex(store[mut, bor]: media::MediaStore, op[bor]: kitty::Kit
         var[mut] dec_rgba: vec[u8] = {};
         if (op.frame_idx == 1 and op.is_edit == 0 and .len(bytes) > 0) {
             if (op.fmt == 24) {
-                var rc24: int = store.upload_root_raw(op.storage_id, dec_w, dec_h, bytes, 3, true);
+                var rc24: int = store.upload_root_raw(op.storage_id, dec_w, dec_h, [mov]bytes, 3, true);
                 return;
             } else if (op.fmt == 32) {
-                var rc32: int = store.upload_root_raw(op.storage_id, dec_w, dec_h, bytes, 4, false);
+                var rc32: int = store.upload_root_raw(op.storage_id, dec_w, dec_h, [mov]bytes, 4, false);
                 return;
             } else if (op.fmt == 100) {
-                var dec0: media::DecodedImage = decode_image_bytes([bor]bytes);
+                var dec0: media::DecodedImage = decode_image_bytes_ex([bor]bytes, true);
                 if (not dec0.ok) { return; } else {};
-                var rc100: int = store.upload_root_raw(op.storage_id, dec0.width, dec0.height, dec0.rgba, 4, dec0.opaque);
+                var rc100: int = store.upload_root_raw(op.storage_id, dec0.width, dec0.height, [mov]dec0.rgba, dec0.bpp, dec0.opaque);
                 return;
             } else {
                 return;
@@ -366,14 +390,16 @@ fun op_superseded_in_batch(ops[bor]: vec[kitty::KittyGfxOp], idx: int): bol = {
 
 pro[exp] sync_media_ops_ex(
     store[mut, bor]: media::MediaStore,
-    ops[bor]: vec[kitty::KittyGfxOp],
+    ops[mut, bor]: vec[kitty::KittyGfxOp],
 ): non = {
     var n: int = .len(ops);
     var[mut] i: int = 0;
     loop (i < n) {
-        if (not op_superseded_in_batch(ops, i)) {
-            sync_one_media_op_ex(store, [bor]ops[i]);
-        } else {};
+        if (not op_superseded_in_batch([bor]ops, i)) {
+            sync_one_media_op_ex(store, [mut, bor]ops[i]);
+        } else {
+            ops[i].payload = {};
+        };
         i = i + 1;
     };
     return;

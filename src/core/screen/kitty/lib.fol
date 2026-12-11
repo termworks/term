@@ -18,7 +18,10 @@ con[exp] ANIM_RUNNING: int = 2;
 pro[exp] (KittyState[mut, bor])reset_chunk(): non = {
     self.chunk_active = false;
     self.chunk_buf = {};
-    self.chunk_b64_carry = {};
+    self.carry_len = 0;
+    self.carry_0 = 0;
+    self.carry_1 = 0;
+    self.carry_2 = 0;
     return;
 };
 
@@ -34,7 +37,10 @@ pro[exp] (KittyState[mut, bor])clear_all(): non = {
     self.total_bytes = 0;
     self.chunk_active = false;
     self.chunk_buf = {};
-    self.chunk_b64_carry = {};
+    self.carry_len = 0;
+    self.carry_0 = 0;
+    self.carry_1 = 0;
+    self.carry_2 = 0;
     return;
 };
 
@@ -47,10 +53,9 @@ fun extract_header_str(raw[bor]: vec[u8], start: int, end: int): str = {
     return .str_from_bytes(out);
 };
 
-fun find_semicolon_u8(raw[bor]: vec[u8], start: int): int = {
-    var n: int = .len(raw);
+fun find_semicolon_u8_range(raw[bor]: vec[u8], start: int, end: int): int = {
     var[mut] i: int = start;
-    loop (i < n) {
+    loop (i < end) {
         if (k_u8_i(raw[i]) == 59) { return i; } else {};
         i = i + 1;
     };
@@ -68,18 +73,21 @@ fun is_fast_cont_more(raw[bor]: vec[u8], h_start: int, h_end: int): int = {
     return 0 - 1;
 };
 
-fun[exp] (KittyState[bor])will_place_at_cursor(raw[bor]: vec[u8]): bol = {
-    var n: int = .len(raw);
-    if (n < 1 or k_u8_i(raw[0]) != 71) { return false; } else {};
-    var sep: int = find_semicolon_u8(raw, 1);
-    var[mut] h_end: int = n;
+fun[exp] (KittyState[bor])will_place_at_cursor_slice(raw[bor]: vec[u8], start: int, end: int): bol = {
+    var n: int = end - start;
+    if (n < 1 or k_u8_i(raw[start]) != 71) { return false; } else {};
+    if (self.chunk_active and n >= 5 and k_u8_i(raw[start + 1]) == 109 and k_u8_i(raw[start + 2]) == 61 and k_u8_i(raw[start + 3]) == 49 and k_u8_i(raw[start + 4]) == 59) {
+        return false;
+    } else {};
+    var sep: int = find_semicolon_u8_range(raw, start + 1, end);
+    var[mut] h_end: int = end;
     if (sep >= 0) { h_end = sep; } else {};
     if (self.chunk_active) {
-        var fm: int = is_fast_cont_more(raw, 1, h_end);
+        var fm: int = is_fast_cont_more(raw, start + 1, h_end);
         if (fm >= 0) {
             return fm != 1 and self.chunk_cmd.action == "T" and self.chunk_cmd.no_cursor_move == 0 and self.chunk_cmd.is_virtual == 0 and self.chunk_cmd.parent_id == 0;
         } else {};
-        var pc: KittyCmd = parse_cmd(extract_header_str(raw, 1, h_end));
+        var pc: KittyCmd = parse_cmd(extract_header_str(raw, start + 1, h_end));
         var resets: bol = pc.has_action or pc.img_id > 0 or pc.img_num > 0 or pc.s_w > 0 or pc.v_h > 0 or pc.trans != "d";
         if (not resets) {
             return pc.more != 1 and self.chunk_cmd.action == "T" and self.chunk_cmd.no_cursor_move == 0 and self.chunk_cmd.is_virtual == 0 and self.chunk_cmd.parent_id == 0;
@@ -88,13 +96,19 @@ fun[exp] (KittyState[bor])will_place_at_cursor(raw[bor]: vec[u8]): bol = {
             return imm and (pc.action == "T" or pc.action == "p") and pc.no_cursor_move == 0 and pc.is_virtual == 0 and pc.parent_id == 0;
         };
     } else {};
-    var c: KittyCmd = parse_cmd(extract_header_str(raw, 1, h_end));
+    var c: KittyCmd = parse_cmd(extract_header_str(raw, start + 1, h_end));
     var imm2: bol = c.more != 1 or c.trans == "f" or c.trans == "t" or c.trans == "s";
     return imm2 and (c.action == "T" or c.action == "p") and c.no_cursor_move == 0 and c.is_virtual == 0 and c.parent_id == 0;
 };
 
-pro[exp] (KittyState[mut, bor])dispatch_apc_bytes(
+fun[exp] (KittyState[bor])will_place_at_cursor(raw[bor]: vec[u8]): bol = {
+    return self.will_place_at_cursor_slice(raw, 0, .len(raw));
+};
+
+pro[exp] (KittyState[mut, bor])dispatch_apc_slice(
     raw[bor]: vec[u8],
+    start: int,
+    end: int,
     cur_col: int,
     cur_row: int,
     sb_rows: int,
@@ -112,11 +126,76 @@ pro[exp] (KittyState[mut, bor])dispatch_apc_bytes(
         placed_cols = 0, placed_rows = 0, need_scroll = 0,
         next_storage_id = next_storage_id,
     };
-    var n: int = .len(raw);
-    if (n < 1 or k_u8_i(raw[0]) != 71) { return empty_res; } else {};
-    var sep: int = find_semicolon_u8(raw, 1);
-    var[mut] h_end: int = n;
-    var[mut] p_start: int = n;
+    var n: int = end - start;
+    if (n < 1 or k_u8_i(raw[start]) != 71) { return empty_res; } else {};
+
+    // Zero-overhead fast path for chunked streaming continuations (Gm=1;... and Gm=0;...).
+    if (self.chunk_active and n >= 5 and k_u8_i(raw[start + 1]) == 109 and k_u8_i(raw[start + 2]) == 61 and k_u8_i(raw[start + 4]) == 59) {
+        var md: int = k_u8_i(raw[start + 3]);
+        if (md == 49) {
+            var p0: int = start + 5;
+            var est_f: int = (((end - p0) * 3) / 4) + 3;
+            if (.len(self.chunk_buf) + est_f > KITTY_MAX_BYTES + 3) {
+                var cq: int = self.chunk_cmd.quiet;
+                var cid: int = self.chunk_cmd.img_id;
+                var cnum: int = self.chunk_cmd.img_num;
+                var cpid: int = self.chunk_cmd.pid;
+                self.reset_chunk();
+                return {
+                    reply = format_reply(cq, cid, cnum, cpid, 0, "ENOMEM:chunked payload exceeds quota", false),
+                    dirty = false, move_cursor = false, placed_cols = 0, placed_rows = 0, need_scroll = 0,
+                    next_storage_id = next_storage_id,
+                };
+            } else {};
+            self.decode_b64_into_chunk(raw, p0, end, false);
+            if (.len(self.chunk_buf) > KITTY_MAX_BYTES) {
+                var cq2: int = self.chunk_cmd.quiet;
+                var cid2: int = self.chunk_cmd.img_id;
+                var cnum2: int = self.chunk_cmd.img_num;
+                var cpid2: int = self.chunk_cmd.pid;
+                self.reset_chunk();
+                return {
+                    reply = format_reply(cq2, cid2, cnum2, cpid2, 0, "ENOMEM:chunked payload exceeds quota", false),
+                    dirty = false, move_cursor = false, placed_cols = 0, placed_rows = 0, need_scroll = 0,
+                    next_storage_id = next_storage_id,
+                };
+            } else {};
+            return empty_res;
+        } else if (md == 48) {
+            var p0: int = start + 5;
+            var est_f0: int = (((end - p0) * 3) / 4) + 3;
+            if (.len(self.chunk_buf) + est_f0 > KITTY_MAX_BYTES + 3) {
+                var cq0: int = self.chunk_cmd.quiet;
+                var cid0: int = self.chunk_cmd.img_id;
+                var cnum0: int = self.chunk_cmd.img_num;
+                var cpid0: int = self.chunk_cmd.pid;
+                self.reset_chunk();
+                return {
+                    reply = format_reply(cq0, cid0, cnum0, cpid0, 0, "ENOMEM:chunked payload exceeds quota", false),
+                    dirty = false, move_cursor = false, placed_cols = 0, placed_rows = 0, need_scroll = 0,
+                    next_storage_id = next_storage_id,
+                };
+            } else {};
+            self.decode_b64_into_chunk(raw, p0, end, true);
+            var fin_cmd: KittyCmd = self.chunk_cmd;
+            fin_cmd.more = 0;
+            if (.len(self.chunk_buf) > KITTY_MAX_BYTES) {
+                self.reset_chunk();
+                return {
+                    reply = format_reply(fin_cmd.quiet, fin_cmd.img_id, fin_cmd.img_num, fin_cmd.pid, 0, "ENOMEM:chunked payload exceeds quota", false),
+                    dirty = false, move_cursor = false, placed_cols = 0, placed_rows = 0, need_scroll = 0,
+                    next_storage_id = next_storage_id,
+                };
+            } else {};
+            var fin_bytes: vec[u8] = self.chunk_buf;
+            self.reset_chunk();
+            return self.finish_payload_cmd(fin_cmd, [mov]fin_bytes, cur_col, cur_row, sb_rows, screen_rows, scroll_top, scroll_bot, cell_w, cell_h, in_alt, next_storage_id);
+        } else {};
+    } else {};
+
+    var sep: int = find_semicolon_u8_range(raw, start + 1, end);
+    var[mut] h_end: int = end;
+    var[mut] p_start: int = end;
     if (sep >= 0) {
         h_end = sep;
         p_start = sep + 1;
@@ -124,12 +203,12 @@ pro[exp] (KittyState[mut, bor])dispatch_apc_bytes(
 
     var[mut] cmd: KittyCmd = default_cmd();
     if (self.chunk_active) {
-        var fast_m: int = is_fast_cont_more(raw, 1, h_end);
+        var fast_m: int = is_fast_cont_more(raw, start + 1, h_end);
         if (fast_m >= 0) {
             cmd = self.chunk_cmd;
             cmd.more = fast_m;
         } else {
-            var parsed: KittyCmd = parse_cmd(extract_header_str(raw, 1, h_end));
+            var parsed: KittyCmd = parse_cmd(extract_header_str(raw, start + 1, h_end));
             var is_new_cmd: bol = parsed.has_action or parsed.img_id > 0 or parsed.img_num > 0
                 or parsed.s_w > 0 or parsed.v_h > 0 or parsed.trans != "d";
             if (is_new_cmd) {
@@ -142,7 +221,7 @@ pro[exp] (KittyState[mut, bor])dispatch_apc_bytes(
             };
         };
     } else {
-        cmd = parse_cmd(extract_header_str(raw, 1, h_end));
+        cmd = parse_cmd(extract_header_str(raw, start + 1, h_end));
     };
 
     if (not self.chunk_active) {
@@ -170,7 +249,9 @@ pro[exp] (KittyState[mut, bor])dispatch_apc_bytes(
             };
         } else {};
         if (cmd.action == "a") {
-            var ar: str = self.handle_anim_control(cmd, now_ms);
+            var[mut] eff_now: int = now_ms;
+            if (eff_now <= 0) { eff_now = std::time::now_ms(); } else {};
+            var ar: str = self.handle_anim_control(cmd, eff_now);
             var is_ok: bol = std::strn::starts_with(ar, "OK:");
             var[mut] arep: str = "";
             if (not is_ok) {
@@ -221,7 +302,7 @@ pro[exp] (KittyState[mut, bor])dispatch_apc_bytes(
         cmd.more = 0;
     } else {};
 
-    var est_add: int = (((n - p_start) * 3) / 4) + 3;
+    var est_add: int = (((end - p_start) * 3) / 4) + 3;
     if (not self.chunk_active and cmd.more != 1) {
         if (est_add > KITTY_MAX_BYTES + 3) {
             return {
@@ -231,9 +312,11 @@ pro[exp] (KittyState[mut, bor])dispatch_apc_bytes(
             };
         } else {};
         var[mut] payload_bytes: vec[u8] = {};
-        var empty_c: vec[int] = {};
-        var _c0: vec[int] = b64_decode_u8_into(raw, p_start, n, [mut, bor]payload_bytes, [bor]empty_c, true);
-        self.chunk_b64_carry = {};
+        var _c0: int = self.decode_b64_lut_into(raw, p_start, end, [mut, bor]payload_bytes, 0, 0, 0, 0, true);
+        self.carry_len = 0;
+        self.carry_0 = 0;
+        self.carry_1 = 0;
+        self.carry_2 = 0;
         if (.len(payload_bytes) > KITTY_MAX_BYTES) {
             return {
                 reply = format_reply(cmd.quiet, cmd.img_id, cmd.img_num, cmd.pid, 0, "ENOMEM:payload exceeds quota", cmd.action == "q"),
@@ -241,7 +324,7 @@ pro[exp] (KittyState[mut, bor])dispatch_apc_bytes(
                 next_storage_id = next_storage_id,
             };
         } else {};
-        return self.finish_payload_cmd(cmd, payload_bytes, cur_col, cur_row, sb_rows, screen_rows, scroll_top, scroll_bot, cell_w, cell_h, in_alt, next_storage_id);
+        return self.finish_payload_cmd(cmd, [mov]payload_bytes, cur_col, cur_row, sb_rows, screen_rows, scroll_top, scroll_bot, cell_w, cell_h, in_alt, next_storage_id);
     } else {};
 
     if (not self.chunk_active and cmd.comp != "z" and (cmd.fmt == 24 or cmd.fmt == 32) and cmd.s_w > 0 and cmd.v_h > 0 and cmd.s_w <= 16384 and cmd.v_h <= 16384) {
@@ -258,9 +341,7 @@ pro[exp] (KittyState[mut, bor])dispatch_apc_bytes(
             next_storage_id = next_storage_id,
         };
     } else {};
-    var prev_carry: vec[int] = self.chunk_b64_carry;
-    var next_carry: vec[int] = b64_decode_u8_into(raw, p_start, n, [mut, bor]self.chunk_buf, [bor]prev_carry, cmd.more != 1);
-    self.chunk_b64_carry = next_carry;
+    self.decode_b64_into_chunk(raw, p_start, end, cmd.more != 1);
     if (.len(self.chunk_buf) > KITTY_MAX_BYTES) {
         self.reset_chunk();
         return {
@@ -282,7 +363,24 @@ pro[exp] (KittyState[mut, bor])dispatch_apc_bytes(
 
     var payload_bytes: vec[u8] = self.chunk_buf;
     self.reset_chunk();
-    return self.finish_payload_cmd(cmd, payload_bytes, cur_col, cur_row, sb_rows, screen_rows, scroll_top, scroll_bot, cell_w, cell_h, in_alt, next_storage_id);
+    return self.finish_payload_cmd(cmd, [mov]payload_bytes, cur_col, cur_row, sb_rows, screen_rows, scroll_top, scroll_bot, cell_w, cell_h, in_alt, next_storage_id);
+};
+
+pro[exp] (KittyState[mut, bor])dispatch_apc_bytes(
+    raw[bor]: vec[u8],
+    cur_col: int,
+    cur_row: int,
+    sb_rows: int,
+    screen_rows: int,
+    scroll_top: int,
+    scroll_bot: int,
+    cell_w: int,
+    cell_h: int,
+    in_alt: bol,
+    next_storage_id: int,
+    now_ms: int,
+): KittyDispatchResult = {
+    return self.dispatch_apc_slice(raw, 0, .len(raw), cur_col, cur_row, sb_rows, screen_rows, scroll_top, scroll_bot, cell_w, cell_h, in_alt, next_storage_id, now_ms);
 };
 
 pro[exp] (KittyState[mut, bor])dispatch_apc_raw(
@@ -338,7 +436,7 @@ pro (KittyState[mut, bor])finish_payload_cmd(
                 next_storage_id = next_storage_id,
             };
         } else {};
-        var tr: TransportRes = self.read_transport(cmd, payload_bytes);
+        var tr: TransportRes = self.read_transport(cmd, [mov]payload_bytes);
         var[mut] qmsg: str = "OK";
         if (not tr.ok) {
             qmsg = tr.err;
@@ -362,7 +460,7 @@ pro (KittyState[mut, bor])finish_payload_cmd(
         };
     } else {};
 
-    var tr: TransportRes = self.read_transport(cmd, payload_bytes);
+    var tr: TransportRes = self.read_transport(cmd, [mov]payload_bytes);
     if (not tr.ok) {
         return {
             reply = format_reply(cmd.quiet, cmd.img_id, cmd.img_num, cmd.pid, 0, tr.err, false),
@@ -391,7 +489,7 @@ pro (KittyState[mut, bor])finish_payload_cmd(
         };
     } else {};
 
-    return self.handle_transmit(cmd, tr.bytes, cur_col, cur_row, sb_rows, screen_rows, scroll_top, scroll_bot, cell_w, cell_h, in_alt, next_storage_id);
+    return self.handle_transmit(cmd, [mov]tr.bytes, cur_col, cur_row, sb_rows, screen_rows, scroll_top, scroll_bot, cell_w, cell_h, in_alt, next_storage_id);
 };
 
 pro[exp] (KittyState[mut, bor])place_rgba_image(
@@ -416,5 +514,5 @@ pro[exp] (KittyState[mut, bor])place_rgba_image(
     cmd.v_h = h;
     cmd.quiet = 2;
     cmd.no_cursor_move = 0;
-    return self.handle_transmit(cmd, rgba, cur_col, cur_row, sb_rows, screen_rows, scroll_top, scroll_bot, cell_w, cell_h, in_alt, next_storage_id);
+    return self.handle_transmit(cmd, [mov]rgba, cur_col, cur_row, sb_rows, screen_rows, scroll_top, scroll_bot, cell_w, cell_h, in_alt, next_storage_id);
 };
