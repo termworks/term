@@ -1,12 +1,12 @@
 # Transforms, Percentage Units, Anchors & Scaling
 
-OSC 1335 v2 decouples layer placement from the integer terminal grid. Every layer (`1..63`) carries a live, dynamically resolved transform evaluated per frame against the active cell geometry `(cell_w, cell_h)`, viewport size `(cols * cell_w, rows * cell_h)`, parent region size, and HiDPI scale (`scale_120`).
+OSC 44200–44204 v2 decouples layer placement from the integer terminal grid. Every layer (`1..63`) carries a live, dynamically resolved transform evaluated per frame against the active cell geometry `(cell_w, cell_h)`, viewport size `(cols * cell_w, rows * cell_h)`, parent region size, and HiDPI scale (`scale_120`).
 
 Shifting, scaling, or re-anchoring a layer requires **zero cell rewrites** and stays crisp across font zoom (`Ctrl++`/`Ctrl+-`), terminal resize, and HiDPI monitor changes.
 
-![OSC 1335 v2 fractional shifts, scaling, and bottom-right anchor](../images/osc-1335/transforms.png)
+![OSC 44200–44204 v2 fractional shifts, scaling, and bottom-right anchor](../images/osc-44200/transforms.png)
 
-![OSC 1335 v2 animated horizontal shift and sub-pixel scroll](../images/osc-1335/anim-scroll-shift.webp)
+![OSC 44200–44204 v2 animated horizontal shift and sub-pixel scroll](../images/osc-44200/anim-scroll-shift.webp)
 
 ---
 
@@ -34,13 +34,13 @@ All spatial properties (`tx`, `ty`, `rx`, `ry`, `rw`, `rh`, `scroll_x`, `scroll_
 
 ```bash
 # Center a 30-col card horizontally without using anchor:
-printf '\033]1335;cfg;layer=2;tx=50vw-15c;ty=25vh-4c\033\\'
+printf '\033]44200;cfg;layer=2;tx=50vw-15c;ty=25vh-4c\033\\'
 
 # Half-cell staggered grid (shifts every cell by 50% X and 50% Y):
-printf '\033]1335;cfg;layer=3;tx=50%%;ty=50%%\033\\'
+printf '\033]44200;cfg;layer=3;tx=50%%;ty=50%%\033\\'
 
 # Fine nudge combining cells and HiDPI logical pixels:
-printf '\033]1335;cfg;layer=4;tx=1c+4dp;ty=-0.5c+2px\033\\'
+printf '\033]44200;cfg;layer=4;tx=1c+4dp;ty=-0.5c+2px\033\\'
 ```
 
 ---
@@ -71,13 +71,13 @@ Use `shift` as a lightweight shorthand for updating a layer's offset or scroll p
 
 ```bash
 # Absolute shift
-printf '\033]1335;shift;layer=toast;tx=-2c;ty=-1c\033\\'
+printf '\033]44202;shift;layer=toast;tx=-2c;ty=-1c\033\\'
 
 # Relative shift (adds +50% cell X to current target tx)
-printf '\033]1335;shift;layer=toast;tx=50%%;rel=1\033\\'
+printf '\033]44202;shift;layer=toast;tx=50%%;rel=1\033\\'
 
 # Animated slide-in from off-screen right (100vw -> 0px)
-printf '\033]1335;shift;layer=drawer;tx=0px;dur=220ms;ease=ease-out\033\\'
+printf '\033]44202;shift;layer=drawer;tx=0px;dur=220ms;ease=ease-out\033\\'
 ```
 
 ---
@@ -93,16 +93,16 @@ Scale all cells, per-cell offsets, and bound borders on a layer from `10%` to `4
 
 ```bash
 # 150% floating banner header on layer 5
-printf '\033]1335;cfg;layer=5;pin=1;scale=150%%;tx=2c;ty=1c\033\\'
-printf '\033]1335;put;layer=5;x=0;y=0;fg=#89b4fa;flags=b;text=DASHBOARD\033\\'
+printf '\033]44200;cfg;layer=5;pin=1;scale=150%%;tx=2c;ty=1c\033\\'
+printf '\033]44201;put;layer=5;x=0;y=0;fg=#89b4fa;flags=b;text=DASHBOARD\033\\'
 
 # 75% compact inline annotation layer shifted up by 30% of a cell
-printf '\033]1335;cfg;layer=6;scale=75%%;ty=-30%%\033\\'
+printf '\033]44200;cfg;layer=6;scale=75%%;ty=-30%%\033\\'
 ```
 
 ---
 
-## Automatic Sync with OSC 1336 Borders & OSC 1339 Vectors
+## Automatic Sync with OSC 44103 Borders & OSC 44300 Vectors
 
-- **[OSC 1336](../osc-1336.md) pixel borders** bound to `layer=<id|name>` receive the exact same resolved `(tx_px, ty_px, sx, sy)` transform and rounded clip mask as their layer's cells on every backend (KMS GPU, KMS CPU dumb-buffer, Wayland GPU, Wayland SHM, `+screenshot`).
-- **[OSC 1339](../osc-1339.md) vector shapes** created with `layer=<id|name>` inherit the layer's pixel shift, opacity, clipping, pin flag, and animations, and render inside that layer's z-order pass.
+- **[OSC 44103](../osc-44103.md) pixel borders** bound to `layer=<id|name>` receive the exact same resolved `(tx_px, ty_px, sx, sy)` transform and rounded clip mask as their layer's cells on every backend (KMS GPU, KMS CPU dumb-buffer, Wayland GPU, Wayland SHM, `+screenshot`).
+- **[OSC 44300](../osc-44300.md) vector shapes** created with `layer=<id|name>` inherit the layer's pixel shift, opacity, clipping, pin flag, and animations, and render inside that layer's z-order pass.

@@ -2,9 +2,9 @@
 
 To support real widget surfaces (scrollable lists, floating cards, split overlays, drawers, sidebars), any layer can declare a **region** with pixel-exact clipping, widget-local `(0, 0)` addressing, sub-pixel scrolling, and an isolated cursor.
 
-![OSC 1335 v2 clipped rounded region with sub-pixel scrolling](../images/osc-1335/regions.png)
+![OSC 44200–44204 v2 clipped rounded region with sub-pixel scrolling](../images/osc-44200/regions.png)
 
-![OSC 1335 v2 animated sub-pixel region scroll and shift](../images/osc-1335/anim-scroll-shift.webp)
+![OSC 44200–44204 v2 animated sub-pixel region scroll and shift](../images/osc-44200/anim-scroll-shift.webp)
 
 ---
 
@@ -14,10 +14,10 @@ Inside `cfg`, both `rx`/`ry`/`rw`/`rh` and shorthand `x`/`y`/`w`/`h` accept full
 
 ```bash
 # 36×10 cell region centered in the viewport
-printf '\033]1335;cfg;layer=panel;pin=1;rw=36c;rh=10c;anchor=cc;clip=1;local=1\033\\'
+printf '\033]44200;cfg;layer=panel;pin=1;rw=36c;rh=10c;anchor=cc;clip=1;local=1\033\\'
 
 # Remove region and return layer to full-viewport extent
-printf '\033]1335;cfg;layer=panel;region=none\033\\'
+printf '\033]44200;cfg;layer=panel;region=none\033\\'
 ```
 
 ### Coordinate Resolution Formula
@@ -59,13 +59,13 @@ A layer with a clipped region can store **overscan cells** outside the visible `
 
 ```bash
 # Write 20 rows into a 6-row clipped local panel
-printf '\033]1335;cfg;layer=list;pin=1;rw=28c;rh=6c;anchor=cc;clip=1;local=1;panel_bg=#181825;panel_a=95;radius=8\033\\'
+printf '\033]44200;cfg;layer=list;pin=1;rw=28c;rh=6c;anchor=cc;clip=1;local=1;panel_bg=#181825;panel_a=95;radius=8\033\\'
 for i in $(seq 0 19); do
-  printf '\033]1335;put;layer=list;x=1;y=%d;fg=#cdd6f4;text=Item #%02d — scrollable row\033\\' "$i" "$i"
+  printf '\033]44201;put;layer=list;x=1;y=%d;fg=#cdd6f4;text=Item #%02d — scrollable row\033\\' "$i" "$i"
 done
 
 # Smoothly scroll down 4.5 rows over 250ms
-printf '\033]1335;shift;layer=list;scroll_y=4.5c;dur=250ms;ease=ease-out\033\\'
+printf '\033]44202;shift;layer=list;scroll_y=4.5c;dur=250ms;ease=ease-out\033\\'
 ```
 
 Because `scroll_y` shifts the cell origin by `-scroll_y_px` inside the pixel-clipped box, partially scrolled top and bottom rows clip smoothly to the pixel!

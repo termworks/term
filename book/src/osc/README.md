@@ -14,7 +14,7 @@ ESC ] <code> ; <payload> <ST | BEL>
 - **Terminator**: Either `BEL` (`0x07`) or 7-bit String Terminator `ST` (`ESC \`, `0x1B 0x5C`).
 - **Reply terminator mirroring**: Synchronous replies mirror the terminator used by the caller (`BEL` -> `BEL`, `ST` -> `ST`). Asynchronous replies emitted later from D-Bus callbacks (such as OSC 99 click/close notifications) always terminate with `ST` (`ESC \`).
 - **Maximum payload size**: **`osc_buf` is capped at 256 KiB** (262,144 bytes). Sequences exceeding this limit are safely truncated/aborted without stalling the parser.
-- **Zero-round-trip discovery (`TERM_EXT_OSC`)**: `term` exports `TERM_EXT_OSC=1330:1,1331:2,1332:1,1333:1,1334:1,1335:1,1336:1,1338:1` in the PTY environment so TUIs and shells can detect extended protocol versions without blocking on `ask` queries.
+- **Zero-round-trip discovery (`TERM_EXT_OSC`)**: `term` exports `TERM_EXT_OSC=44000:1,44001:1,44100:1,44101:2,44102:1,44103:1,44200:2,44201:2,44202:2,44203:2,44204:2,44300:1,44400:1,44401:1` in the PTY environment so TUIs and shells can detect extended protocol versions without blocking on `ask` queries (and over SSH, `OSC 44000;ask` returns the exact same table).
 
 ## Universal Color Specification Parser (`osc::parse_hex_color`)
 
@@ -73,38 +73,40 @@ See [Hooks, Spatial VT Matchers & Interceptors](../lua-api/hooks-and-interceptor
 | **119** | Reset Selection Foreground Color | No | Colors | [OSC 119](osc-119.md) |
 | **133** | Shell Integration (Semantic Prompts) | No | Shell | [OSC 133](osc-133.md) |
 | **777** | urxvt Desktop Notifications | No | Notify | [OSC 777](osc-777.md) |
-| **1330** | Palette Namespaces (`0..31`) | On `ask` | Colors | [OSC 1330](osc-1330.md) |
-| **1331** | Per-Cell Opacity v2 (`fg`, `bg`) | On `ask` | Colors / GPU | [OSC 1331](osc-1331.md) |
-| **1332** | Stretch Lines (Dynamic Width Fill) | On `ask` | Layout / Text | [OSC 1332](osc-1332.md) |
-| **1333** | Agent & Process Lifecycle Status | On `ask` | Metadata / UI | [OSC 1333](osc-1333.md) |
-| **1334** | Extensible Semantic Event Bus | On `ask` | Events / IPC | [OSC 1334](osc-1334.md) |
-| **1335** | Multi-Layer Cell Compositing (`0..15`) | On `ask` | Layers / GPU | [OSC 1335](osc-1335.md) |
-| **1336** | Independent Per-Cell Pixel Borders | On `ask` | Borders / GPU | [OSC 1336](osc-1336.md) |
 | **1337** | iTerm2 User Variables (`SetUserVar`) | No | Metadata | [OSC 1337](osc-1337.md) |
-| **1338** | Cell & Layer Introspection Query | Yes (gated) | Introspection | [OSC 1338](osc-1338.md) |
 | **5113** | Kitty TTY File Transfer | Yes | File Transfer | [OSC 5113](osc-5113.md) |
 | **5522** | Kitty Rich Multi-MIME Clipboard | Yes | Clipboard | [OSC 5522](osc-5522.md) |
 | **7501** | Program Status | No | Metadata | [OSC 7501](osc-7501.md) |
 | **30001** | Kitty Push Colors | No | Colors | [OSC 30001](osc-30001.md) |
 | **30101** | Kitty Pop Colors | On `?2031` flip | Colors | [OSC 30101](osc-30101.md) |
-| *Other* | Unrecognized / Custom OSCs | Via Lua | Custom | [Custom OSCs](custom-osc.md) |
+| **44000** | Capability Discovery (`44xxx`) | Yes | Introspection | [OSC 44000](osc-44000.md) |
+| **44001** | Cell & Layer Introspection Query | Yes (gated) | Introspection | [OSC 44001](osc-44001.md) |
+| **44100** | Palette Namespaces (`0..31`) | On `ask` | Colors | [OSC 44100](osc-44100.md) |
+| **44101** | Per-Cell Opacity v2 (`fg`, `bg`) | On `ask` | Colors / GPU | [OSC 44101](osc-44101.md) |
+| **44102** | Stretch Lines (Dynamic Width Fill) | On `ask` | Layout / Text | [OSC 44102](osc-44102.md) |
+| **44103** | Independent Per-Cell Pixel Borders | On `ask` | Borders / GPU | [OSC 44103](osc-44103.md) |
+| **44200–44204** | Multi-Layer Cell Compositing v2 (`0..63`) | On `ask` / ops | Layers / GPU | [OSC 44200](osc-44200.md) |
+| **44300** | GPU Vector & UI Primitives Canvas | On `ask` / click | Vectors / GPU | [OSC 44300](osc-44300.md) |
+| **44400** | Agent & Process Lifecycle Status | On `ask` | Metadata / UI | [OSC 44400](osc-44400.md) |
+| **44401** | Extensible Semantic Event Bus | On `ask` | Events / IPC | [OSC 44401](osc-44401.md) |
+| **44900–44999** | Reserved User / Plugin Private OSCs | Via Lua | Custom | [Custom OSCs](custom-osc.md) |
 
 ## Visual Showcase
 
 Every screenshot below was rendered directly by `term` using its built-in PNG screenshot engine (`term +screenshot` and `term @ screenshot`).
 
-### Extended OSCs (`1330–1338`)
+### `term` `44xxx` Extension Suite (`44000–44401`)
 
 | Sequence | Preview |
 | --- | --- |
-| [**OSC 1330**](osc-1330.md) — Palette Namespaces | ![OSC 1330](images/osc-1330.png) |
-| [**OSC 1331**](osc-1331.md) — Per-Cell Opacity v2 | ![OSC 1331](images/osc-1331.png) |
-| [**OSC 1332**](osc-1332.md) — Stretch Lines | ![OSC 1332](images/osc-1332.png) |
-| [**OSC 1333**](osc-1333.md) — Lifecycle Status | ![OSC 1333](images/osc-1333.png) |
-| [**OSC 1334**](osc-1334.md) — Semantic Event Bus | ![OSC 1334](images/osc-1334.png) |
-| [**OSC 1335**](osc-1335.md) — Multi-Layer Compositing | ![OSC 1335](images/osc-1335.png) |
-| [**OSC 1336**](osc-1336.md) — Per-Cell Pixel Borders | ![OSC 1336](images/osc-1336.png) |
-| [**OSC 1338**](osc-1338.md) — Cell & Layer Query | ![OSC 1338](images/osc-1338.png) |
+| [**OSC 44001**](osc-44001.md) — Cell & Layer Query | ![OSC 44001](images/osc-44001.png) |
+| [**OSC 44100**](osc-44100.md) — Palette Namespaces | ![OSC 44100](images/osc-44100.png) |
+| [**OSC 44101**](osc-44101.md) — Per-Cell Opacity v2 | ![OSC 44101](images/osc-44101.png) |
+| [**OSC 44102**](osc-44102.md) — Stretch Lines | ![OSC 44102](images/osc-44102.png) |
+| [**OSC 44103**](osc-44103.md) — Per-Cell Pixel Borders | ![OSC 44103](images/osc-44103.png) |
+| [**OSC 44200–44204**](osc-44200.md) — Multi-Layer Compositing | ![OSC 44200](images/osc-44200.png) |
+| [**OSC 44400**](osc-44400.md) — Lifecycle Status | ![OSC 44400](images/osc-44400.png) |
+| [**OSC 44401**](osc-44401.md) — Semantic Event Bus | ![OSC 44401](images/osc-44401.png) |
 
 ### Kitty-Derived & UI OSCs
 
@@ -131,7 +133,7 @@ Every screenshot below was rendered directly by `term` using its built-in PNG sc
 Render a VT/OSC stream from stdin, a file, or a PTY command directly to a PNG without opening a window:
 
 ```bash
-# Render a command inside a PTY (supports interactive OSC queries like 21, 22, 99, 1338)
+# Render a command inside a PTY (supports interactive OSC queries like 21, 22, 99, 44000, 44001)
 term +screenshot --cols 90 --rows 22 --font-size 14 --no-cursor --cmd ./demo.sh out.png
 
 # Render raw VT/OSC bytes from stdin or a file

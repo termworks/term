@@ -33,7 +33,7 @@ Configure permanently via `term.quick` in `init.lua`.
 
 ## DRM/KMS Console Backend (`--kms`, `src/backend/kms/`)
 
-`term --kms` runs directly on bare-metal Linux DRM/KMS without X11 or Wayland — with full GPU acceleration (`GBM + EGL + GLES3`), FreeType/`buzz` shaping, OSC 1335 v2 multi-layer compositing (including 13-tap Gaussian backdrop blur), OSC 1336/1339, OSC 66, and Kitty Graphics Protocol.
+`term --kms` runs directly on bare-metal Linux DRM/KMS without X11 or Wayland — with full GPU acceleration (`GBM + EGL + GLES3`), FreeType/`buzz` shaping, OSC 44200–44204 v2 multi-layer compositing (including 13-tap Gaussian backdrop blur), OSC 44103/44300, OSC 66, and Kitty Graphics Protocol.
 
 ### Three Clean Operating Modes
 
@@ -45,7 +45,7 @@ Configure permanently via `term.quick` in `init.lua`.
 
 ### Mode 1: Early-Boot Live `systemd` Console (`--console` / `--kmsg`)
 
-![Bare-metal DRM/KMS Mode 1: live systemd TIOCCONS boot stream, login, OSC 1335 v2 frosted blur, and Kitty Graphics](images/kms-boot-console.webp)
+![Bare-metal DRM/KMS Mode 1: live systemd TIOCCONS boot stream, login, OSC 44200–44204 v2 frosted blur, and Kitty Graphics](images/kms-boot-console.webp)
 
 **How it works under the hood** (`src/backend/kms/console.fol`, `src/platform/kms/lib.fol`):
 
@@ -58,7 +58,7 @@ Configure permanently via `term.quick` in `init.lua`.
 3. **Clean Auto-Detach**:
    - The moment an application enters the alternate screen (`CSI ? 1049 h`, e.g. `vim`, `htop`, or a TUI) — or when `term` exits — `kms_console_close()` closes the auxiliary PTY master, which makes the kernel automatically reset `/dev/console` redirection (`redirect = NULL`) so interactive full-screen apps are never spammed by console logs.
 4. **Full Graphics During Boot**:
-   - Because `term --kms --console` runs the full GLES3 compositor while `systemd` is booting, boot scripts can simultaneously render OSC 1335 v2 layers, frosted-glass status pills, OSC 1339 vector progress bars, or Kitty Graphics logos while real `systemd` logs scroll underneath.
+   - Because `term --kms --console` runs the full GLES3 compositor while `systemd` is booting, boot scripts can simultaneously render OSC 44200–44204 v2 layers, frosted-glass status pills, OSC 44300 vector progress bars, or Kitty Graphics logos while real `systemd` logs scroll underneath.
 
 #### Example `systemd` Unit (Mode 1 — Early Boot Console)
 

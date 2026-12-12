@@ -1,16 +1,16 @@
 # Compositing, Blend Modes, Panel Chrome, Animations & KMS Parity
 
-OSC 1335 v2 brings GPU-grade visual compositing and smooth native animations to the terminal — while guaranteeing **identical behavior on bare-metal Linux KMS (before any desktop environment)** as well as Wayland.
+OSC 44200–44204 v2 brings GPU-grade visual compositing and smooth native animations to the terminal — while guaranteeing **identical behavior on bare-metal Linux KMS (before any desktop environment)** as well as Wayland.
 
-![OSC 1335 v2 blend modes and frosted glass card](../images/osc-1335/compositing.png)
+![OSC 44200–44204 v2 blend modes and frosted glass card](../images/osc-44200/compositing.png)
 
-![OSC 1335 v2 eased native drawer and toast animation](../images/osc-1335/anim-drawer.webp)
+![OSC 44200–44204 v2 eased native drawer and toast animation](../images/osc-44200/anim-drawer.webp)
 
 ---
 
 ## Blend Modes (`blend=`)
 
-Configure per-layer blending on `cfg` (applied to cells and bound OSC 1336 borders):
+Configure per-layer blending on `cfg` (applied to cells and bound OSC 44103 borders):
 
 | Value | Aliases | Visual Effect | Best Use Case |
 | --- | --- | --- | --- |
@@ -22,8 +22,8 @@ Configure per-layer blending on `cfg` (applied to cells and bound OSC 1336 borde
 
 ```bash
 # Yellow highlighter band behind/over text without washing out contrast:
-printf '\033]1335;cfg;layer=3;blend=multiply\033\\'
-printf '\033]1335;fill;layer=3;x=2;y=4;w=30;h=1;bg=#f9e2af;ba=90\033\\'
+printf '\033]44200;cfg;layer=3;blend=multiply\033\\'
+printf '\033]44201;fill;layer=3;x=2;y=4;w=30;h=1;bg=#f9e2af;ba=90\033\\'
 ```
 
 ---
@@ -67,9 +67,9 @@ Attach `dur=` (`0..10000ms`, e.g. `200ms`, `0.3s`) and `ease=` (`linear`, `ease`
 
 ## Bare-Metal KMS & Backend Parity Matrix
 
-`term` is built to run both inside a Wayland compositor and **directly on bare-metal Linux DRM/KMS (pre-DE / raw TTY)** — including during early `systemd` boot via `--kms --console` (see [Wayland & DRM/KMS Backends](../../architecture/wayland-and-kms.md)). Every OSC 1335 v2 feature works across both KMS paths:
+`term` is built to run both inside a Wayland compositor and **directly on bare-metal Linux DRM/KMS (pre-DE / raw TTY)** — including during early `systemd` boot via `--kms --console` (see [Wayland & DRM/KMS Backends](../../architecture/wayland-and-kms.md)). Every OSC 44200–44204 v2 feature works across both KMS paths:
 
-![Bare-metal DRM/KMS live systemd boot, OSC 1335 v2 frosted blur, and Kitty Graphics](../../architecture/images/kms-boot-console.webp)
+![Bare-metal DRM/KMS live systemd boot, OSC 44200–44204 v2 frosted blur, and Kitty Graphics](../../architecture/images/kms-boot-console.webp)
 
 | Capability | KMS GPU (`GBM + EGL + GLES3`) | KMS Dumb-Buffer (`CPU mmap`) | Wayland GPU | Wayland SHM | `+screenshot` |
 | --- | :---: | :---: | :---: | :---: | :---: |
@@ -80,6 +80,6 @@ Attach `dur=` (`0..10000ms`, e.g. `200ms`, `0.3s`) and `ease=` (`linear`, `ease`
 | All 5 blend modes (`over`, `add`, `screen`, `multiply`, `invert`) | Full | Full | Full | Full | Full |
 | `backdrop_dim` / `backdrop_tint`, `panel_bg`, drop shadows | Full | Full | Full | Full | Full |
 | `backdrop_blur` (frosted glass) | Full (13-tap FBO blit) | Frosted tint scrim | Full (13-tap FBO blit) | Frosted tint scrim | Software box blur |
-| Synced OSC 1336 borders & OSC 1339 vectors | Full | Full | Full | Full | Full |
+| Synced OSC 44103 borders & OSC 44300 vectors | Full | Full | Full | Full | Full |
 | Native `dur=`/`ease=` animations | Full (vsync DRM flip) | Full (16ms poll) | Full (frame cb) | Full (16ms poll) | Snapshot at `t` |
 | FreeType glyphs & grapheme clusters | Full | Full | Full | Full | Full |
