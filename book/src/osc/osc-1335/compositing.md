@@ -67,7 +67,9 @@ Attach `dur=` (`0..10000ms`, e.g. `200ms`, `0.3s`) and `ease=` (`linear`, `ease`
 
 ## Bare-Metal KMS & Backend Parity Matrix
 
-`term` is built to run both inside a Wayland compositor and **directly on bare-metal Linux DRM/KMS (pre-DE / raw TTY)**. Every OSC 1335 v2 feature works across both KMS paths:
+`term` is built to run both inside a Wayland compositor and **directly on bare-metal Linux DRM/KMS (pre-DE / raw TTY)** — including during early `systemd` boot via `--kms --console` (see [Wayland & DRM/KMS Backends](../../architecture/wayland-and-kms.md)). Every OSC 1335 v2 feature works across both KMS paths:
+
+![Bare-metal DRM/KMS live systemd boot, OSC 1335 v2 frosted blur, and Kitty Graphics](../../architecture/images/kms-boot-console.webp)
 
 | Capability | KMS GPU (`GBM + EGL + GLES3`) | KMS Dumb-Buffer (`CPU mmap`) | Wayland GPU | Wayland SHM | `+screenshot` |
 | --- | :---: | :---: | :---: | :---: | :---: |

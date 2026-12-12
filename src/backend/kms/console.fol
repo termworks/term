@@ -1,0 +1,104 @@
+// Live Linux /dev/console (TIOCCONS) and /dev/kmsg boot-log streaming for KMS mode.
+
+typ KmsConsole: rec = {
+    active: bol,
+    master: int,
+    slave: int,
+    kmsg_fd: int,
+};
+
+fun empty_kms_console(): KmsConsole = {
+    return { active = false, master = 0 - 1, slave = 0 - 1, kmsg_fd = 0 - 1 };
+};
+
+// Open auxiliary TIOCCONS PTY and/or non-blocking /dev/kmsg stream for live boot logs.
+pro kms_console_open(enable_console: bol, enable_kmsg: bol, cols: int, rows: int, cw: int, ch: int): KmsConsole = {
+    var[mut] c: KmsConsole = empty_kms_console();
+    if (enable_console) {
+        var fds: vec[int] = std::term::pty_open(cols, rows, cols * cw, rows * ch);
+        if (.len(fds) >= 2) {
+            var mfd: int = fds[0];
+            var sfd: int = fds[1];
+            if (pkms::attach_console(sfd)) {
+                var nb: int = std::unix::set_nonblock(mfd, true);
+                c.master = mfd;
+                c.slave = sfd;
+                c.active = true;
+            } else {
+                var cm: int = std::unix::close(mfd);
+                var cs: int = std::unix::close(sfd);
+            };
+        } else {};
+    } else {};
+    if (enable_kmsg) {
+        var kh: int = std::fs::open_read("/dev/kmsg");
+        if (kh >= 0) {
+            var nbk: int = std::unix::set_nonblock(kh, true);
+            c.kmsg_fd = kh;
+            c.active = true;
+        } else {};
+    } else {};
+    return c;
+};
+
+// Detach TIOCCONS (closing auxiliary PTY resets kernel console redirect automatically) and /dev/kmsg.
+pro kms_console_close(c[mut, bor]: KmsConsole): non = {
+    if (c.master >= 0) {
+        var cm: int = std::unix::close(c.master);
+        c.master = 0 - 1;
+    } else {};
+    if (c.slave >= 0) {
+        var cs: int = std::unix::close(c.slave);
+        c.slave = 0 - 1;
+    } else {};
+    if (c.kmsg_fd >= 0) {
+        var ck: int = std::unix::close(c.kmsg_fd);
+        c.kmsg_fd = 0 - 1;
+    } else {};
+    c.active = false;
+    return;
+};
+
+// Drain pending live /dev/console and /dev/kmsg records into the terminal screen.
+// Automatically detaches console redirection if the application enters alt-screen (e.g. Vim/htop).
+pro kms_console_pump(c[mut, bor]: KmsConsole, screen[mut, bor]: grid::Screen): bol = {
+    if (not c.active) { return false; } else {};
+    if (screen.in_alt) {
+        kms_console_close(c);
+        return false;
+    } else {};
+    var[mut] got: bol = false;
+    if (c.master >= 0) {
+        var[mut] rounds: int = 0;
+        loop (rounds < 16) {
+            var raw: vec[u8] = std::unix::read(c.master, 4096);
+            if (.len(raw) <= 0) { break; } else {};
+            var norm: vec[int] = app::kms_console_normalize_crlf([bor]raw);
+            screen.feed([bor]norm);
+            got = true;
+            rounds = rounds + 1;
+        };
+    } else {};
+    if (c.kmsg_fd >= 0) {
+        var[mut] krounds: int = 0;
+        loop (krounds < 16) {
+            var rawk: vec[u8] = std::unix::read(c.kmsg_fd, 2048);
+            if (.len(rawk) <= 0) { break; } else {};
+            var line: str = .str_from_bytes(rawk);
+            var nl: int = std::strn::find(line, "\n");
+            var first: str = line;
+            if (nl >= 0) { first = std::strn::sub(line, 0, nl); } else {};
+            var fmt_s: str = app::kms_console_format_kmsg(first);
+            if (.len(fmt_s) > 0) {
+                var fb: vec[u8] = .str_bytes(fmt_s);
+                var[mut] fi: vec[int] = {};
+                var[mut] k: int = 0;
+                loop (k < .len(fb)) { fi.push(.widen(fb[k])); k = k + 1; };
+                screen.feed([bor]fi);
+                got = true;
+            } else {};
+            krounds = krounds + 1;
+        };
+    } else {};
+    return got;
+};

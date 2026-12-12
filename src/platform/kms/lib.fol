@@ -62,6 +62,7 @@ typ[exp] KmsSession: rec = {
     fb0: KmsFb,
     fb1: KmsFb,
     front: int,
+    crtc_set: bol,
     width: int,
     height: int,
     dpi: int,
@@ -127,6 +128,7 @@ fun empty_session(): KmsSession = {
         fb0 = empty_fb(),
         fb1 = empty_fb(),
         front = 0,
+        crtc_set = false,
         width = 0,
         height = 0,
         dpi = 96,
@@ -208,25 +210,41 @@ pro[exp] open(vt_num: int): KmsSession = {
         close([mut, bor]k);
         return [mov]k;
     } else {};
-    k.fb0 = drm_alloc_fb([bor]k);
-    k.fb1 = drm_alloc_fb([bor]k);
-    if (k.fb0.fb_id == 0 or k.fb1.fb_id == 0) {
-        close([mut, bor]k);
-        return [mov]k;
-    } else {};
-    k.stride_px = k.fb0.pitch / 4;
     k.front = 0;
+    k.crtc_set = false;
     k.seat_active = 1;
-    var init_crtc: int = k.crtc_id;
-    var init_fb: int = k.fb0.fb_id;
-    if (drm_set_crtc_fb([bor]k, init_crtc, init_fb, 0, 0) != 0) {
-        close([mut, bor]k);
-        return [mov]k;
-    } else {};
     seat_open_keyboards([mut, bor]k);
     seat_setup_monitor_and_epoll([mut, bor]k);
     k.ok = true;
     return [mov]k;
+};
+
+// Allocate double-buffered DRM dumb framebuffers lazily only when CPU mmap rendering is needed.
+pro[exp] ensure_dumb_fbs(k[mut, bor]: KmsSession): bol = {
+    if (k.fb0.fb_id != 0 and k.fb1.fb_id != 0) { return true; } else {};
+    if (k.drm_raw_fd < 0 or k.width <= 0 or k.height <= 0) { return false; } else {};
+    k.fb0 = drm_alloc_fb([bor]k);
+    k.fb1 = drm_alloc_fb([bor]k);
+    if (k.fb0.fb_id == 0 or k.fb1.fb_id == 0) {
+        var[mut] f0: KmsFb = k.fb0;
+        drm_free_fb(k, [mut, bor]f0);
+        k.fb0 = f0;
+        var[mut] f1: KmsFb = k.fb1;
+        drm_free_fb(k, [mut, bor]f1);
+        k.fb1 = f1;
+        return false;
+    } else {};
+    k.stride_px = k.fb0.pitch / 4;
+    return true;
+};
+
+pro[exp] attach_console(slave_handle: int): bol = {
+    if (slave_handle < 0 or not dynlib::ensure_drmcore()) { return false; } else {};
+    var rfd: int = rawfd::raw_fd(slave_handle);
+    if (rfd < 0) { return false; } else {};
+    var req: u64 = 21533;
+    var rc: i32 = drmcore::drmIoctl(kms_to_i32(rfd), req);
+    return rc == 0;
 };
 
 pro[exp] close(k[mut, bor]: KmsSession): non = {

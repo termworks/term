@@ -33,9 +33,100 @@ Configure permanently via `term.quick` in `init.lua`.
 
 ## DRM/KMS Console Backend (`--kms`, `src/backend/kms/`)
 
-`term --kms` runs directly on a Linux virtual terminal without Wayland or X11:
+`term --kms` runs directly on bare-metal Linux DRM/KMS without X11 or Wayland — with full GPU acceleration (`GBM + EGL + GLES3`), FreeType/`buzz` shaping, OSC 1335 v2 multi-layer compositing (including 13-tap Gaussian backdrop blur), OSC 1336/1339, OSC 66, and Kitty Graphics Protocol.
 
-- Acquires DRM/evdev device access cleanly via **`libseat`** (supporting `seatd` and `systemd-logind`, including VT switching with `Ctrl+Alt+F1..F12`).
-- Discovers connected monitors and input devices via **`libudev`** + **`libdrm`**.
-- Renders via GBM/EGL/GLES3 page-flips (`pgpu::open_kms`) with automatic fallback to double-buffered DRM dumb buffers (`kms_event_loop`) and 8×16 bitmap fallback (`kms_loop_no_face`).
-- Supports `--login` (spawns `/bin/login`) and `--vt N`, plus full Lua configuration, live reload, and Lua hooks.
+### Three Clean Operating Modes
+
+| Mode | Command | When It Starts | What Appears on Screen |
+|---|---|---|---|
+| **1. Early-Boot `systemd` Console** | `term --kms --console` *(+ optional `--kmsg`)* | Early in `sysinit.target` / right after DRM loads | Captures live `/dev/console` writes via `TIOCCONS` so real `systemd` `[  OK  ]` logs stream live inside `term --kms`, with full GLES3/OSC/Kitty graphics available even during boot, then transitions into login |
+| **2. Clean Post-`systemd` TTY** | `term --kms [--login]` | After `multi-user.target` (replacing `getty@tty1`) | Leaves `fbcon` live during `systemd` boot, initializes XKB & fonts before `KD_GRAPHICS`, and performs a single-frame atomic cut straight into a clean login screen with zero black gap |
+| **3. Desktop Wayland** | `term` | Inside a Wayland compositor | Pure-FOL Wayland client sharing the same GLES3 renderer and lazy shader pipeline |
+
+### Mode 1: Early-Boot Live `systemd` Console (`--console` / `--kmsg`)
+
+![Bare-metal DRM/KMS Mode 1: live systemd TIOCCONS boot stream, login, OSC 1335 v2 frosted blur, and Kitty Graphics](images/kms-boot-console.webp)
+
+**How it works under the hood** (`src/backend/kms/console.fol`, `src/platform/kms/lib.fol`):
+
+1. **Auxiliary `TIOCCONS` PTY (`--console` / `--kms-console`)**:
+   - `kms_console_open()` opens an auxiliary PTY sized to the KMS grid and invokes `ioctl(slave_fd, TIOCCONS, 0)` (kernel `0x541D`, requires `CAP_SYS_ADMIN` / root).
+   - Linux redirects all user-space `/dev/console` writes — including `systemd` PID 1's `[  OK  ]` / `[FAILED]` boot status lines — into the auxiliary PTY master without interfering with the terminal's main shell/login PTY.
+   - The KMS event loop polls `cons.master` alongside the main PTY, DRM/seat fd, and timers, normalizing bare `LF` to `CRLF` (`kms_console_normalize_crlf`) and feeding bytes directly into the VT screen.
+2. **Optional Kernel Ring Buffer (`--kmsg` / `--kms-kmsg`)**:
+   - Raw kernel `printk` bypasses `TIOCCONS`. Passing `--kmsg` opens `/dev/kmsg` non-blocking, parses structured `pri,seq,usec,flags;text` records (`kms_console_format_kmsg`), and streams timestamped kernel lines into the screen.
+3. **Clean Auto-Detach**:
+   - The moment an application enters the alternate screen (`CSI ? 1049 h`, e.g. `vim`, `htop`, or a TUI) — or when `term` exits — `kms_console_close()` closes the auxiliary PTY master, which makes the kernel automatically reset `/dev/console` redirection (`redirect = NULL`) so interactive full-screen apps are never spammed by console logs.
+4. **Full Graphics During Boot**:
+   - Because `term --kms --console` runs the full GLES3 compositor while `systemd` is booting, boot scripts can simultaneously render OSC 1335 v2 layers, frosted-glass status pills, OSC 1339 vector progress bars, or Kitty Graphics logos while real `systemd` logs scroll underneath.
+
+#### Example `systemd` Unit (Mode 1 — Early Boot Console)
+
+```ini
+# /etc/systemd/system/term-kms-console.service
+[Unit]
+Description=Term DRM/KMS Early Boot Console
+DefaultDependencies=no
+After=systemd-udev-settle.service
+Conflicts=getty@tty1.service
+
+[Service]
+Type=simple
+StandardInput=tty
+StandardOutput=null
+StandardError=journal
+TTYPath=/dev/tty1
+TTYReset=no
+TTYVHangup=no
+ExecStart=/usr/bin/term --kms --console --login --vt 1
+Restart=always
+
+[Install]
+WantedBy=sysinit.target
+```
+
+### Mode 2: Clean Post-`systemd` TTY (`term --kms`)
+
+![Bare-metal DRM/KMS Mode 2: full live fbcon systemd boot with atomic zero-black-frame cut to clean login](images/kms-after-systemd.webp)
+
+When `term --kms` runs as a post-`systemd` replacement for `getty@tty1`, four startup optimizations eliminate the classic multi-second freeze and black-screen flash:
+
+1. **Pre-KMS XKB & Font Initialization (`src/backend/kms/lib.fol`)**:
+   - `xkb_open()` and `pfont::open()` execute **before** `pkms::open()` enters `KD_GRAPHICS`, so `fbcon` stays live in `KD_TEXT` while Fontconfig, FreeType, and the XKB keymap load. (If the monitor's physical DPI requires a different pixel size, only the face size is adjusted after probing the connector.)
+2. **Deferred First-Frame `drmModeSetCrtc` (`src/platform/kms/drm.fol`)**:
+   - `pkms::open()` probes connectors and saves the CRTC without scanning out a blank black framebuffer. The initial `drmModeSetCrtc()` runs inside `drm_flip_fb_impl()` only when **frame 1** is fully rendered — producing an atomic single-frame cut directly from `fbcon` to `term`.
+3. **Deferred Dumb-Buffer Allocation (`src/platform/kms/lib.fol`)**:
+   - Double-buffered DRM dumb buffers are allocated lazily via `pkms::ensure_dumb_fbs()` only if GBM/EGL/GLES3 fails and the CPU fallback (`kms_event_loop` / `kms_loop_no_face`) is entered.
+4. **Lazy GLSL Shader Compilation (`src/platform/gpu/glsl.fol`)**:
+   - Startup compiles **only `cell_prog`** (the primary text/cell shader). The other 7 programs (`trail`, `bg`, `blend_rect`, `img`, `border`, `blur`, `vec`) compile on first use — cutting cold-start GL compile time on both KMS and Wayland.
+
+#### Example `systemd` Unit (Mode 2 — Post-`systemd` `getty@tty1` Replacement)
+
+```ini
+# /etc/systemd/system/term-kms@tty1.service
+[Unit]
+Description=Term DRM/KMS Login on %I
+After=systemd-user-sessions.service plymouth-quit-wait.service
+Conflicts=getty@%i.service
+
+[Service]
+Type=simple
+StandardInput=tty
+StandardOutput=null
+StandardError=journal
+TTYPath=/dev/%I
+TTYReset=no
+TTYVHangup=no
+ExecStart=/usr/bin/term --kms --login --vt 1
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+```
+
+### Hardware Access, Early-Boot Input & Fallbacks
+
+- **Seat & VT switching**: Acquires DRM and evdev devices via **`libseat`** (`seatd`, `systemd-logind`, or `LIBSEAT_BACKEND=builtin` as root), supporting `Ctrl+Alt+F1..F12` VT switching and clean CRTC restoration on VT leave/exit.
+- **Keyboard discovery + early-boot fallback (`src/platform/kms/seat.fol`)**: Enumerates `ID_INPUT_KEYBOARD=1` devices via **`libudev`** and monitors hotplug events over netlink. If `udev` has not yet populated input tags (e.g. early boot before `systemd-udevd`, initramfs, or minimal recovery shells), `seat_open_keyboards()` falls back to scanning `/dev/input/event0..15` directly.
+- **Renderer fallback chain**: GBM/EGL/GLES3 hardware page-flips (`kms_gpu_loop`) → double-buffered DRM dumb buffers with FreeType (`kms_event_loop`) → 8×16 built-in bitmap fallback (`kms_loop_no_face`).
+- **Full feature parity**: Supports `--login`, `--vt N`, `--console`, `--kmsg`, full Lua configuration, live config reload, and Lua hooks.

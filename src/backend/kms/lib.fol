@@ -239,9 +239,11 @@ pro kms_event_loop(
     } else {};
     var[mut] store: media::MediaStore = media::new_media_store();
     var[mut] sync_w: KmsSyncWatch = { start_ms = 0, last_seq = 0 };
+    var[mut] cons: KmsConsole = kms_console_open(cfg.kms_console, cfg.kms_kmsg, g.cols, g.rows, cfg.cell_w, cfg.cell_h);
 
     loop (running) {
         ctx.flush_screen_io(master);
+        if (kms_console_pump([mut, bor]cons, [mut, bor]ctx.screen)) { dirty = true; } else {};
         if (kms_pump_lua_live([mut, bor]lua_live, [mut, bor]lua_rt, [mut, bor]ctx, master, child, fb_w, fb_h, [mut, bor]cfg, std::time::now_ms())) {
             dirty = true;
         } else {};
@@ -309,6 +311,8 @@ pro kms_event_loop(
             if (blink_fd >= 0) { handles.push(blink_fd); events.push(std::unix::POLL_IN); } else {};
             if (sig_fd >= 0) { handles.push(sig_fd); events.push(std::unix::POLL_IN); } else {};
             if (ino_fd >= 0) { handles.push(ino_fd); events.push(std::unix::POLL_IN); } else {};
+            if (cons.master >= 0) { handles.push(cons.master); events.push(std::unix::POLL_IN); } else {};
+            if (cons.kmsg_fd >= 0) { handles.push(cons.kmsg_fd); events.push(std::unix::POLL_IN); } else {};
             var lua_fds: vec[int] = lua_live.poll_fds();
             var[mut] lfi: int = 0;
             loop (lfi < .len(lua_fds)) { handles.push(lua_fds[lfi]); events.push(std::unix::POLL_IN); lfi = lfi + 1; };
@@ -379,6 +383,9 @@ pro kms_event_loop(
                                     var changed: vec[str] = std::fs::inotify_read(ino_fd);
                                     if (kms_is_config_reload_event([bor]changed, cfg_path)) { want_reload = true; } else {};
                                 } else {
+                                    if ((cons.master >= 0 and fd == cons.master) or (cons.kmsg_fd >= 0 and fd == cons.kmsg_fd)) {
+                                        if (kms_console_pump([mut, bor]cons, [mut, bor]ctx.screen)) { dirty = true; } else {};
+                                    } else {
                                     var ksnap: ltx::HostSnapshot = kms_build_lua_snapshot([bor]ctx.screen, cfg, fb_w, fb_h, [bor]lua_live);
                                     if (lua_rt.active) {
                                         lapi::sync_snapshot_to_vm([mut, bor]lua_rt.vm, ksnap);
@@ -394,6 +401,7 @@ pro kms_event_loop(
                                         var fd_eff: lrt::BridgeEffects = lua_live.apply_tx([bor]fd_tx, [mut, bor]cfg, [mut, bor]ctx.screen, know);
                                         if (kms_apply_lua_effects(fd_eff, [mut, bor]lua_live, [mut, bor]ctx, master, fb_w, fb_h, cfg)) { dirty = true; } else {};
                                     } else {};
+                                    };
                                 };
                             };
                         };
@@ -544,6 +552,7 @@ pro kms_event_loop(
         } else {};
     };
 
+    kms_console_close([mut, bor]cons);
     lua_live.close();
     if (ino_fd >= 0) { var ci: int = std::unix::close(ino_fd); } else {};
     if (sig_fd >= 0) { var cs: int = std::unix::close(sig_fd); } else {};
@@ -566,6 +575,7 @@ pro try_kms_gpu(
 ): int = {
     var[mut] gpu: pgpu::GpuRenderer = pgpu::open_kms(kms);
     if (not gpu.ok) {
+        if (not pkms::ensure_dumb_fbs(kms)) { return 3; } else {};
         var atlas: render::FontAtlas = render::build_atlas_ft(face);
         return kms_event_loop(kms, xkb, face, true, atlas, cfg, cfg_path, cli_overrides, watched_dirs, [mov]initial_lua_rt);
     } else {};
@@ -574,28 +584,8 @@ pro try_kms_gpu(
     return rc;
 };
 
-pro run_with_font(
-    kms[mut, bor]: pkms::KmsSession,
-    xkb[mut, bor]: xkb_mod::XkbMap,
-    cfg: app::Config,
-    cfg_path: str,
-    cli_overrides[bor]: vec[str],
-    watched_dirs[bor]: vec[str],
-    initial_lua_rt: config::LuaRuntime,
-): int = {
-    var scaled_px: int = kms_scaled_px(kms, cfg.font_size);
-    var[mut] face: pfont::FontFace = pfont::open(cfg.font_family, scaled_px);
-    if (not face.ok) {
-        return kms_loop_no_face(kms, xkb, cfg, cfg_path);
-    } else {};
-    render::apply_font_config([mut, bor]face, cfg);
-    var rc: int = try_kms_gpu(kms, xkb, [mut, bor]face, cfg, cfg_path, cli_overrides, watched_dirs, [mov]initial_lua_rt);
-    pfont::close([mut, bor]face);
-    return rc;
-};
-
-pro run_with_xkb(
-    kms[mut, bor]: pkms::KmsSession,
+// Initialize XKB and fonts BEFORE pkms::open so fbcon stays live in KD_TEXT during font/keymap load.
+pro[exp] run_kms_live(
     cfg: app::Config,
     cfg_path: str,
     cli_overrides[bor]: vec[str],
@@ -604,22 +594,38 @@ pro run_with_xkb(
 ): int = {
     var[mut] xkb: xkb_mod::XkbMap = xkb_mod::xkb_open();
     if (not xkb.ok) { return 2; } else {};
-    var rc: int = run_with_font(kms, [mut, bor]xkb, cfg, cfg_path, cli_overrides, watched_dirs, [mov]initial_lua_rt);
-    xkb.close();
-    return rc;
-};
+    var base_px: int = cfg.font_size;
+    var[mut] face: pfont::FontFace = pfont::open(cfg.font_family, base_px);
 
-pro[exp] run_kms_live(
-    cfg: app::Config,
-    cfg_path: str,
-    cli_overrides[bor]: vec[str],
-    watched_dirs[bor]: vec[str],
-    initial_lua_rt: config::LuaRuntime,
-): int = {
     var[mut] kms: pkms::KmsSession = pkms::open(cfg.vt_num);
-    if (not kms.ok) { return 3; } else {};
-    var rc: int = run_with_xkb([mut, bor]kms, cfg, cfg_path, cli_overrides, watched_dirs, [mov]initial_lua_rt);
+    if (not kms.ok) {
+        if (face.ok) { pfont::close([mut, bor]face); } else {};
+        xkb.close();
+        return 3;
+    } else {};
+
+    var[mut] rc: int = 0;
+    if (face.ok) {
+        var scaled_px: int = kms_scaled_px([bor]kms, cfg.font_size);
+        if (scaled_px != base_px) {
+            var[mut] scaled_face: pfont::FontFace = pfont::open(cfg.font_family, scaled_px);
+            if (scaled_face.ok) {
+                pfont::close([mut, bor]face);
+                face = [mov]scaled_face;
+            } else {};
+        } else {};
+        render::apply_font_config([mut, bor]face, cfg);
+        rc = try_kms_gpu([mut, bor]kms, [mut, bor]xkb, [mut, bor]face, cfg, cfg_path, cli_overrides, watched_dirs, [mov]initial_lua_rt);
+        pfont::close([mut, bor]face);
+    } else {
+        if (pkms::ensure_dumb_fbs([mut, bor]kms)) {
+            rc = kms_loop_no_face([mut, bor]kms, [mut, bor]xkb, cfg, cfg_path);
+        } else {
+            rc = 3;
+        };
+    };
     pkms::close([mut, bor]kms);
+    xkb.close();
     return rc;
 };
 

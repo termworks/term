@@ -32,7 +32,9 @@ Scanning for prescan flags stops at `-e`, `--command`, `--execute`, or `--`. Any
 | `--systemd-scope` | Run child inside `systemd-run --user --scope --quiet --collect` |
 | `--quick-terminal` | Launch as a `zwlr_layer_shell_v1` quick-terminal overlay |
 | `--panel` | Launch as a top-layer `zwlr_layer_shell_v1` panel |
-| `--kms`, `--login`, `--vt N` | Launch on a Linux DRM/KMS console (optional `/bin/login` and target VT) |
+| `--kms`, `--login`, `--vt N` | Launch on a Linux DRM/KMS console (optional `/bin/login` and target VT; see [Wayland & DRM/KMS Backends](../architecture/wayland-and-kms.md)) |
+| `--console`, `--kms-console` | Enable `--kms` and attach `TIOCCONS` to stream live `/dev/console` (`systemd` boot) output directly into `term` (auto-detaches on alt-screen/exit) |
+| `--kmsg`, `--kms-kmsg` | Enable `--kms` and stream formatted timestamped Linux `/dev/kmsg` kernel ring-buffer records into `term` |
 | `--grab-keyboard` | Request Wayland keyboard grab (`zwp_keyboard_shortcuts_inhibit_v1`) |
 | `--hold` | Keep window open after child exits |
 | `--detach`, `--detached-log PATH` | Detach flags |
