@@ -14,6 +14,7 @@
 - [Font Engine (`buzz`) & Typography](architecture/font-engine.md)
 - [Rendering Pipeline (GPU, SHM, KMS)](architecture/rendering.md)
 - [Wayland & DRM/KMS Backends](architecture/wayland-and-kms.md)
+  - [Zero-Handover `initrd` Boot Console (`@term`)](architecture/zero-handover-initrd.md)
 
 # Configuration
 

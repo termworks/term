@@ -27,7 +27,7 @@ Scanning for prescan flags stops at `-e`, `--command`, `--execute`, or `--`. Any
 | `-T TITLE` | Set window title and lock it |
 | `-d DIR`, `--directory DIR` | Set initial working directory (`~` expanded) |
 | `-e CMD...`, `--command`, `--execute`, `--` | Execute `CMD` instead of default shell |
-| `-1`, `--single-instance` | Join or start a single-instance group (`@term-si-<uid>[-<group>]`) |
+| `-1`, `--single-instance`, `--daemon` | Join or start a single-process multi-window daemon (`--daemon` stays alive with 0 windows) |
 | `--no-single-instance` | Force a separate process even if configured as single-instance |
 | `--systemd-scope` | Run child inside `systemd-run --user --scope --quiet --collect` |
 | `--quick-terminal` | Launch as a `zwlr_layer_shell_v1` quick-terminal overlay |
@@ -35,6 +35,8 @@ Scanning for prescan flags stops at `-e`, `--command`, `--execute`, or `--`. Any
 | `--kms`, `--login`, `--vt N` | Launch on a Linux DRM/KMS console (optional `/bin/login` and target VT; see [Wayland & DRM/KMS Backends](../architecture/wayland-and-kms.md)) |
 | `--console`, `--kms-console` | Enable `--kms` and attach `TIOCCONS` to stream live `/dev/console` (`systemd` boot) output directly into `term` (auto-detaches on alt-screen/exit) |
 | `--kmsg`, `--kms-kmsg` | Enable `--kms` and stream formatted timestamped Linux `/dev/kmsg` kernel ring-buffer records into `term` |
+| `--attach-sock PATH` | Enable `--kms` in zero-handover initrd console mode: listen on Unix socket `PATH` and hot-attach real-rootfs PTY master FDs via `SCM_RIGHTS` without exiting on logout |
+| `+attach-pty SOCK -- CMD...` | Real-rootfs companion helper: connect to `SOCK`, spawn `CMD` on a PTY sized to `@term`'s KMS grid, pass its master FD via `SCM_RIGHTS`, and wait for exit |
 | `--grab-keyboard` | Request Wayland keyboard grab (`zwp_keyboard_shortcuts_inhibit_v1`) |
 | `--hold` | Keep window open after child exits |
 | `--detach`, `--detached-log PATH` | Detach flags |

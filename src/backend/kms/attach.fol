@@ -1,0 +1,87 @@
+// Unix SCM_RIGHTS PTY-attach server for zero-handover initrd-to-rootfs KMS console.
+
+typ[exp] KmsAttachSrv: rec = {
+    fd: int,
+    path: str,
+};
+
+fun[exp] empty_kms_attach_srv(): KmsAttachSrv = {
+    return { fd = 0 - 1, path = "" };
+};
+
+// Listen on a Unix stream socket for incoming real-rootfs PTY master FDs.
+pro[exp] kms_attach_open(path: str): KmsAttachSrv = {
+    if (.len(path) == 0) { return empty_kms_attach_srv(); } else {};
+    var parent: str = std::path::parent(path);
+    if (.len(parent) > 0 and not .is_dir(parent)) {
+        var mh: int = std::os::spawn("mkdir", { "-p", parent });
+        if (mh >= 0) { var _mr: int = std::os::await_child(mh); } else {};
+    } else {};
+    if (.file_exists(path)) {
+        var rm: int = .remove_file(path);
+    } else {};
+    var lfd: int = std::unix::listen(path, std::unix::SOCK_STREAM, 4);
+    if (lfd < 0) { return empty_kms_attach_srv(); } else {};
+    var nb: int = std::unix::set_nonblock(lfd, true);
+    return { fd = lfd, path = path };
+};
+
+pro[exp] kms_attach_close(srv[mut, bor]: KmsAttachSrv): non = {
+    if (srv.fd >= 0) {
+        var cl: int = std::unix::close(srv.fd);
+        srv.fd = 0 - 1;
+    } else {};
+    if (.len(srv.path) > 0 and .file_exists(srv.path)) {
+        var rm: int = .remove_file(srv.path);
+    } else {};
+    return;
+};
+
+// Accept a helper connection, send current KMS grid dimensions, and receive a PTY master FD.
+pro[exp] kms_attach_accept(srv[bor]: KmsAttachSrv, cols: int, rows: int, px_w: int, px_h: int): int = {
+    if (srv.fd < 0) { return 0 - 1; } else {};
+    var cfd: int = std::unix::accept(srv.fd);
+    if (cfd < 0) { return 0 - 1; } else {};
+    var nb: int = std::unix::set_nonblock(cfd, true);
+    var hdr: str = "TERM_KMS_GRID " + std::fmt::int_to_str(cols) + " " + std::fmt::int_to_str(rows) + " " + std::fmt::int_to_str(px_w) + " " + std::fmt::int_to_str(px_h) + "\n";
+    var hb: vec[u8] = .str_bytes(hdr);
+    var w: int = std::unix::write(cfd, hb);
+
+    var[mut] got_fd: int = 0 - 1;
+    var[mut] tries: int = 0;
+    loop (got_fd < 0 and tries < 40) {
+        var rdy: vec[int] = std::unix::poll({ cfd }, { std::unix::POLL_IN }, 100);
+        if (.len(rdy) >= 2 and .bit_and(rdy[1], std::unix::POLL_IN) != 0) {
+            var chunk: vec[int] = std::unix::recv_fds(cfd, 256, 4);
+            var total: int = .len(chunk);
+            if (total >= 2) {
+                var bc: int = chunk[0];
+                var fc_idx: int = 1 + bc;
+                if (fc_idx < total) {
+                    var fc: int = chunk[fc_idx];
+                    if (fc > 0 and fc_idx + 1 < total) {
+                        got_fd = chunk[fc_idx + 1];
+                        var[mut] extra: int = 1;
+                        loop (extra < fc and fc_idx + 1 + extra < total) {
+                            var cx: int = std::unix::close(chunk[fc_idx + 1 + extra]);
+                            extra = extra + 1;
+                        };
+                    } else {};
+                } else {};
+            } else {};
+            if (got_fd < 0 and total == 0) { break; } else {};
+        } else {
+            if (.len(rdy) >= 2 and (.bit_and(rdy[1], std::unix::POLL_HUP) != 0 or .bit_and(rdy[1], std::unix::POLL_ERR) != 0)) {
+                break;
+            } else {};
+        };
+        tries = tries + 1;
+    };
+    if (got_fd >= 0) {
+        var ack: vec[u8] = .str_bytes("OK\n");
+        var aw: int = std::unix::write(cfd, ack);
+        var nb2: int = std::unix::set_nonblock(got_fd, true);
+    } else {};
+    var cc: int = std::unix::close(cfd);
+    return got_fd;
+};

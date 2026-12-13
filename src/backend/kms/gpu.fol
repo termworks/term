@@ -20,23 +20,28 @@ pro kms_gpu_loop(
     var[mut] fb_h: int = pkms::height(kms);
     var g: app::Grid = app::compute_grid_sized(fb_w, fb_h, cfg.padding, cfg.cell_w, cfg.cell_h);
 
-    var pty_fds: vec[int] = std::term::pty_open(g.cols, g.rows, g.cols * cfg.cell_w, g.rows * cfg.cell_h);
-    if (.len(pty_fds) < 2 or pty_fds[0] < 0 or pty_fds[1] < 0) {
-        std::io::write_err("term: failed to open PTY for KMS VT\n");
-        return 1;
-    } else {};
-    var master: int = pty_fds[0];
-    var slave: int = pty_fds[1];
-
+    var attached_mode: bol = .len(cfg.kms_attach_sock) > 0;
+    var[mut] master: int = 0 - 1;
+    var[mut] child: int = 0 - 1;
     var sp: KmsSpawnSpec = build_kms_spawn_spec(cfg);
-    var child: int = std::term::pty_spawn(slave, sp.prog, sp.args, sp.cwd, sp.env);
-    var cl_slave: int = std::unix::close(slave);
-    if (child < 0) {
-        var cl_m: int = std::unix::close(master);
-        std::io::write_err("term: failed to spawn " + sp.prog + "\n");
-        return 1;
+    if (not attached_mode) {
+        var pty_fds: vec[int] = std::term::pty_open(g.cols, g.rows, g.cols * cfg.cell_w, g.rows * cfg.cell_h);
+        if (.len(pty_fds) < 2 or pty_fds[0] < 0 or pty_fds[1] < 0) {
+            std::io::write_err("term: failed to open PTY for KMS VT\n");
+            return 1;
+        } else {};
+        master = pty_fds[0];
+        var slave: int = pty_fds[1];
+        child = std::term::pty_spawn(slave, sp.prog, sp.args, sp.cwd, sp.env);
+        var cl_slave: int = std::unix::close(slave);
+        if (child < 0) {
+            var cl_m: int = std::unix::close(master);
+            std::io::write_err("term: failed to spawn " + sp.prog + "\n");
+            return 1;
+        } else {};
+        var nb: int = std::unix::set_nonblock(master, true);
     } else {};
-    var nb: int = std::unix::set_nonblock(master, true);
+    var[mut] attach_srv: KmsAttachSrv = kms_attach_open(cfg.kms_attach_sock);
 
     var[mut] init_screen: grid::Screen = grid::new_screen(g.cols, g.rows, cfg.fg_rgb, cfg.bg_rgb);
     init_screen.set_pixel_size(g.cols * cfg.cell_w, g.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
@@ -109,7 +114,7 @@ pro kms_gpu_loop(
             var rg: app::Grid = app::compute_grid_sized(fb_w, fb_h, cfg.padding, cfg.cell_w, cfg.cell_h);
             ctx.screen.resize(rg.cols, rg.rows);
             ctx.screen.set_pixel_size(rg.cols * cfg.cell_w, rg.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
-            var rzp: int = std::term::pty_resize(master, rg.cols, rg.rows, rg.cols * cfg.cell_w, rg.rows * cfg.cell_h);
+            if (master >= 0) { var rzp: int = std::term::pty_resize(master, rg.cols, rg.rows, rg.cols * cfg.cell_w, rg.rows * cfg.cell_h); } else {};
             if (ino_fd >= 0) { var ci0: int = std::unix::close(ino_fd); } else {};
             ino_fd = open_kms_watcher_dirs([bor]rb.watched_dirs);
             if (ino_fd < 0) { ino_fd = open_cfg_watcher(cfg_path); } else {};
@@ -152,9 +157,11 @@ pro kms_gpu_loop(
         } else {};
 
         if (running) {
-            var[mut] handles: vec[int] = { master };
-            var[mut] events: vec[int] = { std::unix::POLL_IN };
+            var[mut] handles: vec[int] = {};
+            var[mut] events: vec[int] = {};
             var[mut] poll_ms: int = 250;
+            if (master >= 0) { handles.push(master); events.push(std::unix::POLL_IN); } else {};
+            if (attach_srv.fd >= 0) { handles.push(attach_srv.fd); events.push(std::unix::POLL_IN); } else {};
             if (kms_fd >= 0) { handles.push(kms_fd); events.push(std::unix::POLL_IN); } else { poll_ms = 8; };
             if (blink_fd >= 0) { handles.push(blink_fd); events.push(std::unix::POLL_IN); } else {};
             if (sig_fd >= 0) { handles.push(sig_fd); events.push(std::unix::POLL_IN); } else {};
@@ -177,13 +184,14 @@ pro kms_gpu_loop(
                 if (fd == kms_fd and kms_fd >= 0) {
                     check_kms = true;
                 } else {
-                    if (fd == master) {
+                    if (master >= 0 and fd == master) {
+                        var[mut] pty_eof: bol = false;
                         if (.bit_and(rev, std::unix::POLL_IN) != 0) {
                             var[mut] reads: int = 0;
                             loop (reads < 64 or (ctx.screen.is_kitty_chunk_active() and reads < 256)) {
                                 var data: vec[u8] = std::unix::read(master, 65536);
                                 if (.len(data) == 0) {
-                                    if (std::os::error_kind() != std::os::ERR_WOULD_BLOCK) { running = false; } else {};
+                                    if (std::os::error_kind() != std::os::ERR_WOULD_BLOCK) { pty_eof = true; } else {};
                                     break;
                                 } else {
                                     ctx.screen.feed_u8([bor]data);
@@ -191,8 +199,24 @@ pro kms_gpu_loop(
                                 };
                             };
                         } else {};
-                        if (.bit_and(rev, std::unix::POLL_HUP) != 0 or .bit_and(rev, std::unix::POLL_ERR) != 0 or not std::os::child_running(child)) { running = false; } else {};
+                        if (pty_eof or .bit_and(rev, std::unix::POLL_HUP) != 0 or .bit_and(rev, std::unix::POLL_ERR) != 0 or (not attached_mode and not std::os::child_running(child))) {
+                            if (attached_mode) {
+                                var cl_am: int = std::unix::close(master);
+                                master = 0 - 1;
+                            } else {
+                                running = false;
+                            };
+                        } else {};
                     } else {
+                        if (attach_srv.fd >= 0 and fd == attach_srv.fd) {
+                            var nfd: int = kms_attach_accept([bor]attach_srv, ctx.screen.cols, ctx.screen.rows, ctx.screen.cols * cfg.cell_w, ctx.screen.rows * cfg.cell_h);
+                            if (nfd >= 0) {
+                                if (master >= 0) { var om: int = std::unix::close(master); } else {};
+                                master = nfd;
+                                var rza: int = std::term::pty_resize(master, ctx.screen.cols, ctx.screen.rows, ctx.screen.cols * cfg.cell_w, ctx.screen.rows * cfg.cell_h);
+                                dirty = true;
+                            } else {};
+                        } else {
                         if (fd == blink_fd) {
                             var ticks: int = std::unix::timerfd_read(blink_fd);
                             if (ticks > 0) { blink_on = not blink_on; dirty = true; } else {};
@@ -206,7 +230,7 @@ pro kms_gpu_loop(
                                     } else {
                                         var sn: int = info[0];
                                         if (sn == 17) {
-                                            if (not std::os::child_running(child)) { running = false; } else {};
+                                            if (not attached_mode and not std::os::child_running(child)) { running = false; } else {};
                                         } else {
                                             if (lua_live.wreg.has_signal_watch(sn)) {
                                                 var snow: int = std::time::now_ms();
@@ -259,11 +283,12 @@ pro kms_gpu_loop(
                                 };
                             };
                         };
+                        };
                     };
                 };
                 ri = ri + 2;
             };
-            if (running and not std::os::child_running(child)) { running = false; } else {};
+            if (running and not attached_mode and not std::os::child_running(child)) { running = false; } else {};
 
             if (check_kms and running) {
                 var[mut] drained_ev: int = 0;
@@ -299,7 +324,7 @@ pro kms_gpu_loop(
                                         );
                                         ctx.screen.resize(ng.cols, ng.rows);
                                         ctx.screen.set_pixel_size(ng.cols * cfg.cell_w, ng.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
-                                        var rz: int = std::term::pty_resize(master, ng.cols, ng.rows, ng.cols * cfg.cell_w, ng.rows * cfg.cell_h);
+                                        if (master >= 0) { var rz: int = std::term::pty_resize(master, ng.cols, ng.rows, ng.cols * cfg.cell_w, ng.rows * cfg.cell_h); } else {};
                                         full_upload = true;
                                         dirty = true;
                                     } else {
@@ -390,7 +415,7 @@ pro kms_gpu_loop(
                                                                         );
                                                                         ctx.screen.resize(zg.cols, zg.rows);
                                                                         ctx.screen.set_pixel_size(zg.cols * cfg.cell_w, zg.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
-                                                                        var rzz: int = std::term::pty_resize(master, zg.cols, zg.rows, zg.cols * cfg.cell_w, zg.rows * cfg.cell_h);
+                                                                        if (master >= 0) { var rzz: int = std::term::pty_resize(master, zg.cols, zg.rows, zg.cols * cfg.cell_w, zg.rows * cfg.cell_h); } else {};
                                                                         full_upload = true;
                                                                         dirty = true;
                                                                     } else {};
@@ -449,13 +474,16 @@ pro kms_gpu_loop(
         } else {};
     };
 
+    kms_attach_close([mut, bor]attach_srv);
     kms_console_close([mut, bor]cons);
     lua_live.close();
     if (ino_fd >= 0) { var ci: int = std::unix::close(ino_fd); } else {};
     if (sig_fd >= 0) { var cs: int = std::unix::close(sig_fd); } else {};
     if (blink_fd >= 0) { var cb: int = std::unix::close(blink_fd); } else {};
-    var cm: int = std::unix::close(master);
-    if (std::os::child_running(child)) { var kg: int = std::os::signal_child(child, std::os::SIGHUP); } else {};
-    var wr: int = std::os::await_child(child);
+    if (master >= 0) { var cm: int = std::unix::close(master); } else {};
+    if (child >= 0) {
+        if (std::os::child_running(child)) { var kg: int = std::os::signal_child(child, std::os::SIGHUP); } else {};
+        var wr: int = std::os::await_child(child);
+    } else {};
     return 0;
 };

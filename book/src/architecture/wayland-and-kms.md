@@ -35,13 +35,33 @@ Configure permanently via `term.quick` in `init.lua`.
 
 `term --kms` runs directly on bare-metal Linux DRM/KMS without X11 or Wayland — with full GPU acceleration (`GBM + EGL + GLES3`), FreeType/`buzz` shaping, OSC 44200–44204 v2 multi-layer compositing (including 13-tap Gaussian backdrop blur), OSC 44103/44300, OSC 66, and Kitty Graphics Protocol.
 
-### Three Clean Operating Modes
+### Four Clean Operating Modes
 
 | Mode | Command | When It Starts | What Appears on Screen |
 |---|---|---|---|
+| **0. Zero-Handover `initrd` Console** | `@term --kms --console --attach-sock /run/term-kms/attach.sock` + `term +attach-pty` | Inside `systemd` `initrd` right when DRM loads | Kernel `fbcon` is silenced (`fbcon=map:9`). One continuous `@term` PID survives `switch-root` with full GLES3 GPU, streams live `initrd` + stage-2 `systemd` `[  OK  ]` logs, and hot-attaches real-rootfs `agetty`/login via `SCM_RIGHTS` with zero flicker |
 | **1. Early-Boot `systemd` Console** | `term --kms --console` *(+ optional `--kmsg`)* | Early in `sysinit.target` / right after DRM loads | Captures live `/dev/console` writes via `TIOCCONS` so real `systemd` `[  OK  ]` logs stream live inside `term --kms`, with full GLES3/OSC/Kitty graphics available even during boot, then transitions into login |
 | **2. Clean Post-`systemd` TTY** | `term --kms [--login]` | After `multi-user.target` (replacing `getty@tty1`) | Leaves `fbcon` live during `systemd` boot, initializes XKB & fonts before `KD_GRAPHICS`, and performs a single-frame atomic cut straight into a clean login screen with zero black gap |
 | **3. Desktop Wayland** | `term` | Inside a Wayland compositor | Pure-FOL Wayland client sharing the same GLES3 renderer and lazy shader pipeline |
+
+### Mode 0: Zero-Handover `initrd` → Real-Rootfs Console (`@term` + `--attach-sock` + `+attach-pty`)
+
+See the dedicated chapter **[Zero-Handover `initrd` Boot Console (`@term`)](zero-handover-initrd.md)** for the full architecture diagram, live VM boot recording, NixOS `boot.initrd.systemd` module, and bare-metal troubleshooting notes.
+
+![Zero-handover @term initrd boot: initrd @term surviving switch_root with live systemd TIOCCONS logs, SCM_RIGHTS login, Kitty Graphics, and OSC 44200](images/kms-initrd-zero-handover.webp)
+
+For systems with `systemd`-in-`initrd` (e.g. NixOS `boot.initrd.systemd.enable = true`), `term` can replace kernel `fbcon` completely from the moment DRM initializes in `initrd` all the way into your logged-in real-rootfs shell with **one continuous PID and zero handover**:
+
+1. **Silence `fbcon` while keeping `systemd` status output**: Pass `fbcon=map:9 systemd.show_status=yes vt.global_cursor_default=0` on the kernel command line so `fbcon` never binds to `fb0`, while `systemd` writes color-coded `[  OK  ]` status lines to `/dev/console` → `TIOCCONS` → `@term`.
+2. **Survive `switch-root` (`argv[0] = "@term"`)**: Start `term` inside `initrd` via `ExecStart=@/path/to/term @term --kms --console --vt 1 --attach-sock /run/term-kms/attach.sock` with `IgnoreOnIsolate=yes` and `KillMode=none`, and install a matching `term-kms-console.service` unit in the real rootfs so real-rootfs `systemd` deserializes the already-running initrd PID as `active (running)` instead of stopping it.
+3. **Hot-attach real-rootfs login over `/run` via `SCM_RIGHTS`** (`src/backend/kms/attach.fol`, `src/cli/attach_pty.fol`):
+   - Because `/run` persists across `switch-root`, a real-rootfs `term-kms-attach.service` waits for `multi-user.target` and runs:
+     ```bash
+     term +attach-pty /run/term-kms/attach.sock -- \
+       agetty --noclear --noreset --local-line --login-program /run/current-system/sw/bin/login - 38400 xterm-term
+     ```
+   - `@term` sends its exact KMS grid (`TERM_KMS_GRID cols rows px_w px_h`), receives the real-rootfs PTY master FD via `SCM_RIGHTS`, and binds it in-place with zero CRTC reset. On logout, `@term` stays alive and `Restart=always` on `term-kms-attach.service` immediately attaches a fresh `agetty` prompt.
+   - *(On NixOS initrd, include `term`'s `dlopen` `/lib` directories, Mesa's `libEGL_mesa.so.0`/`gbm`/`dri`/`50_mesa.json`, `xkeyboard-config`, and your monospace font in `boot.initrd.systemd.storePaths`, with `__EGL_VENDOR_LIBRARY_DIRS`, `GBM_BACKENDS_PATH`, and `LIBGL_DRIVERS_PATH` pointing directly into the Nix store so frame 0 is GPU-accelerated.)*
 
 ### Mode 1: Early-Boot Live `systemd` Console (`--console` / `--kmsg`)
 
@@ -129,4 +149,4 @@ WantedBy=multi-user.target
 - **Seat & VT switching**: Acquires DRM and evdev devices via **`libseat`** (`seatd`, `systemd-logind`, or `LIBSEAT_BACKEND=builtin` as root), supporting `Ctrl+Alt+F1..F12` VT switching and clean CRTC restoration on VT leave/exit.
 - **Keyboard discovery + early-boot fallback (`src/platform/kms/seat.fol`)**: Enumerates `ID_INPUT_KEYBOARD=1` devices via **`libudev`** and monitors hotplug events over netlink. If `udev` has not yet populated input tags (e.g. early boot before `systemd-udevd`, initramfs, or minimal recovery shells), `seat_open_keyboards()` falls back to scanning `/dev/input/event0..15` directly.
 - **Renderer fallback chain**: GBM/EGL/GLES3 hardware page-flips (`kms_gpu_loop`) → double-buffered DRM dumb buffers with FreeType (`kms_event_loop`) → 8×16 built-in bitmap fallback (`kms_loop_no_face`).
-- **Full feature parity**: Supports `--login`, `--vt N`, `--console`, `--kmsg`, full Lua configuration, live config reload, and Lua hooks.
+- **Full feature parity**: Supports `--login`, `--vt N`, `--console`, `--kmsg`, `--attach-sock`, `+attach-pty`, full Lua configuration, live config reload, and Lua hooks.

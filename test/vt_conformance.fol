@@ -293,5 +293,60 @@ pro[] run_vt_conformance_tests(): int = {
         and d_cli.cfg.instance.daemon_mode
     );
 
+    // --- KMS --attach-sock CLI flag + SCM_RIGHTS PTY FD handoff ---
+    var a_args: vec[str] = { "--console", "--attach-sock", "/run/term-kms/attach.sock" };
+    var a_cli: config::CliApplyResult = config::apply_cli_args(app::default_config(), [bor]a_args, "/tmp");
+    bad = bad + expect_true(
+        "kms --attach-sock enables kms_mode and stores socket path",
+        a_cli.ok and a_cli.cfg.kms_mode and a_cli.cfg.kms_console
+        and a_cli.cfg.kms_attach_sock == "/run/term-kms/attach.sock"
+    );
+
+    var sp_fds: vec[int] = std::unix::socketpair(std::unix::SOCK_STREAM);
+    var[mut] handoff_ok: bol = false;
+    if (.len(sp_fds) >= 2 and sp_fds[0] >= 0 and sp_fds[1] >= 0) {
+        var pfds: vec[int] = std::term::pty_open(80, 24, 640, 384);
+        if (.len(pfds) >= 2 and pfds[0] >= 0 and pfds[1] >= 0) {
+            var c_env: vec[str] = { "TERM=xterm-term" };
+            var c_args: vec[str] = { "-c", "printf INITRD_HANDOFF_OK" };
+            var c_pid: int = std::term::pty_spawn(pfds[1], "/bin/sh", c_args, "", c_env);
+            var _cs: int = std::unix::close(pfds[1]);
+            if (c_pid >= 0) {
+                var msg_b: vec[u8] = .str_bytes("ATTACH\n");
+                var send_fds: vec[int] = { pfds[0] };
+                var s_rc: int = std::unix::send_fds(sp_fds[0], msg_b, send_fds);
+                var _cm0: int = std::unix::close(pfds[0]);
+                var rx: vec[int] = std::unix::recv_fds(sp_fds[1], 64, 4);
+                var rx_n: int = .len(rx);
+                if (s_rc >= 0 and rx_n >= 3) {
+                    var bc: int = rx[0];
+                    var fci: int = 1 + bc;
+                    if (fci + 1 < rx_n and rx[fci] == 1) {
+                        var r_master: int = rx[fci + 1];
+                        var _nb: int = std::unix::set_nonblock(r_master, true);
+                        var[mut] got_txt: str = "";
+                        var[mut] tr: int = 0;
+                        loop (tr < 20 and std::strn::find(got_txt, "INITRD_HANDOFF_OK") < 0) {
+                            var pr: vec[int] = std::unix::poll({ r_master }, { std::unix::POLL_IN }, 50);
+                            if (.len(pr) >= 2 and .bit_and(pr[1], std::unix::POLL_IN) != 0) {
+                                var rb: vec[u8] = std::unix::read(r_master, 256);
+                                if (.len(rb) > 0) { got_txt = got_txt + .str_from_bytes(rb); } else {};
+                            } else {};
+                            tr = tr + 1;
+                        };
+                        handoff_ok = std::strn::find(got_txt, "INITRD_HANDOFF_OK") >= 0;
+                        var _cm1: int = std::unix::close(r_master);
+                    } else {};
+                } else {};
+                var _cw: int = std::os::await_child(c_pid);
+            } else {
+                var _cm2: int = std::unix::close(pfds[0]);
+            };
+        } else {};
+        var _c0: int = std::unix::close(sp_fds[0]);
+        var _c1: int = std::unix::close(sp_fds[1]);
+    } else {};
+    bad = bad + expect_true("kms SCM_RIGHTS PTY FD handoff delivers child output cleanly", handoff_ok);
+
     return bad;
 };
