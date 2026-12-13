@@ -409,3 +409,66 @@ pro[exp] (Screen[mut, bor])handle_sixel_bytes(raw[bor]: vec[u8]): non = {
     if (res.dirty) { self.mark_gfx_dirty(); } else {};
     return;
 };
+
+fun parse_iterm_dim_cells(spec: str, cell_px: int, grid_cells: int): int = {
+    var s: str = std::strn::trim(spec);
+    if (.len(s) == 0 or s == "auto") { return 0; } else {};
+    if (std::strn::ends_with(s, "px")) {
+        var px: int = std::strn::to_int(std::strn::sub(s, 0, .len(s) - 2), 0);
+        if (px <= 0 or cell_px <= 0) { return 0; } else {};
+        return .max(1, (px + cell_px - 1) / cell_px);
+    } else {};
+    if (std::strn::ends_with(s, "%")) {
+        var pct: int = std::strn::to_int(std::strn::sub(s, 0, .len(s) - 1), 0);
+        if (pct <= 0) { return 0; } else {};
+        return .max(1, (grid_cells * pct) / 100);
+    } else {};
+    var cells: int = std::strn::to_int(s, 0);
+    if (cells <= 0) { return 0; } else {};
+    return .min(grid_cells, cells);
+};
+
+pro[exp] (Screen[mut, bor])handle_iterm_file(body: str): non = {
+    var cmd: osc::ItermFileCmd = osc::parse_osc1337_file(body);
+    if (not cmd.valid or .len(cmd.data) == 0) { return; } else {};
+    var dst_c: int = parse_iterm_dim_cells(cmd.width_spec, self.cell_w, self.cols);
+    var dst_r: int = parse_iterm_dim_cells(cmd.height_spec, self.cell_h, self.rows);
+    var scroll_bot: int = .min(self.rows - 1, self.scroll_bottom);
+    var scroll_top: int = .max(0, .min(scroll_bot, self.scroll_top));
+    var place_col: int = self.cur_col;
+    var place_row: int = self.cur_row;
+    var[mut] res: kitty::KittyDispatchResult = {
+        reply = "", dirty = false, move_cursor = false,
+        placed_cols = 0, placed_rows = 0, need_scroll = 0,
+        next_storage_id = self.kitty_next_storage_id,
+    };
+    if (self.in_alt) {
+        res = self.kitty_alt.place_encoded_image(
+            [mov]cmd.data, dst_c, dst_r, place_col, place_row, 0, self.rows, scroll_top, scroll_bot,
+            self.cell_w, self.cell_h, true, self.kitty_next_storage_id,
+        );
+    } else {
+        res = self.kitty_main.place_encoded_image(
+            [mov]cmd.data, dst_c, dst_r, place_col, place_row, self.sb_rows, self.rows, scroll_top, scroll_bot,
+            self.cell_w, self.cell_h, false, self.kitty_next_storage_id,
+        );
+    };
+    self.kitty_next_storage_id = res.next_storage_id;
+    if (res.move_cursor) {
+        if (res.need_scroll > 0) { self.scroll_up(scroll_top, scroll_bot, res.need_scroll); } else {};
+        var placed_row: int = .max(0, place_row - res.need_scroll);
+        self.clear_last_cell();
+        self.wrap_next = false;
+        var below: int = placed_row + .max(1, res.placed_rows);
+        if (below > scroll_bot) {
+            self.cur_row = scroll_bot;
+            self.cur_col = self.eff_left();
+            self.linefeed();
+        } else {
+            self.cur_row = .min(self.rows - 1, below);
+            self.cur_col = self.eff_left();
+        };
+    } else {};
+    if (res.dirty) { self.mark_gfx_dirty(); } else {};
+    return;
+};

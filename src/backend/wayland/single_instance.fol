@@ -132,3 +132,76 @@ pro (WaylandCtx[mut, bor])handle_si_accept(
     var cl: int = std::unix::close(cfd);
     return res;
 };
+
+// In-process single-instance launcher for GPU Wayland daemon (spawns WindowSlot on shared EGLContext).
+pro (WaylandCtx[mut, bor])handle_si_accept_gpu(
+    cur_master: int,
+    cur_child: int,
+    cfg: app::Config,
+    pcfg: app::Config,
+    gpu[mut, bor]: pgpu::GpuRenderer,
+    face[mut, bor]: pfont::FontFace,
+    db[mut, bor]: dbus::DbusClient,
+    extra_wins[mut, bor]: vec[WindowSlot],
+    next_win_id[mut, bor]: int,
+): TabSwapResult = {
+    var no_swap: TabSwapResult = {
+        changed = false, closed_all = false, master = cur_master, child = cur_child,
+        tab_id = self.tabs.active_id(), bar_rows_changed = false,
+    };
+    if (self.si_srv.listen_fd < 0) { return no_swap; } else {};
+    var cfd: int = std::unix::accept(self.si_srv.listen_fd);
+    if (cfd < 0) { return no_swap; } else {};
+    var nb: int = std::unix::set_nonblock(cfd, true);
+    var ready: vec[int] = std::unix::poll({ cfd }, { std::unix::POLL_IN }, 500);
+    if (.len(ready) == 0) {
+        var cl: int = std::unix::close(cfd);
+        return no_swap;
+    } else {};
+    var raw_bs: vec[u8] = std::unix::read(cfd, 16384);
+    var line: str = std::strn::trim(.str_from_bytes(raw_bs));
+    var obj: ipc::JsonObj = ipc::json_parse_obj(line);
+    if (not obj.ok or ipc::json_get_str([bor]obj, "cmd", "") != "si-launch") {
+        var ebs: vec[u8] = .str_bytes(ipc::format_ipc_err("bad si-launch") + "\n");
+        ipc_write_all_nb(cfd, [bor]ebs);
+        var cl: int = std::unix::close(cfd);
+        return no_swap;
+    } else {};
+    var cwd: str = ipc::json_get_str([bor]obj, "cwd", "");
+    var title: str = ipc::json_get_str([bor]obj, "title", "");
+    var cls: str = ipc::json_get_str([bor]obj, "class", "");
+    var tok: str = ipc::json_get_str([bor]obj, "token", "");
+    var argv: vec[str] = ipc::json_parse_str_array(ipc::json_get_raw([bor]obj, "argv"));
+
+    if (cfg.instance.single_instance_mode == app::SI_MODE_WINDOW) {
+        var wid: int = next_win_id;
+        next_win_id = wid + 1;
+        var[mut] slot: WindowSlot = create_window_slot(
+            wid, gpu, face, db, cfg, cwd, title, cls, [bor]argv, tok, self.ipc_srv.listen_addr,
+        );
+        if (slot.alive) {
+            extra_wins.push([mov]slot);
+            var resp: str = ipc::format_ipc_ok("{\"pid\":" + std::fmt::int_to_str(ipc::self_pid()) + ",\"win_id\":" + std::fmt::int_to_str(wid) + "}") + "\n";
+            var rbs: vec[u8] = .str_bytes(resp);
+            ipc_write_all_nb(cfd, [bor]rbs);
+        } else {
+            var ebs: vec[u8] = .str_bytes(ipc::format_ipc_err("failed to create window") + "\n");
+            ipc_write_all_nb(cfd, [bor]ebs);
+        };
+        var cl: int = std::unix::close(cfd);
+        return no_swap;
+    } else {};
+
+    var res: TabSwapResult = self.open_new_tab(cur_master, cur_child, cfg, pcfg, cwd, title, [bor]argv);
+    if (.len(tok) > 0) { self.client.activate_with_token(tok); } else { self.client.request_activation(); };
+    if (res.changed) {
+        var resp: str = ipc::format_ipc_ok("{\"tab_id\":" + std::fmt::int_to_str(res.tab_id) + "}") + "\n";
+        var rbs: vec[u8] = .str_bytes(resp);
+        ipc_write_all_nb(cfd, [bor]rbs);
+    } else {
+        var ebs: vec[u8] = .str_bytes(ipc::format_ipc_err("failed to open tab") + "\n");
+        ipc_write_all_nb(cfd, [bor]ebs);
+    };
+    var cl: int = std::unix::close(cfd);
+    return res;
+};

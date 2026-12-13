@@ -93,6 +93,7 @@ pro (LuaExtractCtx[mut, bor])extract_window(v[bor]: lheap::Vm, tid: int): non = 
         "background_tint", "background_tint_gaps",
         "inactive_text_alpha", "confirm_close", "alert_on_bell",
         "progress_bar", "scrollbar", "shaders", "shader_animation",
+        "resize_overlay", "resize_overlay_duration",
     };
     self.check_known_keys(v, tid, "term.window", [bor]allowed);
     self.extract_kv_field(v, tid, "padding_width", "window_padding_width", "term.window");
@@ -220,6 +221,22 @@ pro (LuaExtractCtx[mut, bor])extract_window(v[bor]: lheap::Vm, tid: int): non = 
             * { self.err("term.window.shader_animation must be boolean or string"); }
         };
     } else {};
+    var ro_v: lval::Value = tbl_get(v, tid, "resize_overlay");
+    if (not lval::is_nil([bor]ro_v)) {
+        when ([bor]ro_v) {
+            is (lval::Value::Bool(b)) { if (b) { self.cfg.resize_overlay = app::RESIZE_OV_ALWAYS; } else { self.cfg.resize_overlay = app::RESIZE_OV_NEVER; }; }
+            is (lval::Value::Str(sid)) {
+                var rm: int = app::parse_resize_overlay(normalize_key(lheap::str_to_str(v, sid)), 0 - 1);
+                if (rm < 0) { self.err("invalid term.window.resize_overlay"); } else { self.cfg.resize_overlay = rm; };
+            }
+            * { self.err("term.window.resize_overlay must be string or boolean"); }
+        };
+    } else {};
+    var rod_v: lval::Value = tbl_get(v, tid, "resize_overlay_duration");
+    if (not lval::is_nil([bor]rod_v)) {
+        var rd: int = lval_duration_ms(v, [bor]rod_v);
+        if (rd < 100 or rd > 5000) { self.err("term.window.resize_overlay_duration must be 100..5000ms"); } else { self.cfg.resize_overlay_duration_ms = rd; };
+    } else {};
     return;
 };
 
@@ -227,7 +244,7 @@ pro (LuaExtractCtx[mut, bor])extract_interaction(v[bor]: lheap::Vm, mod_tid: int
     var bell_v: lval::Value = tbl_get(v, mod_tid, "bell");
     when ([bor]bell_v) {
         is (lval::Value::Table(tid)) {
-            var bell_keys: vec[str] = { "audio", "visual_duration", "visual_color", "command", "path", "linux_theme" };
+            var bell_keys: vec[str] = { "audio", "visual_duration", "visual_color", "command", "path", "linux_theme", "features" };
             self.check_known_keys(v, tid, "term.bell", [bor]bell_keys);
             self.extract_kv_field(v, tid, "command", "command_on_bell", "term.bell");
             self.extract_kv_field(v, tid, "path", "bell_path", "term.bell");
@@ -254,6 +271,29 @@ pro (LuaExtractCtx[mut, bor])extract_interaction(v[bor]: lheap::Vm, mod_tid: int
                     }
                     * { self.err("term.bell.visual_color must be #RRGGBB or false"); }
                 };
+            } else {};
+            var bf_v: lval::Value = tbl_get(v, tid, "features");
+            if (not lval::is_nil([bor]bf_v)) {
+                var items: vec[str] = self.read_str_list(v, [bor]bf_v, "term.bell.features", false);
+                var[mut] mask: int = 0;
+                var[mut] bi: int = 0;
+                loop (bi < .len(items)) {
+                    var tok: str = normalize_key(items[bi]);
+                    if (tok == "none" or tok == "off") {
+                        mask = 0;
+                    } else {
+                        var bit: int = app::parse_bell_feature_bit(tok);
+                        if (bit == 0) { self.err("invalid term.bell.features item: " + items[bi]); } else { mask = .bit_or(mask, bit); };
+                    };
+                    bi = bi + 1;
+                };
+                self.cfg.bell_features = mask;
+                self.cfg.bell_features_set = true;
+                self.cfg.enable_audio_bell = .bit_and(mask, app::BELL_FEAT_SYSTEM) != 0;
+                self.cfg.window_alert_on_bell = .bit_and(mask, app::BELL_FEAT_ATTENTION) != 0;
+                if (.bit_and(mask, app::BELL_FEAT_VISUAL) != 0 and self.cfg.visual_bell_duration <= 0) {
+                    self.cfg.visual_bell_duration = 180;
+                } else {};
             } else {};
         }
         * {}
@@ -291,7 +331,7 @@ pro (LuaExtractCtx[mut, bor])extract_interaction(v[bor]: lheap::Vm, mod_tid: int
     var clip_v: lval::Value = tbl_get(v, mod_tid, "clipboard");
     when ([bor]clip_v) {
         is (lval::Value::Table(tid)) {
-            var clip_keys: vec[str] = { "read", "write", "paste_protection", "paste_confirm_large", "quote_urls_at_prompt", "trim_trailing_spaces", "get", "set", "clear" };
+            var clip_keys: vec[str] = { "read", "write", "paste_protection", "paste_confirm_large", "quote_urls_at_prompt", "trim_trailing_spaces", "copy_formatted", "get", "set", "clear" };
             self.check_known_keys(v, tid, "term.clipboard", [bor]clip_keys);
             var r_v: lval::Value = tbl_get(v, tid, "read");
             if (not lval::is_nil([bor]r_v)) { when (lval_bool_opt([bor]r_v)) { on (b) { self.cfg.clipboard_read = b; } * { self.err("term.clipboard.read must be boolean"); } }; } else {};
@@ -305,6 +345,8 @@ pro (LuaExtractCtx[mut, bor])extract_interaction(v[bor]: lheap::Vm, mod_tid: int
             if (not lval::is_nil([bor]qu_v)) { when (lval_bool_opt([bor]qu_v)) { on (b) { self.cfg.quote_urls_at_prompt = b; } * { self.err("term.clipboard.quote_urls_at_prompt must be boolean"); } }; } else {};
             var tr_v: lval::Value = tbl_get(v, tid, "trim_trailing_spaces");
             if (not lval::is_nil([bor]tr_v)) { when (lval_bool_opt([bor]tr_v)) { on (b) { self.cfg.clipboard_trim_trailing_spaces = b; } * { self.err("term.clipboard.trim_trailing_spaces must be boolean"); } }; } else {};
+            var cf_v: lval::Value = tbl_get(v, tid, "copy_formatted");
+            if (not lval::is_nil([bor]cf_v)) { when (lval_bool_opt([bor]cf_v)) { on (b) { self.cfg.clipboard_copy_formatted = b; } * { self.err("term.clipboard.copy_formatted must be boolean"); } }; } else {};
         }
         * {}
     };

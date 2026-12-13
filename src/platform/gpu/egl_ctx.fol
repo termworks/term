@@ -522,3 +522,92 @@ pro alloc_dmabuf_slot(g[mut, bor]: GpuRenderer, slot_idx: int, w: int, h: int, f
     };
     return slot_ok;
 };
+
+// Allocate a self-contained DMA-BUF GpuSlot for secondary windows (releases transient GBM/EGLImage handles immediately).
+pro alloc_standalone_dmabuf_slot(g[mut, bor]: GpuRenderer, w: int, h: int): GpuSlot = {
+    var[mut] s: GpuSlot = empty_slot();
+    if (not g.ok or w < 1 or h < 1) { return s; } else {};
+    var[mut] keep_bo: opt[gbm::GbmBo] = nil;
+    var[mut] chosen_fmt: int = GBM_FORMAT_ARGB8888;
+    var[mut] have_bo: bol = false;
+    when (g.gbm_dev) {
+        on (dev) {
+            var fmts: vec[int] = { GBM_FORMAT_ARGB8888, GBM_FORMAT_XRGB8888 };
+            var uses: vec[int] = { GBM_BO_USE_RENDERING + GBM_BO_USE_LINEAR, GBM_BO_USE_RENDERING };
+            var[mut] fi: int = 0;
+            loop (fi < 2 and not have_bo) {
+                var[mut] ui: int = 0;
+                loop (ui < 2 and not have_bo) {
+                    when (gbm::gbm_bo_create([bor]dev, to_u32(w), to_u32(h), to_u32(fmts[fi]), to_u32(uses[ui]))) {
+                        on (b) { have_bo = true; chosen_fmt = fmts[fi]; keep_bo = [mov]b; }
+                        * {}
+                    };
+                    ui = ui + 1;
+                };
+                fi = fi + 1;
+            };
+        }
+        * {}
+    };
+    if (not have_bo) { return s; } else {};
+    s.format = chosen_fmt;
+    var[mut] slot_ok: bol = false;
+    when (keep_bo) {
+        on (b) {
+            s.dmabuf_fd = .widen(gbm::gbm_bo_get_fd([bor]b));
+            s.stride = .widen(gbm::gbm_bo_get_stride([bor]b));
+            var m: u64 = gbm::gbm_bo_get_modifier([bor]b);
+            var base32: u64 = 4294967296;
+            var lo_i: int = .narrow(m % base32) || 0;
+            var hi_i: int = .narrow(m / base32) || 0;
+            s.mod_lo = lo_i;
+            s.mod_hi = hi_i;
+            s.mod_valid = not (s.mod_hi == 0x00ffffff and s.mod_lo == 0xffffffff);
+            if (s.dmabuf_fd >= 0) {
+                var[mut] attribs: vec[int] = {
+                    EGL_WIDTH, w,
+                    EGL_HEIGHT, h,
+                    EGL_LINUX_DRM_FOURCC_EXT, s.format,
+                    EGL_DMA_BUF_PLANE0_FD_EXT, s.dmabuf_fd,
+                    EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
+                    EGL_DMA_BUF_PLANE0_PITCH_EXT, s.stride,
+                };
+                if (s.mod_valid) {
+                    attribs.push(EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT);
+                    attribs.push(s.mod_lo);
+                    attribs.push(EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT);
+                    attribs.push(s.mod_hi);
+                } else {};
+                attribs.push(EGL_NONE);
+                when (g.egl_dpy) {
+                    on (dpy) {
+                        when (egl::eglCreateImage([bor]dpy, EGL_LINUX_DMA_BUF_EXT, [bor]attribs)) {
+                            on (im) {
+                                s.tex = gen_one_tex();
+                                gl::glBindTexture(GL_TEXTURE_2D, s.tex);
+                                gl::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                                gl::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                                egl::glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, [bor]im);
+                                var _di: u32 = egl::eglDestroyImage([bor]dpy, [bor]im);
+                            }
+                            * {}
+                        };
+                    }
+                    * {}
+                };
+                if (s.tex != 0) {
+                    s.fbo = gen_one_fbo();
+                    gl::glBindFramebuffer(GL_FRAMEBUFFER, s.fbo);
+                    gl::glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s.tex, 0);
+                    var st: u32 = gl::glCheckFramebufferStatus(GL_FRAMEBUFFER);
+                    gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                    if (st == GL_FRAMEBUFFER_COMPLETE) { slot_ok = true; } else {};
+                } else {};
+            } else {};
+            gbm::gbm_bo_destroy([bor]b);
+            if (not slot_ok) { free_slot_val([mut, bor]s); } else {};
+        }
+        * {}
+    };
+    return s;
+};

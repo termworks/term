@@ -1,0 +1,417 @@
+// Single-process multi-window slots sharing one GpuRenderer, EGLContext, glyph atlas, FontFace, and DbusClient.
+
+typ WindowSlot: rec = {
+    win_id: int,
+    alive: bol,
+    client: wayland::Client,
+    target: pgpu::GpuTargetPair,
+    screen: grid::Screen,
+    st: InputState,
+    sync_w: SyncWatch,
+    master: int,
+    child: int,
+    title: str,
+};
+
+pro (WindowSlot[mut, bor])apply_screen_theme(cfg: app::Config): non = {
+    var pal: vec[int] = cfg.palette;
+    self.screen.apply_full_theme(
+        cfg.fg_rgb, cfg.bg_rgb, cfg.cursor_shape, [bor]pal,
+        cfg.cursor_rgb, cfg.cursor_text_rgb, cfg.sel_bg_rgb, cfg.sel_fg_rgb,
+        false,
+    );
+    self.screen.set_scrollback_cap(cfg.beh.scrollback_lines);
+    self.screen.set_clip5522_max_mb(cfg.beh.clipboard_max_size_mb);
+    self.screen.set_file_xfer_bypass(cfg.beh.file_transfer_bypass);
+    self.screen.set_selection_word_chars(cfg.selection_word_chars);
+    self.screen.set_clipboard_policy(cfg.clipboard_read, cfg.clipboard_write);
+    self.screen.set_cell_query_policy(cfg.cell_query_policy);
+    self.screen.set_notify_cmd_threshold(cfg.notify_on_command_finish);
+    self.screen.set_file_xfer_policy(cfg.file_transfer_allow);
+    return;
+};
+
+pro create_window_slot(
+    win_id: int,
+    gpu[mut, bor]: pgpu::GpuRenderer,
+    face[mut, bor]: pfont::FontFace,
+    db[mut, bor]: dbus::DbusClient,
+    base_cfg: app::Config,
+    cwd: str,
+    title: str,
+    app_class: str,
+    argv[bor]: vec[str],
+    token: str,
+    ipc_addr: str,
+): WindowSlot = {
+    var[mut] wcfg: app::Config = base_cfg;
+    var[mut] q: app::QuickTermConfig = wcfg.quick;
+    q.enabled = false;
+    wcfg.quick = q;
+    if (.len(cwd) > 0) { wcfg.working_directory = cwd; } else {};
+    if (.len(title) > 0) { wcfg.title = title; } else {};
+    if (.len(app_class) > 0) { wcfg.app_class = app_class; } else {};
+    if (.len(argv) > 0) {
+        var[mut] ea: vec[str] = {};
+        var[mut] ai: int = 0;
+        loop (ai < .len(argv)) { ea.push(argv[ai]); ai = ai + 1; };
+        wcfg.exec_args = ea;
+    } else {};
+
+    var[mut] wc: wayland::Client = wayland::connect_window(wcfg);
+    if (wc.closed) {
+        wc.close();
+        return {
+            win_id = 0, alive = false, client = [mov]wc, target = pgpu::empty_target_pair(),
+            screen = grid::new_screen(80, 24, wcfg.fg_rgb, wcfg.bg_rgb),
+            st = new_input_state(false), sync_w = { start_ms = 0, last_seq = 0 },
+            master = 0 - 1, child = 0 - 1, title = wcfg.title,
+        };
+    } else {};
+
+    wc.set_blur(wcfg.background_blur and wcfg.opacity < 100);
+    var _cm: bol = wc.apply_color_space(wcfg.instance.wayland_color_space);
+    var _tc: bol = wc.set_tearing_allowed(wcfg.instance.wayland_allow_tearing);
+    if (.len(token) > 0) { wc.activate_with_token(token); } else {};
+
+    var[mut] tgt: pgpu::GpuTargetPair = pgpu::alloc_target_pair(gpu, wc.width, wc.height);
+    var[mut] db_ok: bol = false;
+    if (tgt.width > 0 and tgt.height > 0) {
+        pgpu::swap_target_pair(gpu, [mut, bor]tgt);
+        var db_info: vec[int] = bind_gpu_dmabufs([bor]gpu);
+        pgpu::swap_target_pair(gpu, [mut, bor]tgt);
+        if (.len(db_info) == 10) {
+            db_ok = wc.bind_dmabuf_pair(
+                wc.width, wc.height,
+                db_info[0], db_info[1], db_info[2], db_info[3], db_info[4],
+                db_info[5], db_info[6], db_info[7], db_info[8], db_info[9],
+            );
+        } else {};
+    } else {};
+    if (not db_ok) {
+        pgpu::free_target_pair(gpu, [mut, bor]tgt);
+        wc.close();
+        return {
+            win_id = 0, alive = false, client = [mov]wc, target = [mov]tgt,
+            screen = grid::new_screen(80, 24, wcfg.fg_rgb, wcfg.bg_rgb),
+            st = new_input_state(false), sync_w = { start_ms = 0, last_seq = 0 },
+            master = 0 - 1, child = 0 - 1, title = wcfg.title,
+        };
+    } else {};
+
+    var es: int = wc.effective_scale_120();
+    wc.clear_scale_changed();
+    wc.clear_resized();
+    var pcfg: app::Config = cfg_for_phys(wcfg, es);
+    var g: app::Grid = compute_init_grid_cfg(wc.width, wc.height, pcfg);
+    var pty_fds: vec[int] = std::term::pty_open(g.cols, g.rows, g.cols * wcfg.cell_w, g.rows * wcfg.cell_h);
+    if (.len(pty_fds) < 2 or pty_fds[0] < 0 or pty_fds[1] < 0) {
+        pgpu::free_target_pair(gpu, [mut, bor]tgt);
+        wc.close();
+        return {
+            win_id = 0, alive = false, client = [mov]wc, target = [mov]tgt,
+            screen = grid::new_screen(80, 24, wcfg.fg_rgb, wcfg.bg_rgb),
+            st = new_input_state(false), sync_w = { start_ms = 0, last_seq = 0 },
+            master = 0 - 1, child = 0 - 1, title = wcfg.title,
+        };
+    } else {};
+    var master: int = pty_fds[0];
+    var slave: int = pty_fds[1];
+    var sp: SpawnSpec = build_spawn_spec_with_ipc(wcfg, ipc_addr);
+    var child: int = std::term::pty_spawn(slave, sp.prog, sp.args, sp.cwd, sp.env);
+    var _cs: int = std::unix::close(slave);
+    if (child < 0) {
+        var _cm2: int = std::unix::close(master);
+        pgpu::free_target_pair(gpu, [mut, bor]tgt);
+        wc.close();
+        return {
+            win_id = 0, alive = false, client = [mov]wc, target = [mov]tgt,
+            screen = grid::new_screen(80, 24, wcfg.fg_rgb, wcfg.bg_rgb),
+            st = new_input_state(false), sync_w = { start_ms = 0, last_seq = 0 },
+            master = 0 - 1, child = 0 - 1, title = wcfg.title,
+        };
+    } else {};
+    var _nb: int = std::unix::set_nonblock(master, true);
+    if (wcfg.instance.linux_cgroup != app::CGROUP_NEVER and not wcfg.login_mode and not wcfg.instance.systemd_scope and child > 0) {
+        var cg_pid: int = resolve_pty_os_pid(child, master);
+        if (cg_pid > 1) {
+            var cg_unit: str = "app-term-surface-" + std::fmt::int_to_str(ipc::self_pid()) + "-" + std::fmt::int_to_str(cg_pid) + ".scope";
+            var _cg: bol = db.start_transient_scope(cg_unit, cg_pid, "term terminal session");
+        } else {};
+    } else {};
+
+    var[mut] scr: grid::Screen = grid::new_screen(g.cols, g.rows, wcfg.fg_rgb, wcfg.bg_rgb);
+    scr.set_pixel_size(g.cols * wcfg.cell_w, g.rows * wcfg.cell_h, wcfg.cell_w, wcfg.cell_h);
+    scr.set_term_name(sp.term_name);
+    var focused0: bol = wc.focused;
+    var[mut] slot: WindowSlot = {
+        win_id = win_id,
+        alive = true,
+        client = [mov]wc,
+        target = [mov]tgt,
+        screen = scr,
+        st = new_input_state(focused0),
+        sync_w = { start_ms = 0, last_seq = 0 },
+        master = master,
+        child = child,
+        title = wcfg.title,
+    };
+    slot.apply_screen_theme(wcfg);
+    slot.st.set_raw_title(wcfg.title);
+    return [mov]slot;
+};
+
+pro destroy_window_slot(w[mut, bor]: WindowSlot, gpu[mut, bor]: pgpu::GpuRenderer): non = {
+    if (not w.alive) { return; } else {};
+    w.alive = false;
+    w.client.close();
+    pgpu::free_target_pair(gpu, [mut, bor]w.target);
+    if (w.master >= 0) {
+        var _cl: int = std::unix::close(w.master);
+        w.master = 0 - 1;
+    } else {};
+    if (w.child > 0) {
+        if (std::os::child_running(w.child)) { var _k: int = std::os::signal_child(w.child, std::os::SIGHUP); } else {};
+        var _wa: int = std::os::await_child(w.child);
+        w.child = 0 - 1;
+    } else {};
+    return;
+};
+
+pro poll_extra_window_fd(w[mut, bor]: WindowSlot, fd: int, rev: int): bol = {
+    if (not w.alive) { return false; } else {};
+    if (fd == w.client.sock and w.client.sock >= 0) {
+        if (.bit_and(rev, std::unix::POLL_HUP) != 0 or .bit_and(rev, std::unix::POLL_ERR) != 0) {
+            w.client.mark_closed();
+        } else {
+            var _dr: int = w.client.drain_socket();
+        };
+        return true;
+    } else {};
+    if (fd == w.master and w.master >= 0) {
+        var[mut] pty_closed: bol = false;
+        if (.bit_and(rev, std::unix::POLL_IN) != 0) {
+            var[mut] reads: int = 0;
+            loop (reads < 64) {
+                var data: vec[u8] = std::unix::read(w.master, 65536);
+                if (.len(data) == 0) {
+                    var ek: int = std::os::error_kind();
+                    if (ek != std::os::ERR_WOULD_BLOCK and ek != std::os::ERR_INTERRUPTED) { pty_closed = true; } else {};
+                    break;
+                } else {
+                    w.screen.feed_u8([bor]data);
+                    reads = reads + 1;
+                };
+            };
+        } else {};
+        if (pty_closed or .bit_and(rev, std::unix::POLL_HUP) != 0 or .bit_and(rev, std::unix::POLL_ERR) != 0 or not std::os::child_running(w.child)) {
+            w.client.mark_closed();
+        } else {};
+        return true;
+    } else {};
+    return false;
+};
+
+pro tick_and_render_window_slot(
+    w[mut, bor]: WindowSlot,
+    gpu[mut, bor]: pgpu::GpuRenderer,
+    store[mut, bor]: media::MediaStore,
+    face[mut, bor]: pfont::FontFace,
+    xkb[mut, bor]: xkb_mod::XkbMap,
+    cfg: app::Config,
+): non = {
+    if (not w.alive) { return; } else {};
+    if (w.client.keymap_fd >= 0 and w.client.keymap_size > 1) {
+        load_wayland_keymap(xkb, w.client.keymap_fd, w.client.keymap_size);
+        var _ck: int = std::unix::close(w.client.keymap_fd);
+        w.client.clear_keymap_fd();
+    } else {};
+
+    if (w.client.close_requested) {
+        w.client.clear_close_requested();
+        w.client.mark_closed();
+        return;
+    } else {};
+
+    if (w.client.resized) {
+        w.client.clear_resized();
+        var rw: int = w.client.width;
+        var rh: int = w.client.height;
+        var r_ok: bol = pgpu::resize_target_pair(gpu, [mut, bor]w.target, rw, rh);
+        var[mut] bound: bol = false;
+        if (r_ok) {
+            pgpu::swap_target_pair(gpu, [mut, bor]w.target);
+            var rdb: vec[int] = bind_gpu_dmabufs([bor]gpu);
+            pgpu::swap_target_pair(gpu, [mut, bor]w.target);
+            if (.len(rdb) == 10) {
+                bound = w.client.bind_dmabuf_pair(
+                    w.client.width, w.client.height,
+                    rdb[0], rdb[1], rdb[2], rdb[3], rdb[4],
+                    rdb[5], rdb[6], rdb[7], rdb[8], rdb[9],
+                );
+            } else {};
+        } else {};
+        if (bound) {
+            var pcfg: app::Config = cfg_for_phys(cfg, w.client.effective_scale_120());
+            var ng: app::Grid = compute_init_grid_cfg(w.client.width, w.client.height, pcfg);
+            w.screen.resize(ng.cols, ng.rows);
+            w.screen.set_pixel_size(ng.cols * cfg.cell_w, ng.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
+            var _rz: int = std::term::pty_resize(w.master, ng.cols, ng.rows, ng.cols * cfg.cell_w, ng.rows * cfg.cell_h);
+            if (cfg.resize_overlay == app::RESIZE_OV_ALWAYS or (cfg.resize_overlay == app::RESIZE_OV_AFTER_FIRST and w.st.resize_ov_seen_first)) {
+                w.st.set_resize_ov_start(std::time::now_ms());
+            } else {};
+            w.st.set_resize_ov_seen_first(true);
+            w.st.set_full_upload(true);
+            w.client.mark_dirty();
+        } else {
+            w.client.mark_closed();
+            return;
+        };
+    } else {};
+
+    if (w.client.focused != w.st.prev_focused) {
+        w.st.set_focused(w.client.focused);
+        if (w.client.focused and w.st.bell_title_badge) {
+            w.st.set_bell_title_badge(false);
+            var[mut] rt: str = w.st.raw_title;
+            if (.len(rt) == 0) { rt = w.title; } else {};
+            w.client.set_title(rt);
+        } else {};
+        if (w.screen.focus_reporting) {
+            var[mut] ftag: str = "[O";
+            if (w.client.focused) { ftag = "[I"; } else {};
+            var fseq_u8: vec[u8] = .str_bytes(.byte_to_str(27) + ftag);
+            var fseq: vec[int] = wl_u8_to_ints([bor]fseq_u8);
+            write_all_pty(w.master, [bor]fseq);
+        } else {};
+        w.client.mark_dirty();
+    } else {};
+
+    var now_ms: int = std::time::now_ms();
+    if (w.st.bell_flash_start_ms > 0 and (cfg.visual_bell_duration <= 0 or (now_ms - w.st.bell_flash_start_ms) >= cfg.visual_bell_duration)) {
+        w.st.set_bell_flash_start(0);
+        w.client.mark_dirty();
+    } else {};
+    if (w.st.resize_ov_start_ms > 0 and (cfg.resize_overlay == app::RESIZE_OV_NEVER or (now_ms - w.st.resize_ov_start_ms) >= cfg.resize_overlay_duration_ms)) {
+        w.st.set_resize_ov_start(0);
+        w.client.mark_dirty();
+    } else {};
+
+    // Dispatch keyboard & scroll input events for this window.
+    var evs: vec[int] = w.client.take_events();
+    var[mut] ei: int = 0;
+    loop (ei + 3 < .len(evs) and not w.client.closed) {
+        var kind: int = evs[ei];
+        var a: int = evs[ei + 1];
+        var b: int = evs[ei + 2];
+        if (kind == wayland::EV_KEY_PRESS) {
+            if (input::has_ctrl(b) and input::has_shift(b) and a == 46) {
+                var sel: str = w.screen.selected_text_ext(cfg.clipboard_trim_trailing_spaces);
+                if (.len(sel) > 0) { w.client.set_clipboard(sel); } else {};
+            } else if (input::has_ctrl(b) and input::has_shift(b) and a == 47) {
+                var clip: str = w.client.read_clipboard();
+                if (.len(clip) > 0) {
+                    var pasted: vec[int] = input::wrap_paste(clip, w.screen.bracketed_paste);
+                    write_all_pty(w.master, [bor]pasted);
+                } else {};
+            } else {
+                var enc: vec[int] = encode_xkb_key(xkb, [bor]w.screen, a, b, input::KEY_EV_PRESS);
+                if (.len(enc) > 0) {
+                    if (w.screen.view_offset > 0) { var vo: int = w.screen.view_offset; w.screen.scroll_view(0 - vo); } else {};
+                    write_all_pty(w.master, [bor]enc);
+                    w.client.mark_dirty();
+                } else {};
+            };
+        } else if (kind == wayland::EV_MOUSE_WHEEL or kind == wayland::EV_MOUSE_WHEEL_120) {
+            if (a != 0) {
+                var[mut] lines: int = cfg.mouse_scroll_multiplier;
+                if (a > 0) { lines = 0 - lines; } else {};
+                w.screen.scroll_view(lines);
+                w.client.mark_dirty();
+            } else {};
+        } else {};
+        ei = ei + 4;
+    };
+
+    if (w.screen.take_bell()) {
+        if (cfg.enable_audio_bell) { w.client.ring_bell(); } else {};
+        if (cfg.window_alert_on_bell and not w.client.focused) { w.client.request_activation(); } else {};
+        if (.bit_and(cfg.bell_features, app::BELL_FEAT_TITLE) != 0 and not w.client.focused) {
+            w.st.set_bell_title_badge(true);
+            var[mut] bt: str = w.st.raw_title;
+            if (.len(bt) == 0) { bt = w.title; } else {};
+            w.client.set_title("🔔 " + bt);
+        } else {};
+        if (cfg.visual_bell_duration > 0) { w.st.set_bell_flash_start(now_ms); w.client.mark_dirty(); } else {};
+    } else {};
+
+    if (w.screen.clipboard_dirty) {
+        var cb: str = w.screen.take_clipboard();
+        w.client.set_clipboard(cb);
+    } else {};
+    if (.len(w.screen.replies) > 0) {
+        var rep: vec[int] = w.screen.take_replies();
+        write_all_pty(w.master, [bor]rep);
+    } else {};
+    if (w.screen.title_dirty) {
+        var tt: str = w.screen.take_title();
+        w.st.set_raw_title(tt);
+        if (w.st.bell_title_badge and not w.client.focused) {
+            w.client.set_title("🔔 " + tt);
+        } else {
+            w.client.set_title(tt);
+        };
+    } else {};
+
+    if (w.sync_w.check(w.screen.sync_output, w.screen.sync_seq)) { w.screen.clear_sync_output(); } else {};
+    if (w.screen.cur_col != w.st.prev_cur_col or w.screen.cur_row != w.st.prev_cur_row) {
+        w.screen.mark_row(w.st.prev_cur_row);
+        w.screen.mark_row(w.screen.cur_row);
+        w.st.set_cur(w.screen.cur_col, w.screen.cur_row);
+    } else {};
+
+    var[mut] gops: vec[kitty::KittyGfxOp] = w.screen.take_gfx_ops();
+    if (.len(gops) > 0) {
+        render::sync_kitty_media(store, gpu, [mut, bor]gops);
+        render::sync_kitty_dims([mut, bor]w.screen, [bor]store, [bor]gops);
+    } else {};
+
+    if (not std::os::child_running(w.child)) {
+        w.client.mark_closed();
+        return;
+    } else {};
+
+    var needs_draw: bol = (w.client.dirty or w.client.configure_pending or w.screen.has_dirty() or w.st.bell_flash_start_ms > 0 or w.st.resize_ov_start_ms > 0) and not w.screen.sync_output;
+    if (not w.client.closed and needs_draw and (not w.client.frame_pending or w.client.configure_pending)) {
+        var slot: int = w.client.next_dmabuf_slot();
+        if (slot >= 0) {
+            var dw: int = w.client.width;
+            var dh: int = w.client.height;
+            var des: int = w.client.effective_scale_120();
+            var pcfg: app::Config = cfg_for_phys(cfg, des);
+            var empty_titles: vec[str] = {};
+            var empty_bells: vec[int] = {};
+            var empty_ui: lui::LuaUiState = lui::new_lua_ui_state();
+            var dfoc: bol = w.client.focused;
+            var dblk: bol = w.st.blink_on;
+            var bms: int = w.st.bell_flash_start_ms;
+            var rov: int = w.st.resize_ov_start_ms;
+            pgpu::swap_target_pair(gpu, [mut, bor]w.target);
+            pgpu::set_color_gamut(gpu, w.client.active_color_gamut());
+            render::draw_screen_gpu_tabs_ui_clipped(
+                gpu, [bor]store, face, slot, dw, dh, pcfg, [bor]w.screen,
+                dfoc, dblk, true, des, false, false,
+                bms, [bor]empty_titles, [bor]empty_bells, 0, [bor]empty_ui,
+                0, dh, rov,
+            );
+            pgpu::swap_target_pair(gpu, [mut, bor]w.target);
+            w.st.set_full_upload(false);
+            if (not w.client.present_dmabuf_rect(slot, 0, 0, dw, dh)) {
+                w.client.mark_closed();
+            } else {
+                w.screen.clear_dirty();
+            };
+        } else {};
+    } else {};
+    return;
+};
