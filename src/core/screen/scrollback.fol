@@ -72,6 +72,68 @@ fun[exp] (Screen[bor])sb_wrapped_at(hist_index: int): int = {
     return 0;
 };
 
+fun[exp] (Screen[bor])sb_line_attr_at(hist_index: int): int = {
+    if (hist_index < 0 or hist_index >= self.sb_rows) { return 0; } else {};
+    var cold_n: int = self.sb_cold.count;
+    if (hist_index < cold_n) {
+        return self.sb_cold.line_attr_at(hist_index);
+    } else {};
+    var hot_i: int = hist_index - cold_n;
+    var ring_n: int = .max(1, .len(self.sb_wrapped));
+    var phys: int = (self.sb_head + hot_i) % ring_n;
+    if (phys >= 0 and phys < .len(self.sb_cold.sb_line_attr)) {
+        return self.sb_cold.sb_line_attr[phys];
+    } else {};
+    return 0;
+};
+
+fun[exp] (Screen[bor])live_row_line_attr(row: int): int = {
+    if (row < 0 or row >= self.rows) { return 0; } else {};
+    var pr: int = self.phys_row(row);
+    if (pr >= 0 and pr < .len(self.sb_cold.line_attr)) { return self.sb_cold.line_attr[pr]; } else {};
+    return 0;
+};
+
+fun[exp] (Screen[bor])vis_row_line_attr(vis_row: int): int = {
+    if (vis_row < 0 or vis_row >= self.rows) { return 0; } else {};
+    if (self.view_offset > 0 and not self.in_alt) {
+        var hist_index: int = self.sb_rows - self.view_offset + vis_row;
+        if (hist_index >= 0 and hist_index < self.sb_rows) {
+            return self.sb_line_attr_at(hist_index);
+        } else {
+            var live_row: int = vis_row - self.view_offset;
+            return self.live_row_line_attr(live_row);
+        };
+    } else {};
+    return self.live_row_line_attr(vis_row);
+};
+
+fun (Screen[bor])row_eff_right(row: int): int = {
+    var rm: int = self.eff_right();
+    if (self.live_row_line_attr(row) != 0) {
+        var half_r: int = .max(0, (self.cols / 2) - 1);
+        if (half_r < rm) { return half_r; } else {};
+    } else {};
+    return rm;
+};
+
+pro[exp] (Screen[mut, bor])set_line_attr(attr: int): non = {
+    if (self.cur_row < 0 or self.cur_row >= self.rows) { return; } else {};
+    var pr: int = self.phys_row(self.cur_row);
+    if (pr >= 0 and pr < .len(self.sb_cold.line_attr)) {
+        self.sb_cold.line_attr[pr] = attr;
+    } else {};
+    if (attr != 0) {
+        var half_r: int = .max(0, (self.cols / 2) - 1);
+        if (self.cur_col > half_r) {
+            self.cur_col = half_r;
+            self.wrap_next = false;
+        } else {};
+    } else {};
+    self.dirty[self.cur_row] = 1;
+    return;
+};
+
 fun[exp] (Screen[bor])cell_at(col: int, row: int): Cell = {
     if (col < 0 or col >= self.cols or row < 0 or row >= self.rows) {
         return blank_cell(self.default_fg, self.default_bg);
@@ -118,6 +180,8 @@ pro[exp] (Screen[mut, bor])set_scrollback_cap(lines: int): non = {
             self.kitty_main.on_erase_display(3, self.sb_rows, self.rows, self.cell_w, self.cell_h, false);
         } else {};
         var old_lu: vec[int] = self.sb_cold.live_used;
+        var old_la: vec[int] = self.sb_cold.line_attr;
+        var old_ala: vec[int] = self.sb_cold.alt_line_attr;
         self.sb_cells = {};
         self.sb_wrapped = {};
         self.sb_rows = 0;
@@ -125,6 +189,8 @@ pro[exp] (Screen[mut, bor])set_scrollback_cap(lines: int): non = {
         self.sb_hot_rows = 0;
         self.sb_cold = new_cold_scrollback();
         self.sb_cold.live_used = old_lu;
+        self.sb_cold.line_attr = old_la;
+        self.sb_cold.alt_line_attr = old_ala;
         self.view_offset = 0;
     } else {};
     return;
@@ -138,6 +204,8 @@ pro (Screen[mut, bor])push_scrollback_rows(count: int): non = {
             self.kitty_main.on_erase_display(3, self.sb_rows, self.rows, self.cell_w, self.cell_h, false);
         } else {};
         var old_lu: vec[int] = self.sb_cold.live_used;
+        var old_la: vec[int] = self.sb_cold.line_attr;
+        var old_ala: vec[int] = self.sb_cold.alt_line_attr;
         self.sb_cells = {};
         self.sb_wrapped = {};
         self.sb_cols = cols;
@@ -146,6 +214,8 @@ pro (Screen[mut, bor])push_scrollback_rows(count: int): non = {
         self.sb_hot_rows = 0;
         self.sb_cold = new_cold_scrollback();
         self.sb_cold.live_used = old_lu;
+        self.sb_cold.line_attr = old_la;
+        self.sb_cold.alt_line_attr = old_ala;
         self.view_offset = 0;
         self.prompt_marks = {};
     } else {};
@@ -163,6 +233,8 @@ pro (Screen[mut, bor])push_scrollback_rows(count: int): non = {
         var u_src: int = self.live_used_at(pr);
         var[mut] wflag: int = 0;
         if (pr < .len(self.wrapped)) { wflag = self.wrapped[pr]; } else {};
+        var[mut] lattr: int = 0;
+        if (pr < .len(self.sb_cold.line_attr)) { lattr = self.sb_cold.line_attr[pr]; } else {};
         if (sb_hot_rows < hot_cap) {
             var[mut] c: int = 0;
             loop (c < cols) {
@@ -170,6 +242,7 @@ pro (Screen[mut, bor])push_scrollback_rows(count: int): non = {
                 c = c + 1;
             };
             self.sb_wrapped.push(wflag);
+            self.sb_cold.sb_line_attr.push(lattr);
             self.sb_cold.sb_used.push(u_src);
             sb_hot_rows = sb_hot_rows + 1;
         } else {
@@ -180,7 +253,9 @@ pro (Screen[mut, bor])push_scrollback_rows(count: int): non = {
             if (slot < .len(self.sb_cold.sb_used)) { old_u = self.sb_cold.sb_used[slot]; } else {};
             if (cold_cap > 0) {
                 var old_w: int = self.sb_wrapped[slot];
-                dropped = dropped + self.spill_hot_slot_to_cold(dst, old_u, old_w, cold_cap);
+                var[mut] old_la: int = 0;
+                if (slot < .len(self.sb_cold.sb_line_attr)) { old_la = self.sb_cold.sb_line_attr[slot]; } else {};
+                dropped = dropped + self.spill_hot_slot_to_cold(dst, old_u, old_w, old_la, cold_cap);
             } else {
                 dropped = dropped + 1;
             };
@@ -194,6 +269,7 @@ pro (Screen[mut, bor])push_scrollback_rows(count: int): non = {
                 c = c + 1;
             };
             self.sb_wrapped[slot] = wflag;
+            if (slot < .len(self.sb_cold.sb_line_attr)) { self.sb_cold.sb_line_attr[slot] = lattr; } else {};
             if (slot < .len(self.sb_cold.sb_used)) { self.sb_cold.sb_used[slot] = u_src; } else {};
             sb_head = (sb_head + 1) % ring_cap;
         };

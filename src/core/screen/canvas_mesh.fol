@@ -1,0 +1,784 @@
+// OSC 44300 (v2) vector geometry builder: SVG paths, Beziers, ear-clipping triangulation,
+// stroke ribbon extrusion (miter/bevel/round joins & caps), and GPU chart meshes.
+
+con[exp] CANVAS_MAX_PATH_PTS: int = 4096;
+con[exp] CANVAS_MAX_MESH_VERTS: int = 12288;
+con VEC_PI: flt = 3.141592653589793;
+
+typ[exp] CanvasSubpath: rec = {
+    xs: vec[flt],
+    ys: vec[flt],
+    closed: bol,
+};
+
+typ[exp] CanvasMesh: rec = {
+    verts: vec[flt],
+    vert_count: int,
+};
+
+fun empty_canvas_mesh(): CanvasMesh = {
+    return { verts = {}, vert_count = 0 };
+};
+
+fun vec_cos(a: flt): flt = {
+    return .sin(a + (VEC_PI * 0.5));
+};
+
+fun fmin_v(a: flt, b: flt): flt = { if (a < b) { return a; } else {}; return b; };
+fun fmax_v(a: flt, b: flt): flt = { if (a > b) { return a; } else {}; return b; };
+
+fun rgb_r_flt(rgb: int): flt = { return .int_to_flt(.bit_and(.shr(rgb, 16), 255)) / 255.0; };
+fun rgb_g_flt(rgb: int): flt = { return .int_to_flt(.bit_and(.shr(rgb, 8), 255)) / 255.0; };
+fun rgb_b_flt(rgb: int): flt = { return .int_to_flt(.bit_and(rgb, 255)) / 255.0; };
+
+pro mesh_push_tri(
+    m[mut, bor]: CanvasMesh,
+    x0: flt, y0: flt, r0: flt, g0: flt, b0: flt, a0: flt,
+    x1: flt, y1: flt, r1: flt, g1: flt, b1: flt, a1: flt,
+    x2: flt, y2: flt, r2: flt, g2: flt, b2: flt, a2: flt,
+): non = {
+    if (m.vert_count + 3 > CANVAS_MAX_MESH_VERTS) { return; } else {};
+    m.verts.push(x0); m.verts.push(y0); m.verts.push(r0); m.verts.push(g0); m.verts.push(b0); m.verts.push(a0);
+    m.verts.push(x1); m.verts.push(y1); m.verts.push(r1); m.verts.push(g1); m.verts.push(b1); m.verts.push(a1);
+    m.verts.push(x2); m.verts.push(y2); m.verts.push(r2); m.verts.push(g2); m.verts.push(b2); m.verts.push(a2);
+    m.vert_count = m.vert_count + 3;
+    return;
+};
+
+pro mesh_push_tri_solid(
+    m[mut, bor]: CanvasMesh,
+    x0: flt, y0: flt, x1: flt, y1: flt, x2: flt, y2: flt,
+    r: flt, g: flt, b: flt, a: flt,
+): non = {
+    mesh_push_tri(m, x0, y0, r, g, b, a, x1, y1, r, g, b, a, x2, y2, r, g, b, a);
+    return;
+};
+
+pro mesh_push_quad_solid(
+    m[mut, bor]: CanvasMesh,
+    x0: flt, y0: flt, x1: flt, y1: flt, x2: flt, y2: flt, x3: flt, y3: flt,
+    r: flt, g: flt, b: flt, a: flt,
+): non = {
+    mesh_push_tri_solid(m, x0, y0, x1, y1, x2, y2, r, g, b, a);
+    mesh_push_tri_solid(m, x0, y0, x2, y2, x3, y3, r, g, b, a);
+    return;
+};
+
+// Adaptive quadratic Bezier subdivision (De Casteljau) into subpath points.
+pro subpath_append_quad(
+    xs[mut, bor]: vec[flt],
+    ys[mut, bor]: vec[flt],
+    x0: flt, y0: flt, cx: flt, cy: flt, x1: flt, y1: flt,
+): non = {
+    var mx: flt = (x0 + x1) * 0.5;
+    var my: flt = (y0 + y1) * 0.5;
+    var dx: flt = cx - mx;
+    var dy: flt = cy - my;
+    var dev: flt = .sqrt((dx * dx) + (dy * dy));
+    var[mut] steps: int = .flt_to_int(dev * 0.35) + 4;
+    if (steps < 4) { steps = 4; } else {};
+    if (steps > 32) { steps = 32; } else {};
+    var[mut] i: int = 1;
+    loop (i <= steps and .len(xs) < CANVAS_MAX_PATH_PTS) {
+        var t: flt = .int_to_flt(i) / .int_to_flt(steps);
+        var u: flt = 1.0 - t;
+        var px: flt = (u * u * x0) + (2.0 * u * t * cx) + (t * t * x1);
+        var py: flt = (u * u * y0) + (2.0 * u * t * cy) + (t * t * y1);
+        xs.push(px);
+        ys.push(py);
+        i = i + 1;
+    };
+    return;
+};
+
+// Adaptive cubic Bezier subdivision into subpath points.
+pro subpath_append_cubic(
+    xs[mut, bor]: vec[flt],
+    ys[mut, bor]: vec[flt],
+    x0: flt, y0: flt, x1: flt, y1: flt, x2: flt, y2: flt, x3: flt, y3: flt,
+): non = {
+    var dx1: flt = x1 - ((x0 * 2.0 + x3) / 3.0);
+    var dy1: flt = y1 - ((y0 * 2.0 + y3) / 3.0);
+    var dx2: flt = x2 - ((x0 + x3 * 2.0) / 3.0);
+    var dy2: flt = y2 - ((y0 + y3 * 2.0) / 3.0);
+    var dev: flt = .sqrt((dx1 * dx1) + (dy1 * dy1)) + .sqrt((dx2 * dx2) + (dy2 * dy2));
+    var[mut] steps: int = .flt_to_int(dev * 0.4) + 6;
+    if (steps < 6) { steps = 6; } else {};
+    if (steps > 48) { steps = 48; } else {};
+    var[mut] i: int = 1;
+    loop (i <= steps and .len(xs) < CANVAS_MAX_PATH_PTS) {
+        var t: flt = .int_to_flt(i) / .int_to_flt(steps);
+        var u: flt = 1.0 - t;
+        var u2: flt = u * u;
+        var t2: flt = t * t;
+        var px: flt = (u2 * u * x0) + (3.0 * u2 * t * x1) + (3.0 * u * t2 * x2) + (t2 * t * x3);
+        var py: flt = (u2 * u * y0) + (3.0 * u2 * t * y1) + (3.0 * u * t2 * y2) + (t2 * t * y3);
+        xs.push(px);
+        ys.push(py);
+        i = i + 1;
+    };
+    return;
+};
+
+fun svg_is_sep(b: int): bol = {
+    return b == 32 or b == 44 or b == 9 or b == 10 or b == 13;
+};
+
+fun svg_is_cmd(b: int): bol = {
+    return (b >= 65 and b <= 90) or (b >= 97 and b <= 122);
+};
+
+fun svg_read_num(bs[bor]: vec[u8], start_i: int): vec[flt] = {
+    var n: int = .len(bs);
+    var[mut] i: int = start_i;
+    loop (i < n and svg_is_sep(.widen(bs[i]))) { i = i + 1; };
+    if (i >= n) { return { 0.0, .int_to_flt(i), 0.0 }; } else {};
+    var[mut] neg: bol = false;
+    var b0: int = .widen(bs[i]);
+    if (b0 == 45) { neg = true; i = i + 1; }
+    else if (b0 == 43) { i = i + 1; } else {};
+    var[mut] whole: flt = 0.0;
+    var[mut] frac: flt = 0.0;
+    var[mut] scale: flt = 0.1;
+    var[mut] in_frac: bol = false;
+    var[mut] digits: int = 0;
+    loop (i < n) {
+        var b: int = .widen(bs[i]);
+        if (b == 46 and not in_frac) {
+            in_frac = true;
+            i = i + 1;
+        } else if (b >= 48 and b <= 57) {
+            var d: flt = .int_to_flt(b - 48);
+            if (in_frac) { frac = frac + (d * scale); scale = scale * 0.1; }
+            else { whole = (whole * 10.0) + d; };
+            digits = digits + 1;
+            i = i + 1;
+        } else {
+            break;
+        };
+    };
+    if (digits == 0) { return { 0.0, .int_to_flt(start_i), 0.0 }; } else {};
+    var[mut] val: flt = whole + frac;
+    if (neg) { val = 0.0 - val; } else {};
+    return { val, .int_to_flt(i), 1.0 };
+};
+
+// Parse SVG path d-string (M/m, L/l, H/h, V/v, Q/q, C/c, Z/z) into flattened subpaths.
+pro[exp] parse_svg_path_subpaths(d: str): vec[CanvasSubpath] = {
+    var[mut] out: vec[CanvasSubpath] = {};
+    var bs: vec[u8] = .str_bytes(d);
+    var n: int = .len(bs);
+    if (n == 0) { return out; } else {};
+    var[mut] i: int = 0;
+    var[mut] cmd: int = 0;
+    var[mut] cx: flt = 0.0;
+    var[mut] cy: flt = 0.0;
+    var[mut] sx: flt = 0.0;
+    var[mut] sy: flt = 0.0;
+    var[mut] cur_xs: vec[flt] = {};
+    var[mut] cur_ys: vec[flt] = {};
+    var[mut] total_pts: int = 0;
+
+    loop (i < n and total_pts < CANVAS_MAX_PATH_PTS) {
+        loop (i < n and svg_is_sep(.widen(bs[i]))) { i = i + 1; };
+        if (i >= n) { break; } else {};
+        var b: int = .widen(bs[i]);
+        if (svg_is_cmd(b)) {
+            cmd = b;
+            i = i + 1;
+        } else {
+            if (cmd == 0) { break; } else {};
+        };
+
+        if (cmd == 90 or cmd == 122) {
+            if (.len(cur_xs) >= 2) {
+                out.push({ xs = cur_xs, ys = cur_ys, closed = true });
+                cur_xs = {};
+                cur_ys = {};
+            } else {};
+            cx = sx;
+            cy = sy;
+            cmd = 0;
+        } else if (cmd == 77 or cmd == 109) {
+            var rx: vec[flt] = svg_read_num([bor]bs, i);
+            if (rx[2] < 0.5) { break; } else {};
+            i = .flt_to_int(rx[1]);
+            var ry: vec[flt] = svg_read_num([bor]bs, i);
+            if (ry[2] < 0.5) { break; } else {};
+            i = .flt_to_int(ry[1]);
+            if (.len(cur_xs) >= 2) {
+                out.push({ xs = cur_xs, ys = cur_ys, closed = false });
+            } else {};
+            cur_xs = {};
+            cur_ys = {};
+            if (cmd == 109) { cx = cx + rx[0]; cy = cy + ry[0]; }
+            else { cx = rx[0]; cy = ry[0]; };
+            sx = cx; sy = cy;
+            cur_xs.push(cx); cur_ys.push(cy);
+            total_pts = total_pts + 1;
+            // Subsequent coordinate pairs after M/m are implicit L/l.
+            if (cmd == 109) { cmd = 108; } else { cmd = 76; };
+        } else if (cmd == 76 or cmd == 108) {
+            var rx: vec[flt] = svg_read_num([bor]bs, i);
+            if (rx[2] < 0.5) { break; } else {};
+            i = .flt_to_int(rx[1]);
+            var ry: vec[flt] = svg_read_num([bor]bs, i);
+            if (ry[2] < 0.5) { break; } else {};
+            i = .flt_to_int(ry[1]);
+            if (cmd == 108) { cx = cx + rx[0]; cy = cy + ry[0]; }
+            else { cx = rx[0]; cy = ry[0]; };
+            if (.len(cur_xs) == 0) { cur_xs.push(sx); cur_ys.push(sy); } else {};
+            cur_xs.push(cx); cur_ys.push(cy);
+            total_pts = total_pts + 1;
+        } else if (cmd == 72 or cmd == 104) {
+            var rx: vec[flt] = svg_read_num([bor]bs, i);
+            if (rx[2] < 0.5) { break; } else {};
+            i = .flt_to_int(rx[1]);
+            if (cmd == 104) { cx = cx + rx[0]; } else { cx = rx[0]; };
+            cur_xs.push(cx); cur_ys.push(cy);
+            total_pts = total_pts + 1;
+        } else if (cmd == 86 or cmd == 118) {
+            var ry: vec[flt] = svg_read_num([bor]bs, i);
+            if (ry[2] < 0.5) { break; } else {};
+            i = .flt_to_int(ry[1]);
+            if (cmd == 118) { cy = cy + ry[0]; } else { cy = ry[0]; };
+            cur_xs.push(cx); cur_ys.push(cy);
+            total_pts = total_pts + 1;
+        } else if (cmd == 81 or cmd == 113) {
+            var r1: vec[flt] = svg_read_num([bor]bs, i); if (r1[2] < 0.5) { break; } else {}; i = .flt_to_int(r1[1]);
+            var r2: vec[flt] = svg_read_num([bor]bs, i); if (r2[2] < 0.5) { break; } else {}; i = .flt_to_int(r2[1]);
+            var r3: vec[flt] = svg_read_num([bor]bs, i); if (r3[2] < 0.5) { break; } else {}; i = .flt_to_int(r3[1]);
+            var r4: vec[flt] = svg_read_num([bor]bs, i); if (r4[2] < 0.5) { break; } else {}; i = .flt_to_int(r4[1]);
+            var[mut] qx: flt = r1[0]; var[mut] qy: flt = r2[0];
+            var[mut] ex: flt = r3[0]; var[mut] ey: flt = r4[0];
+            if (cmd == 113) { qx = cx + qx; qy = cy + qy; ex = cx + ex; ey = cy + ey; } else {};
+            var prev_len: int = .len(cur_xs);
+            subpath_append_quad([mut, bor]cur_xs, [mut, bor]cur_ys, cx, cy, qx, qy, ex, ey);
+            total_pts = total_pts + (.len(cur_xs) - prev_len);
+            cx = ex; cy = ey;
+        } else if (cmd == 67 or cmd == 99) {
+            var r1: vec[flt] = svg_read_num([bor]bs, i); if (r1[2] < 0.5) { break; } else {}; i = .flt_to_int(r1[1]);
+            var r2: vec[flt] = svg_read_num([bor]bs, i); if (r2[2] < 0.5) { break; } else {}; i = .flt_to_int(r2[1]);
+            var r3: vec[flt] = svg_read_num([bor]bs, i); if (r3[2] < 0.5) { break; } else {}; i = .flt_to_int(r3[1]);
+            var r4: vec[flt] = svg_read_num([bor]bs, i); if (r4[2] < 0.5) { break; } else {}; i = .flt_to_int(r4[1]);
+            var r5: vec[flt] = svg_read_num([bor]bs, i); if (r5[2] < 0.5) { break; } else {}; i = .flt_to_int(r5[1]);
+            var r6: vec[flt] = svg_read_num([bor]bs, i); if (r6[2] < 0.5) { break; } else {}; i = .flt_to_int(r6[1]);
+            var[mut] x1: flt = r1[0]; var[mut] y1: flt = r2[0];
+            var[mut] x2: flt = r3[0]; var[mut] y2: flt = r4[0];
+            var[mut] x3: flt = r5[0]; var[mut] y3: flt = r6[0];
+            if (cmd == 99) {
+                x1 = cx + x1; y1 = cy + y1;
+                x2 = cx + x2; y2 = cy + y2;
+                x3 = cx + x3; y3 = cy + y3;
+            } else {};
+            var prev_len: int = .len(cur_xs);
+            subpath_append_cubic([mut, bor]cur_xs, [mut, bor]cur_ys, cx, cy, x1, y1, x2, y2, x3, y3);
+            total_pts = total_pts + (.len(cur_xs) - prev_len);
+            cx = x3; cy = y3;
+        } else {
+            break;
+        };
+    };
+    if (.len(cur_xs) >= 2) {
+        out.push({ xs = cur_xs, ys = cur_ys, closed = false });
+    } else {};
+    return out;
+};
+
+fun tri_cross2(ax: flt, ay: flt, bx: flt, by: flt, cx: flt, cy: flt): flt = {
+    return ((bx - ax) * (cy - ay)) - ((by - ay) * (cx - ax));
+};
+
+fun pt_in_tri(px: flt, py: flt, ax: flt, ay: flt, bx: flt, by: flt, cx: flt, cy: flt): bol = {
+    var c1: flt = tri_cross2(ax, ay, bx, by, px, py);
+    var c2: flt = tri_cross2(bx, by, cx, cy, px, py);
+    var c3: flt = tri_cross2(cx, cy, ax, ay, px, py);
+    var has_neg: bol = c1 < 0.0 or c2 < 0.0 or c3 < 0.0;
+    var has_pos: bol = c1 > 0.0 or c2 > 0.0 or c3 > 0.0;
+    return not (has_neg and has_pos);
+};
+
+// Ear-clipping triangulator for simple polygons (handles CW & CCW winding).
+pro mesh_fill_polygon(
+    m[mut, bor]: CanvasMesh,
+    xs_in[bor]: vec[flt],
+    ys_in[bor]: vec[flt],
+    rgb: int,
+    a: flt,
+): non = {
+    var n_raw: int = .min(.len(xs_in), .len(ys_in));
+    if (n_raw < 3 or a <= 0.0) { return; } else {};
+    var[mut] n: int = n_raw;
+    if (.flt_abs(xs_in[0] - xs_in[n - 1]) < 0.001 and .flt_abs(ys_in[0] - ys_in[n - 1]) < 0.001) {
+        n = n - 1;
+    } else {};
+    if (n < 3) { return; } else {};
+
+    var[mut] area2: flt = 0.0;
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var j: int = (i + 1) % n;
+        area2 = area2 + ((xs_in[i] * ys_in[j]) - (xs_in[j] * ys_in[i]));
+        i = i + 1;
+    };
+    var ccw: bol = area2 >= 0.0;
+
+    var[mut] idx: vec[int] = {};
+    i = 0;
+    loop (i < n) {
+        if (ccw) { idx.push(i); } else { idx.push((n - 1) - i); };
+        i = i + 1;
+    };
+
+    var cr: flt = rgb_r_flt(rgb);
+    var cg: flt = rgb_g_flt(rgb);
+    var cb: flt = rgb_b_flt(rgb);
+
+    var[mut] guard: int = 0;
+    var max_guard: int = n * 4;
+    loop (.len(idx) >= 3 and guard < max_guard) {
+        var rem: int = .len(idx);
+        if (rem == 3) {
+            var i0: int = idx[0]; var i1: int = idx[1]; var i2: int = idx[2];
+            mesh_push_tri_solid(m, xs_in[i0], ys_in[i0], xs_in[i1], ys_in[i1], xs_in[i2], ys_in[i2], cr, cg, cb, a);
+            break;
+        } else {};
+        var[mut] clipped: bol = false;
+        var[mut] k: int = 0;
+        loop (k < rem and not clipped) {
+            var ip: int = idx[(k + rem - 1) % rem];
+            var ic: int = idx[k];
+            var inx: int = idx[(k + 1) % rem];
+            var ax: flt = xs_in[ip]; var ay: flt = ys_in[ip];
+            var bx: flt = xs_in[ic]; var by: flt = ys_in[ic];
+            var cx: flt = xs_in[inx]; var cy: flt = ys_in[inx];
+            if (tri_cross2(ax, ay, bx, by, cx, cy) > 0.0001) {
+                var[mut] any_in: bol = false;
+                var[mut] t: int = 0;
+                loop (t < rem and not any_in) {
+                    var it: int = idx[t];
+                    if (it != ip and it != ic and it != inx) {
+                        if (pt_in_tri(xs_in[it], ys_in[it], ax, ay, bx, by, cx, cy)) { any_in = true; } else {};
+                    } else {};
+                    t = t + 1;
+                };
+                if (not any_in) {
+                    mesh_push_tri_solid(m, ax, ay, bx, by, cx, cy, cr, cg, cb, a);
+                    var[mut] next_idx: vec[int] = {};
+                    var[mut] u: int = 0;
+                    loop (u < rem) {
+                        if (u != k) { next_idx.push(idx[u]); } else {};
+                        u = u + 1;
+                    };
+                    idx = next_idx;
+                    clipped = true;
+                } else {};
+            } else {};
+            k = k + 1;
+        };
+        if (not clipped) {
+            // Fallback fan for self-intersecting or collinear polygons.
+            var f0: int = idx[0];
+            var[mut] fi: int = 1;
+            loop (fi + 1 < rem) {
+                var f1: int = idx[fi]; var f2: int = idx[fi + 1];
+                mesh_push_tri_solid(m, xs_in[f0], ys_in[f0], xs_in[f1], ys_in[f1], xs_in[f2], ys_in[f2], cr, cg, cb, a);
+                fi = fi + 1;
+            };
+            break;
+        } else {};
+        guard = guard + 1;
+    };
+    return;
+};
+
+// Push a small fan disk (used for round caps, round joins, and scatter dots).
+pro mesh_push_disk(m[mut, bor]: CanvasMesh, cx: flt, cy: flt, rad: flt, segs: int, r: flt, g: flt, b: flt, a: flt): non = {
+    if (rad <= 0.1 or segs < 3) { return; } else {};
+    var[mut] i: int = 0;
+    loop (i < segs) {
+        var a0: flt = (.int_to_flt(i) / .int_to_flt(segs)) * (VEC_PI * 2.0);
+        var a1: flt = (.int_to_flt(i + 1) / .int_to_flt(segs)) * (VEC_PI * 2.0);
+        mesh_push_tri_solid(
+            m, cx, cy,
+            cx + (vec_cos(a0) * rad), cy + (.sin(a0) * rad),
+            cx + (vec_cos(a1) * rad), cy + (.sin(a1) * rad),
+            r, g, b, a,
+        );
+        i = i + 1;
+    };
+    return;
+};
+
+// Extrude a polyline (open or closed) into triangle ribbons with miter/bevel/round joins and caps.
+pro mesh_stroke_polyline(
+    m[mut, bor]: CanvasMesh,
+    xs[bor]: vec[flt],
+    ys[bor]: vec[flt],
+    closed: bol,
+    sw: flt,
+    join: int,
+    cap: int,
+    rgb: int,
+    a: flt,
+): non = {
+    var n: int = .min(.len(xs), .len(ys));
+    if (n < 2 or sw <= 0.0 or a <= 0.0) { return; } else {};
+    var hw: flt = sw * 0.5;
+    var cr: flt = rgb_r_flt(rgb);
+    var cg: flt = rgb_g_flt(rgb);
+    var cb: flt = rgb_b_flt(rgb);
+
+    var[mut] seg_cnt: int = n - 1;
+    if (closed) { seg_cnt = n; } else {};
+
+    var[mut] i: int = 0;
+    loop (i < seg_cnt) {
+        var j: int = (i + 1) % n;
+        var ax: flt = xs[i]; var ay: flt = ys[i];
+        var bx: flt = xs[j]; var by: flt = ys[j];
+        var dx: flt = bx - ax; var dy: flt = by - ay;
+        var slen: flt = .sqrt((dx * dx) + (dy * dy));
+        if (slen > 0.0001) {
+            var ux: flt = dx / slen; var uy: flt = dy / slen;
+            var nx: flt = (0.0 - uy) * hw; var ny: flt = ux * hw;
+            var[mut] sx0: flt = ax; var[mut] sy0: flt = ay;
+            var[mut] ex0: flt = bx; var[mut] ey0: flt = by;
+            if (not closed and cap == osc::VEC_CAP_SQUARE) {
+                if (i == 0) { sx0 = ax - (ux * hw); sy0 = ay - (uy * hw); } else {};
+                if (i == seg_cnt - 1) { ex0 = bx + (ux * hw); ey0 = by + (uy * hw); } else {};
+            } else {};
+            mesh_push_quad_solid(
+                m,
+                sx0 + nx, sy0 + ny,
+                ex0 + nx, ey0 + ny,
+                ex0 - nx, ey0 - ny,
+                sx0 - nx, sy0 - ny,
+                cr, cg, cb, a,
+            );
+            if (not closed and cap == osc::VEC_CAP_ROUND) {
+                if (i == 0) { mesh_push_disk(m, ax, ay, hw, 8, cr, cg, cb, a); } else {};
+                if (i == seg_cnt - 1) { mesh_push_disk(m, bx, by, hw, 8, cr, cg, cb, a); } else {};
+            } else {};
+            // Join at vertex j when continuing to next segment.
+            if (closed or i + 1 < seg_cnt) {
+                var k: int = (j + 1) % n;
+                var dx2: flt = xs[k] - bx; var dy2: flt = ys[k] - by;
+                var slen2: flt = .sqrt((dx2 * dx2) + (dy2 * dy2));
+                if (slen2 > 0.0001) {
+                    var ux2: flt = dx2 / slen2; var uy2: flt = dy2 / slen2;
+                    var nx2: flt = (0.0 - uy2) * hw; var ny2: flt = ux2 * hw;
+                    if (join == osc::VEC_JOIN_ROUND) {
+                        mesh_push_disk(m, bx, by, hw, 8, cr, cg, cb, a);
+                    } else if (join == osc::VEC_JOIN_MITER) {
+                        var cross: flt = (ux * uy2) - (uy * ux2);
+                        var[mut] sgn: flt = 1.0;
+                        if (cross < 0.0) { sgn = 0.0 - 1.0; } else {};
+                        var bx1: flt = bx + (nx * sgn); var by1: flt = by + (ny * sgn);
+                        var bx2: flt = bx + (nx2 * sgn); var by2: flt = by + (ny2 * sgn);
+                        var mx: flt = ((nx + nx2) * sgn); var my: flt = ((ny + ny2) * sgn);
+                        var mlen: flt = .sqrt((mx * mx) + (my * my));
+                        if (mlen > 0.0001) {
+                            var dot_n: flt = ((nx * mx) + (ny * my)) / (hw * mlen);
+                            if (dot_n > 0.25) {
+                                var miter_l: flt = hw / dot_n;
+                                var mpx: flt = bx + ((mx / mlen) * miter_l);
+                                var mpy: flt = by + ((my / mlen) * miter_l);
+                                mesh_push_tri_solid(m, bx, by, bx1, by1, mpx, mpy, cr, cg, cb, a);
+                                mesh_push_tri_solid(m, bx, by, mpx, mpy, bx2, by2, cr, cg, cb, a);
+                            } else {
+                                mesh_push_tri_solid(m, bx, by, bx1, by1, bx2, by2, cr, cg, cb, a);
+                            };
+                        } else {};
+                    } else {
+                        // Bevel join: bridge outer corners.
+                        mesh_push_tri_solid(m, bx, by, bx + nx, by + ny, bx + nx2, by + ny2, cr, cg, cb, a);
+                        mesh_push_tri_solid(m, bx, by, bx - nx, by - ny, bx - nx2, by - ny2, cr, cg, cb, a);
+                    };
+                } else {};
+            } else {};
+        } else {};
+        i = i + 1;
+    };
+    return;
+};
+
+// Catmull-Rom smooth subdivision of a chart series.
+fun smooth_series_pts(xs[bor]: vec[flt], ys[bor]: vec[flt]): CanvasSubpath = {
+    var n: int = .min(.len(xs), .len(ys));
+    if (n < 3) { return { xs = xs, ys = ys, closed = false }; } else {};
+    var[mut] ox: vec[flt] = {};
+    var[mut] oy: vec[flt] = {};
+    var subs: int = 4;
+    var[mut] i: int = 0;
+    loop (i + 1 < n and .len(ox) < CANVAS_MAX_PATH_PTS) {
+        var i0: int = .max(0, i - 1);
+        var i1: int = i;
+        var i2: int = i + 1;
+        var i3: int = .min(n - 1, i + 2);
+        var x0: flt = xs[i0]; var y0: flt = ys[i0];
+        var x1: flt = xs[i1]; var y1: flt = ys[i1];
+        var x2: flt = xs[i2]; var y2: flt = ys[i2];
+        var x3: flt = xs[i3]; var y3: flt = ys[i3];
+        var[mut] s: int = 0;
+        loop (s < subs) {
+            var t: flt = .int_to_flt(s) / .int_to_flt(subs);
+            var t2: flt = t * t;
+            var t3: flt = t2 * t;
+            var px: flt = 0.5 * ((2.0 * x1) + ((0.0 - x0 + x2) * t) + (((2.0 * x0) - (5.0 * x1) + (4.0 * x2) - x3) * t2) + (((0.0 - x0) + (3.0 * x1) - (3.0 * x2) + x3) * t3));
+            var py: flt = 0.5 * ((2.0 * y1) + ((0.0 - y0 + y2) * t) + (((2.0 * y0) - (5.0 * y1) + (4.0 * y2) - y3) * t2) + (((0.0 - y0) + (3.0 * y1) - (3.0 * y2) + y3) * t3));
+            ox.push(px); oy.push(py);
+            s = s + 1;
+        };
+        i = i + 1;
+    };
+    ox.push(xs[n - 1]); oy.push(ys[n - 1]);
+    return { xs = ox, ys = oy, closed = false };
+};
+
+// Build triangle mesh for chart kinds: line, area, bar, spark, gauge, scatter.
+pro mesh_build_chart(
+    m[mut, bor]: CanvasMesh,
+    sh[bor]: CanvasShape,
+    rx: flt, ry: flt, rw: flt, rh: flt,
+    op_mul: flt,
+): non = {
+    if (rw < 2.0 or rh < 2.0) { return; } else {};
+    var n: int = .len(sh.chart_data);
+    if (n == 0) { return; } else {};
+    var[mut] vmin: flt = sh.chart_min;
+    var[mut] vmax: flt = sh.chart_max;
+    if (not sh.has_min or not sh.has_max) {
+        var[mut] lo: flt = sh.chart_data[0];
+        var[mut] hi: flt = sh.chart_data[0];
+        var[mut] di: int = 1;
+        loop (di < n) {
+            if (sh.chart_data[di] < lo) { lo = sh.chart_data[di]; } else {};
+            if (sh.chart_data[di] > hi) { hi = sh.chart_data[di]; } else {};
+            di = di + 1;
+        };
+        if (not sh.has_min) { vmin = lo; } else {};
+        if (not sh.has_max) { vmax = hi; } else {};
+    } else {};
+    if (vmax <= vmin + 0.0001) { vmax = vmin + 1.0; } else {};
+    var span: flt = vmax - vmin;
+
+    var s_rgb: int = sh.stroke_rgb;
+    var s_a: flt = (.int_to_flt(pct_to_u8(sh.stroke_a)) / 255.0) * op_mul;
+    var[mut] f_rgb: int = sh.fill_rgb;
+    var[mut] f_a: flt = (.int_to_flt(pct_to_u8(sh.fill_a)) / 255.0) * op_mul;
+    if (f_a <= 0.001) { f_rgb = s_rgb; f_a = s_a * 0.35; } else {};
+
+    // Optional horizontal grid lines.
+    if (sh.chart_grid and sh.chart_kind != osc::CHART_GAUGE) {
+        var[mut] gi: int = 0;
+        loop (gi <= 4) {
+            var gy: flt = ry + ((.int_to_flt(gi) / 4.0) * rh);
+            mesh_push_quad_solid(m, rx, gy, rx + rw, gy, rx + rw, gy + 1.0, rx, gy + 1.0, 0.75, 0.80, 0.90, 0.16 * op_mul);
+            gi = gi + 1;
+        };
+    } else {};
+
+    if (sh.chart_kind == osc::CHART_GAUGE) {
+        var val: flt = sh.chart_data[n - 1];
+        var[mut] frac: flt = (val - vmin) / span;
+        if (frac < 0.0) { frac = 0.0; } else {};
+        if (frac > 1.0) { frac = 1.0; } else {};
+        var gcx: flt = rx + (rw * 0.5);
+        var gcy: flt = ry + (rh * 0.55);
+        var grad_r: flt = (fmin_v(rw, rh) * 0.44);
+        var thick: flt = fmax_v(4.0, .int_to_flt(.max(2, sh.stroke_w)) * 2.5);
+        var a_start: flt = (0.0 - 210.0) * (VEC_PI / 180.0);
+        var a_sweep: flt = 240.0 * (VEC_PI / 180.0);
+        var segs: int = 32;
+        var[mut] tx: vec[flt] = {};
+        var[mut] ty: vec[flt] = {};
+        var[mut] si: int = 0;
+        loop (si <= segs) {
+            var ang: flt = a_start + ((.int_to_flt(si) / .int_to_flt(segs)) * a_sweep);
+            tx.push(gcx + (vec_cos(ang) * grad_r));
+            ty.push(gcy + (.sin(ang) * grad_r));
+            si = si + 1;
+        };
+        mesh_stroke_polyline(m, [bor]tx, [bor]ty, false, thick, osc::VEC_JOIN_ROUND, osc::VEC_CAP_ROUND, 0x3b4261, 0.45 * op_mul);
+        var v_segs: int = .max(2, .flt_to_int(frac * .int_to_flt(segs)));
+        if (frac > 0.005) {
+            var[mut] vx: vec[flt] = {};
+            var[mut] vy: vec[flt] = {};
+            si = 0;
+            loop (si <= v_segs) {
+                var ang: flt = a_start + ((.int_to_flt(si) / .int_to_flt(v_segs)) * a_sweep * frac);
+                vx.push(gcx + (vec_cos(ang) * grad_r));
+                vy.push(gcy + (.sin(ang) * grad_r));
+                si = si + 1;
+            };
+            mesh_stroke_polyline(m, [bor]vx, [bor]vy, false, thick, osc::VEC_JOIN_ROUND, osc::VEC_CAP_ROUND, s_rgb, s_a);
+        } else {};
+        return;
+    } else {};
+
+    if (sh.chart_kind == osc::CHART_BAR) {
+        var slot_w: flt = rw / .int_to_flt(n);
+        var bar_w: flt = fmax_v(1.0, slot_w * 0.72);
+        var gap_x: flt = (slot_w - bar_w) * 0.5;
+        var cr: flt = rgb_r_flt(s_rgb);
+        var cg: flt = rgb_g_flt(s_rgb);
+        var cb: flt = rgb_b_flt(s_rgb);
+        var[mut] bi: int = 0;
+        loop (bi < n) {
+            var[mut] frac: flt = (sh.chart_data[bi] - vmin) / span;
+            if (frac < 0.0) { frac = 0.0; } else {};
+            if (frac > 1.0) { frac = 1.0; } else {};
+            var bx0: flt = rx + (.int_to_flt(bi) * slot_w) + gap_x;
+            var bh: flt = fmax_v(1.0, frac * rh);
+            var by0: flt = (ry + rh) - bh;
+            mesh_push_quad_solid(m, bx0, by0, bx0 + bar_w, by0, bx0 + bar_w, ry + rh, bx0, ry + rh, cr, cg, cb, s_a);
+            bi = bi + 1;
+        };
+        return;
+    } else {};
+
+    var[mut] px: vec[flt] = {};
+    var[mut] py: vec[flt] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var[mut] xfrac: flt = 0.5;
+        if (n > 1) { xfrac = .int_to_flt(i) / .int_to_flt(n - 1); } else {};
+        var[mut] yfrac: flt = (sh.chart_data[i] - vmin) / span;
+        if (yfrac < 0.0) { yfrac = 0.0; } else {};
+        if (yfrac > 1.0) { yfrac = 1.0; } else {};
+        px.push(rx + (xfrac * rw));
+        py.push((ry + rh) - (yfrac * rh));
+        i = i + 1;
+    };
+
+    if (sh.chart_kind == osc::CHART_SCATTER) {
+        var cr: flt = rgb_r_flt(s_rgb);
+        var cg: flt = rgb_g_flt(s_rgb);
+        var cb: flt = rgb_b_flt(s_rgb);
+        var dot_r: flt = fmax_v(2.5, .int_to_flt(sh.stroke_w) * 1.5);
+        i = 0;
+        loop (i < n) {
+            mesh_push_disk(m, px[i], py[i], dot_r, 8, cr, cg, cb, s_a);
+            i = i + 1;
+        };
+        return;
+    } else {};
+
+    var[mut] curve_x: vec[flt] = px;
+    var[mut] curve_y: vec[flt] = py;
+    if (sh.chart_smooth and n >= 3) {
+        var sm: CanvasSubpath = smooth_series_pts([bor]px, [bor]py);
+        curve_x = sm.xs;
+        curve_y = sm.ys;
+    } else {};
+
+    if (sh.chart_kind == osc::CHART_AREA) {
+        var fr: flt = rgb_r_flt(f_rgb);
+        var fg: flt = rgb_g_flt(f_rgb);
+        var fb: flt = rgb_b_flt(f_rgb);
+        var bot_y: flt = ry + rh;
+        var bot_a: flt = f_a * 0.12;
+        var cn: int = .len(curve_x);
+        var[mut] ai: int = 0;
+        loop (ai + 1 < cn) {
+            var x0: flt = curve_x[ai]; var y0: flt = curve_y[ai];
+            var x1: flt = curve_x[ai + 1]; var y1: flt = curve_y[ai + 1];
+            mesh_push_tri(m, x0, y0, fr, fg, fb, f_a, x1, y1, fr, fg, fb, f_a, x1, bot_y, fr, fg, fb, bot_a);
+            mesh_push_tri(m, x0, y0, fr, fg, fb, f_a, x1, bot_y, fr, fg, fb, bot_a, x0, bot_y, fr, fg, fb, bot_a);
+            ai = ai + 1;
+        };
+    } else {};
+
+    var sw: flt = fmax_v(1.0, .int_to_flt(.max(1, sh.stroke_w)));
+    mesh_stroke_polyline(m, [bor]curve_x, [bor]curve_y, false, sw, osc::VEC_JOIN_ROUND, osc::VEC_CAP_ROUND, s_rgb, s_a);
+    return;
+};
+
+// Build pixel-space triangle mesh for any v2 complex vector shape (polyline, polygon, path, chart).
+pro[exp] build_shape_mesh_px(
+    sh[bor]: CanvasShape,
+    pad_left: int,
+    pad_top: int,
+    cw: int,
+    ch: int,
+    view_off: int,
+    tx_px: flt,
+    ty_px: flt,
+    opacity_pct: int,
+): CanvasMesh = {
+    var[mut] m: CanvasMesh = empty_canvas_mesh();
+    var op_mul: flt = .int_to_flt(.max(0, .min(100, opacity_pct))) / 100.0;
+    if (op_mul <= 0.001) { return m; } else {};
+    var[mut] row_shift: int = 0;
+    if (not sh.pin) { row_shift = view_off; } else {};
+    var ox_f: flt = .int_to_flt(pad_left + sh.ox) + tx_px;
+    var oy_f: flt = .int_to_flt(pad_top + sh.oy + (row_shift * ch)) + ty_px;
+    var sx_u: flt = 1.0;
+    var sy_u: flt = 1.0;
+    if (sh.unit == osc::VEC_UNIT_CELL) {
+        sx_u = .int_to_flt(cw);
+        sy_u = .int_to_flt(ch);
+    } else {};
+
+    if (sh.kind == osc::VEC_KIND_CHART) {
+        var rx: flt = ox_f + (.int_to_flt(sh.x) * sx_u);
+        var ry: flt = oy_f + (.int_to_flt(sh.y) * sy_u);
+        var rw: flt = .int_to_flt(sh.w) * sx_u;
+        var rh: flt = .int_to_flt(sh.h) * sy_u;
+        mesh_build_chart([mut, bor]m, sh, rx, ry, rw, rh, op_mul);
+        return m;
+    } else {};
+
+    var f_a: flt = (.int_to_flt(pct_to_u8(sh.fill_a)) / 255.0) * op_mul;
+    var s_a: flt = (.int_to_flt(pct_to_u8(sh.stroke_a)) / 255.0) * op_mul;
+    var sw: flt = .int_to_flt(sh.stroke_w);
+
+    if (sh.kind == osc::VEC_KIND_POLYLINE or sh.kind == osc::VEC_KIND_POLYGON) {
+        var np: int = .len(sh.pts) / 2;
+        if (np < 2) { return m; } else {};
+        var[mut] xs: vec[flt] = {};
+        var[mut] ys: vec[flt] = {};
+        var[mut] i: int = 0;
+        loop (i < np) {
+            xs.push(ox_f + (sh.pts[i * 2] * sx_u));
+            ys.push(oy_f + (sh.pts[(i * 2) + 1] * sy_u));
+            i = i + 1;
+        };
+        var is_closed: bol = sh.kind == osc::VEC_KIND_POLYGON;
+        if (is_closed and f_a > 0.001) {
+            mesh_fill_polygon([mut, bor]m, [bor]xs, [bor]ys, sh.fill_rgb, f_a);
+        } else {};
+        if (s_a > 0.001 and sw > 0.0) {
+            mesh_stroke_polyline([mut, bor]m, [bor]xs, [bor]ys, is_closed, sw, sh.join, sh.cap, sh.stroke_rgb, s_a);
+        } else {};
+        return m;
+    } else {};
+
+    if (sh.kind == osc::VEC_KIND_PATH) {
+        var subs: vec[CanvasSubpath] = parse_svg_path_subpaths(sh.path_d);
+        var[mut] si: int = 0;
+        loop (si < .len(subs)) {
+            var sp: CanvasSubpath = subs[si];
+            var pn: int = .len(sp.xs);
+            var[mut] xs: vec[flt] = {};
+            var[mut] ys: vec[flt] = {};
+            var[mut] j: int = 0;
+            loop (j < pn) {
+                xs.push(ox_f + (sp.xs[j] * sx_u));
+                ys.push(oy_f + (sp.ys[j] * sy_u));
+                j = j + 1;
+            };
+            if (f_a > 0.001 and pn >= 3) {
+                mesh_fill_polygon([mut, bor]m, [bor]xs, [bor]ys, sh.fill_rgb, f_a);
+            } else {};
+            if (s_a > 0.001 and sw > 0.0) {
+                mesh_stroke_polyline([mut, bor]m, [bor]xs, [bor]ys, sp.closed, sw, sh.join, sh.cap, sh.stroke_rgb, s_a);
+            } else {};
+            si = si + 1;
+        };
+        return m;
+    } else {};
+
+    return m;
+};

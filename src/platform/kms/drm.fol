@@ -3,6 +3,40 @@
 con DRM_MODE_TYPE_PREFERRED: int = 8;
 con DRM_MODE_PAGE_FLIP_EVENT: u32 = 1;
 con DRM_EVENT_FLIP_COMPLETE: int = 2;
+con DRM_CONN_LVDS: int = 7;
+con DRM_CONN_EDP: int = 14;
+con DRM_CONN_DSI: int = 16;
+
+// Internal laptop/embedded panels vs external monitors (HDMI/DP/VGA/DVI).
+fun[exp] is_external_connector_type(conn_type: int): bol = {
+    if (conn_type == DRM_CONN_EDP or conn_type == DRM_CONN_LVDS or conn_type == DRM_CONN_DSI) { return false; } else {};
+    return conn_type > 0;
+};
+
+fun[exp] select_connector_idx(
+    ids[bor]: vec[int],
+    types[bor]: vec[int],
+    cur_id: int,
+    prefer_external: bol,
+): int = {
+    var n: int = .len(ids);
+    if (n <= 0) { return 0 - 1; } else {};
+    var[mut] i: int = 0;
+    if (prefer_external) {
+        loop (i < n) {
+            if (is_external_connector_type(types[i])) { return i; } else {};
+            i = i + 1;
+        };
+    } else {};
+    if (cur_id > 0) {
+        i = 0;
+        loop (i < n) {
+            if (ids[i] == cur_id) { return i; } else {};
+            i = i + 1;
+        };
+    } else {};
+    return 0;
+};
 
 fun drm_le_u32(buf[bor]: vec[u8], off: int): int = {
     var b0: int = .widen(buf[off]);
@@ -60,6 +94,51 @@ pro drm_pick_preferred_mode(conn[bor]: drm::DrmConnector, count_modes: int): drm
     return chosen;
 };
 
+pro drm_apply_connector_by_id(k[mut, bor]: KmsSession, fd32: i32, res[bor]: drm::DrmRes, target_id: int): bol = {
+    var n_crtcs: int = .widen(drm::DrmRes_count_crtcs(res));
+    var conn_opt: opt[drm::DrmConnector] = drm::drmModeGetConnector(fd32, kms_to_u32(target_id));
+    var[mut] applied: bol = false;
+    when (conn_opt) {
+        on (conn) {
+            var status: u32 = drm::DrmConnector_connection([bor]conn);
+            var n_modes: int = .widen(drm::DrmConnector_count_modes([bor]conn));
+            if (status == drm::DRM_MODE_CONNECTED and n_modes > 0) {
+                var mode: drm::drmModeModeInfo = drm_pick_preferred_mode([bor]conn, n_modes);
+                k.conn_id = .widen(drm::DrmConnector_connector_id([bor]conn));
+                k.width = .widen(mode.hdisplay);
+                k.height = .widen(mode.vdisplay);
+                k.mode = mode;
+                var mm_w: int = .widen(drm::DrmConnector_mmWidth([bor]conn));
+                if (mm_w > 0) {
+                    var calc_dpi: int = (k.width * 254) / (mm_w * 10);
+                    if (calc_dpi >= 72 and calc_dpi <= 400) { k.dpi = calc_dpi; } else {};
+                } else {};
+                var[mut] next_crtc: int = 0;
+                var enc_id: u32 = drm::DrmConnector_encoder_id([bor]conn);
+                if (enc_id != 0) {
+                    var enc_opt: opt[drm::DrmEncoder] = drm::drmModeGetEncoder(fd32, enc_id);
+                    when (enc_opt) {
+                        on (enc) {
+                            next_crtc = .widen(drm::DrmEncoder_crtc_id([bor]enc));
+                            drm::drmModeFreeEncoder([bor]enc);
+                        }
+                        * {}
+                    };
+                } else {};
+                if (next_crtc == 0 and k.crtc_id != 0) { next_crtc = k.crtc_id; } else {};
+                if (next_crtc == 0 and n_crtcs > 0) {
+                    next_crtc = .widen(drm::DrmRes_crtcs_at(res, 0));
+                } else {};
+                k.crtc_id = next_crtc;
+                applied = k.crtc_id != 0;
+            } else {};
+            drm::drmModeFreeConnector([bor]conn);
+        }
+        * {}
+    };
+    return applied;
+};
+
 pro drm_probe_display(k[mut, bor]: KmsSession): bol = {
     var fd32: i32 = kms_to_i32(k.drm_raw_fd);
     var res_opt: opt[drm::DrmRes] = drm::drmModeGetResources(fd32);
@@ -67,9 +146,10 @@ pro drm_probe_display(k[mut, bor]: KmsSession): bol = {
     when (res_opt) {
         on (res) {
             var n_conn: int = .widen(drm::DrmRes_count_connectors([bor]res));
-            var n_crtcs: int = .widen(drm::DrmRes_count_crtcs([bor]res));
+            var[mut] c_ids: vec[int] = {};
+            var[mut] c_types: vec[int] = {};
             var[mut] i: int = 0;
-            loop (i < n_conn and not found) {
+            loop (i < n_conn) {
                 var cid: u32 = drm::DrmRes_connectors_at([bor]res, i);
                 var conn_opt: opt[drm::DrmConnector] = drm::drmModeGetConnector(fd32, cid);
                 when (conn_opt) {
@@ -77,31 +157,8 @@ pro drm_probe_display(k[mut, bor]: KmsSession): bol = {
                         var status: u32 = drm::DrmConnector_connection([bor]conn);
                         var n_modes: int = .widen(drm::DrmConnector_count_modes([bor]conn));
                         if (status == drm::DRM_MODE_CONNECTED and n_modes > 0) {
-                            var mode: drm::drmModeModeInfo = drm_pick_preferred_mode([bor]conn, n_modes);
-                            k.conn_id = .widen(drm::DrmConnector_connector_id([bor]conn));
-                            k.width = .widen(mode.hdisplay);
-                            k.height = .widen(mode.vdisplay);
-                            k.mode = mode;
-                            var mm_w: int = .widen(drm::DrmConnector_mmWidth([bor]conn));
-                            if (mm_w > 0) {
-                                var calc_dpi: int = (k.width * 254) / (mm_w * 10);
-                                if (calc_dpi >= 72 and calc_dpi <= 400) { k.dpi = calc_dpi; } else {};
-                            } else {};
-                            var enc_id: u32 = drm::DrmConnector_encoder_id([bor]conn);
-                            if (enc_id != 0) {
-                                var enc_opt: opt[drm::DrmEncoder] = drm::drmModeGetEncoder(fd32, enc_id);
-                                when (enc_opt) {
-                                    on (enc) {
-                                        k.crtc_id = .widen(drm::DrmEncoder_crtc_id([bor]enc));
-                                        drm::drmModeFreeEncoder([bor]enc);
-                                    }
-                                    * {}
-                                };
-                            } else {};
-                            if (k.crtc_id == 0 and n_crtcs > 0) {
-                                k.crtc_id = .widen(drm::DrmRes_crtcs_at([bor]res, 0));
-                            } else {};
-                            found = true;
+                            c_ids.push(.widen(drm::DrmConnector_connector_id([bor]conn)));
+                            c_types.push(.widen(drm::DrmConnector_connector_type([bor]conn)));
                         } else {};
                         drm::drmModeFreeConnector([bor]conn);
                     }
@@ -109,6 +166,10 @@ pro drm_probe_display(k[mut, bor]: KmsSession): bol = {
                 };
                 i = i + 1;
             };
+            var pick: int = select_connector_idx([bor]c_ids, [bor]c_types, k.conn_id, k.prefer_external);
+            if (pick >= 0 and pick < .len(c_ids)) {
+                found = drm_apply_connector_by_id(k, fd32, [bor]res, c_ids[pick]);
+            } else {};
             drm::drmModeFreeResources([bor]res);
         }
         * {}
@@ -218,24 +279,49 @@ pro drm_restore_saved_crtc(k[mut, bor]: KmsSession): non = {
 };
 
 pro drm_handle_change(k[mut, bor]: KmsSession): non = {
-    if (k.drm_raw_fd < 0 or k.conn_id == 0) { return; } else {};
-    var conn_opt: opt[drm::DrmConnector] = drm::drmModeGetConnector(kms_to_i32(k.drm_raw_fd), kms_to_u32(k.conn_id));
-    when (conn_opt) {
-        on (conn) {
-            var status: u32 = drm::DrmConnector_connection([bor]conn);
-            var n_modes: int = .widen(drm::DrmConnector_count_modes([bor]conn));
-            if (status == drm::DRM_MODE_CONNECTED and n_modes > 0) {
-                var next: drm::drmModeModeInfo = drm_pick_preferred_mode([bor]conn, n_modes);
-                var nw: int = .widen(next.hdisplay);
-                var nh: int = .widen(next.vdisplay);
-                if (nw != k.width or nh != k.height) {
-                    k.mode = next;
-                    k.width = nw;
-                    k.height = nh;
-                    kms_push_ev(k, KMS_EV_RESIZED, nw, nh);
+    if (k.drm_raw_fd < 0) { return; } else {};
+    var prev_conn: int = k.conn_id;
+    var prev_crtc: int = k.crtc_id;
+    var prev_w: int = k.width;
+    var prev_h: int = k.height;
+    var fd32: i32 = kms_to_i32(k.drm_raw_fd);
+    var res_opt: opt[drm::DrmRes] = drm::drmModeGetResources(fd32);
+    when (res_opt) {
+        on (res) {
+            var n_conn: int = .widen(drm::DrmRes_count_connectors([bor]res));
+            var[mut] c_ids: vec[int] = {};
+            var[mut] c_types: vec[int] = {};
+            var[mut] i: int = 0;
+            loop (i < n_conn) {
+                var cid: u32 = drm::DrmRes_connectors_at([bor]res, i);
+                var conn_opt: opt[drm::DrmConnector] = drm::drmModeGetConnector(fd32, cid);
+                when (conn_opt) {
+                    on (conn) {
+                        var status: u32 = drm::DrmConnector_connection([bor]conn);
+                        var n_modes: int = .widen(drm::DrmConnector_count_modes([bor]conn));
+                        if (status == drm::DRM_MODE_CONNECTED and n_modes > 0) {
+                            c_ids.push(.widen(drm::DrmConnector_connector_id([bor]conn)));
+                            c_types.push(.widen(drm::DrmConnector_connector_type([bor]conn)));
+                        } else {};
+                        drm::drmModeFreeConnector([bor]conn);
+                    }
+                    * {}
+                };
+                i = i + 1;
+            };
+            var pick: int = select_connector_idx([bor]c_ids, [bor]c_types, prev_conn, k.prefer_external);
+            if (pick >= 0 and pick < .len(c_ids)) {
+                var ok: bol = drm_apply_connector_by_id(k, fd32, [bor]res, c_ids[pick]);
+                if (ok and (k.conn_id != prev_conn or k.crtc_id != prev_crtc or k.width != prev_w or k.height != prev_h)) {
+                    k.crtc_set = false;
+                    k.ptr_x = .max(0, .min(.max(1, k.width) - 1, k.ptr_x));
+                    k.ptr_y = .max(0, .min(.max(1, k.height) - 1, k.ptr_y));
+                    var rw: int = k.width;
+                    var rh: int = k.height;
+                    kms_push_ev(k, KMS_EV_RESIZED, rw, rh);
                 } else {};
             } else {};
-            drm::drmModeFreeConnector([bor]conn);
+            drm::drmModeFreeResources([bor]res);
         }
         * {}
     };

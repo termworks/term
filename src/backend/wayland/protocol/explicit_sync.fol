@@ -1,0 +1,299 @@
+// Wayland wp_linux_drm_syncobj_v1, wp_fifo_v1, wp_content_type_v1, and xdg_toplevel_icon_v1 RGBA icon.
+
+con[exp] CONTENT_TYPE_NONE: int = 0;
+con[exp] CONTENT_TYPE_PHOTO: int = 1;
+con[exp] CONTENT_TYPE_VIDEO: int = 2;
+con[exp] CONTENT_TYPE_GAME: int = 3;
+
+pro[exp] encode_syncobj_point_body(timeline_id: int, point_hi: int, point_lo: int): vec[int] = {
+    var[mut] w: WireBuf = wire_buf();
+    w.u32(timeline_id);
+    w.u32(point_hi);
+    w.u32(point_lo);
+    return w.bytes;
+};
+
+pro[exp] encode_fifo_get_body(fifo_id: int, surface_id: int): vec[int] = {
+    var[mut] w: WireBuf = wire_buf();
+    w.u32(fifo_id);
+    w.u32(surface_id);
+    return w.bytes;
+};
+
+pro[exp] encode_content_type_body(ctype: int): vec[int] = {
+    var[mut] w: WireBuf = wire_buf();
+    w.u32(ctype);
+    return w.bytes;
+};
+
+pro (Client[mut, bor])bind_sync_fifo_global(name: int, iface: str, ver: int): bol = {
+    if (iface == "wp_linux_drm_syncobj_manager_v1" and self.ext.syncobj_mgr_id == 0) {
+        self.ext.syncobj_mgr_id = self.send_bind(name, iface, 1);
+        return true;
+    } else {};
+    if (iface == "wp_fifo_manager_v1" and self.ext.fifo_mgr_id == 0) {
+        self.ext.fifo_mgr_id = self.send_bind(name, iface, 1);
+        return true;
+    } else {};
+    if (iface == "wp_content_type_manager_v1" and self.ext.content_type_mgr_id == 0) {
+        self.ext.content_type_mgr_id = self.send_bind(name, iface, 1);
+        return true;
+    } else {};
+    return false;
+};
+
+fun[exp] (Client[bor])has_explicit_sync(): bol = {
+    return self.ext.syncobj_mgr_id != 0 and self.ext.syncobj_surf_id != 0
+        and self.ext.syncobj_tl0_id != 0 and self.ext.syncobj_tl1_id != 0;
+};
+
+fun[exp] (Client[bor])supports_explicit_sync(): bol = {
+    return self.ext.syncobj_mgr_id != 0;
+};
+
+pro[exp] (Client[mut, bor])init_explicit_sync(tl0_fd: int, tl1_fd: int): bol = {
+    if (self.sock < 0 or self.ext.syncobj_mgr_id == 0 or self.surface_id == 0) { return false; } else {};
+    if (tl0_fd < 0 or tl1_fd < 0) { return false; } else {};
+    if (self.has_explicit_sync()) { return true; } else {};
+    var sid: int = self.alloc_id();
+    var[mut] gs: WireBuf = wire_buf();
+    gs.u32(sid);
+    gs.u32(self.surface_id);
+    if (send_msg(self.sock, self.ext.syncobj_mgr_id, 1, [bor]gs.bytes) < 0) { return false; } else {};
+    var tl0: int = self.alloc_id();
+    var[mut] it0: WireBuf = wire_buf();
+    it0.u32(tl0);
+    if (send_msg_fd(self.sock, self.ext.syncobj_mgr_id, 2, [bor]it0.bytes, tl0_fd) < 0) {
+        self.next_id = self.next_id - 1;
+        var empty0: vec[int] = {};
+        var _ds0: int = send_msg(self.sock, sid, 0, [bor]empty0);
+        return false;
+    } else {};
+    var tl1: int = self.alloc_id();
+    var[mut] it1: WireBuf = wire_buf();
+    it1.u32(tl1);
+    if (send_msg_fd(self.sock, self.ext.syncobj_mgr_id, 2, [bor]it1.bytes, tl1_fd) < 0) {
+        self.next_id = self.next_id - 1;
+        var empty1: vec[int] = {};
+        var _dt0: int = send_msg(self.sock, tl0, 0, [bor]empty1);
+        var _ds1: int = send_msg(self.sock, sid, 0, [bor]empty1);
+        return false;
+    } else {};
+    self.ext.syncobj_surf_id = sid;
+    self.ext.syncobj_tl0_id = tl0;
+    self.ext.syncobj_tl1_id = tl1;
+    return true;
+};
+
+pro[exp] (Client[mut, bor])arm_explicit_sync_points(slot: int, acq_pt: int, rel_pt: int): non = {
+    self.ext.syncobj_pend_slot = slot;
+    self.ext.syncobj_pend_acq = acq_pt;
+    self.ext.syncobj_pend_rel = rel_pt;
+    return;
+};
+
+pro (Client[mut, bor])emit_explicit_sync_before_commit(slot: int): non = {
+    if (not self.has_explicit_sync()) { return; } else {};
+    if (self.ext.syncobj_pend_acq <= 0 or self.ext.syncobj_pend_rel <= self.ext.syncobj_pend_acq) { return; } else {};
+    var[mut] tl_id: int = self.ext.syncobj_tl0_id;
+    if (slot == 1) { tl_id = self.ext.syncobj_tl1_id; } else {};
+    var acq_hi: int = self.ext.syncobj_pend_acq / 4294967296;
+    var acq_lo: int = self.ext.syncobj_pend_acq % 4294967296;
+    var rel_hi: int = self.ext.syncobj_pend_rel / 4294967296;
+    var rel_lo: int = self.ext.syncobj_pend_rel % 4294967296;
+    var ab: vec[int] = encode_syncobj_point_body(tl_id, acq_hi, acq_lo);
+    var rb: vec[int] = encode_syncobj_point_body(tl_id, rel_hi, rel_lo);
+    var _sa: int = send_msg(self.sock, self.ext.syncobj_surf_id, 1, [bor]ab);
+    var _sr: int = send_msg(self.sock, self.ext.syncobj_surf_id, 2, [bor]rb);
+    self.ext.syncobj_pend_acq = 0;
+    self.ext.syncobj_pend_rel = 0;
+    return;
+};
+
+pro[exp] (Client[mut, bor])set_fifo_enabled(enabled: bol): bol = {
+    self.ext.fifo_enabled = enabled;
+    if (not enabled or self.sock < 0 or self.ext.fifo_mgr_id == 0 or self.surface_id == 0) {
+        return self.ext.fifo_id != 0;
+    } else {};
+    if (self.ext.fifo_id != 0) { return true; } else {};
+    var fid: int = self.alloc_id();
+    var body: vec[int] = encode_fifo_get_body(fid, self.surface_id);
+    if (send_msg(self.sock, self.ext.fifo_mgr_id, 1, [bor]body) >= 0) {
+        self.ext.fifo_id = fid;
+        return true;
+    } else {};
+    return false;
+};
+
+pro (Client[mut, bor])emit_fifo_before_commit(): non = {
+    if (self.sock < 0 or self.ext.fifo_id == 0 or not self.ext.fifo_enabled) { return; } else {};
+    var empty: vec[int] = {};
+    var _wb: int = send_msg(self.sock, self.ext.fifo_id, 1, [bor]empty);
+    var _sb: int = send_msg(self.sock, self.ext.fifo_id, 0, [bor]empty);
+    return;
+};
+
+pro[exp] (Client[mut, bor])set_content_type(ctype: int): bol = {
+    if (self.sock < 0 or self.ext.content_type_mgr_id == 0 or self.surface_id == 0) { return false; } else {};
+    if (self.ext.content_type_id != 0 and self.ext.content_type_cur == ctype) { return true; } else {};
+    if (self.ext.content_type_id == 0) {
+        var cid: int = self.alloc_id();
+        var[mut] req: WireBuf = wire_buf();
+        req.u32(cid);
+        req.u32(self.surface_id);
+        if (send_msg(self.sock, self.ext.content_type_mgr_id, 1, [bor]req.bytes) < 0) { return false; } else {};
+        self.ext.content_type_id = cid;
+    } else {};
+    var body: vec[int] = encode_content_type_body(ctype);
+    if (send_msg(self.sock, self.ext.content_type_id, 1, [bor]body) >= 0) {
+        self.ext.content_type_cur = ctype;
+        return true;
+    } else {};
+    return false;
+};
+
+// Procedural crisp 32x32 ARGB8888 built-in `term` badge icon (`>_` on dark rounded tile).
+fun[exp] build_default_term_icon_32(): vec[int] = {
+    var sz: int = 32;
+    var[mut] px: vec[int] = {};
+    var[mut] y: int = 0;
+    loop (y < sz) {
+        var[mut] x: int = 0;
+        loop (x < sz) {
+            var dx: int = .min(x, sz - 1 - x);
+            var dy: int = .min(y, sz - 1 - y);
+            var corner_out: bol = (dx + dy) < 4;
+            var border: bol = (not corner_out) and (dx <= 1 or dy <= 1 or (dx + dy) == 4);
+            var[mut] argb: int = 0;
+            if (not corner_out) {
+                if (border) {
+                    argb = 0xFF7AA2F7;
+                } else {
+                    argb = 0xFF1A1B26;
+                    // Draw '>' chevron at x=8..15, y=10..22
+                    var gx: int = x - 8;
+                    var gy: int = y - 16;
+                    var ay: int = gy;
+                    var[mut] abs_gy: int = ay;
+                    if (abs_gy < 0) { abs_gy = 0 - abs_gy; } else {};
+                    if (gx >= 0 and gx <= 6 and (gx + abs_gy >= 5 and gx + abs_gy <= 7)) {
+                        argb = 0xFF9ECE6A;
+                    } else {};
+                    // Draw '_' cursor bar at x=17..24, y=20..22
+                    if (x >= 17 and x <= 24 and y >= 20 and y <= 22) {
+                        argb = 0xFF7DCFFF;
+                    } else {};
+                };
+            } else {};
+            px.push(argb);
+            x = x + 1;
+        };
+        y = y + 1;
+    };
+    return px;
+};
+
+pro[exp] (Client[mut, bor])set_toplevel_icon_argb(w: int, h: int, argb[bor]: vec[int], scale: int): bol = {
+    if (self.sock < 0 or self.ext.icon_mgr_id == 0 or self.xdg_toplevel_id == 0 or self.shm_id == 0) {
+        return false;
+    } else {};
+    if (w < 1 or h < 1 or .len(argb) < w * h) { return false; } else {};
+    var empty: vec[int] = {};
+    if (self.ext.icon_buf_id != 0) {
+        var _db: int = send_msg(self.sock, self.ext.icon_buf_id, 0, [bor]empty);
+        self.ext.icon_buf_id = 0;
+    } else {};
+    if (self.ext.icon_map > 0) {
+        var _cm: int = std::unix::mmap_close(self.ext.icon_map);
+        self.ext.icon_map = 0;
+    } else {};
+
+    var stride: int = w * 4;
+    var size: int = stride * h;
+    var fd: int = std::unix::memfd_create("term-icon", size);
+    if (fd < 0) { return false; } else {};
+    var prot: int = std::unix::PROT_READ + std::unix::PROT_WRITE;
+    var map: int = std::unix::mmap_open(fd, 0, size, prot, true);
+    if (map <= 0) { var _cf: int = std::unix::close(fd); return false; } else {};
+    var[mut] i: int = 0;
+    var total: int = w * h;
+    loop (i < total) {
+        var _w0: int = std::unix::mmap_write_u32(map, i * 4, argb[i]);
+        i = i + 1;
+    };
+
+    var pool_id: int = self.alloc_id();
+    var[mut] pool_req: WireBuf = wire_buf();
+    pool_req.u32(pool_id);
+    pool_req.u32(size);
+    var sp: int = send_msg_fd(self.sock, self.shm_id, 0, [bor]pool_req.bytes, fd);
+    var _cf2: int = std::unix::close(fd);
+    if (sp < 0) { var _cm2: int = std::unix::mmap_close(map); return false; } else {};
+
+    var buf_id: int = self.alloc_id();
+    var[mut] buf_req: WireBuf = wire_buf();
+    buf_req.u32(buf_id);
+    buf_req.u32(0);
+    buf_req.u32(w);
+    buf_req.u32(h);
+    buf_req.u32(stride);
+    buf_req.u32(0); // WL_SHM_FORMAT_ARGB8888
+    var sb: int = send_msg(self.sock, pool_id, 0, [bor]buf_req.bytes);
+    var _dp: int = send_msg(self.sock, pool_id, 1, [bor]empty);
+    if (sb < 0) { var _cm3: int = std::unix::mmap_close(map); return false; } else {};
+
+    var iid: int = self.alloc_id();
+    var[mut] cr: WireBuf = wire_buf();
+    cr.u32(iid);
+    if (send_msg(self.sock, self.ext.icon_mgr_id, 1, [bor]cr.bytes) < 0) {
+        var _db2: int = send_msg(self.sock, buf_id, 0, [bor]empty);
+        var _cm4: int = std::unix::mmap_close(map);
+        return false;
+    } else {};
+    var[mut] ab: WireBuf = wire_buf();
+    ab.u32(buf_id);
+    ab.i32(.max(1, scale));
+    var _s1: int = send_msg(self.sock, iid, 2, [bor]ab.bytes);
+    var[mut] sr: WireBuf = wire_buf();
+    sr.u32(self.xdg_toplevel_id);
+    sr.u32(iid);
+    var _s2: int = send_msg(self.sock, self.ext.icon_mgr_id, 2, [bor]sr.bytes);
+    var _s3: int = send_msg(self.sock, iid, 0, [bor]empty);
+    self.ext.icon_buf_id = buf_id;
+    self.ext.icon_map = map;
+    return true;
+};
+
+pro (Client[mut, bor])sync_fifo_close(): non = {
+    if (self.sock < 0) { return; } else {};
+    var empty: vec[int] = {};
+    if (self.ext.syncobj_surf_id != 0) {
+        var _s0: int = send_msg(self.sock, self.ext.syncobj_surf_id, 0, [bor]empty);
+        self.ext.syncobj_surf_id = 0;
+    } else {};
+    if (self.ext.syncobj_tl0_id != 0) {
+        var _s1: int = send_msg(self.sock, self.ext.syncobj_tl0_id, 0, [bor]empty);
+        self.ext.syncobj_tl0_id = 0;
+    } else {};
+    if (self.ext.syncobj_tl1_id != 0) {
+        var _s2: int = send_msg(self.sock, self.ext.syncobj_tl1_id, 0, [bor]empty);
+        self.ext.syncobj_tl1_id = 0;
+    } else {};
+    if (self.ext.fifo_id != 0) {
+        var _s3: int = send_msg(self.sock, self.ext.fifo_id, 2, [bor]empty);
+        self.ext.fifo_id = 0;
+    } else {};
+    if (self.ext.content_type_id != 0) {
+        var _s4: int = send_msg(self.sock, self.ext.content_type_id, 0, [bor]empty);
+        self.ext.content_type_id = 0;
+    } else {};
+    if (self.ext.icon_buf_id != 0) {
+        var _s5: int = send_msg(self.sock, self.ext.icon_buf_id, 0, [bor]empty);
+        self.ext.icon_buf_id = 0;
+    } else {};
+    if (self.ext.icon_map > 0) {
+        var _cm: int = std::unix::mmap_close(self.ext.icon_map);
+        self.ext.icon_map = 0;
+    } else {};
+    return;
+};

@@ -1,10 +1,11 @@
-// OSC 44300 GPU vector and UI primitive protocol parser (rect, line, circle, ring, hit).
+// OSC 44300 (v2) unified GPU vector canvas parser (rect, line, circle, ring, hit, polyline, polygon, path, chart, push).
 
 con[exp] VEC_CMD_NONE: int = 0;
 con[exp] VEC_CMD_ASK: int = 1;
 con[exp] VEC_CMD_DRAW: int = 2;
 con[exp] VEC_CMD_DEL: int = 3;
 con[exp] VEC_CMD_CLEAR: int = 4;
+con[exp] VEC_CMD_PUSH: int = 5;
 
 con[exp] VEC_KIND_NONE: int = 0;
 con[exp] VEC_KIND_RECT: int = 1;
@@ -12,6 +13,25 @@ con[exp] VEC_KIND_LINE: int = 2;
 con[exp] VEC_KIND_CIRCLE: int = 3;
 con[exp] VEC_KIND_RING: int = 4;
 con[exp] VEC_KIND_HIT: int = 5;
+con[exp] VEC_KIND_POLYLINE: int = 6;
+con[exp] VEC_KIND_POLYGON: int = 7;
+con[exp] VEC_KIND_PATH: int = 8;
+con[exp] VEC_KIND_CHART: int = 9;
+
+con[exp] VEC_JOIN_MITER: int = 0;
+con[exp] VEC_JOIN_ROUND: int = 1;
+con[exp] VEC_JOIN_BEVEL: int = 2;
+
+con[exp] VEC_CAP_BUTT: int = 0;
+con[exp] VEC_CAP_ROUND: int = 1;
+con[exp] VEC_CAP_SQUARE: int = 2;
+
+con[exp] CHART_LINE: int = 1;
+con[exp] CHART_AREA: int = 2;
+con[exp] CHART_BAR: int = 3;
+con[exp] CHART_SPARK: int = 4;
+con[exp] CHART_GAUGE: int = 5;
+con[exp] CHART_SCATTER: int = 6;
 
 con[exp] VEC_UNIT_CELL: int = 0;
 con[exp] VEC_UNIT_PX: int = 1;
@@ -52,6 +72,21 @@ typ[exp] Osc1339Cmd: rec = {
     layer_ref: str,
     pin: bol,
     hit: bol,
+    pts: vec[flt],
+    path_d: str,
+    join: int,
+    cap: int,
+    chart_kind: int,
+    chart_data: vec[flt],
+    chart_min: flt,
+    chart_max: flt,
+    has_min: bol,
+    has_max: bol,
+    chart_grid: bol,
+    chart_smooth: bol,
+    chart_max_pts: int,
+    push_val: flt,
+    has_push_val: bol,
 };
 
 fun empty_osc1339(): Osc1339Cmd = {
@@ -62,7 +97,24 @@ fun empty_osc1339(): Osc1339Cmd = {
         stroke_rgb = 0xFFFFFF, stroke_a = 0, stroke_w = 1,
         radius = 0, shadow_blur = 0, shadow_rgb = 0, shadow_a = 0, shadow_dx = 0, shadow_dy = 0,
         pct = 100, start_deg = 0 - 90, z = 0, has_z = false, layer_ref = "", pin = false, hit = false,
+        pts = {}, path_d = "", join = VEC_JOIN_MITER, cap = VEC_CAP_BUTT,
+        chart_kind = CHART_LINE, chart_data = {}, chart_min = 0.0, chart_max = 100.0,
+        has_min = false, has_max = false, chart_grid = false, chart_smooth = false,
+        chart_max_pts = 256, push_val = 0.0, has_push_val = false,
     };
+};
+
+fun parse_csv_flts(raw: str, max_n: int): vec[flt] = {
+    var[mut] out: vec[flt] = {};
+    var parts: vec[str] = split_by(raw, ",");
+    var n: int = .min(.len(parts), max_n);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var s: str = std::strn::trim(parts[i]);
+        if (.len(s) > 0) { out.push(parse_flt_simple(s)); } else {};
+        i = i + 1;
+    };
+    return out;
 };
 
 fun clamp_pct100(v: int): int = {
@@ -115,11 +167,42 @@ fun[exp] parse_osc1339(body: str): Osc1339Cmd = {
         return out;
     } else {};
 
+    if (verb == "push") {
+        out.cmd = VEC_CMD_PUSH;
+        out.chart_max_pts = 0;
+        var[mut] pi: int = 1;
+        loop (pi < n) {
+            var kv: str = parts[pi];
+            var eq: int = std::strn::find(kv, "=");
+            if (eq > 0) {
+                var k: str = ascii_lower(std::strn::trim(std::strn::sub(kv, 0, eq)));
+                var v: str = std::strn::trim(std::strn::sub(kv, eq + 1, .len(kv) - eq - 1));
+                if (k == "id") { out.id = v; }
+                else if (k == "v" or k == "val" or k == "value") {
+                    out.push_val = parse_flt_simple(v);
+                    out.has_push_val = true;
+                } else if (k == "max_pts" or k == "cap") {
+                    var iv: int = parse_int_strict(v);
+                    if (iv >= 2 and iv <= 4096) { out.chart_max_pts = iv; } else {};
+                } else {};
+            } else {
+                if (.len(out.id) == 0) { out.id = std::strn::trim(kv); } else {};
+            };
+            pi = pi + 1;
+        };
+        if (.len(out.id) == 0 or not out.has_push_val) { return empty_osc1339(); } else {};
+        return out;
+    } else {};
+
     if (verb == "rect") { out.kind = VEC_KIND_RECT; }
     else if (verb == "line") { out.kind = VEC_KIND_LINE; out.stroke_a = 100; }
     else if (verb == "circle") { out.kind = VEC_KIND_CIRCLE; }
     else if (verb == "ring" or verb == "arc") { out.kind = VEC_KIND_RING; out.stroke_a = 100; out.stroke_w = 3; }
     else if (verb == "hit") { out.kind = VEC_KIND_HIT; out.hit = true; }
+    else if (verb == "polyline" or verb == "poly") { out.kind = VEC_KIND_POLYLINE; out.stroke_a = 100; out.stroke_w = 2; }
+    else if (verb == "polygon") { out.kind = VEC_KIND_POLYGON; }
+    else if (verb == "path" or verb == "svg") { out.kind = VEC_KIND_PATH; out.stroke_w = 2; }
+    else if (verb == "chart") { out.kind = VEC_KIND_CHART; out.stroke_a = 100; out.stroke_w = 2; }
     else { return empty_osc1339(); };
     out.cmd = VEC_CMD_DRAW;
 
@@ -227,6 +310,40 @@ fun[exp] parse_osc1339(body: str): Osc1339Cmd = {
                 out.pin = vl == "1" or vl == "true" or vl == "yes";
             } else if (k == "hit") {
                 out.hit = vl == "1" or vl == "true" or vl == "yes";
+            } else if (k == "pts" or k == "points") {
+                out.pts = parse_csv_flts(v, 4096);
+            } else if (k == "d") {
+                out.path_d = v;
+            } else if (k == "join") {
+                if (vl == "round") { out.join = VEC_JOIN_ROUND; }
+                else if (vl == "bevel") { out.join = VEC_JOIN_BEVEL; }
+                else { out.join = VEC_JOIN_MITER; };
+            } else if (k == "cap") {
+                if (vl == "round") { out.cap = VEC_CAP_ROUND; }
+                else if (vl == "square") { out.cap = VEC_CAP_SQUARE; }
+                else { out.cap = VEC_CAP_BUTT; };
+            } else if (k == "kind" or k == "type") {
+                if (vl == "area") { out.chart_kind = CHART_AREA; }
+                else if (vl == "bar" or vl == "bars") { out.chart_kind = CHART_BAR; }
+                else if (vl == "spark" or vl == "sparkline") { out.chart_kind = CHART_SPARK; }
+                else if (vl == "gauge") { out.chart_kind = CHART_GAUGE; }
+                else if (vl == "scatter") { out.chart_kind = CHART_SCATTER; }
+                else { out.chart_kind = CHART_LINE; };
+            } else if (k == "data" or k == "series") {
+                out.chart_data = parse_csv_flts(v, 4096);
+            } else if (k == "min") {
+                out.chart_min = parse_flt_simple(v);
+                out.has_min = true;
+            } else if (k == "max") {
+                out.chart_max = parse_flt_simple(v);
+                out.has_max = true;
+            } else if (k == "grid") {
+                out.chart_grid = vl == "1" or vl == "true" or vl == "yes";
+            } else if (k == "smooth") {
+                out.chart_smooth = vl == "1" or vl == "true" or vl == "yes";
+            } else if (k == "max_pts") {
+                var iv: int = parse_int_strict(v);
+                if (iv >= 2 and iv <= 4096) { out.chart_max_pts = iv; } else {};
             } else {};
         } else {};
         i = i + 1;
@@ -236,7 +353,7 @@ fun[exp] parse_osc1339(body: str): Osc1339Cmd = {
 };
 
 fun[exp] format_osc1339_have(use_bel: bol): str = {
-    return .byte_to_str(27) + "]44300;have;1;rect,line,circle,ring,shadow,gradient,hit,layer,pin,px" + osc_term(use_bel);
+    return .byte_to_str(27) + "]44300;have;2;rect,line,circle,ring,polyline,polygon,path,chart,push,shadow,gradient,hit,layer,pin,px" + osc_term(use_bel);
 };
 
 fun[exp] format_osc1339_click(id: str, btn: int, col: int, row: int, use_bel: bol): str = {

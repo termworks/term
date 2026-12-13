@@ -12,6 +12,8 @@ pro kms_gpu_loop(
     initial_lua_rt: config::LuaRuntime,
 ): int = {
     var[mut] cfg: app::Config = initial_cfg;
+    pkms::set_pointer_speed(kms, cfg.instance.kms_pointer_speed);
+    pkms::set_prefer_external(kms, cfg.instance.kms_prefer_external);
     var base_font_size: int = cfg.font_size;
     cfg.cell_w = pfont::cell_w(face);
     cfg.cell_h = pfont::cell_h(face);
@@ -73,6 +75,13 @@ pro kms_gpu_loop(
     var[mut] want_reload: bol = false;
     var[mut] prev_cur_col: int = 0;
     var[mut] prev_cur_row: int = 0;
+    var[mut] kms_ptr_x: int = pkms::pointer_x(kms);
+    var[mut] kms_ptr_y: int = pkms::pointer_y(kms);
+    var[mut] kms_ptr_vis: bol = false;
+    var[mut] kms_ptr_btn: int = 0 - 1;
+    var[mut] kms_sel_drag: bol = false;
+    var[mut] kms_wheel_v: int = 0;
+    var[mut] kms_wheel_h: int = 0;
     var[mut] lua_rt: config::LuaRuntime = [mov]initial_lua_rt;
     var[mut] lua_live: lrt::LuaLiveEngine = lrt::init_live_engine([mut, bor]lua_rt, cfg, ipc::self_pid(), true);
     lua_live.sync_screen_mask([mut, bor]ctx.screen);
@@ -103,6 +112,8 @@ pro kms_gpu_loop(
             var prev_cfg: app::Config = cfg;
             var rb: KmsReloadBundle = reload_kms_config(prev_cfg, cfg_path, cli_overrides);
             cfg = rb.cfg;
+            pkms::set_pointer_speed(kms, cfg.instance.kms_pointer_speed);
+            pkms::set_prefer_external(kms, cfg.instance.kms_prefer_external);
             var spx: int = kms_scaled_px(kms, cfg.font_size);
             var fch: bol = render::reload_gpu_font_if_changed(gpu, face, prev_cfg, cfg, spx);
             render::apply_gpu_config(gpu, cfg);
@@ -145,6 +156,13 @@ pro kms_gpu_loop(
             var empty_tt: vec[str] = {};
             var empty_tb: vec[int] = {};
             var kms_slot: int = gpu.active_slot;
+            var[mut] ptr_shape: str = cfg.beh.default_pointer_shape;
+            if (.len(ctx.screen.pointer_shape) > 0) {
+                ptr_shape = ctx.screen.pointer_shape;
+            } else {
+                if (ctx.screen.mouse_mode > 0) { ptr_shape = cfg.beh.pointer_shape_grabbed; } else {};
+            };
+            pgpu::set_kms_pointer(gpu, kms_ptr_x, kms_ptr_y, ptr_shape, kms_ptr_vis);
             render::draw_screen_gpu_tabs_ui(
                 gpu, [bor]store, face, kms_slot, fb_w, fb_h, cfg, [bor]ctx.screen,
                 true, blink_on, full_upload, 120, false, false, 0,
@@ -318,6 +336,9 @@ pro kms_gpu_loop(
                                     if (ev == KMS_EV_RESIZED and a >= 64 and b >= 64) {
                                         fb_w = a;
                                         fb_h = b;
+                                        var _rk: int = pgpu::resize_kms(gpu, kms, fb_w, fb_h);
+                                        kms_ptr_x = .max(0, .min(fb_w - 1, kms_ptr_x));
+                                        kms_ptr_y = .max(0, .min(fb_h - 1, kms_ptr_y));
                                         var ng: layout::AdjustedGrid = layout::compute_grid_adjusted(
                                             fb_w, fb_h, cfg.padding, cfg.padding, cfg.padding, cfg.padding,
                                             cfg.cell_w, cfg.cell_h, cfg.vis.placement_strategy, lua_live.layout_adj,
@@ -328,7 +349,138 @@ pro kms_gpu_loop(
                                         full_upload = true;
                                         dirty = true;
                                     } else {
+                                        if (ev == KMS_EV_POINTER_MOTION) {
+                                            kms_ptr_x = .max(0, .min(fb_w - 1, a));
+                                            kms_ptr_y = .max(0, .min(fb_h - 1, b));
+                                            kms_ptr_vis = true;
+                                            var mpr: app::PadRect = app::compute_padding_ex(
+                                                fb_w, fb_h, cfg.padding, cfg.cell_w, cfg.cell_h,
+                                                ctx.screen.cols, ctx.screen.rows, cfg.window_padding_balance, cfg.vis,
+                                            );
+                                            var mcol: int = app::clamp_cursor((kms_ptr_x - mpr.left) / cfg.cell_w, ctx.screen.cols);
+                                            var mrow: int = app::clamp_cursor((kms_ptr_y - mpr.top) / cfg.cell_h, ctx.screen.rows);
+                                            var mmods: int = pkms::mods(kms);
+                                            var shift_byp: bol = cfg.mouse_shift_capture and input::has_shift(mmods);
+                                            if (ctx.screen.mouse_mode >= 1002 and not shift_byp and not kms_sel_drag) {
+                                                if (ctx.screen.mouse_mode == 1003 or kms_ptr_btn >= 0) {
+                                                    var[mut] mb_code: int = 35;
+                                                    if (kms_ptr_btn >= 0) { mb_code = 32 + kms_ptr_btn; } else {};
+                                                    var mfmt: int = input::mouse_format_for(ctx.screen.mouse_sgr_pixels, ctx.screen.mouse_sgr, ctx.screen.mouse_urxvt, ctx.screen.mouse_utf8);
+                                                    var mseq: vec[int] = input::encode_mouse_event(
+                                                        ctx.screen.mouse_mode, mfmt, mb_code, mmods,
+                                                        mcol, mrow, kms_ptr_x - mpr.left, kms_ptr_y - mpr.top, true,
+                                                    );
+                                                    if (.len(mseq) > 0) { write_all_pty(master, [bor]mseq); } else {};
+                                                } else {};
+                                            } else {
+                                                if (kms_sel_drag) {
+                                                    ctx.screen.extend_selection(mcol, mrow);
+                                                } else {};
+                                            };
+                                            dirty = true;
+                                        } else {
+                                            if (ev == KMS_EV_POINTER_BUTTON) {
+                                                kms_ptr_vis = true;
+                                                var pressed: bol = b != 0;
+                                                var bpr: app::PadRect = app::compute_padding_ex(
+                                                    fb_w, fb_h, cfg.padding, cfg.cell_w, cfg.cell_h,
+                                                    ctx.screen.cols, ctx.screen.rows, cfg.window_padding_balance, cfg.vis,
+                                                );
+                                                var bcol: int = app::clamp_cursor((kms_ptr_x - bpr.left) / cfg.cell_w, ctx.screen.cols);
+                                                var brow: int = app::clamp_cursor((kms_ptr_y - bpr.top) / cfg.cell_h, ctx.screen.rows);
+                                                var bmods: int = pkms::mods(kms);
+                                                var[mut] b_handled: bol = false;
+                                                if (pressed and ctx.screen.has_visible_vectors()) {
+                                                    var vhit: str = ctx.screen.hit_test_vector(kms_ptr_x, kms_ptr_y, bpr.left, bpr.top, cfg.cell_w, cfg.cell_h);
+                                                    if (.len(vhit) > 0) {
+                                                        var[mut] hbtn: int = 0;
+                                                        if (a == 273) { hbtn = 2; } else if (a == 274) { hbtn = 1; } else {};
+                                                        var hrep_u8: vec[u8] = .str_bytes(osc::format_osc1339_click(vhit, hbtn, bcol, brow, false));
+                                                        var hrep: vec[int] = kms_u8_to_ints([bor]hrep_u8);
+                                                        write_all_pty(master, [bor]hrep);
+                                                        b_handled = true;
+                                                    } else {};
+                                                } else {};
+                                                var b_shift_byp: bol = cfg.mouse_shift_capture and input::has_shift(bmods);
+                                                if (not b_handled and ctx.screen.mouse_mode > 0 and not b_shift_byp and (pressed or not kms_sel_drag)) {
+                                                    var mb: int = input::evdev_mouse_button(a);
+                                                    if (mb >= 0) {
+                                                        if (pressed) { kms_ptr_btn = mb; } else { kms_ptr_btn = 0 - 1; };
+                                                        var bfmt: int = input::mouse_format_for(ctx.screen.mouse_sgr_pixels, ctx.screen.mouse_sgr, ctx.screen.mouse_urxvt, ctx.screen.mouse_utf8);
+                                                        var bseq: vec[int] = input::encode_mouse_event(
+                                                            ctx.screen.mouse_mode, bfmt, mb, bmods,
+                                                            bcol, brow, kms_ptr_x - bpr.left, kms_ptr_y - bpr.top, pressed,
+                                                        );
+                                                        if (.len(bseq) > 0) { write_all_pty(master, [bor]bseq); } else {};
+                                                        b_handled = true;
+                                                    } else {};
+                                                } else {};
+                                                if (not b_handled) {
+                                                    if (a == 272) {
+                                                        if (pressed) {
+                                                            ctx.screen.start_selection(bcol, brow, 1, false);
+                                                            kms_sel_drag = true;
+                                                        } else {
+                                                            kms_sel_drag = false;
+                                                            if (ctx.screen.sel_start_col == ctx.screen.sel_end_col and ctx.screen.sel_start_row == ctx.screen.sel_end_row) {
+                                                                ctx.screen.clear_selection();
+                                                            } else {
+                                                                var stxt: str = ctx.screen.selected_text_ext(cfg.clipboard_trim_trailing_spaces);
+                                                                if (.len(stxt) > 0) { ctx.clipboard = stxt; } else {};
+                                                            };
+                                                        };
+                                                    } else {
+                                                        if (a == 274 and pressed and .len(ctx.clipboard) > 0) {
+                                                            var pseq: vec[int] = input::wrap_paste(ctx.clipboard, ctx.screen.bracketed_paste);
+                                                            write_all_pty(master, [bor]pseq);
+                                                        } else {};
+                                                    };
+                                                } else {};
+                                                dirty = true;
+                                            } else {
+                                                if (ev == KMS_EV_POINTER_WHEEL) {
+                                                    var[mut] steps: int = 0;
+                                                    if (a == 0) {
+                                                        kms_wheel_v = kms_wheel_v + b;
+                                                        steps = kms_wheel_v / 120;
+                                                        kms_wheel_v = kms_wheel_v - (steps * 120);
+                                                    } else {
+                                                        kms_wheel_h = kms_wheel_h + b;
+                                                        steps = kms_wheel_h / 120;
+                                                        kms_wheel_h = kms_wheel_h - (steps * 120);
+                                                    };
+                                                    if (steps != 0) {
+                                                        var wpr: app::PadRect = app::compute_padding_ex(
+                                                            fb_w, fb_h, cfg.padding, cfg.cell_w, cfg.cell_h,
+                                                            ctx.screen.cols, ctx.screen.rows, cfg.window_padding_balance, cfg.vis,
+                                                        );
+                                                        var wcol: int = app::clamp_cursor((kms_ptr_x - wpr.left) / cfg.cell_w, ctx.screen.cols);
+                                                        var wrow: int = app::clamp_cursor((kms_ptr_y - wpr.top) / cfg.cell_h, ctx.screen.rows);
+                                                        var wmods: int = pkms::mods(kms);
+                                                        if (ctx.screen.mouse_mode > 0) {
+                                                            var wb: int = input::wheel_mouse_button(a, steps);
+                                                            var wfmt: int = input::mouse_format_for(ctx.screen.mouse_sgr_pixels, ctx.screen.mouse_sgr, ctx.screen.mouse_urxvt, ctx.screen.mouse_utf8);
+                                                            var[mut] wi: int = 0;
+                                                            var wn: int = .max(1, .abs(steps));
+                                                            loop (wi < wn) {
+                                                                var wseq: vec[int] = input::encode_mouse_event(
+                                                                    ctx.screen.mouse_mode, wfmt, wb, wmods,
+                                                                    wcol, wrow, kms_ptr_x - wpr.left, kms_ptr_y - wpr.top, true,
+                                                                );
+                                                                if (.len(wseq) > 0) { write_all_pty(master, [bor]wseq); } else {};
+                                                                wi = wi + 1;
+                                                            };
+                                                        } else {
+                                                            if (a == 0 and not ctx.screen.in_alt) {
+                                                                ctx.screen.scroll_view((0 - steps) * 3);
+                                                                full_upload = true;
+                                                                dirty = true;
+                                                            } else {};
+                                                        };
+                                                    } else {};
+                                                } else {
                                         if (ev == KMS_EV_KEY_PRESS or ev == KMS_EV_KEY_REPEAT) {
+                                            if (cfg.mouse_hide_while_typing and kms_ptr_vis) { kms_ptr_vis = false; } else {};
                                             var[mut] kev_t: int = input::KEY_EV_PRESS;
                                             if (ev == KMS_EV_KEY_REPEAT) { kev_t = input::KEY_EV_REPEAT; } else {};
                                             var target_vt: int = input::vt_switch_target(a, b);
@@ -462,6 +614,9 @@ pro kms_gpu_loop(
                                                     if (.len(rel) > 0) { write_all_pty(master, [bor]rel); } else {};
                                                 } else {};
                                             } else {};
+                                        };
+                                                };
+                                            };
                                         };
                                     };
                                 };

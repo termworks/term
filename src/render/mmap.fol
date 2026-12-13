@@ -97,6 +97,77 @@ pro mmap_blit_alpha_over_clamped(map: int, stride: int, fb_w: int, fb_h: int, x:
     return;
 };
 
+fun scale_mono_line_attr(alpha[bor]: vec[u8], w: int, h: int, lattr: int): vec[u8] = {
+    var dw: int = w * 2;
+    var[mut] out: vec[u8] = {};
+    out.reserve(dw * h);
+    var[mut] y: int = 0;
+    loop (y < h) {
+        var[mut] sy: int = y;
+        if (lattr == grid::LINE_ATTR_DECDHL_TOP) { sy = y / 2; }
+        else if (lattr == grid::LINE_ATTR_DECDHL_BOT) { sy = (h + y) / 2; }
+        else {};
+        if (sy >= h) { sy = h - 1; } else {};
+        var srow: int = sy * w;
+        var[mut] x: int = 0;
+        loop (x < w) {
+            var a: u8 = alpha[srow + x];
+            out.push(a);
+            out.push(a);
+            x = x + 1;
+        };
+        y = y + 1;
+    };
+    return out;
+};
+
+pro mmap_blit_lcd_clamped(map: int, stride: int, fb_w: int, fb_h: int, x: int, y: int, w: int, h: int, rgba[bor]: vec[u8], fg: int, bg: int): non = {
+    if (w <= 0 or h <= 0 or fb_w <= 0 or fb_h <= 0 or .len(rgba) < w * h * 4) { return; } else {};
+    var x0: int = .max(0, x);
+    var y0: int = .max(0, y);
+    var x1: int = .min(fb_w, x + w);
+    var y1: int = .min(fb_h, y + h);
+    if (x1 <= x0 or y1 <= y0) { return; } else {};
+    var fr: int = .bit_and(.shr(fg, 16), 255);
+    var fg_c: int = .bit_and(.shr(fg, 8), 255);
+    var fb: int = .bit_and(fg, 255);
+    var br: int = .bit_and(.shr(bg, 16), 255);
+    var bg_c: int = .bit_and(.shr(bg, 8), 255);
+    var bb: int = .bit_and(bg, 255);
+    var[mut] py: int = y0;
+    loop (py < y1) {
+        var srow: int = (py - y) * w * 4;
+        var drow: int = py * stride;
+        var[mut] px: int = x0;
+        loop (px < x1) {
+            var soff: int = srow + ((px - x) * 4);
+            var cr: int = .widen(rgba[soff]);
+            var cg: int = .widen(rgba[soff + 1]);
+            var cb: int = .widen(rgba[soff + 2]);
+            if (cr > 0 or cg > 0 or cb > 0) {
+                var rr: int = (fr * cr + br * (255 - cr) + 127) / 255;
+                var gg: int = (fg_c * cg + bg_c * (255 - cg) + 127) / 255;
+                var bb_o: int = (fb * cb + bb * (255 - cb) + 127) / 255;
+                var doff: int = (drow + px) * 4;
+                var _w: int = std::unix::mmap_write_u32(map, doff, .shl(255, 24) + .shl(rr, 16) + .shl(gg, 8) + bb_o);
+            } else {};
+            px = px + 1;
+        };
+        py = py + 1;
+    };
+    return;
+};
+
+pro mmap_blit_glyph_la(map: int, stride: int, fb_w: int, fb_h: int, x: int, y: int, w: int, h: int, alpha: vec[u8], fg: int, bg: int, over_img: bol, lattr: int): non = {
+    if (lattr != 0 and .len(alpha) >= w * h) {
+        var sc: vec[u8] = scale_mono_line_attr([bor]alpha, w, h, lattr);
+        mmap_blit_glyph_clamped(map, stride, fb_w, fb_h, x, y, w * 2, h, sc, fg, bg, over_img);
+        return;
+    } else {};
+    mmap_blit_glyph_clamped(map, stride, fb_w, fb_h, x, y, w, h, alpha, fg, bg, over_img);
+    return;
+};
+
 pro mmap_blit_glyph_clamped(map: int, stride: int, fb_w: int, fb_h: int, x: int, y: int, w: int, h: int, alpha: vec[u8], fg: int, bg: int, over_img: bol): non = {
     if (over_img) {
         mmap_blit_alpha_over_clamped(map, stride, fb_w, fb_h, x, y, w, h, [bor]alpha, fg);
@@ -413,8 +484,12 @@ pro[exp] draw_screen_mmap_ft(
         var bpy: int = app::cell_y(br, pr.top, ch);
         var brow_base: int = screen.phys_row(br) * cols;
         var bbmap: grid::BidiRowMap = screen.row_bidi_map(view_off, br);
+        var b_lattr: int = screen.vis_row_line_attr(br);
+        var[mut] b_cols_lim: int = cols;
+        var[mut] b_cell_step: int = cw;
+        if (b_lattr != 0) { b_cols_lim = .max(1, cols / 2); b_cell_step = cw * 2; } else {};
         var[mut] bc: int = 0;
-        loop (bc < cols) {
+        loop (bc < b_cols_lim) {
             var[mut] blc: int = bc;
             if (bbmap.active) { blc = bbmap.vis_to_log[bc]; } else {};
             var[mut] bcell: grid::Cell = screen.cells[brow_base + blc];
@@ -426,8 +501,8 @@ pro[exp] draw_screen_mmap_ft(
             var[mut] bsflag: int = 0;
             if (search_active) { bsflag = screen.search_flag_at([bor]screen.search_matches, blc, br); } else {};
             if (not bis_tail or bis_sel or bsflag != 0) {
-                var[mut] bdw: int = cw;
-                if (bis_lead and bc + 1 < cols) { bdw = cw * 2; } else {};
+                var[mut] bdw: int = b_cell_step;
+                if (bis_lead and bc + 1 < b_cols_lim) { bdw = b_cell_step * 2; } else {};
                 var[mut] bbg: int = screen.resolve_cell_bg_blended(bcell);
                 var[mut] bfg: int = screen.resolve_cell_fg_blended(bcell, cfg.bold_is_bright, cfg.bold_color);
                 var binv: bol = (.bit_and(bcell.flags, grid::FLAG_INVERSE) != 0) != rev_video;
@@ -437,9 +512,9 @@ pro[exp] draw_screen_mmap_ft(
                 } else {};
                 if (bis_sel) { bbg = eff_sel_bg; } else {};
                 if (bbg != clear_bg and not bis_tail) {
-                    mmap_fill_rect_clamped(map, stride, fb_w, fb_h, app::cell_x(bc, pr.left, cw), bpy, bdw, ch, app::rgb_to_xrgb(bbg));
+                    mmap_fill_rect_clamped(map, stride, fb_w, fb_h, pr.left + (bc * b_cell_step), bpy, bdw, ch, app::rgb_to_xrgb(bbg));
                 } else if (bis_tail and (bis_sel or bsflag != 0)) {
-                    mmap_fill_rect_clamped(map, stride, fb_w, fb_h, app::cell_x(bc, pr.left, cw), bpy, cw, ch, app::rgb_to_xrgb(bbg));
+                    mmap_fill_rect_clamped(map, stride, fb_w, fb_h, pr.left + (bc * b_cell_step), bpy, b_cell_step, ch, app::rgb_to_xrgb(bbg));
                 } else {};
             } else {};
             bc = bc + 1;
@@ -454,8 +529,12 @@ pro[exp] draw_screen_mmap_ft(
         var py: int = app::cell_y(r, pr.top, ch);
         var row_base: int = screen.phys_row(r) * cols;
         var bmap: grid::BidiRowMap = screen.row_bidi_map(view_off, r);
+        var row_lattr: int = screen.vis_row_line_attr(r);
+        var[mut] cols_lim: int = cols;
+        var[mut] cell_step: int = cw;
+        if (row_lattr != 0) { cols_lim = .max(1, cols / 2); cell_step = cw * 2; } else {};
         var[mut] c: int = 0;
-        loop (c < cols) {
+        loop (c < cols_lim) {
             var[mut] lc: int = c;
             if (bmap.active) { lc = bmap.vis_to_log[c]; } else {};
             var[mut] cell: grid::Cell = screen.cells[row_base + lc];
@@ -474,11 +553,13 @@ pro[exp] draw_screen_mmap_ft(
             if (is_wide_tail and not is_cursor and not is_sel and sflag == 0) {
                 c = c + 1;
             } else {
-                var[mut] draw_w: int = cw;
-                if (is_wide_lead and c + 1 < cols) { draw_w = cw * 2; } else {};
+                var[mut] glyph_w: int = cw;
+                if (is_wide_lead and c + 1 < cols_lim) { glyph_w = cw * 2; } else {};
+                var[mut] draw_w: int = cell_step;
+                if (is_wide_lead and c + 1 < cols_lim) { draw_w = cell_step * 2; } else {};
                 var[mut] bg: int = screen.resolve_cell_bg_blended(cell);
                 if (cell.cp != 32 or cell.cluster_id != 0 or bg != def_bg or cell.fg != def_fg or cell.flags != 0 or is_cursor or is_sel or sflag != 0) {
-                    var px: int = app::cell_x(c, pr.left, cw);
+                    var px: int = pr.left + (c * cell_step);
                     var[mut] fg: int = screen.resolve_cell_fg_blended(cell, cfg.bold_is_bright, cfg.bold_color);
                     var inv: bol = (.bit_and(cell.flags, grid::FLAG_INVERSE) != 0) != rev_video;
                     if (inv) {
@@ -509,32 +590,36 @@ pro[exp] draw_screen_mmap_ft(
                             if (.bit_and(cell.flags, grid::FLAG_BOLD) != 0) { st = .bit_or(st, 1); } else {};
                             if (.bit_and(cell.flags, grid::FLAG_ITALIC) != 0) { st = .bit_or(st, 2); } else {};
                             var cps: vec[int] = screen.cluster_cps_of(cell);
-                            var rr: pfont::RasterResult = pfont::rasterize_cluster(face, cps, st, draw_w, ch, false);
-                            if (rr.kind == pfont::GLYPH_MONO and .len(rr.mono) >= draw_w * ch) {
-                                mmap_blit_glyph_clamped(map, stride, fb_w, fb_h, px, py, draw_w, ch, rr.mono, fg, bg, over_img);
+                            var rr: pfont::RasterResult = pfont::rasterize_cluster(face, cps, st, glyph_w, ch, false);
+                            if (rr.kind == pfont::GLYPH_LCD and .len(rr.rgba) >= glyph_w * ch * 4) {
+                                mmap_blit_lcd_clamped(map, stride, fb_w, fb_h, px, py, glyph_w, ch, [bor]rr.rgba, fg, bg);
+                            } else if (rr.kind == pfont::GLYPH_MONO and .len(rr.mono) >= glyph_w * ch) {
+                                mmap_blit_glyph_la(map, stride, fb_w, fb_h, px, py, glyph_w, ch, rr.mono, fg, bg, over_img, row_lattr);
                             } else {};
                         } else {
                             if (not is_wide_lead and sprites::sprite_has(cell.cp)) {
                                 var sp: vec[u8] = sprites::sprite_rasterize_u8(cell.cp, cw, ch);
-                                mmap_blit_glyph_clamped(map, stride, fb_w, fb_h, px, py, cw, ch, sp, fg, bg, over_img);
+                                mmap_blit_glyph_la(map, stride, fb_w, fb_h, px, py, cw, ch, sp, fg, bg, over_img, row_lattr);
                             } else {
                                 var bold: bol = .bit_and(cell.flags, grid::FLAG_BOLD) != 0;
                                 var italic: bol = .bit_and(cell.flags, grid::FLAG_ITALIC) != 0;
                                 if (not italic and not is_wide_lead and cell.cp >= 32 and cell.cp <= 126) {
                                     var gidx: int = cell.cp - 32;
                                     if (bold) {
-                                        mmap_blit_glyph_clamped(map, stride, fb_w, fb_h, px, py, cw, ch, atlas.bold_u8[gidx], fg, bg, over_img);
+                                        mmap_blit_glyph_la(map, stride, fb_w, fb_h, px, py, cw, ch, atlas.bold_u8[gidx], fg, bg, over_img, row_lattr);
                                     } else {
-                                        mmap_blit_glyph_clamped(map, stride, fb_w, fb_h, px, py, cw, ch, atlas.regular_u8[gidx], fg, bg, over_img);
+                                        mmap_blit_glyph_la(map, stride, fb_w, fb_h, px, py, cw, ch, atlas.regular_u8[gidx], fg, bg, over_img, row_lattr);
                                     };
                                 } else {
                                     var[mut] st2: int = 0;
                                     if (bold) { st2 = .bit_or(st2, 1); } else {};
                                     if (italic) { st2 = .bit_or(st2, 2); } else {};
                                     var is_pua: bol = (cell.cp >= 0xE000 and cell.cp <= 0xF8FF) or (cell.cp >= 0xF0000 and cell.cp <= 0xFFFFD) or (cell.cp >= 0x23FB and cell.cp <= 0x23FE) or cell.cp == 0x2B58;
-                                    var rr2: pfont::RasterResult = pfont::rasterize_cell(face, cell.cp, st2, draw_w, ch, false, is_pua);
-                                    if (rr2.kind == pfont::GLYPH_MONO and .len(rr2.mono) >= draw_w * ch) {
-                                        mmap_blit_glyph_clamped(map, stride, fb_w, fb_h, px, py, draw_w, ch, rr2.mono, fg, bg, over_img);
+                                    var rr2: pfont::RasterResult = pfont::rasterize_cell(face, cell.cp, st2, glyph_w, ch, false, is_pua);
+                                    if (rr2.kind == pfont::GLYPH_LCD and .len(rr2.rgba) >= glyph_w * ch * 4) {
+                                        mmap_blit_lcd_clamped(map, stride, fb_w, fb_h, px, py, glyph_w, ch, [bor]rr2.rgba, fg, bg);
+                                    } else if (rr2.kind == pfont::GLYPH_MONO and .len(rr2.mono) >= glyph_w * ch) {
+                                        mmap_blit_glyph_la(map, stride, fb_w, fb_h, px, py, glyph_w, ch, rr2.mono, fg, bg, over_img, row_lattr);
                                     } else {};
                                 };
                             };
@@ -680,8 +765,12 @@ pro[exp] draw_screen_mmap(
         var bpy: int = app::cell_y(br, pr.top, ch);
         var brow_base: int = screen.phys_row(br) * cols;
         var bbmap: grid::BidiRowMap = screen.row_bidi_map(view_off, br);
+        var b_lattr: int = screen.vis_row_line_attr(br);
+        var[mut] b_cols_lim: int = cols;
+        var[mut] b_cell_step: int = cw;
+        if (b_lattr != 0) { b_cols_lim = .max(1, cols / 2); b_cell_step = cw * 2; } else {};
         var[mut] bc: int = 0;
-        loop (bc < cols) {
+        loop (bc < b_cols_lim) {
             var[mut] blc: int = bc;
             if (bbmap.active) { blc = bbmap.vis_to_log[bc]; } else {};
             var[mut] bcell: grid::Cell = screen.cells[brow_base + blc];
@@ -712,8 +801,12 @@ pro[exp] draw_screen_mmap(
         var py: int = app::cell_y(r, pr.top, ch);
         var row_base: int = screen.phys_row(r) * cols;
         var bmap: grid::BidiRowMap = screen.row_bidi_map(view_off, r);
+        var row_lattr: int = screen.vis_row_line_attr(r);
+        var[mut] cols_lim: int = cols;
+        var[mut] cell_step: int = cw;
+        if (row_lattr != 0) { cols_lim = .max(1, cols / 2); cell_step = cw * 2; } else {};
         var[mut] c: int = 0;
-        loop (c < cols) {
+        loop (c < cols_lim) {
             var[mut] lc: int = c;
             if (bmap.active) { lc = bmap.vis_to_log[c]; } else {};
             var[mut] cell: grid::Cell = screen.cells[row_base + lc];

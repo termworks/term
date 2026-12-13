@@ -142,7 +142,7 @@ pro set_tex_clamp(tex: u32, filt: i32): non = {
     return;
 };
 
-fun empty_slot(): GpuSlot = { return { dmabuf_fd = 0 - 1, format = GBM_FORMAT_XRGB8888, stride = 0, mod_hi = 0, mod_lo = 0, mod_valid = false, tex = 0, fbo = 0, kms_fb_id = 0 }; };
+fun empty_slot(): GpuSlot = { return { dmabuf_fd = 0 - 1, format = GBM_FORMAT_XRGB8888, stride = 0, mod_hi = 0, mod_lo = 0, mod_valid = false, tex = 0, fbo = 0, kms_fb_id = 0, sync_h = 0, sync_fd = 0 - 1, sync_pt = 0 }; };
 fun empty_glyph_entry(): GlyphEntry = { return { key = 0, ax = 0, ay = 0, used = false, kind = 0 }; };
 fun empty_kitty_tex(): KittyTex = { return { storage_id = 0, frame_idx = 0, w = 0, h = 0, bpp = 0, generation = 0, last_use = 0, tex = 0 }; };
 fun empty_sized_tex(): SizedTex = { return { key = 0, w = 0, h = 0, last_use = 0, tex = 0, used = false, text = "" }; };
@@ -419,6 +419,95 @@ pro free_slot_val(s[mut, bor]: GpuSlot): non = {
     return;
 };
 
+pro free_slot_syncobjs(g[mut, bor]: GpuRenderer): non = {
+    var[mut] fd: int = g.render_fd;
+    if (fd < 0) { fd = g.drm_fd; } else {};
+    if (g.slot0.sync_fd >= 0) { var _c0: i32 = drmcore::drmClose(to_i32(g.slot0.sync_fd)); g.slot0.sync_fd = 0 - 1; } else {};
+    if (g.slot0.sync_h != 0 and fd >= 0) { var _d0: i32 = drmcore::drmSyncobjDestroy(to_i32(fd), to_u32(g.slot0.sync_h)); } else {};
+    g.slot0.sync_h = 0; g.slot0.sync_pt = 0;
+    if (g.slot1.sync_fd >= 0) { var _c1: i32 = drmcore::drmClose(to_i32(g.slot1.sync_fd)); g.slot1.sync_fd = 0 - 1; } else {};
+    if (g.slot1.sync_h != 0 and fd >= 0) { var _d1: i32 = drmcore::drmSyncobjDestroy(to_i32(fd), to_u32(g.slot1.sync_h)); } else {};
+    g.slot1.sync_h = 0; g.slot1.sync_pt = 0;
+    return;
+};
+
+// Per-slot DRM timeline syncobj helpers for Wayland wp_linux_drm_syncobj_v1 explicit sync.
+pro syncobj_create_one(drm_fd: int): vec[int] = {
+    if (drm_fd < 0 or not dynlib::ensure_drmcore()) { return { 0, 0 - 1 }; } else {};
+    var[mut] out_h: vec[u32] = { 0 };
+    if (drmcore::drmSyncobjCreate(to_i32(drm_fd), 0, [mut, bor]out_h) != 0) {
+        return { 0, 0 - 1 };
+    } else {};
+    var h: u32 = out_h[0];
+    var neg1: i32 = to_i32(0 - 1);
+    var[mut] out_fd: vec[i32] = { neg1 };
+    if (drmcore::drmSyncobjHandleToFD(to_i32(drm_fd), h, [mut, bor]out_fd) != 0) {
+        var _d: i32 = drmcore::drmSyncobjDestroy(to_i32(drm_fd), h);
+        return { 0, 0 - 1 };
+    } else {};
+    return { .widen(h), .widen(out_fd[0]) };
+};
+
+pro[exp] syncobj_init_pair(g[mut, bor]: GpuRenderer): vec[int] = {
+    var[mut] fd: int = g.render_fd;
+    if (fd < 0) { fd = g.drm_fd; } else {};
+    if (not g.ok or fd < 0) { return { 0 - 1, 0 - 1 }; } else {};
+    if (g.slot0.sync_h != 0 and g.slot0.sync_fd >= 0 and g.slot1.sync_h != 0 and g.slot1.sync_fd >= 0) {
+        return { rawfd::adopt_fd(g.slot0.sync_fd), rawfd::adopt_fd(g.slot1.sync_fd) };
+    } else {};
+    var s0: vec[int] = syncobj_create_one(fd);
+    var s1: vec[int] = syncobj_create_one(fd);
+    if (s0[0] == 0 or s0[1] < 0 or s1[0] == 0 or s1[1] < 0) {
+        if (s0[1] >= 0) { var _c0: i32 = drmcore::drmClose(to_i32(s0[1])); } else {};
+        if (s0[0] != 0) { var _d0: i32 = drmcore::drmSyncobjDestroy(to_i32(fd), to_u32(s0[0])); } else {};
+        if (s1[1] >= 0) { var _c1: i32 = drmcore::drmClose(to_i32(s1[1])); } else {};
+        if (s1[0] != 0) { var _d1: i32 = drmcore::drmSyncobjDestroy(to_i32(fd), to_u32(s1[0])); } else {};
+        return { 0 - 1, 0 - 1 };
+    } else {};
+    g.slot0.sync_h = s0[0];
+    g.slot0.sync_fd = s0[1];
+    g.slot0.sync_pt = 0;
+    g.slot1.sync_h = s1[0];
+    g.slot1.sync_fd = s1[1];
+    g.slot1.sync_pt = 0;
+    return { rawfd::adopt_fd(s0[1]), rawfd::adopt_fd(s1[1]) };
+};
+
+pro[exp] syncobj_wait_slot(g[bor]: GpuRenderer, slot: int): bol = {
+    var[mut] fd: int = g.render_fd;
+    if (fd < 0) { fd = g.drm_fd; } else {};
+    if (not g.ok or fd < 0) { return true; } else {};
+    var[mut] h: int = g.slot0.sync_h;
+    var[mut] pt: int = g.slot0.sync_pt;
+    if (slot == 1) { h = g.slot1.sync_h; pt = g.slot1.sync_pt; } else {};
+    if (h == 0 or pt <= 0) { return true; } else {};
+    var[mut] hs: vec[u32] = { to_u32(h) };
+    var pt64: u64 = .narrow(pt) || 0;
+    var[mut] pts: vec[u64] = { pt64 };
+    var rc: i32 = drmcore::drmSyncobjTimelineWait(to_i32(fd), [mut, bor]hs, [mut, bor]pts, 1, 50000000, 1);
+    return rc == 0;
+};
+
+pro[exp] syncobj_signal_acquire(g[mut, bor]: GpuRenderer, slot: int): vec[int] = {
+    var[mut] fd: int = g.render_fd;
+    if (fd < 0) { fd = g.drm_fd; } else {};
+    if (not g.ok or fd < 0) { return { 0, 0 }; } else {};
+    var[mut] h: int = g.slot0.sync_h;
+    var[mut] prev_pt: int = g.slot0.sync_pt;
+    if (slot == 1) { h = g.slot1.sync_h; prev_pt = g.slot1.sync_pt; } else {};
+    if (h == 0) { return { 0, 0 }; } else {};
+    gl::glFinish();
+    var acq_pt: int = prev_pt + 1;
+    var rel_pt: int = prev_pt + 2;
+    var hs: vec[u32] = { to_u32(h) };
+    var pt64: u64 = .narrow(acq_pt) || 0;
+    var[mut] pts: vec[u64] = { pt64 };
+    var rc: i32 = drmcore::drmSyncobjTimelineSignal(to_i32(fd), [bor]hs, [mut, bor]pts, 1);
+    if (rc != 0) { return { 0, 0 }; } else {};
+    if (slot == 1) { g.slot1.sync_pt = rel_pt; } else { g.slot0.sync_pt = rel_pt; };
+    return { acq_pt, rel_pt };
+};
+
 pro free_slot(g[mut, bor]: GpuRenderer, slot_idx: int): non = {
     if (slot_idx == 0) {
         var[mut] s: GpuSlot = g.slot0;
@@ -451,8 +540,19 @@ pro free_slot(g[mut, bor]: GpuRenderer, slot_idx: int): non = {
 };
 
 pro alloc_dmabuf_slot(g[mut, bor]: GpuRenderer, slot_idx: int, w: int, h: int, for_kms: bol): bol = {
+    var[mut] prev_sh: int = g.slot0.sync_h;
+    var[mut] prev_sfd: int = g.slot0.sync_fd;
+    var[mut] prev_spt: int = g.slot0.sync_pt;
+    if (slot_idx == 1) {
+        prev_sh = g.slot1.sync_h;
+        prev_sfd = g.slot1.sync_fd;
+        prev_spt = g.slot1.sync_pt;
+    } else {};
     free_slot(g, slot_idx);
     var[mut] s: GpuSlot = empty_slot();
+    s.sync_h = prev_sh;
+    s.sync_fd = prev_sfd;
+    s.sync_pt = prev_spt;
     var[mut] keep_bo: opt[gbm::GbmBo] = nil;
     var[mut] chosen_fmt: int = GBM_FORMAT_ARGB8888;
     var[mut] have_bo: bol = false;

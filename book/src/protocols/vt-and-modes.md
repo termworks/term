@@ -78,6 +78,9 @@ All modes below support `DECRQM` (`CSI ? Ps $ p`), replying with `CSI ? Ps ; Pm 
 - **`DECRQCRA`** (`CSI Pid ; Pp ; Pt ; Pl ; Pb ; Pr * y`) — Request checksum of rectangular area.
 - **`DECSACE`** (`CSI Ps * x`) — Select attribute change extent (stream vs rectangle).
 - **`DECSCA`** (`CSI Ps " q`) — Select character protection attribute (used with `DECSED` `CSI ? Ps J` and `DECSEL` `CSI ? Ps K`).
+- **`DECRQDE`** (`CSI " v`) — Request Displayed Extent; replies `CSI Ph ; Pw ; 1 ; 1 ; 1 " w`.
+- **`DECDWL` / `DECDHL` / `DECSWL`** (`ESC # 3` double-height top, `ESC # 4` double-height bottom, `ESC # 5` single-width, `ESC # 6` double-width): Per-row line attributes stored with zero cell-stride increase, automatically clamping cursor/wrap to `cols / 2`, surviving scrollback, and rendered at 2× horizontal/vertical scale on both GPU (GLES3) and CPU/SHM fallback.
+- **Multi-line VT fast-path scanner (`src/core/screen/vt.fol`)**: Hoisted batch scanner that processes printable ASCII runs, `\r`/`\n` (including inline scroll), and `CSI ... m` SGR codes without returning to per-byte VT dispatch.
 
 ## Kitty Extensions
 

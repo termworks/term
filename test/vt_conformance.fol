@@ -348,5 +348,169 @@ pro[] run_vt_conformance_tests(): int = {
     } else {};
     bad = bad + expect_true("kms SCM_RIGHTS PTY FD handoff delivers child output cleanly", handoff_ok);
 
+    // --- v0.8 Phase 1: DECDWL/DECDHL/DECSWL, DECRQDE, VT420 stragglers & fast ASCII+SGR batch ---
+    var[mut] dw: grid::Screen = grid::new_screen(20, 6, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    vtc_feed([mut, bor]dw, esc + "#6WIDE_LINE\r\n" + esc + "#3TOP_HALF\r\n" + esc + "#4BOT_HALF\r\n" + esc + "#5NORMAL");
+    bad = bad + expect_true(
+        "v0.8 phase1B DECDWL/DECDHL/DECSWL sets per-row line attributes",
+        dw.vis_row_line_attr(0) == grid::LINE_ATTR_DECDWL
+        and dw.vis_row_line_attr(1) == grid::LINE_ATTR_DECDHL_TOP
+        and dw.vis_row_line_attr(2) == grid::LINE_ATTR_DECDHL_BOT
+        and dw.vis_row_line_attr(3) == grid::LINE_ATTR_NORMAL
+    );
+    // Double-width line clamps cursor to cols/2 - 1 (9) and wraps at cols/2 (10)
+    var[mut] dw2: grid::Screen = grid::new_screen(12, 4, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    vtc_feed([mut, bor]dw2, esc + "[1;10H" + esc + "#6");
+    var clamped_ok: bol = dw2.cur_col == 5;
+    vtc_feed([mut, bor]dw2, "\rABCDEFG");
+    bad = bad + expect_true(
+        "v0.8 phase1B DECDWL clamps cursor to cols/2-1 and wraps at half width",
+        clamped_ok and dw2.cur_row == 1 and dw2.cur_col == 1 and dw2.cell_at(0, 1).cp == 71
+    );
+    // Line attribute survives scrollback
+    var[mut] dwsb: grid::Screen = grid::new_screen(12, 3, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    vtc_feed([mut, bor]dwsb, esc + "#6HEADER\r\nL2\r\nL3\r\nL4");
+    bad = bad + expect_true(
+        "v0.8 phase1B DECDWL line attribute survives scrollback",
+        dwsb.sb_rows == 1 and dwsb.sb_line_attr_at(0) == grid::LINE_ATTR_DECDWL
+    );
+    // DECRQDE (CSI " v) + DECBI/DECFI + DECIC/DECDC + DECSCA/DECSED/DECSEL + DECST8C
+    var[mut] vt4: grid::Screen = grid::new_screen(80, 24, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    vtc_feed([mut, bor]vt4, esc + "[\"v");
+    var de_rep: str = vtc_replies_str([mut, bor]vt4);
+    bad = bad + expect_true(
+        "v0.8 phase1C DECRQDE reports displayed extent 24;80;1;1;1\"w",
+        std::strn::contains(de_rep, "[24;80;1;1;1\"w")
+    );
+    var[mut] v4e: grid::Screen = grid::new_screen(10, 4, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    vtc_feed([mut, bor]v4e, "AB" + esc + "[1\"qCD" + esc + "[2\"qEF" + esc + "[1;1H" + esc + "[?2K");
+    bad = bad + expect_true(
+        "v0.8 phase1C DECSCA + DECSEL preserves protected CD while erasing AB and EF",
+        v4e.cell_at(0, 0).cp == 32 and v4e.cell_at(2, 0).cp == 67 and v4e.cell_at(3, 0).cp == 68 and v4e.cell_at(4, 0).cp == 32
+    );
+    var[mut] v4c: grid::Screen = grid::new_screen(10, 3, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    vtc_feed([mut, bor]v4c, "0123456789\r\nABCDEFGHIJ\r\n" + esc + "[1;3H" + esc + "[2'}" + esc + "[1;4H" + esc + "[1'~" + esc + "[?5W");
+    bad = bad + expect_true(
+        "v0.8 phase1C DECIC/DECDC shifts columns across scroll region and DECST8C resets tab stops",
+        v4c.cell_at(0, 0).cp == 48 and v4c.cell_at(2, 0).cp == 32 and v4c.cell_at(3, 0).cp == 50 and v4c.cell_at(3, 1).cp == 67 and v4c.tab_stops[8] == 1
+    );
+    // Multi-line batch ASCII + SGR parity test
+    var[mut] fb_s: grid::Screen = grid::new_screen(40, 8, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    var[mut] batch_payload: str = "";
+    var[mut] bi: int = 0;
+    loop (bi < 20) {
+        batch_payload = batch_payload + esc + "[38;2;122;162;247mL" + std::fmt::int_to_str(bi) + esc + "[0m payload_ok\r\n";
+        bi = bi + 1;
+    };
+    vtc_feed([mut, bor]fb_s, batch_payload);
+    bad = bad + expect_true(
+        "v0.8 phase1A multi-line ASCII+SGR batch scanner produces exact scrollback & colors",
+        fb_s.sb_rows >= 12 and fb_s.cell_at(0, 6).cp == 76 and fb_s.cell_at(0, 6).fg == 0x7aa2f7 and fb_s.cell_at(4, 6).cp == 112
+    );
+
+    // --- v0.8 Phase 2: term.font.subpixel & daemon IPC new-window / focus-window ---
+    var lua_sp_rgb: config::LoadResult = config::apply_lua_validated(app::default_config(), "local term = require('term')\nterm.font.subpixel = 'rgb'\n", "init.lua", "/tmp", true);
+    var lua_sp_bgr: config::LoadResult = config::apply_lua_validated(app::default_config(), "local term = require('term')\nterm.font.subpixel = 'bgr'\n", "init.lua", "/tmp", true);
+    var lua_sp_none: config::LoadResult = config::apply_lua_validated(app::default_config(), "local term = require('term')\nterm.font.subpixel = 'none'\n", "init.lua", "/tmp", true);
+    bad = bad + expect_true(
+        "v0.8 phase2A term.font.subpixel parses none/rgb/bgr cleanly",
+        (not lua_sp_rgb.had_errors) and lua_sp_rgb.cfg.vis.font_antialias == app::AA_LCD
+        and (not lua_sp_bgr.had_errors) and lua_sp_bgr.cfg.vis.font_antialias == app::AA_LCD_BGR
+        and (not lua_sp_none.had_errors) and lua_sp_none.cfg.vis.font_antialias == app::AA_GRAYSCALE
+    );
+    var nw_req: ipc::IpcRequest = ipc::parse_ipc_request("{\"v\":1,\"cmd\":\"new-window\",\"match\":\"\",\"args\":{\"cwd\":\"/tmp\",\"title\":\"daemon-w2\"}}");
+    var fw_req: ipc::IpcRequest = ipc::parse_ipc_request("{\"v\":1,\"cmd\":\"focus-window\",\"match\":\"id:2\",\"args\":{}}");
+    bad = bad + expect_true(
+        "v0.8 phase2B IPC parses new-window and focus-window daemon requests",
+        nw_req.ok and nw_req.cmd == "new-window" and fw_req.ok and fw_req.cmd == "focus-window" and fw_req.match_expr == "id:2"
+    );
+
+    // --- v0.8 Phase 3: Explicit sync, FIFO, content-type, toplevel icon & wl_touch ---
+    var sp_b: vec[int] = wayland::encode_syncobj_point_body(12, 0, 5);
+    var fg_b: vec[int] = wayland::encode_fifo_get_body(19, 3);
+    var ct_b: vec[int] = wayland::encode_content_type_body(wayland::CONTENT_TYPE_VIDEO);
+    var ic32: vec[int] = wayland::build_default_term_icon_32();
+    bad = bad + expect_true(
+        "v0.8 phase3A/C explicit sync, fifo, content_type wire bodies & 32x32 icon build cleanly",
+        .len(sp_b) == 12 and sp_b[0] == 12 and sp_b[8] == 5
+        and .len(fg_b) == 8 and fg_b[0] == 19 and fg_b[4] == 3
+        and .len(ct_b) == 4 and ct_b[0] == 2
+        and .len(ic32) == 1024 and ic32[0] == 0 and ic32[16 * 32 + 16] != 0
+    );
+    bad = bad + expect_true(
+        "v0.8 phase3B wl_touch & gesture lifecycle event constants are distinct",
+        wayland::EV_TOUCH_DOWN == 12 and wayland::EV_TOUCH_UP == 13 and wayland::EV_TOUCH_MOTION == 14
+        and wayland::EV_GESTURE_PINCH_BEGIN == 17 and wayland::EV_GESTURE_SWIPE_END == 20
+    );
+
+    // --- v0.8 Phase 4: KMS pointer & multi-monitor config + Phase 5 shader gate ---
+    var lua_kms: config::LoadResult = config::apply_lua_validated(
+        app::default_config(),
+        "local term = require('term')\nterm.kms.pointer_speed = 1.5\nterm.kms.prefer_external = true\nterm.shaders.allow_osc_layer_shaders = false\n",
+        "init.lua", "/tmp", true
+    );
+    bad = bad + expect_true(
+        "v0.8 phase4 term.kms.{pointer_speed, prefer_external} and term.shaders.allow_osc_layer_shaders parse cleanly",
+        (not lua_kms.had_errors) and lua_kms.cfg.instance.kms_pointer_speed == 150
+        and lua_kms.cfg.instance.kms_prefer_external and (not lua_kms.cfg.instance.allow_osc_layer_shaders)
+    );
+
+    // --- v0.8 Phase 5A: Unified OSC 44300 v2 (polyline, polygon, SVG path, chart + push) ---
+    var[mut] v5: grid::Screen = grid::new_screen(80, 24, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    vtc_feed([mut, bor]v5, esc + "]44000;ask" + st + esc + "]44300;ask" + st + esc + "]44205;ask" + st);
+    var cap_rep: str = vtc_replies_str([mut, bor]v5);
+    bad = bad + expect_true(
+        "v0.8 phase5 capability query reports 44205:1 and 44300:2 plus 44300/44205 have replies",
+        std::strn::contains(cap_rep, "44205:1")
+        and std::strn::contains(cap_rep, "44300:2")
+        and std::strn::contains(cap_rep, "44300;have;2;")
+        and std::strn::contains(cap_rep, "44205;have;1;")
+    );
+    vtc_feed([mut, bor]v5,
+        esc + "]44300;polyline;id=pl1;unit=px;pts=10,10,60,30,110,10;stroke=#7aa2f7;sw=3;join=round;cap=round" + st
+        + esc + "]44300;polygon;id=pg1;unit=px;pts=20,20,80,20,90,70,50,90,10,60;fill=#9ece6a;fa=80;stroke=#e0af68;sw=2" + st
+        + esc + "]44300;path;id=svg1;unit=px;d=M 10 80 Q 60 10 110 80 C 140 120 180 20 210 80 Z;fill=#bb9af7;fa=60;stroke=#7dcfff;sw=2" + st
+        + esc + "]44300;chart;id=cpu;kind=area;x=2;y=2;w=30;h=8;data=10,25,40,35,60;min=0;max=100;color=#7aa2f7;fill=#7aa2f7;fa=35;grid=1;smooth=1;max_pts=5" + st
+        + esc + "]44300;push;id=cpu;v=85" + st
+        + esc + "]44300;push;id=cpu;v=92" + st
+        + esc + "]44300;chart;id=g1;kind=gauge;x=35;y=2;w=12;h=6;data=75;min=0;max=100;color=#9ece6a" + st
+        + esc + "]44300;chart;id=b1;kind=bar;x=2;y=12;w=20;h=6;data=3,7,5,9,4;color=#f7768e" + st
+    );
+    var m_pl: grid::CanvasMesh = v5.build_vector_mesh_by_id("pl1", 0, 0, 10, 20, 0.0, 0.0, 100);
+    var m_pg: grid::CanvasMesh = v5.build_vector_mesh_by_id("pg1", 0, 0, 10, 20, 0.0, 0.0, 100);
+    var m_svg: grid::CanvasMesh = v5.build_vector_mesh_by_id("svg1", 0, 0, 10, 20, 0.0, 0.0, 100);
+    var m_cpu: grid::CanvasMesh = v5.build_vector_mesh_by_id("cpu", 0, 0, 10, 20, 0.0, 0.0, 100);
+    var m_g1: grid::CanvasMesh = v5.build_vector_mesh_by_id("g1", 0, 0, 10, 20, 0.0, 0.0, 100);
+    var m_b1: grid::CanvasMesh = v5.build_vector_mesh_by_id("b1", 0, 0, 10, 20, 0.0, 0.0, 100);
+    var subs_t: vec[grid::CanvasSubpath] = grid::parse_svg_path_subpaths("M 0 0 Q 50 100 100 0 C 120 40 160 40 200 0 Z");
+    bad = bad + expect_true(
+        "v0.8 phase5A OSC 44300 v2 polyline/polygon/path/chart meshes & push ring buffer work",
+        m_pl.vert_count >= 12 and m_pg.vert_count >= 15 and m_svg.vert_count >= 30
+        and m_cpu.vert_count >= 30 and m_g1.vert_count >= 30 and m_b1.vert_count >= 30
+        and .len(subs_t) == 1 and subs_t[0].closed and .len(subs_t[0].xs) >= 10
+        and v5.chart_series_len("cpu") == 5
+        and v5.chart_series_at("cpu", 0) > 39.0 and v5.chart_series_at("cpu", 4) > 91.0
+    );
+
+    // --- v0.8 Phase 5B: OSC 44205 per-layer GLSL shaders (set, uniform, del, free cleanup) ---
+    var sh_b64: str = osc::base64_encode("void mainImage(out vec4 fragColor, in vec2 fragCoord){fragColor=texture(iChannel0,fragCoord/iResolution.xy);}");
+    vtc_feed([mut, bor]v5,
+        esc + "]44200;alloc;name=fx" + st
+        + esc + "]44205;set;layer=fx;src=" + sh_b64 + ";animate=1;u0=0.75" + st
+    );
+    var k_after_set: str = v5.layer_shader_key(1);
+    var u0_after_set: flt = v5.layer_shader_u0(1);
+    var anim_on: bol = v5.has_active_layer_anims();
+    vtc_feed([mut, bor]v5, esc + "]44205;uniform;layer=fx;u0=0.25;animate=0" + st);
+    var u0_after_u: flt = v5.layer_shader_u0(1);
+    var anim_off: bol = v5.has_active_layer_anims();
+    vtc_feed([mut, bor]v5, esc + "]44200;free;layer=fx" + st);
+    var k_after_free: str = v5.layer_shader_key(1);
+    bad = bad + expect_true(
+        "v0.8 phase5B OSC 44205 set/uniform/animate and automatic cleanup on OSC 44200;free",
+        .len(k_after_set) > 0 and u0_after_set > 0.70 and anim_on
+        and u0_after_u < 0.30 and (not anim_off) and .len(k_after_free) == 0
+    );
+
     return bad;
 };

@@ -1,0 +1,328 @@
+// Phase 5A dynamic triangle mesh pass (OSC 44300 v2) and Phase 5B per-layer GLSL shaders (OSC 44205).
+
+con GL_TRIANGLES: u32 = 0x0004;
+con GL_INT: u32 = 0x1404;
+con LAYER_SHADER_CACHE_CAP: int = 8;
+
+typ LayerShaderEntry: rec = {
+    key: str,
+    prog: u32,
+    failed: bol,
+    last_use: int,
+    u_res: i32,
+    u_time: i32,
+    u_channel0: i32,
+    u_user: i32,
+    u_flip: i32,
+};
+
+fun mesh_vs_src(): str = {
+    var[mut] s: str = "#version 300 es\nprecision highp float;\n";
+    s = s + "layout(location=0) in ivec4 a_v;\n";
+    s = s + "uniform vec2 u_mesh_fb;\nuniform float u_mesh_flip;\nuniform float u_mesh_scroll;\n";
+    s = s + "out vec4 v_col;\nvoid main() {\n";
+    s = s + "  vec2 px = vec2(float(a_v.x) * 0.0625, float(a_v.y) * 0.0625 + u_mesh_scroll);\n";
+    s = s + "  float nx = (px.x / u_mesh_fb.x) * 2.0 - 1.0;\n";
+    s = s + "  float ny = ((px.y / u_mesh_fb.y) * 2.0 - 1.0) * u_mesh_flip;\n";
+    s = s + "  gl_Position = vec4(nx, ny, 0.0, 1.0);\n";
+    s = s + "  uint c = uint(a_v.z);\n";
+    s = s + "  v_col = vec4(float(c & 255u), float((c >> 8u) & 255u), float((c >> 16u) & 255u), float((c >> 24u) & 255u)) / 255.0;\n";
+    s = s + "}\n";
+    return s;
+};
+
+fun mesh_fs_src(): str = {
+    return "#version 300 es\nprecision highp float;\nin vec4 v_col;\nout vec4 fragColor;\nvoid main() {\n  fragColor = vec4(v_col.rgb * v_col.a, v_col.a);\n}\n";
+};
+
+pro ensure_mesh_prog(g[mut, bor]: GpuRenderer): bol = {
+    if (g.ext.mesh_prog == 0) {
+        g.ext.mesh_prog = build_program(mesh_vs_src(), mesh_fs_src(), "canvas_mesh");
+        if (g.ext.mesh_prog == 0) { return false; } else {};
+        g.ext.u_mesh_fb = get_uloc(g.ext.mesh_prog, "u_mesh_fb");
+        g.ext.u_mesh_flip = get_uloc(g.ext.mesh_prog, "u_mesh_flip");
+        g.ext.u_mesh_scroll = get_uloc(g.ext.mesh_prog, "u_mesh_scroll");
+    } else {};
+    if (g.ext.mesh_vao == 0) {
+        g.ext.mesh_vao = gen_one_vao();
+        g.ext.mesh_vbo = gen_one_buf();
+        gl::glBindVertexArray(g.ext.mesh_vao);
+        gl::glBindBuffer(GL_ARRAY_BUFFER, g.ext.mesh_vbo);
+        gl::glEnableVertexAttribArray(0);
+        gl::glVertexAttribIPointer(0, 4, GL_INT, 16, 0);
+        gl::glBindVertexArray(0);
+    } else {};
+    return g.ext.mesh_prog != 0 and g.ext.mesh_vao != 0;
+};
+
+fun pack_rgba_u32(r: flt, g: flt, b: flt, a: flt): int = {
+    var ri: int = clamp_i(.flt_to_int(r * 255.0 + 0.5), 0, 255);
+    var gi: int = clamp_i(.flt_to_int(g * 255.0 + 0.5), 0, 255);
+    var bi: int = clamp_i(.flt_to_int(b * 255.0 + 0.5), 0, 255);
+    var ai: int = clamp_i(.flt_to_int(a * 255.0 + 0.5), 0, 255);
+    return ri + .shl(gi, 8) + .shl(bi, 16) + .shl(ai, 24);
+};
+
+// Render an OSC 44300 v2 triangle mesh (verts interleaved: x_px, y_px, r, g, b, a).
+pro[exp] draw_canvas_mesh(
+    g[mut, bor]: GpuRenderer,
+    verts[bor]: vec[flt],
+    vert_count: int,
+    pinned: bol,
+    has_clip: bol,
+    clip_x: int,
+    clip_y: int,
+    clip_w: int,
+    clip_h: int,
+): non = {
+    if (not g.ok or vert_count < 3 or .len(verts) < vert_count * 6) { return; } else {};
+    if (not ensure_mesh_prog(g)) { return; } else {};
+    var[mut] staging: vec[u8] = {};
+    var[mut] i: int = 0;
+    loop (i < vert_count) {
+        var o: int = i * 6;
+        var xfp: int = .flt_to_int(verts[o] * 16.0);
+        var yfp: int = .flt_to_int(verts[o + 1] * 16.0);
+        var col: int = pack_rgba_u32(verts[o + 2], verts[o + 3], verts[o + 4], verts[o + 5]);
+        push_le32([mut, bor]staging, xfp);
+        push_le32([mut, bor]staging, yfp);
+        push_le32([mut, bor]staging, col);
+        push_le32([mut, bor]staging, 0);
+        i = i + 1;
+    };
+    var byte_len: int = vert_count * 16;
+    gl::glBindBuffer(GL_ARRAY_BUFFER, g.ext.mesh_vbo);
+    if (vert_count > g.ext.mesh_vbo_cap) {
+        var[mut] ncap: int = .max(256, g.ext.mesh_vbo_cap * 2);
+        loop (ncap < vert_count) { ncap = ncap * 2; };
+        g.ext.mesh_vbo_cap = ncap;
+        var zbuf: vec[u8] = zero_bytes(ncap * 16);
+        gl::glBufferData(GL_ARRAY_BUFFER, ncap * 16, [bor]zbuf, GL_DYNAMIC_DRAW);
+    } else {};
+    gl::glBufferSubData(GL_ARRAY_BUFFER, 0, byte_len, [bor]staging);
+
+    var[mut] sc_y: flt = 0.0;
+    if (not pinned) { sc_y = g.ext.scroll_px_y; } else {};
+    var used_sc: bol = apply_clip_scissor([bor]g, has_clip, clip_x, clip_y, clip_w, clip_h, false, 0);
+    gl::glEnable(GL_BLEND);
+    gl::glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    gl::glUseProgram(g.ext.mesh_prog);
+    gl::glUniform2f(g.ext.u_mesh_fb, i_to_f32(g.width), i_to_f32(g.height));
+    gl::glUniform1f(g.ext.u_mesh_flip, effective_flip_y(g));
+    gl::glUniform1f(g.ext.u_mesh_scroll, to_f32(sc_y));
+    gl::glBindVertexArray(g.ext.mesh_vao);
+    gl::glDrawArrays(GL_TRIANGLES, 0, to_i32(vert_count));
+    if (used_sc) { gl::glDisable(GL_SCISSOR_TEST); } else {};
+    gl::glDisable(GL_BLEND);
+    return;
+};
+
+// --- Phase 5B: OSC 44205 Per-Layer Custom GLSL Fragment Shaders ---
+
+fun layer_fx_vs_src(): str = {
+    var[mut] s: str = "#version 300 es\nprecision highp float;\n";
+    s = s + "uniform float u_lfx_flip;\nout vec2 v_uv;\nvoid main() {\n";
+    s = s + "  vec2 c = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));\n";
+    s = s + "  float nx = c.x * 2.0 - 1.0;\n";
+    s = s + "  float ny = (c.y * 2.0 - 1.0) * u_lfx_flip;\n";
+    s = s + "  gl_Position = vec4(nx, ny, 0.0, 1.0);\n";
+    s = s + "  v_uv = vec2(c.x, 1.0 - c.y);\n}\n";
+    return s;
+};
+
+fun layer_fx_fs_header(): str = {
+    var[mut] s: str = "#version 300 es\nprecision highp float;\nin vec2 v_uv;\nout vec4 _lfx_out;\n";
+    s = s + "uniform vec3 iResolution;\nuniform float iTime;\nuniform sampler2D iChannel0;\nuniform vec4 iUser;\n";
+    return s;
+};
+
+fun layer_fx_fs_footer(): str = {
+    return "\nvoid main() {\n  vec4 fc = vec4(0.0);\n  mainImage(fc, v_uv * iResolution.xy);\n  _lfx_out = fc;\n}\n";
+};
+
+fun layer_fx_passthrough_body(): str = {
+    return "void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n  fragColor = texture(iChannel0, fragCoord / iResolution.xy);\n}\n";
+};
+
+pro ensure_layer_fx_passthrough(g[mut, bor]: GpuRenderer): bol = {
+    if (g.ext.layer_fx_pass_prog != 0) { return true; } else {};
+    var fs: str = layer_fx_fs_header() + layer_fx_passthrough_body() + layer_fx_fs_footer();
+    var p: u32 = build_program(layer_fx_vs_src(), fs, "layer_fx_passthrough");
+    if (p == 0) { return false; } else {};
+    g.ext.layer_fx_pass_prog = p;
+    g.ext.u_lfx_pass_tex = get_uloc(p, "iChannel0");
+    g.ext.u_lfx_pass_flip = get_uloc(p, "u_lfx_flip");
+    g.ext.u_lfx_pass_res = get_uloc(p, "iResolution");
+    return true;
+};
+
+pro compile_layer_shader_entry(key: str, src: str, path: str, clock: int): LayerShaderEntry = {
+    var neg1: i32 = to_i32(0 - 1);
+    var[mut] raw: str = src;
+    if (.len(raw) == 0 and .len(path) > 0) {
+        raw = resolve_builtin_shader_src(path);
+        if (.len(raw) == 0 and .file_exists(path)) {
+            raw = std::fs::read_file(path);
+        } else {};
+    } else {};
+    if (.len(raw) == 0 or .len(raw) > MAX_SHADER_FILE_BYTES) {
+        return { key = key, prog = 0, failed = true, last_use = clock, u_res = neg1, u_time = neg1, u_channel0 = neg1, u_user = neg1, u_flip = neg1 };
+    } else {};
+    var wrapped: str = layer_fx_fs_header() + strip_version_line(raw) + layer_fx_fs_footer();
+    var prog: u32 = build_program(layer_fx_vs_src(), wrapped, "osc44205");
+    if (prog == 0) {
+        return { key = key, prog = 0, failed = true, last_use = clock, u_res = neg1, u_time = neg1, u_channel0 = neg1, u_user = neg1, u_flip = neg1 };
+    } else {};
+    return {
+        key = key, prog = prog, failed = false, last_use = clock,
+        u_res = get_uloc(prog, "iResolution"),
+        u_time = get_uloc(prog, "iTime"),
+        u_channel0 = get_uloc(prog, "iChannel0"),
+        u_user = get_uloc(prog, "iUser"),
+        u_flip = get_uloc(prog, "u_lfx_flip"),
+    };
+};
+
+pro lookup_or_compile_layer_shader(g[mut, bor]: GpuRenderer, key: str, src: str, path: str): int = {
+    g.ext.layer_shader_clock = g.ext.layer_shader_clock + 1;
+    var clk: int = g.ext.layer_shader_clock;
+    var n: int = .len(g.ext.layer_shaders);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (g.ext.layer_shaders[i].key == key) {
+            var[mut] e: LayerShaderEntry = g.ext.layer_shaders[i];
+            e.last_use = clk;
+            g.ext.layer_shaders[i] = e;
+            return i;
+        } else {};
+        i = i + 1;
+    };
+    var entry: LayerShaderEntry = compile_layer_shader_entry(key, src, path, clk);
+    if (n < LAYER_SHADER_CACHE_CAP) {
+        g.ext.layer_shaders.push(entry);
+        return n;
+    } else {};
+    // Evict least-recently-used slot.
+    var[mut] vic: int = 0;
+    var[mut] min_use: int = g.ext.layer_shaders[0].last_use;
+    i = 1;
+    loop (i < n) {
+        if (g.ext.layer_shaders[i].last_use < min_use) {
+            min_use = g.ext.layer_shaders[i].last_use;
+            vic = i;
+        } else {};
+        i = i + 1;
+    };
+    if (g.ext.layer_shaders[vic].prog != 0) {
+        gl::glDeleteProgram(g.ext.layer_shaders[vic].prog);
+    } else {};
+    g.ext.layer_shaders[vic] = entry;
+    return vic;
+};
+
+pro free_layer_fx_fbo(g[mut, bor]: GpuRenderer): non = {
+    if (g.ext.layer_fx_fbo != 0) { del_one_fbo(g.ext.layer_fx_fbo); g.ext.layer_fx_fbo = 0; } else {};
+    if (g.ext.layer_fx_tex != 0) { del_one_tex(g.ext.layer_fx_tex); g.ext.layer_fx_tex = 0; } else {};
+    g.ext.layer_fx_w = 0;
+    g.ext.layer_fx_h = 0;
+    return;
+};
+
+pro free_layer_fx_and_mesh(g[mut, bor]: GpuRenderer): non = {
+    free_layer_fx_fbo(g);
+    if (g.ext.mesh_vbo != 0) { del_one_buf(g.ext.mesh_vbo); g.ext.mesh_vbo = 0; } else {};
+    if (g.ext.mesh_vao != 0) { del_one_vao(g.ext.mesh_vao); g.ext.mesh_vao = 0; } else {};
+    if (g.ext.mesh_prog != 0) { gl::glDeleteProgram(g.ext.mesh_prog); g.ext.mesh_prog = 0; } else {};
+    g.ext.mesh_vbo_cap = 0;
+    if (g.ext.layer_fx_pass_prog != 0) { gl::glDeleteProgram(g.ext.layer_fx_pass_prog); g.ext.layer_fx_pass_prog = 0; } else {};
+    var[mut] i: int = 0;
+    loop (i < .len(g.ext.layer_shaders)) {
+        if (g.ext.layer_shaders[i].prog != 0) { gl::glDeleteProgram(g.ext.layer_shaders[i].prog); } else {};
+        i = i + 1;
+    };
+    g.ext.layer_shaders = {};
+    return;
+};
+
+// Redirect subsequent layer draw calls into the offscreen transparent layer FX FBO.
+pro[exp] begin_layer_fx(g[mut, bor]: GpuRenderer): bol = {
+    if (not g.ok or g.width < 1 or g.height < 1) { return false; } else {};
+    if (g.ext.layer_fx_fbo == 0 or g.ext.layer_fx_w != g.width or g.ext.layer_fx_h != g.height) {
+        free_layer_fx_fbo(g);
+        var pair: vec[u32] = alloc_rgba_fbo(g.width, g.height);
+        if (pair[0] == 0 or pair[1] == 0) { return false; } else {};
+        g.ext.layer_fx_fbo = pair[0];
+        g.ext.layer_fx_tex = pair[1];
+        g.ext.layer_fx_w = g.width;
+        g.ext.layer_fx_h = g.height;
+    } else {};
+    gl::glBindFramebuffer(GL_FRAMEBUFFER, g.ext.layer_fx_fbo);
+    gl::glViewport(0, 0, to_i32(g.width), to_i32(g.height));
+    gl::glDisable(GL_SCISSOR_TEST);
+    gl::glClearColor(to_f32(0.0), to_f32(0.0), to_f32(0.0), to_f32(0.0));
+    gl::glClear(GL_COLOR_BUFFER_BIT);
+    g.ext.in_layer_fx = true;
+    return true;
+};
+
+// Composite the offscreen layer texture back onto the active framebuffer through the OSC 44205 shader.
+pro[exp] end_layer_fx(
+    g[mut, bor]: GpuRenderer,
+    slot: int,
+    key: str,
+    src: str,
+    path: str,
+    u0: flt,
+    u1: flt,
+    u2: flt,
+    u3: flt,
+    blend: int,
+    has_clip: bol,
+    clip_x: int,
+    clip_y: int,
+    clip_w: int,
+    clip_h: int,
+): non = {
+    g.ext.in_layer_fx = false;
+    var[mut] dst_fbo: u32 = slot_fbo(g, slot);
+    if (.len(g.shaders) > 0 and g.fbo_scene != 0) { dst_fbo = g.fbo_scene; } else {};
+    gl::glBindFramebuffer(GL_FRAMEBUFFER, dst_fbo);
+    gl::glViewport(0, 0, to_i32(g.width), to_i32(g.height));
+    if (g.ext.layer_fx_tex == 0) { return; } else {};
+
+    var idx: int = lookup_or_compile_layer_shader(g, key, src, path);
+    var entry: LayerShaderEntry = g.ext.layer_shaders[idx];
+    var now_ms: int = std::time::now_ms();
+    if (g.ext.layer_shader_start_ms == 0) { g.ext.layer_shader_start_ms = now_ms; } else {};
+    var itime: f32 = to_f32(.int_to_flt(now_ms - g.ext.layer_shader_start_ms) / 1000.0);
+
+    var used_sc: bol = apply_clip_scissor([bor]g, has_clip, clip_x, clip_y, clip_w, clip_h, false, 0);
+    gl::glEnable(GL_BLEND);
+    set_layer_blend_func(blend);
+    if (not entry.failed and entry.prog != 0) {
+        gl::glUseProgram(entry.prog);
+        if (entry.u_res >= 0) { gl::glUniform3f(entry.u_res, i_to_f32(g.width), i_to_f32(g.height), to_f32(1.0)); } else {};
+        if (entry.u_time >= 0) { gl::glUniform1f(entry.u_time, itime); } else {};
+        if (entry.u_channel0 >= 0) { gl::glUniform1i(entry.u_channel0, 0); } else {};
+        if (entry.u_user >= 0) { gl::glUniform4f(entry.u_user, to_f32(u0), to_f32(u1), to_f32(u2), to_f32(u3)); } else {};
+        if (entry.u_flip >= 0) { gl::glUniform1f(entry.u_flip, effective_flip_y(g)); } else {};
+    } else {
+        if (not ensure_layer_fx_passthrough(g)) {
+            if (used_sc) { gl::glDisable(GL_SCISSOR_TEST); } else {};
+            gl::glDisable(GL_BLEND);
+            return;
+        } else {};
+        gl::glUseProgram(g.ext.layer_fx_pass_prog);
+        if (g.ext.u_lfx_pass_res >= 0) { gl::glUniform3f(g.ext.u_lfx_pass_res, i_to_f32(g.width), i_to_f32(g.height), to_f32(1.0)); } else {};
+        if (g.ext.u_lfx_pass_tex >= 0) { gl::glUniform1i(g.ext.u_lfx_pass_tex, 0); } else {};
+        if (g.ext.u_lfx_pass_flip >= 0) { gl::glUniform1f(g.ext.u_lfx_pass_flip, effective_flip_y(g)); } else {};
+    };
+    gl::glActiveTexture(GL_TEXTURE0);
+    gl::glBindTexture(GL_TEXTURE_2D, g.ext.layer_fx_tex);
+    gl::glBindVertexArray(g.img_vao);
+    gl::glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    if (used_sc) { gl::glDisable(GL_SCISSOR_TEST); } else {};
+    gl::glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    gl::glDisable(GL_BLEND);
+    return;
+};

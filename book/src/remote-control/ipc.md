@@ -87,4 +87,21 @@ term @ load-config
 
 # Capture a live GPU/SHM PNG screenshot of the window
 term @ screenshot /tmp/term.png
+
+# Multi-window daemon IPC (when running `term --daemon` or `--single-instance`)
+term @ new-window --cwd /tmp --title "build"
+term @ ls
+term @ focus-window --match "title:build"
+term @ send-text --match "id:2" 'echo hello\n'
+term @ get-text --match "id:2" --extent screen
+term @ close-window --match "id:2"
+```
+
+### Subpixel LCD Text Configuration
+
+For crisp horizontal subpixel antialiasing on non-HiDPI RGB or BGR LCD displays, set `term.font.subpixel` in `init.lua` (alias of `term.font.antialias`):
+
+```lua
+local term = require("term")
+term.font.subpixel = "rgb"   -- "none" | "rgb" | "bgr"
 ```

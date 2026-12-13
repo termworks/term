@@ -212,6 +212,99 @@ pro (WaylandCtx[mut, bor])handle_ipc_fd(
     return true;
 };
 
+pro (WaylandCtx[mut, bor])handle_ipc_fd_daemon(
+    fd: int,
+    primary_alive: bol,
+    cur_master: int,
+    cur_child: int,
+    cfg: app::Config,
+    pcfg: app::Config,
+    base_font_size: int,
+    base_opacity: int,
+    gpu[mut, bor]: pgpu::GpuRenderer,
+    face[mut, bor]: pfont::FontFace,
+    db[mut, bor]: dbus::DbusClient,
+    extra_wins[mut, bor]: vec[WindowSlot],
+    next_win_id[mut, bor]: int,
+): bol = {
+    var now: int = std::time::now_ms();
+    if (self.ipc_srv.listen_fd >= 0 and fd == self.ipc_srv.listen_fd) {
+        var[mut] tries: int = 0;
+        loop (tries < 8) {
+            var cfd: int = std::unix::accept(self.ipc_srv.listen_fd);
+            if (cfd < 0) { break; } else {};
+            if (.len(self.ipc_srv.clients) >= 16) {
+                var cl: int = std::unix::close(cfd);
+            } else {
+                var nb: int = std::unix::set_nonblock(cfd, true);
+                var[mut] cs: vec[IpcClient] = self.ipc_srv.clients;
+                cs.push({ fd = cfd, rx = {}, opened_ms = now });
+                self.ipc_srv.set_clients(cs);
+            };
+            tries = tries + 1;
+        };
+        return true;
+    } else {};
+    var[mut] cs: vec[IpcClient] = self.ipc_srv.clients;
+    var[mut] idx: int = 0 - 1;
+    var[mut] i: int = 0;
+    loop (i < .len(cs)) {
+        if (cs[i].fd == fd) { idx = i; break; } else {};
+        i = i + 1;
+    };
+    if (idx < 0) { return false; } else {};
+    var[mut] cl: IpcClient = cs[idx];
+    var chunk: vec[u8] = std::unix::read(cl.fd, 8192);
+    var[mut] drop: bol = false;
+    if (.len(chunk) == 0) {
+        if (std::os::error_kind() != std::os::ERR_WOULD_BLOCK) { drop = true; } else {};
+    } else {
+        var[mut] rx: vec[u8] = cl.rx;
+        var[mut] ci: int = 0;
+        loop (ci < .len(chunk)) { rx.push(chunk[ci]); ci = ci + 1; };
+        if (.len(rx) > 262144) {
+            drop = true;
+        } else {
+            var[mut] nl: int = 0 - 1;
+            var[mut] ni: int = 0;
+            loop (ni < .len(rx)) {
+                var rb: int = .widen(rx[ni]);
+                if (rb == 10) { nl = ni; break; } else {};
+                ni = ni + 1;
+            };
+            if (nl >= 0) {
+                var[mut] line_bs: vec[u8] = {};
+                var[mut] li: int = 0;
+                loop (li < nl) { line_bs.push(rx[li]); li = li + 1; };
+                var line: str = .str_from_bytes(line_bs);
+                var resp: str = self.dispatch_ipc_command_daemon(
+                    primary_alive, cur_master, cur_child, cfg, pcfg, base_font_size, base_opacity,
+                    line, false, gpu, face, db, extra_wins, next_win_id,
+                );
+                var rbs: vec[u8] = .str_bytes(resp + "\n");
+                ipc_write_all_nb(cl.fd, [bor]rbs);
+                drop = true;
+            } else {
+                cl.rx = rx;
+                cs[idx] = cl;
+            };
+        };
+    };
+    if (drop) {
+        var clc: int = std::unix::close(cl.fd);
+        var[mut] next: vec[IpcClient] = {};
+        var[mut] k: int = 0;
+        loop (k < .len(cs)) {
+            if (k != idx) { next.push(cs[k]); } else {};
+            k = k + 1;
+        };
+        self.ipc_srv.set_clients(next);
+    } else {
+        self.ipc_srv.set_clients(cs);
+    };
+    return true;
+};
+
 pro (WaylandCtx[mut, bor])drain_dcs_ipc_cmds(
     cur_master: int,
     cur_child: int,

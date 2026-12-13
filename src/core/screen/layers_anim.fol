@@ -35,6 +35,14 @@ typ[exp] ResolvedLayerPass: rec = {
     pointer: int,
     local: bol,
     has_region: bol,
+    shader_key: str,
+    shader_src: str,
+    shader_path: str,
+    shader_anim: bol,
+    shader_u0: flt,
+    shader_u1: flt,
+    shader_u2: flt,
+    shader_u3: flt,
 };
 
 fun eval_length_term_px(val_x100: int, unit: int, cell_dim: flt, vp_dim: flt, parent_dim: flt, scale_120: int): flt = {
@@ -116,6 +124,8 @@ fun empty_resolved_pass(layer: int): ResolvedLayerPass = {
         panel_bg = 0, panel_a = 0,
         shadow_blur = 0, shadow_rgb = 0, shadow_a = 0, shadow_dx = 0, shadow_dy = 0,
         pointer = osc::PTR_AUTO, local = false, has_region = false,
+        shader_key = "", shader_src = "", shader_path = "", shader_anim = false,
+        shader_u0 = 0.0, shader_u1 = 0.0, shader_u2 = 0.0, shader_u3 = 0.0,
     };
 };
 
@@ -311,6 +321,14 @@ fun[exp] (Screen[bor])resolve_single_layer_pass(
         pointer = leaf.pointer,
         local = leaf.local,
         has_region = leaf.has_region,
+        shader_key = leaf.shader_key,
+        shader_src = leaf.shader_src,
+        shader_path = leaf.shader_path,
+        shader_anim = leaf.shader_anim,
+        shader_u0 = leaf.shader_u0,
+        shader_u1 = leaf.shader_u1,
+        shader_u2 = leaf.shader_u2,
+        shader_u3 = leaf.shader_u3,
     };
 };
 
@@ -335,7 +353,7 @@ fun[exp] (Screen[bor])resolve_layer_passes(
         if (is_u == underlays) {
             var has_content: bol = st.layer_counts[l] > 0 or bst.layer_counts[l] > 0
                 or m.panel_a > 0 or m.backdrop_a > 0 or m.backdrop_dim > 0 or m.backdrop_blur > 0
-                or vst.has_layer(l);
+                or vst.has_layer(l) or .len(m.shader_key) > 0;
             if (has_content) {
                 var rp: ResolvedLayerPass = self.resolve_single_layer_pass([bor]st, l, pad_l, pad_t, cw, ch, scale_120, now_ms);
                 if (rp.visible) {
@@ -383,8 +401,76 @@ fun[exp] (Screen[bor])has_underlay_layers(): bol = {
 };
 
 fun[exp] (Screen[bor])has_active_layer_anims(): bol = {
-    if (self.in_alt) { return self.layers_alt.active_anims > 0; } else {};
-    return self.layers_main.active_anims > 0;
+    var st: LayerStore = self.active_layer_store_ref();
+    if (st.active_anims > 0) { return true; } else {};
+    var[mut] l: int = 1;
+    loop (l < MAX_LAYERS) {
+        var m: LayerMeta = st.meta[l];
+        if (m.visible and m.shader_anim and .len(m.shader_key) > 0) { return true; } else {};
+        l = l + 1;
+    };
+    return false;
+};
+
+// Apply OSC 44205 per-layer GLSL fragment shader commands (set, uniform, del, ask).
+pro (Screen[mut, bor])apply_osc44205(body: str): non = {
+    var cmd: osc::OscLayerShaderCmd = osc::parse_osc44205(body);
+    if (cmd.cmd == osc::LSHD_CMD_NONE) { return; } else {};
+    if (cmd.cmd == osc::LSHD_CMD_ASK) {
+        self.push_reply(osc::format_osc44205_have(self.osc_term_bel));
+        return;
+    } else {};
+    var layer: int = self.resolve_layer_ref(cmd.layer_ref, cmd.cmd == osc::LSHD_CMD_SET);
+    if (layer < 1 or layer >= MAX_LAYERS) { return; } else {};
+    var[mut] m: LayerMeta = self.layers_main.meta[layer];
+    if (self.in_alt) { m = self.layers_alt.meta[layer]; } else {};
+    if (cmd.cmd == osc::LSHD_CMD_DEL) {
+        m.shader_key = "";
+        m.shader_src = "";
+        m.shader_path = "";
+        m.shader_anim = false;
+        m.shader_u0 = 0.0; m.shader_u1 = 0.0; m.shader_u2 = 0.0; m.shader_u3 = 0.0;
+    } else if (cmd.cmd == osc::LSHD_CMD_SET) {
+        m.allocated = true;
+        m.shader_src = cmd.src;
+        m.shader_path = cmd.path;
+        if (.len(cmd.path) > 0) { m.shader_key = "p:" + cmd.path; }
+        else { m.shader_key = "s:" + std::fmt::int_to_str(layer) + ":" + std::fmt::int_to_str(.len(cmd.src)) + ":" + std::strn::sub(cmd.src, 0, .min(64, .len(cmd.src))); };
+        if (cmd.has_animate) { m.shader_anim = cmd.animate; } else {};
+        if (cmd.has_u0) { m.shader_u0 = cmd.u0; } else {};
+        if (cmd.has_u1) { m.shader_u1 = cmd.u1; } else {};
+        if (cmd.has_u2) { m.shader_u2 = cmd.u2; } else {};
+        if (cmd.has_u3) { m.shader_u3 = cmd.u3; } else {};
+    } else if (cmd.cmd == osc::LSHD_CMD_UNIFORM) {
+        if (cmd.has_animate) { m.shader_anim = cmd.animate; } else {};
+        if (cmd.has_u0) { m.shader_u0 = cmd.u0; } else {};
+        if (cmd.has_u1) { m.shader_u1 = cmd.u1; } else {};
+        if (cmd.has_u2) { m.shader_u2 = cmd.u2; } else {};
+        if (cmd.has_u3) { m.shader_u3 = cmd.u3; } else {};
+    } else {};
+    if (self.in_alt) {
+        self.layers_alt.meta[layer] = m;
+        self.layers_alt.refresh_chrome_count();
+        self.layers_alt.dirty = true;
+    } else {
+        self.layers_main.meta[layer] = m;
+        self.layers_main.refresh_chrome_count();
+        self.layers_main.dirty = true;
+    };
+    self.mark_gfx_dirty();
+    return;
+};
+
+fun[exp] (Screen[bor])layer_shader_key(layer: int): str = {
+    if (layer < 1 or layer >= MAX_LAYERS) { return ""; } else {};
+    var st: LayerStore = self.active_layer_store_ref();
+    return st.meta[layer].shader_key;
+};
+
+fun[exp] (Screen[bor])layer_shader_u0(layer: int): flt = {
+    if (layer < 1 or layer >= MAX_LAYERS) { return 0.0; } else {};
+    var st: LayerStore = self.active_layer_store_ref();
+    return st.meta[layer].shader_u0;
 };
 
 pro[exp] (Screen[mut, bor])tick_layer_animations(now_ms: int): bol = {

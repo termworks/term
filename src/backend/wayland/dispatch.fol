@@ -1,5 +1,44 @@
 // Shared Wayland input, XKB Compose, Kitty keyboard, keybind, and IME event dispatcher.
 
+typ TouchState: rec = {
+    active0: bol,
+    id0: int,
+    x0: int,
+    y0: int,
+    start_x0: int,
+    start_y0: int,
+    down_ms0: int,
+    dragged0: bol,
+    long_fired0: bol,
+    active1: bol,
+    id1: int,
+    x1: int,
+    y1: int,
+    pinch_dist0: int,
+    pinch_font0: int,
+    scroll_accum: int,
+};
+
+fun new_touch_state(): TouchState = {
+    return {
+        active0 = false, id0 = 0 - 1, x0 = 0, y0 = 0, start_x0 = 0, start_y0 = 0,
+        down_ms0 = 0, dragged0 = false, long_fired0 = false,
+        active1 = false, id1 = 0 - 1, x1 = 0, y1 = 0,
+        pinch_dist0 = 0, pinch_font0 = 0, scroll_accum = 0,
+    };
+};
+
+fun isqrt_i(n: int): int = {
+    if (n <= 0) { return 0; } else {};
+    var[mut] x: int = n;
+    var[mut] y: int = (x + 1) / 2;
+    loop (y < x) {
+        x = y;
+        y = (x + (n / x)) / 2;
+    };
+    return x;
+};
+
 typ InputState: rec = {
     blink_on: bol,
     repeat_key: int,
@@ -49,6 +88,7 @@ typ InputState: rec = {
     prev_dmg_y0: int,
     prev_dmg_y1: int,
     kb_state: input::KeybindState,
+    touch: TouchState,
 };
 
 fun new_input_state(focused: bol): InputState = {
@@ -101,6 +141,7 @@ fun new_input_state(focused: bol): InputState = {
         prev_dmg_y0 = 0,
         prev_dmg_y1 = 0,
         kb_state = input::new_keybind_state(),
+        touch = new_touch_state(),
     };
 };
 
@@ -748,46 +789,166 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                                     self.st.set_wheel_accum_px(0);
                                     self.st.set_wheel_accum_h_px(0);
                                 } else {
-                                    if (kind == wayland::EV_GESTURE_PINCH) {
-                                        if (allow_zoom_search and a > 0) {
+                                    if (kind == wayland::EV_GESTURE_PINCH or kind == wayland::EV_GESTURE_PINCH_BEGIN or kind == wayland::EV_GESTURE_PINCH_END) {
+                                        if (kind == wayland::EV_GESTURE_PINCH_BEGIN) {
+                                            self.st.set_pinch_scale(256);
+                                        } else if (kind == wayland::EV_GESTURE_PINCH and allow_zoom_search and a > 0) {
                                             var[mut] p_fs: int = cfg.font_size;
                                             if (self.st.pending_zoom > 0) { p_fs = self.st.pending_zoom; } else {};
                                             if (a >= 307 and self.st.pinch_scale_acc < 307) {
                                                 var p_inc: int = .min(72, p_fs + 1);
-                                                if (p_inc != p_fs) { self.st.set_zoom(p_inc); } else {};
+                                                if (p_inc != p_fs) {
+                                                    self.st.set_zoom(p_inc);
+                                                    self.st.set_resize_ov_start(std::time::now_ms());
+                                                } else {};
                                             } else {
                                                 if (a <= 213 and self.st.pinch_scale_acc > 213) {
                                                     var p_dec: int = .max(8, p_fs - 1);
-                                                    if (p_dec != p_fs) { self.st.set_zoom(p_dec); } else {};
+                                                    if (p_dec != p_fs) {
+                                                        self.st.set_zoom(p_dec);
+                                                        self.st.set_resize_ov_start(std::time::now_ms());
+                                                    } else {};
                                                 } else {};
                                             };
                                             self.st.set_pinch_scale(a);
+                                            if (self.watchers.lua_rt.active) {
+                                                lapi::fire_lifecycle_hook([mut, bor]self.watchers.lua_rt.vm, "gesture", "pinch", std::fmt::int_to_str(a), "", 0);
+                                                self.st.set_pending_lua_tx(true);
+                                            } else {};
                                         } else {};
-                                    } else {
-                                        if (kind == wayland::EV_GESTURE_SWIPE) {
-                                            if (not self.screen.in_alt and b != 0) {
-                                                var sw_lines: int = (0 - b) / 256;
-                                                if (sw_lines != 0) {
-                                                    self.screen.scroll_view(sw_lines);
-                                                    self.st.set_full_upload(true);
-                                                    self.client.mark_dirty();
+                                    } else if (kind == wayland::EV_GESTURE_SWIPE or kind == wayland::EV_GESTURE_SWIPE_BEGIN or kind == wayland::EV_GESTURE_SWIPE_END) {
+                                        if (kind == wayland::EV_GESTURE_SWIPE and not self.screen.in_alt and b != 0) {
+                                            var sw_lines: int = (0 - b) / 256;
+                                            if (sw_lines != 0) {
+                                                self.screen.scroll_view(sw_lines);
+                                                self.st.set_full_upload(true);
+                                                self.client.mark_dirty();
+                                            } else {};
+                                            if (self.watchers.lua_rt.active) {
+                                                lapi::fire_lifecycle_hook([mut, bor]self.watchers.lua_rt.vm, "gesture", "swipe", std::fmt::int_to_str(sw_lines), "", 0);
+                                                self.st.set_pending_lua_tx(true);
+                                            } else {};
+                                        } else {};
+                                    } else if (kind >= wayland::EV_TOUCH_DOWN and kind <= wayland::EV_TOUCH_CANCEL) {
+                                        var tnow: int = std::time::now_ms();
+                                        var[mut] ts: TouchState = self.st.touch;
+                                        var c_ch: int = .max(1, cfg.cell_h);
+                                        var c_cw: int = .max(1, cfg.cell_w);
+                                        var row_off_t: int = self.st.tab_bar_rows;
+                                        var pr_t: app::PadRect = app::compute_padding_ex(
+                                            self.client.width, self.client.height, cfg.padding, c_cw, c_ch,
+                                            self.screen.cols, self.screen.rows + row_off_t, cfg.window_padding_balance, cfg.vis,
+                                        );
+                                        var top_yt: int = pr_t.top + (row_off_t * c_ch);
+                                        if (kind == wayland::EV_TOUCH_DOWN) {
+                                            if (not ts.active0) {
+                                                ts.active0 = true; ts.id0 = a; ts.x0 = b; ts.y0 = ev_c;
+                                                ts.start_x0 = b; ts.start_y0 = ev_c; ts.down_ms0 = tnow;
+                                                ts.dragged0 = false; ts.long_fired0 = false; ts.scroll_accum = 0;
+                                            } else if (not ts.active1 and a != ts.id0) {
+                                                ts.active1 = true; ts.id1 = a; ts.x1 = b; ts.y1 = ev_c;
+                                                var dxp: int = ts.x1 - ts.x0;
+                                                var dyp: int = ts.y1 - ts.y0;
+                                                ts.pinch_dist0 = .max(16, isqrt_i((dxp * dxp) + (dyp * dyp)));
+                                                ts.pinch_font0 = cfg.font_size;
+                                                ts.dragged0 = true;
+                                            } else {};
+                                        } else if (kind == wayland::EV_TOUCH_MOTION) {
+                                            if (ts.active0 and a == ts.id0) {
+                                                var dy_step: int = ev_c - ts.y0;
+                                                ts.x0 = b; ts.y0 = ev_c;
+                                                var[mut] adx: int = ts.x0 - ts.start_x0;
+                                                if (adx < 0) { adx = 0 - adx; } else {};
+                                                var[mut] ady: int = ts.y0 - ts.start_y0;
+                                                if (ady < 0) { ady = 0 - ady; } else {};
+                                                if (not ts.active1 and (adx > 12 or ady > 12)) {
+                                                    ts.dragged0 = true;
+                                                    if (self.screen.mouse_mode > 0) {
+                                                        var tmods: int = self.client.mods;
+                                                        ts.scroll_accum = ts.scroll_accum + dy_step;
+                                                        loop (ts.scroll_accum >= c_ch) {
+                                                            var _tw1: int = handle_wheel(master, [bor]self.screen, cfg, pr_t.left, top_yt, ts.x0, ts.y0, 0 - 1, 0, tmods);
+                                                            ts.scroll_accum = ts.scroll_accum - c_ch;
+                                                        };
+                                                        loop (ts.scroll_accum <= (0 - c_ch)) {
+                                                            var _tw2: int = handle_wheel(master, [bor]self.screen, cfg, pr_t.left, top_yt, ts.x0, ts.y0, 1, 0, tmods);
+                                                            ts.scroll_accum = ts.scroll_accum + c_ch;
+                                                        };
+                                                    } else if (not self.screen.in_alt) {
+                                                        ts.scroll_accum = ts.scroll_accum + dy_step;
+                                                        var max_am: flt = .int_to_flt(c_ch * 6);
+                                                        self.st.add_scroll_anim_px(.int_to_flt(dy_step), max_am, tnow);
+                                                        var lines_t: int = ts.scroll_accum / c_ch;
+                                                        if (lines_t != 0) {
+                                                            self.screen.scroll_view(lines_t);
+                                                            ts.scroll_accum = ts.scroll_accum - (lines_t * c_ch);
+                                                            self.st.set_full_upload(true);
+                                                        } else {};
+                                                        self.client.mark_dirty();
+                                                    } else {};
+                                                } else {};
+                                            } else if (ts.active1 and a == ts.id1) {
+                                                ts.x1 = b; ts.y1 = ev_c;
+                                            } else {};
+                                            if (ts.active0 and ts.active1 and allow_zoom_search and ts.pinch_dist0 > 0) {
+                                                var dxp2: int = ts.x1 - ts.x0;
+                                                var dyp2: int = ts.y1 - ts.y0;
+                                                var dist2: int = isqrt_i((dxp2 * dxp2) + (dyp2 * dyp2));
+                                                if (dist2 > 8) {
+                                                    var target_fs: int = .max(8, .min(72, (ts.pinch_font0 * dist2) / ts.pinch_dist0));
+                                                    if (target_fs != cfg.font_size and target_fs != self.st.pending_zoom) {
+                                                        self.st.set_zoom(target_fs);
+                                                        self.st.set_resize_ov_start(tnow);
+                                                        self.client.mark_dirty();
+                                                    } else {};
                                                 } else {};
                                             } else {};
-                                        } else {
-                                            if (kind == wayland::EV_MOUSE_LEAVE) {
-                                                self.handle_mouse_leave(master, cfg);
-                                            } else {
-                                                if (kind == wayland::EV_FOCUS_OUT) {
-                                                    self.st.set_repeat(0, 0);
-                                                    if (repeat_fd >= 0) { var dis_f: int = std::unix::timerfd_arm(repeat_fd, 0, 0); } else {};
-                                                    var fnow: int = std::time::now_ms();
-                                                    var facts: vec[gest::GestureAction] = lua_live.gestures.reset_on_focus_loss(fnow);
-                                                    if (.len(facts) > 0) {
-                                                        self.exec_gesture_actions([bor]facts, lua_live, xkb, master, cfg, base_font_size, base_opacity, allow_zoom_search, fnow);
-                                                    } else {};
-                                                    lua_live.arm_next_timer(fnow);
+                                        } else if (kind == wayland::EV_TOUCH_UP) {
+                                            if (ts.active0 and a == ts.id0) {
+                                                if (not ts.dragged0 and not ts.active1) {
+                                                    var tcol: int = app::clamp_cursor((ts.x0 - pr_t.left) / c_cw, self.screen.cols);
+                                                    var trow: int = app::clamp_cursor((ts.y0 - top_yt) / c_ch, self.screen.rows);
+                                                    var held_ms: int = tnow - ts.down_ms0;
+                                                    if (held_ms >= 450) {
+                                                        self.screen.start_selection(tcol, trow, 2, false);
+                                                        self.copy_selection_by_policy(cfg);
+                                                        self.client.mark_dirty();
+                                                        if (self.watchers.lua_rt.active) {
+                                                            lapi::fire_lifecycle_hook([mut, bor]self.watchers.lua_rt.vm, "gesture", "long_press", std::fmt::int_to_str(tcol) + "," + std::fmt::int_to_str(trow), "", 0);
+                                                            self.st.set_pending_lua_tx(true);
+                                                        } else {};
+                                                    } else if (self.screen.mouse_mode > 0) {
+                                                        send_mouse_btn(master, [bor]self.screen, cfg, pr_t.left, top_yt, ts.x0, ts.y0, 272, 0, true);
+                                                        send_mouse_btn(master, [bor]self.screen, cfg, pr_t.left, top_yt, ts.x0, ts.y0, 272, 0, false);
+                                                    } else {
+                                                        var turl: str = self.screen.url_at(tcol, trow);
+                                                        if (.len(turl) > 0) {
+                                                            self.open_url_lua(turl, cfg);
+                                                        } else {};
+                                                    };
                                                 } else {};
-                                            };
+                                                ts.active0 = false; ts.id0 = 0 - 1;
+                                            } else if (ts.active1 and a == ts.id1) {
+                                                ts.active1 = false; ts.id1 = 0 - 1; ts.pinch_dist0 = 0;
+                                            } else {};
+                                        } else if (kind == wayland::EV_TOUCH_CANCEL) {
+                                            ts = new_touch_state();
+                                        } else {};
+                                        self.st.touch = ts;
+                                    } else {
+                                        if (kind == wayland::EV_MOUSE_LEAVE) {
+                                            self.handle_mouse_leave(master, cfg);
+                                        } else {
+                                            if (kind == wayland::EV_FOCUS_OUT) {
+                                                self.st.set_repeat(0, 0);
+                                                if (repeat_fd >= 0) { var dis_f: int = std::unix::timerfd_arm(repeat_fd, 0, 0); } else {};
+                                                var fnow: int = std::time::now_ms();
+                                                var facts: vec[gest::GestureAction] = lua_live.gestures.reset_on_focus_loss(fnow);
+                                                if (.len(facts) > 0) {
+                                                    self.exec_gesture_actions([bor]facts, lua_live, xkb, master, cfg, base_font_size, base_opacity, allow_zoom_search, fnow);
+                                                } else {};
+                                                lua_live.arm_next_timer(fnow);
+                                            } else {};
                                         };
                                     };
                                 };
