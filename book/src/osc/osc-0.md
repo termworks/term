@@ -9,6 +9,8 @@
 | **Lua Hooks** | `term.on.osc` (`code = 0`), `term.on.title_format`, `term.on.title` |
 | **Source** | `src/core/screen/osc.fol`, `src/app/wl/lib.fol` |
 
+![OSC 0 Set Icon Name & Window Title](images/osc-0.png)
+
 ## Wire Format
 
 ```text

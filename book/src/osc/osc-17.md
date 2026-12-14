@@ -9,6 +9,8 @@
 | **Lua Hooks** | `term.on.osc` (`code = 17`) |
 | **Source** | `src/core/screen/osc.fol` |
 
+![OSC 17 Dynamic Selection Background Color](images/osc-17.png)
+
 ## Wire Format
 
 ```text

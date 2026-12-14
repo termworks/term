@@ -44,7 +44,7 @@ See [Hooks, Spatial VT Matchers & Interceptors](../lua-api/hooks-and-interceptor
 
 ---
 
-## Complete Index of Implemented OSCs (39 Native Codes)
+## Complete Index of Implemented OSCs (44 Native Codes)
 
 | Code | Name | Reply? | Category | Page |
 | --- | --- | --- | --- | --- |
@@ -85,41 +85,62 @@ See [Hooks, Spatial VT Matchers & Interceptors](../lua-api/hooks-and-interceptor
 | **44101** | Per-Cell Opacity v2 (`fg`, `bg`) | On `ask` | Colors / GPU | [OSC 44101](osc-44101.md) |
 | **44102** | Stretch Lines (Dynamic Width Fill) | On `ask` | Layout / Text | [OSC 44102](osc-44102.md) |
 | **44103** | Independent Per-Cell Pixel Borders | On `ask` | Borders / GPU | [OSC 44103](osc-44103.md) |
-| **44200–44204** | Multi-Layer Cell Compositing v2 (`0..63`) | On `ask` / ops | Layers / GPU | [OSC 44200](osc-44200.md) |
-| **44300** | GPU Vector & UI Primitives Canvas | On `ask` / click | Vectors / GPU | [OSC 44300](osc-44300.md) |
+| **44200–44204** | Multi-Layer Cell Compositing & Floating Surfaces (`0..63`) | On `ask` / ops | Layers / GPU | [OSC 44200](osc-44200.md) |
+| **44205** | Per-Layer Custom GLSL Fragment Shaders | On `ask` | Shaders / GPU | [OSC 44205](osc-44205.md) |
+| **44300** | Unified GPU Vector Canvas | On `ask` / click | Vectors / GPU | [OSC 44300](osc-44300.md) |
 | **44400** | Agent & Process Lifecycle Status | On `ask` | Metadata / UI | [OSC 44400](osc-44400.md) |
 | **44401** | Extensible Semantic Event Bus | On `ask` | Events / IPC | [OSC 44401](osc-44401.md) |
+| **44500** | Universal Native GPU/CPU Menus & Dialogs | Bidirectional | Native UI | [OSC 44500](osc-44500.md) |
+| **44501** | Native Frosted-Glass Toasts & History | Bidirectional | Native UI | [OSC 44501](osc-44501.md) |
+| **44502** | Floating Markdown Popovers & Hover Cards | Bidirectional | Native UI | [OSC 44502](osc-44502.md) |
+| **44503** | Floating HUD Pills & Status Badges | Bidirectional | Native UI | [OSC 44503](osc-44503.md) |
 | **44900–44999** | Reserved User / Plugin Private OSCs | Via Lua | Custom | [Custom OSCs](custom-osc.md) |
 
 ## Visual Showcase
 
-Every screenshot below was rendered directly by `term` using its built-in PNG screenshot engine (`term +screenshot` and `term @ screenshot`).
+Every screenshot and animation below was rendered directly by `term` using its built-in headless screenshot engine (`term +screenshot`).
 
-### `term` `44xxx` Extension Suite (`44000–44401`)
+### `term` `44xxx` Extension Suite (`44000–44999`)
 
 | Sequence | Preview |
 | --- | --- |
+| [**OSC 44000**](osc-44000.md) — Capability Discovery | ![OSC 44000](images/osc-44000.png) |
 | [**OSC 44001**](osc-44001.md) — Cell & Layer Query | ![OSC 44001](images/osc-44001.png) |
 | [**OSC 44100**](osc-44100.md) — Palette Namespaces | ![OSC 44100](images/osc-44100.png) |
-| [**OSC 44101**](osc-44101.md) — Per-Cell Opacity v2 | ![OSC 44101](images/osc-44101.png) |
+| [**OSC 44101**](osc-44101.md) — Per-Cell Opacity | ![OSC 44101](images/osc-44101.png) |
 | [**OSC 44102**](osc-44102.md) — Stretch Lines | ![OSC 44102](images/osc-44102.png) |
 | [**OSC 44103**](osc-44103.md) — Per-Cell Pixel Borders | ![OSC 44103](images/osc-44103.png) |
-| [**OSC 44200–44204**](osc-44200.md) — Multi-Layer Compositing | ![OSC 44200](images/osc-44200.png) |
+| [**OSC 44200–44204**](osc-44200.md) — Floating Surfaces & Compositing | ![OSC 44200](images/osc-44200/anim-float-surfaces.webp) |
+| [**OSC 44205**](osc-44205.md) — Per-Layer GLSL Shaders | ![OSC 44205](images/osc-44205-anim.webp) |
+| [**OSC 44300**](osc-44300.md) — Unified GPU Vector Canvas | ![OSC 44300](images/osc-44300-anim.webp) |
 | [**OSC 44400**](osc-44400.md) — Lifecycle Status | ![OSC 44400](images/osc-44400.png) |
 | [**OSC 44401**](osc-44401.md) — Semantic Event Bus | ![OSC 44401](images/osc-44401.png) |
+| [**OSC 44500**](osc-44500.md) — Native Menus & Dialogs | ![OSC 44500](images/osc-44500-anim.webp) |
+| [**OSC 44501**](osc-44501.md) — Frosted-Glass Toasts | ![OSC 44501](images/osc-44501-anim.webp) |
+| [**OSC 44502**](osc-44502.md) — Floating Markdown Popovers | ![OSC 44502](images/osc-44502-anim.webp) |
+| [**OSC 44503**](osc-44503.md) — Floating HUD Pills | ![OSC 44503](images/osc-44503-anim.webp) |
+| [**OSC 44900–44999**](custom-osc.md) — Custom Lua OSCs | ![Custom OSC 44900](images/osc-44900.png) |
 
-### Kitty-Derived & UI OSCs
+### Core XTerm, Shell, Media & Kitty OSCs
 
 | Sequence | Preview |
 | --- | --- |
+| [**OSC 4**](osc-4.md) / [**104**](osc-104.md) — 256-Color Palette | ![OSC 4](images/osc-4.png) |
+| [**OSC 8**](osc-8.md) — Explicit Hyperlinks | ![OSC 8](images/osc-8.png) |
 | [**OSC 9;4**](osc-9.md) — Native Progress Bar | ![OSC 9;4](images/osc-9.png) |
+| [**OSC 12**](osc-12.md) / [**112**](osc-112.md) — Dynamic Cursor Color | ![OSC 12](images/osc-12.png) |
 | [**OSC 21**](osc-21.md) — Unified Color Control | ![OSC 21](images/osc-21.png) |
 | [**OSC 22**](osc-22.md) — Mouse Pointer Shape | ![OSC 22](images/osc-22.png) |
+| [**OSC 52**](osc-52.md) — Clipboard & Policy Gate | ![OSC 52](images/osc-52.png) |
 | [**OSC 66**](osc-66.md) — Text Sizing Protocol | ![OSC 66](images/osc-66.png) |
 | [**OSC 72**](osc-72.md) — Drag & Drop Protocol | ![OSC 72](images/osc-72.png) |
 | [**OSC 99**](osc-99.md) — Desktop Notifications | ![OSC 99](images/osc-99.png) |
+| [**OSC 133**](osc-133.md) — Semantic Shell Integration | ![OSC 133](images/osc-133.png) |
+| [**OSC 777**](osc-777.md) — urxvt Notifications | ![OSC 777](images/osc-777.png) |
+| [**OSC 1337**](osc-1337.md) — iTerm2 Inline Images & User Vars | ![OSC 1337](images/osc-1337.png) |
 | [**OSC 5113**](osc-5113.md) — TTY File Transfer | ![OSC 5113](images/osc-5113.png) |
 | [**OSC 5522**](osc-5522.md) — Rich Multi-MIME Clipboard | ![OSC 5522](images/osc-5522.png) |
+| [**OSC 7501**](osc-7501.md) — Program Status | ![OSC 7501](images/osc-7501.png) |
 | [**OSC 30001**](osc-30001.md) / [**30101**](osc-30101.md) — Push & Pop Color Stack | ![OSC 30001 / 30101](images/osc-30001.png) |
 
 ---

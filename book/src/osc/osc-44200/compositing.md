@@ -100,6 +100,10 @@ Attach `dur=` (`0..10000ms`, e.g. `200ms`, `0.3s`) and `ease=` (`linear`, `ease`
 
 ## Render-Only Floating Surfaces (Multiplexer & Editor Integration)
 
+![OSC 44200 floating surfaces static preview](../images/osc-44200/float-surfaces.png)
+
+![OSC 44200 floating surfaces animated slide and Z-restack](../images/osc-44200/anim-float-surfaces.webp)
+
 Multiplexers (`hexe`) and editors (Neovim) can keep 100% of PTY ownership, scrollback, key routing, and focus state in their own process while delegating floating pane compositing to `term` via `OSC 44200–44204`:
 
 1. **Probe once** at startup with `ESC ] 44200 ; ask ST` and check `have;1;...` for `media,cursor-render,border,pad,sel-layer,link-layer`. If unsupported, fall back cleanly to in-grid box drawing.

@@ -9,6 +9,8 @@
 | **Lua Hooks** | `term.on.osc` (`code = 8`), `term.on.open_url` |
 | **Source** | `src/core/screen/osc.fol`, `src/core/screen/lib.fol` |
 
+![OSC 8 Explicit Hyperlinks](images/osc-8.png)
+
 ## Wire Format
 
 ```text

@@ -9,6 +9,8 @@
 | **Lua Hooks** | `term.on.osc` (`code = 12`) |
 | **Source** | `src/core/screen/osc.fol` |
 
+![OSC 12 Dynamic Cursor Color](images/osc-12.png)
+
 ## Wire Format
 
 ```text

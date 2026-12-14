@@ -9,6 +9,8 @@
 | **Lua Hooks** | `term.on.osc` (`code = 52`) |
 | **Source** | `src/core/screen/osc.fol`, `src/app/wl/lib.fol` |
 
+![OSC 52 Clipboard & Primary Selection Policy Gate](images/osc-52.png)
+
 ## Wire Format
 
 ```text

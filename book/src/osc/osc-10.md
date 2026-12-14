@@ -9,6 +9,8 @@
 | **Lua Hooks** | `term.on.osc` (`code = 10`) |
 | **Source** | `src/core/screen/osc.fol` |
 
+![OSC 10 Dynamic Default Foreground Color](images/osc-10.png)
+
 ## Wire Format
 
 ```text

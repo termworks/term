@@ -9,6 +9,8 @@
 | **Lua Hooks** | `term.on.osc` (`code = 4`) |
 | **Source** | `src/core/screen/osc.fol` |
 
+![OSC 4 Dynamic 256-Color Palette](images/osc-4.png)
+
 ## Wire Format
 
 ```text

@@ -9,6 +9,8 @@
 | **Lua Hooks** | `term.on.osc` (`code = 7`), `term.on.cwd` |
 | **Source** | `src/core/screen/osc.fol`, `src/core/proc/lib.fol` |
 
+![OSC 7 Current Working Directory Tracking](images/osc-7.png)
+
 ## Wire Format
 
 ```text

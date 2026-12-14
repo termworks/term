@@ -1,6 +1,8 @@
 # Custom & Unknown OSC Sequences
 
-Any numeric OSC sequence that does not match one of the 31 built-in native handlers (for example OSC `1`, custom application codes like `50000`, or non-`notify;` / non-`SetUserVar=` subcommands of OSC `777` and `1337`) is **never silently dropped** — `term` routes it cleanly through Lua hooks, the custom OSC ring buffer, and the built-in VT inspector.
+![Custom OSC 44900–44999 Lua term.on.osc hook demo](images/osc-44900.png)
+
+Any numeric OSC sequence that does not match one of the 44 built-in native handlers (for example OSC `1`, custom application codes like `50000`, or non-`notify;` / non-`SetUserVar=` subcommands of OSC `777` and `1337`) is **never silently dropped** — `term` routes it cleanly through Lua hooks, the custom OSC ring buffer, and the built-in VT inspector.
 
 ## Dispatch Pipeline for Unknown OSCs
 

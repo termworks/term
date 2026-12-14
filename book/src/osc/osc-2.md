@@ -9,6 +9,8 @@
 | **Lua Hooks** | `term.on.osc` (`code = 2`), `term.on.title_format`, `term.on.title` |
 | **Source** | `src/core/screen/osc.fol`, `src/app/wl/lib.fol` |
 
+![OSC 2 Set Window Title](images/osc-2.png)
+
 ## Wire Format
 
 ```text
