@@ -1,0 +1,372 @@
+// Built-in '+menu' helper: shell-friendly wrapper over OSC 44500 native GPU menus.
+
+fun menu_cli_usage(): str = {
+    return "Usage: term +menu [KIND] [OPTIONS]\n\n"
+        + "Kinds:\n"
+        + "  fuzzy (default) | list | confirm | input | context | tree | grid | form | keybind | progress | color\n\n"
+        + "Options:\n"
+        + "  -t, --title TEXT        Menu title\n"
+        + "      --subtitle TEXT     Subtitle line\n"
+        + "      --msg TEXT          Body message (confirm/input)\n"
+        + "      --placeholder TEXT  Input placeholder\n"
+        + "      --prompt TEXT       Input prompt prefix\n"
+        + "      --default TEXT      Initial input value\n"
+        + "      --anchor POS        spotlight|center|top|bottom|left|right|cursor|pointer\n"
+        + "  -m, --multi             Allow multi-select (Tab to mark)\n"
+        + "      --danger            Destructive red accent (confirm)\n"
+        + "      --secret            Mask input characters (input)\n"
+        + "      --confirm TEXT      Confirm button label\n"
+        + "      --cancel TEXT       Cancel button label\n"
+        + "      --preview MODE      Split preview pane (right|bottom)\n"
+        + "      --cols N            Grid/keybind column count\n"
+        + "      --width N           Max width in columns\n"
+        + "      --height N          Max visible rows\n"
+        + "      --accent #RRGGBB    Accent highlight color\n"
+        + "      --item SPEC         Item: val[|label[|desc[|icon[|key[|group[|badge]]]]]]\n"
+        + "      --field SPEC        Form field: key:type:label:default[:opt1,opt2]\n"
+        + "      --action SPEC       Secondary action: key:val:label\n"
+        + "      --check             Probe OSC 44500 support and exit 0/1\n"
+        + "  -h, --help              Show this help\n\n"
+        + "Reads newline-delimited (or TSV) items from stdin when piped.\n"
+        + "Exits 0 with selection on stdout, 1 on cancel, 2 if OSC 44500 is unsupported.";
+};
+
+fun menu_cli_osc_wrap(payload: str): str = {
+    var esc: str = .byte_to_str(27);
+    return esc + "]44500;" + payload + esc + "\\";
+};
+
+pro menu_cli_write_all(fd: int, text: str): bol = {
+    var bs: vec[u8] = .str_bytes(text);
+    var total: int = .len(bs);
+    if (total == 0) { return true; } else {};
+    var wn: int = std::unix::write(fd, bs);
+    return wn > 0;
+};
+
+// Extract the first complete OSC 44500 payload from buf; returns "" until complete.
+fun menu_cli_extract_reply(buf: str): str = {
+    var esc: str = .byte_to_str(27);
+    var prefix: str = esc + "]44500;";
+    var start: int = std::strn::find(buf, prefix);
+    if (start < 0) { return ""; } else {};
+    var body_start: int = start + .len(prefix);
+    var tail: str = std::strn::sub(buf, body_start, .len(buf) - body_start);
+    var bel_pos: int = std::strn::find(tail, .byte_to_str(7));
+    var st_pos: int = std::strn::find(tail, esc + "\\");
+    var[mut] end_pos: int = 0 - 1;
+    if (bel_pos >= 0 and st_pos >= 0) {
+        end_pos = .min(bel_pos, st_pos);
+    } else if (bel_pos >= 0) {
+        end_pos = bel_pos;
+    } else if (st_pos >= 0) {
+        end_pos = st_pos;
+    } else {};
+    if (end_pos < 0) { return ""; } else {};
+    return std::strn::sub(tail, 0, end_pos);
+};
+
+// Read from fd until an OSC 44500 reply arrives or timeout_ms expires (-1 = wait forever).
+pro menu_cli_read_reply(fd: int, timeout_ms: int): str = {
+    var[mut] acc: str = "";
+    var[mut] waited: int = 0;
+    loop (true) {
+        var[mut] step: int = 250;
+        if (timeout_ms >= 0) { step = .min(50, timeout_ms - waited); } else {};
+        if (timeout_ms >= 0 and step <= 0) { return ""; } else {};
+        var rdy: vec[int] = std::unix::poll({ fd }, { std::unix::POLL_IN }, step);
+        if (.len(rdy) >= 2 and .bit_and(rdy[1], std::unix::POLL_IN) != 0) {
+            var chunk: vec[u8] = std::unix::read(fd, 1024);
+            if (.len(chunk) <= 0) { return ""; } else {};
+            acc = acc + .str_from_bytes(chunk);
+            var rep: str = menu_cli_extract_reply(acc);
+            if (.len(rep) > 0) { return rep; } else {};
+            if (.len(acc) > 16384) { acc = ""; } else {};
+        } else {
+            if (timeout_ms >= 0) {
+                waited = waited + step;
+                if (waited >= timeout_ms) { return ""; } else {};
+            } else {};
+        };
+    };
+    return "";
+};
+
+fun menu_cli_kv_get(payload: str, key: str): str = {
+    var parts: vec[str] = std::strn::split(payload, ";");
+    var prefix: str = key + "=";
+    var plen: int = .len(prefix);
+    var[mut] i: int = 0;
+    loop (i < .len(parts)) {
+        var p: str = parts[i];
+        if (std::strn::starts_with(p, prefix)) {
+            return std::strn::sub(p, plen, .len(p) - plen);
+        } else {};
+        i = i + 1;
+    };
+    return "";
+};
+
+pro menu_cli_read_stdin_all(): str = {
+    var[mut] out: str = "";
+    loop (true) {
+        var chunk: vec[u8] = std::unix::read(0, 4096);
+        if (.len(chunk) <= 0) { break; } else {};
+        out = out + .str_from_bytes(chunk);
+        if (.len(out) > 2097152) { break; } else {};
+    };
+    return out;
+};
+
+fun menu_cli_pipe_item_to_tsv(spec: str): str = {
+    var cols: vec[str] = std::strn::split(spec, "|");
+    var[mut] line: str = "";
+    var[mut] i: int = 0;
+    loop (i < .len(cols)) {
+        if (i > 0) { line = line + "\t"; } else {};
+        line = line + cols[i];
+        i = i + 1;
+    };
+    return line;
+};
+
+fun menu_cli_is_kind(s: str): bol = {
+    return s == "fuzzy" or s == "list" or s == "confirm" or s == "input"
+        or s == "context" or s == "tree" or s == "grid" or s == "form" or s == "keybind"
+        or s == "progress" or s == "color";
+};
+
+pro cmd_menu(args[bor]: vec[str]): int = {
+    var[mut] kind: str = "fuzzy";
+    var[mut] title: str = "";
+    var[mut] subtitle: str = "";
+    var[mut] msg: str = "";
+    var[mut] placeholder: str = "";
+    var[mut] prompt: str = "";
+    var[mut] default_val: str = "";
+    var[mut] anchor: str = "";
+    var[mut] preview: str = "";
+    var[mut] accent: str = "";
+    var[mut] confirm_lbl: str = "";
+    var[mut] cancel_lbl: str = "";
+    var[mut] multi: bol = false;
+    var[mut] danger: bol = false;
+    var[mut] secret: bol = false;
+    var[mut] check_only: bol = false;
+    var[mut] cols: int = 0;
+    var[mut] width: int = 0;
+    var[mut] height: int = 0;
+    var[mut] items: vec[str] = {};
+    var[mut] fields: vec[str] = {};
+    var[mut] actions: vec[str] = {};
+
+    var n: int = .len(args);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var a: str = args[i];
+        if (a == "-h" or a == "--help") {
+            std::io::echo_str(menu_cli_usage());
+            return 0;
+        } else if (a == "--check") {
+            check_only = true;
+            i = i + 1;
+        } else if (a == "--multi" or a == "-m") {
+            multi = true;
+            i = i + 1;
+        } else if (a == "--danger") {
+            danger = true;
+            i = i + 1;
+        } else if (a == "--secret") {
+            secret = true;
+            i = i + 1;
+        } else if ((a == "--title" or a == "-t") and i + 1 < n) {
+            title = args[i + 1];
+            i = i + 2;
+        } else if (a == "--subtitle" and i + 1 < n) {
+            subtitle = args[i + 1];
+            i = i + 2;
+        } else if (a == "--msg" and i + 1 < n) {
+            msg = args[i + 1];
+            i = i + 2;
+        } else if (a == "--placeholder" and i + 1 < n) {
+            placeholder = args[i + 1];
+            i = i + 2;
+        } else if (a == "--prompt" and i + 1 < n) {
+            prompt = args[i + 1];
+            i = i + 2;
+        } else if (a == "--default" and i + 1 < n) {
+            default_val = args[i + 1];
+            i = i + 2;
+        } else if (a == "--anchor" and i + 1 < n) {
+            anchor = args[i + 1];
+            i = i + 2;
+        } else if (a == "--preview" and i + 1 < n) {
+            preview = args[i + 1];
+            i = i + 2;
+        } else if (a == "--accent" and i + 1 < n) {
+            accent = args[i + 1];
+            i = i + 2;
+        } else if (a == "--confirm" and i + 1 < n) {
+            confirm_lbl = args[i + 1];
+            i = i + 2;
+        } else if (a == "--cancel" and i + 1 < n) {
+            cancel_lbl = args[i + 1];
+            i = i + 2;
+        } else if (a == "--cols" and i + 1 < n) {
+            cols = std::strn::to_int(args[i + 1], 0);
+            i = i + 2;
+        } else if (a == "--width" and i + 1 < n) {
+            width = std::strn::to_int(args[i + 1], 0);
+            i = i + 2;
+        } else if (a == "--height" and i + 1 < n) {
+            height = std::strn::to_int(args[i + 1], 0);
+            i = i + 2;
+        } else if (a == "--item" and i + 1 < n) {
+            items.push(menu_cli_pipe_item_to_tsv(args[i + 1]));
+            i = i + 2;
+        } else if (a == "--field" and i + 1 < n) {
+            fields.push(args[i + 1]);
+            i = i + 2;
+        } else if (a == "--action" and i + 1 < n) {
+            actions.push(args[i + 1]);
+            i = i + 2;
+        } else if (i == 0 and menu_cli_is_kind(a)) {
+            kind = a;
+            i = i + 1;
+        } else {
+            std::io::write_err("term +menu: unknown argument: " + a + "\n");
+            return 2;
+        };
+    };
+
+    var stdin_is_tty: bol = std::term::isatty(0);
+    if (not check_only and not stdin_is_tty and .len(items) == 0
+        and kind != "confirm" and kind != "input" and kind != "form") {
+        var raw_in: str = menu_cli_read_stdin_all();
+        var lines: vec[str] = std::strn::lines(raw_in);
+        var[mut] li: int = 0;
+        loop (li < .len(lines)) {
+            var ln: str = lines[li];
+            if (.len(ln) > 0) {
+                items.push(ln);
+            } else {};
+            li = li + 1;
+        };
+    } else {};
+
+    var tty_fd: int = std::fs::open_update("/dev/tty");
+    if (tty_fd < 0) {
+        std::io::write_err("term +menu: unable to open /dev/tty\n");
+        return 2;
+    } else {};
+    if (not stdin_is_tty) {
+        var _d2: int = std::unix::dup2(tty_fd, 0);
+    } else {};
+    var raw_ok: bol = std::term::raw_mode(true);
+    if (not raw_ok) {
+        var _c0: int = std::fs::close(tty_fd);
+        std::io::write_err("term +menu: failed to enter raw mode on /dev/tty\n");
+        return 2;
+    } else {};
+
+    var _w0: bol = menu_cli_write_all(tty_fd, menu_cli_osc_wrap("ask"));
+    var probe: str = menu_cli_read_reply(tty_fd, 350);
+    if (not std::strn::starts_with(probe, "have;")) {
+        var _r0: bol = std::term::raw_mode(false);
+        var _c1: int = std::fs::close(tty_fd);
+        if (not check_only) {
+            std::io::write_err("term +menu: terminal does not support OSC 44500\n");
+            return 2;
+        } else {};
+        return 1;
+    } else {};
+    if (check_only) {
+        var _r1: bol = std::term::raw_mode(false);
+        var _c2: int = std::fs::close(tty_fd);
+        std::io::echo_str(probe);
+        return 0;
+    } else {};
+
+    var[mut] open_cmd: str = "open;id=cli;kind=" + kind + ";b64=1";
+    if (.len(title) > 0) { open_cmd = open_cmd + ";title=" + osc::base64_encode(title); } else {};
+    if (.len(subtitle) > 0) { open_cmd = open_cmd + ";subtitle=" + osc::base64_encode(subtitle); } else {};
+    if (.len(msg) > 0) { open_cmd = open_cmd + ";msg=" + osc::base64_encode(msg); } else {};
+    if (.len(placeholder) > 0) { open_cmd = open_cmd + ";placeholder=" + placeholder; } else {};
+    if (.len(prompt) > 0) { open_cmd = open_cmd + ";prompt=" + prompt; } else {};
+    if (.len(default_val) > 0) { open_cmd = open_cmd + ";default=" + default_val; } else {};
+    if (.len(anchor) > 0) { open_cmd = open_cmd + ";anchor=" + anchor; } else {};
+    if (.len(preview) > 0) { open_cmd = open_cmd + ";preview=" + preview; } else {};
+    if (.len(accent) > 0) { open_cmd = open_cmd + ";accent=" + accent; } else {};
+    if (.len(confirm_lbl) > 0) { open_cmd = open_cmd + ";confirm=" + confirm_lbl; } else {};
+    if (.len(cancel_lbl) > 0) { open_cmd = open_cmd + ";cancel=" + cancel_lbl; } else {};
+    if (multi) { open_cmd = open_cmd + ";multi=1"; } else {};
+    if (danger) { open_cmd = open_cmd + ";danger=1"; } else {};
+    if (secret) { open_cmd = open_cmd + ";secret=1"; } else {};
+    if (cols > 0) { open_cmd = open_cmd + ";cols=" + std::fmt::int_to_str(cols); } else {};
+    if (width > 0) { open_cmd = open_cmd + ";width=" + std::fmt::int_to_str(width); } else {};
+    if (height > 0) { open_cmd = open_cmd + ";height=" + std::fmt::int_to_str(height); } else {};
+    var[mut] batch: str = menu_cli_osc_wrap(open_cmd);
+
+    if (.len(items) > 0) {
+        var[mut] tsv: str = "";
+        var[mut] ii: int = 0;
+        loop (ii < .len(items)) {
+            if (ii > 0) { tsv = tsv + "\n"; } else {};
+            tsv = tsv + items[ii];
+            ii = ii + 1;
+        };
+        batch = batch + menu_cli_osc_wrap("items;id=cli;data=" + osc::base64_encode(tsv));
+    } else {};
+
+    var[mut] fi: int = 0;
+    loop (fi < .len(fields)) {
+        var fp: vec[str] = std::strn::split(fields[fi], ":");
+        if (.len(fp) >= 3) {
+            var[mut] fcmd: str = "field;id=cli;key=" + fp[0] + ";type=" + fp[1] + ";label=" + fp[2];
+            if (.len(fp) >= 4 and .len(fp[3]) > 0) { fcmd = fcmd + ";default=" + fp[3]; } else {};
+            if (.len(fp) >= 5 and .len(fp[4]) > 0) { fcmd = fcmd + ";options=" + fp[4]; } else {};
+            batch = batch + menu_cli_osc_wrap(fcmd);
+        } else {};
+        fi = fi + 1;
+    };
+
+    var[mut] ai: int = 0;
+    loop (ai < .len(actions)) {
+        var ap: vec[str] = std::strn::split(actions[ai], ":");
+        if (.len(ap) >= 3) {
+            batch = batch + menu_cli_osc_wrap("action;id=cli;key=" + ap[0] + ";val=" + ap[1] + ";label=" + ap[2]);
+        } else {};
+        ai = ai + 1;
+    };
+
+    batch = batch + menu_cli_osc_wrap("show;id=cli");
+    var _w1: bol = menu_cli_write_all(tty_fd, batch);
+
+    var[mut] reply: str = "";
+    loop (true) {
+        var r: str = menu_cli_read_reply(tty_fd, 0 - 1);
+        if (.len(r) == 0) { break; } else {};
+        if (std::strn::starts_with(r, "select;")
+            or std::strn::starts_with(r, "submit;")
+            or std::strn::starts_with(r, "action;")
+            or std::strn::starts_with(r, "cancel;")) {
+            reply = r;
+            break;
+        } else {};
+    };
+
+    var _r2: bol = std::term::raw_mode(false);
+    var _c3: int = std::fs::close(tty_fd);
+
+    if (std::strn::starts_with(reply, "select;") or std::strn::starts_with(reply, "submit;")) {
+        std::io::echo_str(menu_cli_kv_get(reply, "val"));
+        return 0;
+    } else {};
+    if (std::strn::starts_with(reply, "action;")) {
+        var act: str = menu_cli_kv_get(reply, "act");
+        var val: str = menu_cli_kv_get(reply, "val");
+        std::io::echo_str(act + "\t" + val);
+        return 0;
+    } else {};
+    return 1;
+};

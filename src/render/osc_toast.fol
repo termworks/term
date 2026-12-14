@@ -1,0 +1,286 @@
+// Frosted-glass GPU and pure-CPU software renderers for OSC 44501 toasts & HUD notifications.
+
+fun osc_toast_accent_rgb(it[bor]: grid::OscToastItem): int = {
+    if (it.accent_rgb >= 0) { return it.accent_rgb; } else {};
+    if (it.level == osc::TOAST_LVL_OK) { return 0x9ece6a; } else {};
+    if (it.level == osc::TOAST_LVL_WARN) { return 0xe0af68; } else {};
+    if (it.level == osc::TOAST_LVL_ERROR) { return 0xf7768e; } else {};
+    return 0x7aa2f7;
+};
+
+fun osc_toast_default_icon(it[bor]: grid::OscToastItem): str = {
+    if (.len(it.icon) > 0) { return it.icon; } else {};
+    if (it.level == osc::TOAST_LVL_OK) { return "✓"; } else {};
+    if (it.level == osc::TOAST_LVL_WARN) { return "!"; } else {};
+    if (it.level == osc::TOAST_LVL_ERROR) { return "×"; } else {};
+    return "i";
+};
+
+// Render stacked frosted-glass OSC 44501 toast cards on the GLES3 GPU path.
+pro[exp] draw_osc_toasts_gpu(
+    gpu[mut, bor]: pgpu::GpuRenderer,
+    face[mut, bor]: pfont::FontFace,
+    slot: int,
+    fb_w: int,
+    fb_h: int,
+    cw: int,
+    ch: int,
+    cfg: app::Config,
+    screen[bor]: grid::Screen,
+): non = {
+    if (not cfg.instance.toast_enabled or not screen.osc_toasts_active()) { return; } else {};
+    var rects: vec[grid::OscToastRect] = grid::compute_osc_toast_rects(
+        [bor]screen.palette.toasts.items, fb_w, fb_h, cw, ch,
+        cfg.instance.toast_anchor, cfg.instance.toast_max_visible,
+    );
+    if (.len(rects) == 0) { return; } else {};
+    var now_ms: int = std::time::now_ms();
+    var blur_px: int = .max(0, .min(32, cfg.instance.toast_blur));
+    var[mut] i: int = 0;
+    loop (i < .len(rects)) {
+        var r: grid::OscToastRect = rects[i];
+        var it: grid::OscToastItem = screen.palette.toasts.items[r.item_idx];
+        var accent: int = osc_toast_accent_rgb([bor]it);
+        if (blur_px > 0) {
+            pgpu::draw_layer_backdrop_blur(gpu, slot, r.x, r.y, r.w, r.h, blur_px, 10, 100);
+        } else {};
+        pgpu::draw_vector_shape(
+            gpu, 1, r.x, r.y, r.w, r.h,
+            0x1c2033, 236, 0x141726, 244, 1,
+            accent, 140, 1, 10,
+            18, 0x000000, 145, 0, 6,
+            100, 0, true,
+        );
+        pgpu::draw_rect_rounded_blend(gpu, r.x + 1, r.y + 6, 4, .max(8, r.h - 12), accent, 255, 2.0);
+
+        var tx: int = r.x + 16;
+        var tw: int = .max(cw * 8, r.w - 28);
+        var max_c: int = .max(8, tw / .max(1, cw));
+        var[mut] cy: int = r.y + 9;
+        var ico: str = osc_toast_default_icon([bor]it);
+
+        if (.len(it.title) > 0) {
+            var pct_lbl: str = "";
+            var[mut] title_max: int = max_c - 3;
+            if (it.progress >= 0) {
+                var pstr: str = std::fmt::int_to_str(it.progress) + "%";
+                var pw: int = (.len(pstr) * cw) + 12;
+                var _kp: int = draw_menu_keycap_gpu(gpu, face, (r.x + r.w) - pw - 10, cy - 1, cw, ch, pstr, 0x242a40, accent);
+                title_max = .max(6, title_max - .len(pstr) - 3);
+            } else {};
+            var _ki: int = draw_menu_keycap_gpu(gpu, face, tx, cy - 1, cw, ch, ico, 0x252b42, accent);
+            pgpu::draw_sized_text(gpu, face, tx + _ki + 8, cy, tw - _ki - 12, ch, 1, 0, 0, 1, 0, 0xf0f4ff, grid::FLAG_BOLD, osc_menu_trunc(it.title, title_max));
+            cy = cy + ch + 5;
+        } else {};
+
+        if (.len(it.msg) > 0) {
+            var mlines: vec[str] = osc_menu_wrap_two(it.msg, max_c);
+            var[mut] mi: int = 0;
+            loop (mi < .min(2, .len(mlines))) {
+                pgpu::draw_sized_text(gpu, face, tx, cy, tw, ch, 1, 0, 0, 1, 0, 0xb8c2e8, 0, mlines[mi]);
+                cy = cy + ch + 3;
+                mi = mi + 1;
+            };
+        } else {};
+
+        if (it.progress >= 0) {
+            var py: int = cy + 2;
+            pgpu::draw_rect_rounded_blend(gpu, tx, py, tw, 6, 0x242a40, 240, 3.0);
+            var fw: int = (tw * .min(100, it.progress)) / 100;
+            if (fw > 0) {
+                pgpu::draw_rect_rounded_blend(gpu, tx, py, .max(4, fw), 6, accent, 255, 3.0);
+            } else {};
+            cy = cy + 12;
+        } else {};
+
+        if (r.btn1_w > 0) {
+            var _b1: int = draw_menu_keycap_gpu(gpu, face, r.btn1_x, r.btn1_y, cw, ch, it.act1_label, 0x283254, accent);
+        } else {};
+        if (r.btn2_w > 0) {
+            var _b2: int = draw_menu_keycap_gpu(gpu, face, r.btn2_x, r.btn2_y, cw, ch, it.act2_label, 0x24293d, 0xc0caf5);
+        } else {};
+
+        var[mut] ttl: int = it.ttl_ms;
+        if (ttl < 0) { ttl = cfg.instance.toast_ttl_ms; } else {};
+        if (ttl > 0) {
+            var rem: int = .max(0, (it.created_ms + ttl) - now_ms);
+            var bar_w: int = ((r.w - 20) * rem) / ttl;
+            if (bar_w > 0) {
+                pgpu::draw_rect_blend(gpu, r.x + 10, r.y + r.h - 3, bar_w, 2, accent, 180);
+            } else {};
+        } else {};
+        i = i + 1;
+    };
+    return;
+};
+
+// Render one toast card into an RGBA8 buffer whose top-left sits at screen (ox, oy).
+pro draw_osc_toast_card_rgba(
+    buf[mut, bor]: vec[u8],
+    bw: int,
+    bh: int,
+    ox: int,
+    oy: int,
+    face[mut, bor]: pfont::FontFace,
+    has_face: bol,
+    bm[bor]: font::BitmapFont,
+    cw: int,
+    ch: int,
+    cfg: app::Config,
+    r: grid::OscToastRect,
+    it[bor]: grid::OscToastItem,
+    now_ms: int,
+): non = {
+    var accent: int = osc_toast_accent_rgb(it);
+    var rx: int = r.x - ox;
+    var ry: int = r.y - oy;
+    cpu_menu_rounded_rect(buf, bw, bh, rx + 2, ry + 5, r.w, r.h, 11, 0x000000, 0x000000, 105, 0, 0, 0);
+    cpu_menu_rounded_rect(buf, bw, bh, rx, ry, r.w, r.h, 10, 0x1c2033, 0x141726, 242, accent, 155, 1);
+    cpu_menu_rounded_rect(buf, bw, bh, rx + 1, ry + 6, 4, .max(8, r.h - 12), 2, accent, accent, 255, 0, 0, 0);
+
+    var tx: int = rx + 16;
+    var tw: int = .max(cw * 8, r.w - 28);
+    var max_c: int = .max(8, tw / .max(1, cw));
+    var[mut] cy: int = ry + 9;
+    var ico: str = osc_toast_default_icon(it);
+
+    if (.len(it.title) > 0) {
+        var[mut] title_max: int = max_c - 3;
+        if (it.progress >= 0) {
+            var pstr: str = std::fmt::int_to_str(it.progress) + "%";
+            var pw: int = (.len(pstr) * cw) + 12;
+            var _kp: int = cpu_menu_keycap(buf, bw, bh, face, has_face, bm, (rx + r.w) - pw - 10, cy - 1, cw, ch, pstr, 0x242a40, accent);
+            title_max = .max(6, title_max - .len(pstr) - 3);
+        } else {};
+        var ki: int = cpu_menu_keycap(buf, bw, bh, face, has_face, bm, tx, cy - 1, cw, ch, ico, 0x252b42, accent);
+        cpu_menu_draw_text(buf, bw, bh, face, has_face, bm, tx + ki + 8, cy, tw - ki - 12, cw, ch, 0xf0f4ff, true, osc_menu_trunc(it.title, title_max));
+        cy = cy + ch + 5;
+    } else {};
+
+    if (.len(it.msg) > 0) {
+        var mlines: vec[str] = osc_menu_wrap_two(it.msg, max_c);
+        var[mut] mi: int = 0;
+        loop (mi < .min(2, .len(mlines))) {
+            cpu_menu_draw_text(buf, bw, bh, face, has_face, bm, tx, cy, tw, cw, ch, 0xb8c2e8, false, mlines[mi]);
+            cy = cy + ch + 3;
+            mi = mi + 1;
+        };
+    } else {};
+
+    if (it.progress >= 0) {
+        var py: int = cy + 2;
+        cpu_menu_rounded_rect(buf, bw, bh, tx, py, tw, 6, 3, 0x242a40, 0x242a40, 240, 0, 0, 0);
+        var fw: int = (tw * .min(100, it.progress)) / 100;
+        if (fw > 0) {
+            cpu_menu_rounded_rect(buf, bw, bh, tx, py, .max(4, fw), 6, 3, accent, accent, 255, 0, 0, 0);
+        } else {};
+        cy = cy + 12;
+    } else {};
+
+    if (r.btn1_w > 0) {
+        var _b1: int = cpu_menu_keycap(buf, bw, bh, face, has_face, bm, r.btn1_x - ox, r.btn1_y - oy, cw, ch, it.act1_label, 0x283254, accent);
+    } else {};
+    if (r.btn2_w > 0) {
+        var _b2: int = cpu_menu_keycap(buf, bw, bh, face, has_face, bm, r.btn2_x - ox, r.btn2_y - oy, cw, ch, it.act2_label, 0x24293d, 0xc0caf5);
+    } else {};
+
+    var[mut] ttl: int = it.ttl_ms;
+    if (ttl < 0) { ttl = cfg.instance.toast_ttl_ms; } else {};
+    if (ttl > 0) {
+        var rem: int = .max(0, (it.created_ms + ttl) - now_ms);
+        var bar_w: int = ((r.w - 20) * rem) / ttl;
+        if (bar_w > 0) {
+            rgba_fill_rect(buf, bw, bh, rx + 10, ry + r.h - 3, bar_w, 2, accent, 180);
+        } else {};
+    } else {};
+    return;
+};
+
+// Direct RGBA8 framebuffer entry point (used by headless PNG `term +screenshot`).
+pro draw_osc_toasts_rgba(
+    buf[mut, bor]: vec[u8],
+    fb_w: int,
+    fb_h: int,
+    face[mut, bor]: pfont::FontFace,
+    has_face: bol,
+    cw: int,
+    ch: int,
+    cfg: app::Config,
+    screen[bor]: grid::Screen,
+): non = {
+    if (not cfg.instance.toast_enabled or not screen.osc_toasts_active()) { return; } else {};
+    var rects: vec[grid::OscToastRect] = grid::compute_osc_toast_rects(
+        [bor]screen.palette.toasts.items, fb_w, fb_h, cw, ch,
+        cfg.instance.toast_anchor, cfg.instance.toast_max_visible,
+    );
+    if (.len(rects) == 0) { return; } else {};
+    var bm: font::BitmapFont = font::new_bitmap_font();
+    var now_ms: int = std::time::now_ms();
+    var[mut] i: int = 0;
+    loop (i < .len(rects)) {
+        var r: grid::OscToastRect = rects[i];
+        draw_osc_toast_card_rgba(buf, fb_w, fb_h, 0, 0, face, has_face, [bor]bm, cw, ch, cfg, r, [bor]screen.palette.toasts.items[r.item_idx], now_ms);
+        i = i + 1;
+    };
+    return;
+};
+
+// Wayland wl_shm mmap software fallback entry point.
+pro[exp] draw_osc_toasts_mmap(
+    map: int,
+    stride: int,
+    fb_w: int,
+    fb_h: int,
+    face[mut, bor]: pfont::FontFace,
+    has_face: bol,
+    cw: int,
+    ch: int,
+    cfg: app::Config,
+    screen[bor]: grid::Screen,
+): non = {
+    if (map <= 0 or not cfg.instance.toast_enabled or not screen.osc_toasts_active()) { return; } else {};
+    var rects: vec[grid::OscToastRect] = grid::compute_osc_toast_rects(
+        [bor]screen.palette.toasts.items, fb_w, fb_h, cw, ch,
+        cfg.instance.toast_anchor, cfg.instance.toast_max_visible,
+    );
+    if (.len(rects) == 0) { return; } else {};
+    var bm: font::BitmapFont = font::new_bitmap_font();
+    var now_ms: int = std::time::now_ms();
+    var[mut] i: int = 0;
+    loop (i < .len(rects)) {
+        var r: grid::OscToastRect = rects[i];
+        var ox: int = .max(0, r.x - 4);
+        var oy: int = .max(0, r.y - 4);
+        var bw: int = .min(fb_w - ox, r.w + 12);
+        var bh: int = .min(fb_h - oy, r.h + 12);
+        if (bw > 0 and bh > 0) {
+            var[mut] pbuf: vec[u8] = {};
+            var total: int = bw * bh * 4;
+            pbuf.reserve(total);
+            var[mut] z: int = 0;
+            loop (z < total) { pbuf.push(0); z = z + 1; };
+            draw_osc_toast_card_rgba([mut, bor]pbuf, bw, bh, ox, oy, face, has_face, [bor]bm, cw, ch, cfg, r, [bor]screen.palette.toasts.items[r.item_idx], now_ms);
+            mmap_blit_rgba_over(map, stride, fb_w, fb_h, ox, oy, bw, bh, [bor]pbuf);
+        } else {};
+        i = i + 1;
+    };
+    return;
+};
+
+// DRM/KMS dumb-buffer CPU fallback entry point.
+pro[exp] draw_osc_toasts_kms(
+    kms[mut, bor]: pkms::KmsSession,
+    face[mut, bor]: pfont::FontFace,
+    has_face: bol,
+    cw: int,
+    ch: int,
+    cfg: app::Config,
+    screen[bor]: grid::Screen,
+): non = {
+    if (not cfg.instance.toast_enabled or not screen.osc_toasts_active()) { return; } else {};
+    var[mut] map: int = kms.fb0.map;
+    if (kms.front == 0) { map = kms.fb1.map; } else {};
+    if (map <= 0 or kms.stride_px <= 0) { return; } else {};
+    draw_osc_toasts_mmap(map, kms.stride_px, kms.width, kms.height, face, has_face, cw, ch, cfg, screen);
+    return;
+};

@@ -104,4 +104,6 @@
   - [OSC 44300 — Unified GPU Vector Canvas (v2)](osc/osc-44300.md)
   - [OSC 44400 — Lifecycle Status](osc/osc-44400.md)
   - [OSC 44401 — Semantic Event Bus](osc/osc-44401.md)
+  - [OSC 44500 — Native GPU Menus & Dialogs](osc/osc-44500.md)
+  - [OSC 44501 — Native Frosted-Glass Toasts & Notifications](osc/osc-44501.md)
   - [Custom & Unknown OSC Sequences (44900–44999)](osc/custom-osc.md)

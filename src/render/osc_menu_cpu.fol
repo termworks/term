@@ -1,0 +1,742 @@
+// Pure-CPU software renderer for OSC 44500 menus (Wayland SHM, KMS dumb-buffer, and headless PNG).
+
+// Porter-Duff source-over pixel blend preserving destination alpha for both opaque and transparent surfaces.
+pro cpu_menu_blend_px(buf[mut, bor]: vec[u8], w: int, h: int, x: int, y: int, rgb: int, a: int): non = {
+    if (a <= 0 or x < 0 or y < 0 or x >= w or y >= h) { return; } else {};
+    var o: int = (y * w + x) * 4;
+    var sr: int = .bit_and(.shr(rgb, 16), 255);
+    var sg: int = .bit_and(.shr(rgb, 8), 255);
+    var sb: int = .bit_and(rgb, 255);
+    if (a >= 255) {
+        buf[o] = sc_u8(sr);
+        buf[o + 1] = sc_u8(sg);
+        buf[o + 2] = sc_u8(sb);
+        buf[o + 3] = sc_u8(255);
+        return;
+    } else {};
+    var da: int = sc_u8_i(buf[o + 3]);
+    if (da <= 0) {
+        buf[o] = sc_u8(sr);
+        buf[o + 1] = sc_u8(sg);
+        buf[o + 2] = sc_u8(sb);
+        buf[o + 3] = sc_u8(a);
+        return;
+    } else {};
+    var dr: int = sc_u8_i(buf[o]);
+    var dg: int = sc_u8_i(buf[o + 1]);
+    var db: int = sc_u8_i(buf[o + 2]);
+    var inv: int = 255 - a;
+    var oa: int = a + ((da * inv + 127) / 255);
+    if (oa <= 0) { return; } else {};
+    var d_wt: int = (da * inv) / 255;
+    buf[o] = sc_u8((sr * a + dr * d_wt + (oa / 2)) / oa);
+    buf[o + 1] = sc_u8((sg * a + dg * d_wt + (oa / 2)) / oa);
+    buf[o + 2] = sc_u8((sb * a + db * d_wt + (oa / 2)) / oa);
+    buf[o + 3] = sc_u8(.min(255, oa));
+    return;
+};
+
+// Alpha-blend a rounded rectangle with optional 1-2px border into an RGBA8 buffer.
+pro cpu_menu_rounded_rect(
+    buf[mut, bor]: vec[u8],
+    bw: int,
+    bh: int,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    r_in: int,
+    fill_top: int,
+    fill_bot: int,
+    fill_a: int,
+    bd_rgb: int,
+    bd_a: int,
+    bd_w: int,
+): non = {
+    if (w <= 0 or h <= 0) { return; } else {};
+    var r: int = .max(0, .min(r_in, .min(w / 2, h / 2)));
+    var r2: int = r * r;
+    var x0: int = .max(0, x);
+    var y0: int = .max(0, y);
+    var x1: int = .min(bw, x + w);
+    var y1: int = .min(bh, y + h);
+    if (x1 <= x0 or y1 <= y0) { return; } else {};
+
+    var tr: int = .bit_and(.shr(fill_top, 16), 255);
+    var tg: int = .bit_and(.shr(fill_top, 8), 255);
+    var tb: int = .bit_and(fill_top, 255);
+    var br: int = .bit_and(.shr(fill_bot, 16), 255);
+    var bg: int = .bit_and(.shr(fill_bot, 8), 255);
+    var bb: int = .bit_and(fill_bot, 255);
+    var denom: int = .max(1, h - 1);
+
+    var[mut] py: int = y0;
+    loop (py < y1) {
+        var ly: int = py - y;
+        var cr: int = tr + (((br - tr) * ly) / denom);
+        var cg: int = tg + (((bg - tg) * ly) / denom);
+        var cb: int = tb + (((bb - tb) * ly) / denom);
+        var row_rgb: int = .shl(cr, 16) + .shl(cg, 8) + cb;
+        var[mut] px: int = x0;
+        loop (px < x1) {
+            var lx: int = px - x;
+            var[mut] inside: bol = true;
+            var[mut] on_bd: bol = false;
+            if (r > 0) {
+                var[mut] cx: int = 0 - 1;
+                var[mut] cy: int = 0 - 1;
+                if (lx < r and ly < r) { cx = r - 1; cy = r - 1; }
+                else if (lx >= w - r and ly < r) { cx = w - r; cy = r - 1; }
+                else if (lx < r and ly >= h - r) { cx = r - 1; cy = h - r; }
+                else if (lx >= w - r and ly >= h - r) { cx = w - r; cy = h - r; }
+                else {};
+                if (cx >= 0) {
+                    var dx: int = lx - cx;
+                    var dy: int = ly - cy;
+                    var d2: int = (dx * dx) + (dy * dy);
+                    if (d2 > r2) {
+                        inside = false;
+                    } else if (bd_w > 0 and bd_a > 0) {
+                        var ir: int = .max(0, r - bd_w);
+                        if (d2 >= ir * ir) { on_bd = true; } else {};
+                    } else {};
+                } else if (bd_w > 0 and bd_a > 0) {
+                    if (lx < bd_w or lx >= w - bd_w or ly < bd_w or ly >= h - bd_w) { on_bd = true; } else {};
+                } else {};
+            } else if (bd_w > 0 and bd_a > 0) {
+                if (lx < bd_w or lx >= w - bd_w or ly < bd_w or ly >= h - bd_w) { on_bd = true; } else {};
+            } else {};
+
+            if (inside) {
+                if (on_bd) {
+                    cpu_menu_blend_px(buf, bw, bh, px, py, bd_rgb, bd_a);
+                } else if (fill_a > 0) {
+                    cpu_menu_blend_px(buf, bw, bh, px, py, row_rgb, fill_a);
+                } else {};
+            } else {};
+            px = px + 1;
+        };
+        py = py + 1;
+    };
+    return;
+};
+
+// Render UTF-8 text into RGBA8 buffer using FreeType face (with bitmap fallback).
+pro cpu_menu_draw_text(
+    buf[mut, bor]: vec[u8],
+    bw: int,
+    bh: int,
+    face[mut, bor]: pfont::FontFace,
+    has_face: bol,
+    bm[bor]: font::BitmapFont,
+    x: int,
+    y: int,
+    max_w: int,
+    cw: int,
+    ch: int,
+    fg_rgb: int,
+    bold: bol,
+    text: str,
+): non = {
+    if (.len(text) == 0 or max_w <= 0) { return; } else {};
+    var bs: vec[u8] = .str_bytes(text);
+    var cps: vec[int] = decode_bar_utf8_cps([bor]bs);
+    var n: int = .len(cps);
+    var step_w: int = .max(6, cw);
+    var[mut] cx: int = x;
+    var[mut] i: int = 0;
+    loop (i < n and cx + step_w <= x + max_w + 2) {
+        var cp: int = cps[i];
+        if (cp > 32) {
+            if (has_face) {
+                var rr: pfont::RasterResult = pfont::rasterize_cell(face, cp, 1, cw, ch, bold, false);
+                if (rr.kind == pfont::GLYPH_MONO and .len(rr.mono) >= cw * ch) {
+                    rgba_blit_mono(buf, bw, bh, cx, y, cw, ch, [bor]rr.mono, fg_rgb, 255);
+                } else if (rr.kind == pfont::GLYPH_LCD and .len(rr.rgba) >= cw * ch * 4) {
+                    var[mut] mono: vec[u8] = {};
+                    mono.reserve(cw * ch);
+                    var[mut] pi: int = 0;
+                    loop (pi < cw * ch) {
+                        var po: int = pi * 4;
+                        var avg: int = (sc_u8_i(rr.rgba[po]) + sc_u8_i(rr.rgba[po + 1]) + sc_u8_i(rr.rgba[po + 2])) / 3;
+                        mono.push(sc_u8(avg));
+                        pi = pi + 1;
+                    };
+                    rgba_blit_mono(buf, bw, bh, cx, y, cw, ch, [bor]mono, fg_rgb, 255);
+                } else {};
+            } else {
+                var ba: vec[int] = bm.glyph_alpha(cp, bold);
+                var ba8: vec[u8] = ints_to_u8([bor]ba);
+                rgba_blit_mono(buf, bw, bh, cx, y, 8, 16, [bor]ba8, fg_rgb, 255);
+            };
+        } else {};
+        cx = cx + step_w;
+        i = i + 1;
+    };
+    return;
+};
+
+pro cpu_menu_keycap(
+    buf[mut, bor]: vec[u8],
+    bw: int,
+    bh: int,
+    face[mut, bor]: pfont::FontFace,
+    has_face: bol,
+    bm[bor]: font::BitmapFont,
+    x: int,
+    y: int,
+    cw: int,
+    ch: int,
+    text: str,
+    bg_rgb: int,
+    fg_rgb: int,
+): int = {
+    if (.len(text) == 0) { return 0; } else {};
+    var kw: int = (osc_menu_utf8_cells(text) * cw) + 12;
+    var kh: int = ch + 2;
+    cpu_menu_rounded_rect(buf, bw, bh, x, y, kw, kh, 4, bg_rgb, bg_rgb, 230, 0, 0, 0);
+    cpu_menu_draw_text(buf, bw, bh, face, has_face, bm, x + 6, y + 1, kw - 8, cw, ch, fg_rgb, true, text);
+    return kw;
+};
+
+// Render the active OSC 44500 menu panel into an RGBA8 buffer whose top-left sits at screen (ox, oy).
+pro draw_osc_menu_rgba_core(
+    buf[mut, bor]: vec[u8],
+    bw: int,
+    bh: int,
+    ox: int,
+    oy: int,
+    face[mut, bor]: pfont::FontFace,
+    has_face: bol,
+    fb_w: int,
+    fb_h: int,
+    pad_l: int,
+    pad_t: int,
+    cw: int,
+    ch: int,
+    cfg: app::Config,
+    screen[bor]: grid::Screen,
+    blink_on: bol,
+    draw_scrim: bol,
+): non = {
+    if (not cfg.instance.menu_enabled) { return; } else {};
+    var sn: int = .len(screen.palette.menu.stack);
+    if (sn == 0) { return; } else {};
+    var s: grid::OscMenuSession = screen.palette.menu.stack[sn - 1];
+    if (not s.visible) { return; } else {};
+
+    var bm: font::BitmapFont = font::new_bitmap_font();
+    var g: grid::OscMenuGeom = grid::compute_osc_menu_geom(
+        [bor]s, fb_w, fb_h, pad_l, pad_t, cw, ch,
+        screen.cur_col, screen.cur_row, 0, 0,
+        cfg.instance.menu_max_width, cfg.instance.menu_max_rows,
+    );
+
+    var[mut] accent: int = cfg.instance.menu_accent_rgb;
+    if (s.accent_rgb >= 0) { accent = s.accent_rgb; } else {};
+    if (s.danger) { accent = 0xf7768e; } else {};
+    var rad: int = .max(0, .min(24, cfg.instance.menu_radius));
+
+    if (draw_scrim and s.kind != osc::MENU_KIND_CONTEXT and cfg.instance.menu_scrim > 0) {
+        var sa: int = .min(220, (cfg.instance.menu_scrim * 255) / 100);
+        rgba_fill_rect(buf, bw, bh, 0, 0, bw, bh, 0x05060b, sa);
+    } else {};
+
+    var px: int = g.px - ox;
+    var py: int = g.py - oy;
+    cpu_menu_rounded_rect(buf, bw, bh, px + 3, py + 6, g.pw, g.ph, rad + 2, 0x000000, 0x000000, 110, 0, 0, 0);
+    cpu_menu_rounded_rect(buf, bw, bh, px, py, g.pw, g.ph, rad, 0x1b1f30, 0x131622, 244, accent, 165, 2);
+
+    var inner_x: int = px + g.pad;
+    var inner_w: int = .max(cw * 8, g.pw - (g.pad * 2));
+    var max_ch_full: int = .max(8, inner_w / .max(1, cw));
+    var hdr_y: int = g.header_y - oy;
+    var srch_y: int = g.search_y - oy;
+    var lx0: int = g.list_x - ox;
+    var ly0: int = g.list_y - oy;
+    var foot_y: int = g.foot_y - oy;
+
+    // Header (breadcrumb + title + count/subtitle badge).
+    if (g.header_h > 0) {
+        var bc: str = screen.osc_menu_breadcrumb();
+        var[mut] hdr_txt: str = s.title;
+        if (.len(bc) > 0) { hdr_txt = bc; } else {};
+        cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, inner_x, hdr_y + 2, inner_w - (cw * 12), cw, ch, accent, true, osc_menu_trunc(hdr_txt, max_ch_full - 12));
+        var[mut] badge: str = "";
+        if (s.kind == osc::MENU_KIND_PROGRESS) {
+            if (s.progress >= 0) { badge = std::fmt::int_to_str(s.progress) + "%"; }
+            else if (.len(s.subtitle) > 0) { badge = osc_menu_trunc(s.subtitle, 20); }
+            else { badge = "Working…"; };
+        } else if (s.kind != osc::MENU_KIND_CONFIRM and s.kind != osc::MENU_KIND_INPUT and s.kind != osc::MENU_KIND_FORM) {
+            var cc: int = osc_menu_checked_count([bor]s);
+            if (s.multi and cc > 0) {
+                badge = std::fmt::int_to_str(cc) + " sel";
+            } else {
+                badge = std::fmt::int_to_str(.len(s.filtered)) + "/" + std::fmt::int_to_str(.len(s.items));
+            };
+        } else if (.len(s.subtitle) > 0) {
+            var sub_max: int = .max(12, max_ch_full - .len(hdr_txt) - 4);
+            badge = osc_menu_trunc(s.subtitle, sub_max);
+        } else {};
+        if (.len(badge) > 0) {
+            var bw_b: int = (.len(badge) * cw) + 12;
+            var _kb: int = cpu_menu_keycap(buf, bw, bh, face, has_face, [bor]bm, (inner_x + inner_w) - bw_b, hdr_y + 1, cw, ch, badge, 0x262c42, 0x9aa5ce);
+        } else {};
+    } else {};
+
+    // Spotlight search / text input bar.
+    if (g.search_h > 0) {
+        var box_h: int = ch + 10;
+        cpu_menu_rounded_rect(buf, bw, bh, inner_x, srch_y, inner_w, box_h, 7, 0x23283d, 0x1e2234, 245, accent, 180, 1);
+        var[mut] pfx: str = "> ";
+        if (.len(s.prompt) > 0) { pfx = s.prompt + " "; } else {};
+        var[mut] shown: str = s.query;
+        if (s.secret) { shown = osc_menu_mask_str(.len(s.query)); } else {};
+        var[mut] q_fg: int = 0xf4f6fc;
+        var[mut] is_ph: bol = false;
+        if (.len(shown) == 0) {
+            is_ph = true;
+            if (.len(s.placeholder) > 0) { shown = s.placeholder; }
+            else if (s.kind == osc::MENU_KIND_COLOR) { shown = "#RRGGBB or filter swatch..."; }
+            else { shown = "Type to filter..."; };
+            q_fg = 0x565f89;
+        } else {};
+        cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, inner_x + 10, srch_y + 5, cw * (.len(pfx) + 1), cw, ch, accent, true, pfx);
+        var qx: int = inner_x + 10 + (.len(pfx) * cw);
+        var q_max: int = .max(6, (inner_w - 20 - (.len(pfx) * cw)) / .max(1, cw));
+        cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, qx, srch_y + 5, inner_w - 24, cw, ch, q_fg, false, osc_menu_trunc(shown, q_max));
+        if (blink_on) {
+            var[mut] cur_x: int = qx - 3;
+            if (not is_ph) { cur_x = qx + (.min(q_max, .len(shown)) * cw); } else {};
+            rgba_fill_rect(buf, bw, bh, cur_x, srch_y + 4, 2, ch + 2, accent, 255);
+        } else {};
+    } else {};
+
+    // Body per menu kind.
+    if (s.kind == osc::MENU_KIND_PROGRESS) {
+        var msg_y: int = srch_y + g.search_h + 4;
+        var mlines: vec[str] = osc_menu_wrap_two(s.msg, max_ch_full);
+        var[mut] mi: int = 0;
+        loop (mi < .min(2, .len(mlines))) {
+            cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, inner_x, msg_y + (mi * (ch + 3)), inner_w, cw, ch, 0xc0caf5, false, mlines[mi]);
+            mi = mi + 1;
+        };
+        var bar_y: int = ly0 + 6;
+        cpu_menu_rounded_rect(buf, bw, bh, inner_x, bar_y, inner_w, 10, 5, 0x242a40, 0x242a40, 245, 0, 0, 0);
+        if (s.progress >= 0) {
+            var fw: int = (inner_w * .min(100, s.progress)) / 100;
+            if (fw > 0) {
+                cpu_menu_rounded_rect(buf, bw, bh, inner_x, bar_y, .max(8, fw), 10, 5, accent, accent, 255, 0, 0, 0);
+            } else {};
+        } else {
+            var seg_w: int = .max(48, inner_w / 4);
+            var span: int = .max(1, inner_w - seg_w);
+            var phase: int = (std::time::now_ms() / 16) % (span * 2);
+            var[mut] off: int = phase;
+            if (off > span) { off = (span * 2) - off; } else {};
+            cpu_menu_rounded_rect(buf, bw, bh, inner_x + off, bar_y, seg_w, 10, 5, accent, accent, 255, 0, 0, 0);
+        };
+    } else if (s.kind == osc::MENU_KIND_CONFIRM) {
+        var msg_y: int = srch_y + g.search_h + 4;
+        var mlines: vec[str] = osc_menu_wrap_two(s.msg, max_ch_full);
+        var[mut] mi: int = 0;
+        loop (mi < .min(2, .len(mlines))) {
+            cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, inner_x, msg_y + (mi * (ch + 3)), inner_w, cw, ch, 0xc0caf5, false, mlines[mi]);
+            mi = mi + 1;
+        };
+        var bn: int = .len(s.items);
+        if (bn > 0) {
+            var btn_w: int = .max(84, (g.list_w - ((bn - 1) * 10)) / bn);
+            var btn_h: int = ch + 12;
+            var[mut] bi: int = 0;
+            loop (bi < bn) {
+                var bx: int = lx0 + (bi * (btn_w + 10));
+                var by: int = ly0 + 2;
+                var is_sel: bol = bi == s.selected;
+                var[mut] b_bg: int = 0x262c42;
+                var[mut] b_fg: int = 0xc0caf5;
+                var[mut] b_bd: int = 0x414868;
+                if (is_sel) { b_bg = accent; b_fg = 0x11131d; b_bd = accent; } else {};
+                cpu_menu_rounded_rect(buf, bw, bh, bx, by, btn_w, btn_h, 7, b_bg, b_bg, 245, b_bd, 210, 1);
+                var blbl: str = s.items[bi].label;
+                var tx: int = bx + .max(8, (btn_w - (.len(blbl) * cw)) / 2);
+                cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, tx, by + 6, btn_w - 12, cw, ch, b_fg, true, blbl);
+                bi = bi + 1;
+            };
+        } else {};
+    } else if (s.kind == osc::MENU_KIND_FORM) {
+        var fn: int = .len(s.items);
+        var[mut] r: int = 0;
+        loop (r < g.vis_rows and (s.scroll + r) < fn) {
+            var fi: int = s.scroll + r;
+            var fld: grid::OscMenuItem = s.items[fi];
+            var ry: int = ly0 + (r * g.row_h);
+            var is_sel: bol = fi == s.selected;
+            if (is_sel) {
+                cpu_menu_rounded_rect(buf, bw, bh, lx0 - 4, ry, g.list_w + 8, g.row_h - 4, 6, 0x293352, 0x293352, 220, 0, 0, 0);
+                rgba_fill_rect(buf, bw, bh, lx0 - 4, ry + 3, 3, g.row_h - 10, accent, 255);
+            } else {};
+            var lbl_w: int = .min(g.list_w / 3, .max(cw * 12, g.list_w * 35 / 100));
+            cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, lx0 + 6, ry + 6, lbl_w - 8, cw, ch, 0xa9b1d6, true, osc_menu_trunc(fld.label, lbl_w / .max(1, cw)));
+            var vx: int = lx0 + lbl_w + 8;
+            var vw: int = .max(60, g.list_w - lbl_w - 14);
+            if (fld.ftype == osc::MENU_FTYPE_TOGGLE) {
+                var[mut] tbg: int = 0x3b4261;
+                var[mut] tfg: int = 0xa9b1d6;
+                var[mut] tlbl: str = "OFF";
+                if (fld.checked) { tbg = 0x9ece6a; tfg = 0x11131d; tlbl = "ON"; } else {};
+                var _tw: int = cpu_menu_keycap(buf, bw, bh, face, has_face, [bor]bm, vx, ry + 5, cw, ch, tlbl, tbg, tfg);
+            } else if (fld.ftype == osc::MENU_FTYPE_SELECT) {
+                var slbl: str = "< " + fld.field_val + " >";
+                var _sw: int = cpu_menu_keycap(buf, bw, bh, face, has_face, [bor]bm, vx, ry + 5, cw, ch, slbl, 0x24283b, accent);
+            } else {
+                cpu_menu_rounded_rect(buf, bw, bh, vx, ry + 3, vw, ch + 6, 5, 0x1a1e2e, 0x1a1e2e, 240, 0, 0, 0);
+                var[mut] fv: str = fld.field_val;
+                if (fld.ftype == osc::MENU_FTYPE_PASSWORD) { fv = osc_menu_mask_str(.len(fv)); } else {};
+                cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, vx + 6, ry + 6, vw - 12, cw, ch, 0xf4f6fc, false, osc_menu_trunc(fv, (vw - 12) / .max(1, cw)));
+                if (is_sel and blink_on) {
+                    rgba_fill_rect(buf, bw, bh, vx + 6 + (.len(fv) * cw), ry + 5, 2, ch + 2, accent, 255);
+                } else {};
+            };
+            r = r + 1;
+        };
+    } else if (s.kind == osc::MENU_KIND_GRID or s.kind == osc::MENU_KIND_KEYBIND or s.kind == osc::MENU_KIND_COLOR) {
+        var fn: int = .len(s.filtered);
+        var gc: int = .max(1, g.grid_cols);
+        var[mut] gr: int = 0;
+        loop (gr < g.vis_rows) {
+            var[mut] gci: int = 0;
+            loop (gci < gc) {
+                var fi: int = ((s.scroll + gr) * gc) + gci;
+                if (fi >= fn) { break; } else {};
+                var it: grid::OscMenuItem = s.items[s.filtered[fi]];
+                var cx: int = lx0 + (gci * (g.card_w + 8));
+                var cy: int = ly0 + (gr * g.row_h);
+                var is_sel: bol = fi == s.selected;
+                var[mut] c_bg: int = 0x22273a;
+                var[mut] c_bd: int = 0x353c59;
+                var[mut] c_bd_w: int = 1;
+                if (is_sel) { c_bg = 0x2d3b66; c_bd = accent; c_bd_w = 2; } else {};
+                cpu_menu_rounded_rect(buf, bw, bh, cx, cy, g.card_w, g.card_h, 8, c_bg, c_bg, 235, c_bd, 210, c_bd_w);
+                if (s.kind == osc::MENU_KIND_COLOR) {
+                    var sw_rgb: int = osc::parse_ext_color(it.val);
+                    var[mut] fill_sw: int = 0x7aa2f7;
+                    if (sw_rgb >= 0) { fill_sw = sw_rgb; } else {};
+                    var sw_h: int = .max(14, g.card_h - ch - 14);
+                    cpu_menu_rounded_rect(buf, bw, bh, cx + 6, cy + 6, g.card_w - 12, sw_h, 5, fill_sw, fill_sw, 255, 0, 0, 0);
+                    var mc_c: int = .max(4, (g.card_w - 14) / .max(1, cw));
+                    cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, cx + 7, cy + sw_h + 9, g.card_w - 14, cw, ch, 0xf0f4ff, true, osc_menu_trunc(it.label, mc_c));
+                } else if (s.kind == osc::MENU_KIND_KEYBIND) {
+                    var[mut] kh: str = it.key_hint;
+                    if (.len(kh) == 0) { kh = it.val; } else {};
+                    var kw: int = cpu_menu_keycap(buf, bw, bh, face, has_face, [bor]bm, cx + 8, cy + 4, cw, ch, kh, 0x161926, accent);
+                    var lx: int = cx + 14 + kw;
+                    var lw: int = .max(cw * 4, (cx + g.card_w - 8) - lx);
+                    cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, lx, cy + 5, lw, cw, ch, 0xdce2f8, false, osc_menu_trunc(it.label, lw / .max(1, cw)));
+                } else {
+                    var[mut] title_l: str = it.label;
+                    if (.len(it.icon) > 0) { title_l = it.icon + " " + title_l; } else {};
+                    if (s.multi and it.checked) { title_l = "[x] " + title_l; } else {};
+                    var mc: int = .max(4, (g.card_w - 16) / .max(1, cw));
+                    cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, cx + 8, cy + 8, g.card_w - 16, cw, ch, 0xf4f6fc, true, osc_menu_trunc(title_l, mc));
+                    if (.len(it.desc) > 0) {
+                        cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, cx + 8, cy + ch + 12, g.card_w - 16, cw, ch, 0x7a84a8, false, osc_menu_trunc(it.desc, mc));
+                    } else {};
+                };
+                gci = gci + 1;
+            };
+            gr = gr + 1;
+        };
+    } else if (s.kind != osc::MENU_KIND_INPUT) {
+        var fn: int = .len(s.filtered);
+        if (fn == 0) {
+            cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, lx0 + 8, ly0 + 8, g.list_w - 16, cw, ch, 0x565f89, false, "No matches");
+        } else {
+            var[mut] prev_grp: str = "";
+            var[mut] r: int = 0;
+            loop (r < g.vis_rows and (s.scroll + r) < fn) {
+                var fi: int = s.scroll + r;
+                var it: grid::OscMenuItem = s.items[s.filtered[fi]];
+                var ry: int = ly0 + (r * g.row_h);
+                if (r > 0 and .len(it.group) > 0 and it.group != prev_grp) {
+                    rgba_fill_rect(buf, bw, bh, lx0 + 4, ry, g.list_w - 8, 1, 0x353c59, 160);
+                } else {};
+                prev_grp = it.group;
+                if (it.is_sep) {
+                    rgba_fill_rect(buf, bw, bh, lx0 + 4, ry + (g.row_h / 2), g.list_w - 8, 1, 0x3b4261, 180);
+                } else {
+                    var is_sel: bol = fi == s.selected;
+                    if (is_sel) {
+                        cpu_menu_rounded_rect(buf, bw, bh, lx0 - 4, ry, g.list_w + 8, g.row_h - 2, 6, 0x2d3b66, 0x2d3b66, 235, 0, 0, 0);
+                        rgba_fill_rect(buf, bw, bh, lx0 - 4, ry + 3, 3, g.row_h - 8, accent, 255);
+                    } else {};
+                    var[mut] ind: int = 6;
+                    if (s.kind == osc::MENU_KIND_TREE and it.depth > 0) { ind = 6 + (it.depth * cw * 2); } else {};
+                    var[mut] lead: str = "";
+                    if (s.multi) {
+                        if (it.checked) { lead = "[x] "; } else { lead = "[ ] "; };
+                    } else if (s.kind == osc::MENU_KIND_TREE) {
+                        if (it.expanded) { lead = "v "; } else { lead = "> "; };
+                    } else {};
+                    if (.len(it.icon) > 0) { lead = lead + it.icon + " "; } else {};
+                    var[mut] row_fg: int = 0xf0f4ff;
+                    if (it.disabled) { row_fg = 0x565f89; } else {};
+                    var full_lbl: str = lead + it.label;
+                    var[mut] right_pad: int = 8;
+                    if (.len(it.key_hint) > 0) {
+                        var kw: int = (.len(it.key_hint) * cw) + 12;
+                        var _kh: int = cpu_menu_keycap(buf, bw, bh, face, has_face, [bor]bm, (lx0 + g.list_w) - kw - 4, ry + 3, cw, ch, it.key_hint, 0x1b2033, 0x9aa5ce);
+                        right_pad = kw + 12;
+                    } else if (it.has_submenu) {
+                        cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, (lx0 + g.list_w) - cw - 6, ry + 4, cw * 2, cw, ch, accent, true, ">");
+                        right_pad = cw + 12;
+                    } else if (.len(it.group) > 0) {
+                        var gw_g: int = (.len(it.group) * cw) + 12;
+                        var _gp: int = cpu_menu_keycap(buf, bw, bh, face, has_face, [bor]bm, (lx0 + g.list_w) - gw_g - 4, ry + 3, cw, ch, it.group, 0x20253a, 0x7aa2f7);
+                        right_pad = gw_g + 12;
+                    } else {};
+                    var avail_w: int = .max(cw * 6, g.list_w - ind - right_pad);
+                    var lbl_max: int = .max(4, avail_w / .max(1, cw));
+                    var drawn_lbl: str = osc_menu_trunc(full_lbl, lbl_max);
+                    cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, lx0 + ind, ry + 4, avail_w, cw, ch, row_fg, is_sel, drawn_lbl);
+                    if (.len(s.query) > 0 and not it.disabled) {
+                        var mpos: vec[int] = grid::osc_menu_fuzzy_match_positions(s.query, it.label);
+                        var pfx_cells: int = osc_menu_utf8_cells(lead);
+                        var lbs: vec[u8] = .str_bytes(it.label);
+                        var[mut] mpi: int = 0;
+                        loop (mpi < .len(mpos)) {
+                            var mp: int = mpos[mpi];
+                            if (mp >= 0 and mp < .len(lbs) and (pfx_cells + mp) < lbl_max) {
+                                var mb: int = .widen(lbs[mp]);
+                                if (mb >= 32 and mb < 127) {
+                                    var hx: int = lx0 + ind + ((pfx_cells + mp) * cw);
+                                    cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, hx, ry + 4, cw + 2, cw, ch, accent, true, .byte_to_str(mb));
+                                } else {};
+                            } else {};
+                            mpi = mpi + 1;
+                        };
+                    } else {};
+                    var used_cells: int = osc_menu_utf8_cells(drawn_lbl);
+                    if (.len(it.desc) > 0 and (used_cells + 3) < lbl_max) {
+                        var dx: int = lx0 + ind + ((used_cells + 2) * cw);
+                        var dw: int = (lx0 + g.list_w - right_pad) - dx;
+                        if (dw > cw * 4) {
+                            cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, dx, ry + 4, dw, cw, ch, 0x7a84a8, false, osc_menu_trunc(it.desc, dw / .max(1, cw)));
+                        } else {};
+                    } else {};
+                };
+                r = r + 1;
+            };
+        };
+    } else {};
+
+    // Split preview pane (right or bottom).
+    if (g.has_preview and g.prev_w > 40 and g.prev_h > ch) {
+        var pv_x: int = g.prev_x - ox;
+        var pv_y: int = g.prev_y - oy;
+        cpu_menu_rounded_rect(buf, bw, bh, pv_x, pv_y, g.prev_w, g.prev_h, 8, 0x151928, 0x151928, 240, 0x2e354f, 180, 1);
+        var[mut] pv_txt: str = s.preview_override;
+        if (.len(pv_txt) == 0 and .len(s.filtered) > 0 and s.selected >= 0 and s.selected < .len(s.filtered)) {
+            pv_txt = s.items[s.filtered[s.selected]].preview_text;
+        } else {};
+        cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, pv_x + 10, pv_y + 6, g.prev_w - 20, cw, ch, accent, true, "PREVIEW");
+        rgba_fill_rect(buf, bw, bh, pv_x + 8, pv_y + ch + 10, g.prev_w - 16, 1, 0x2e354f, 180);
+        if (.len(pv_txt) > 0) {
+            var plines: vec[str] = std::strn::lines(pv_txt);
+            var max_pl: int = .max(1, (g.prev_h - ch - 20) / .max(1, ch + 3));
+            var max_pc: int = .max(6, (g.prev_w - 20) / .max(1, cw));
+            var[mut] pi: int = 0;
+            loop (pi < .min(max_pl, .len(plines))) {
+                cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, pv_x + 10, pv_y + ch + 16 + (pi * (ch + 3)), g.prev_w - 20, cw, ch, 0xc0caf5, false, osc_menu_trunc(plines[pi], max_pc));
+                pi = pi + 1;
+            };
+        } else {};
+    } else {};
+
+    // Footer action keycap pills.
+    rgba_fill_rect(buf, bw, bh, inner_x, foot_y - 4, inner_w, 1, 0x2e354f, 180);
+    var[mut] fx: int = inner_x;
+    var[mut] hints: vec[str] = {};
+    if (s.kind == osc::MENU_KIND_PROGRESS) {
+        hints.push("Esc: Cancel");
+    } else if (s.kind == osc::MENU_KIND_CONFIRM) {
+        hints.push("Enter: Confirm");
+        hints.push("Esc: Cancel");
+    } else if (s.kind == osc::MENU_KIND_INPUT) {
+        hints.push("Enter: Submit");
+        hints.push("Esc: Cancel");
+    } else if (s.kind == osc::MENU_KIND_FORM) {
+        hints.push("Tab: Next");
+        hints.push("Space: Toggle");
+        hints.push("Ctrl+Enter: Submit");
+        hints.push("Esc: Cancel");
+    } else {
+        hints.push("Enter: Select");
+        if (s.multi) { hints.push("Tab: Mark"); } else {};
+        if (s.kind == osc::MENU_KIND_TREE) { hints.push("Left/Right: Fold"); } else {};
+        var[mut] ai: int = 0;
+        loop (ai < .len(s.actions)) {
+            var a: grid::OscMenuAction = s.actions[ai];
+            hints.push(a.key_hint + ": " + a.label);
+            ai = ai + 1;
+        };
+        if (sn > 1) { hints.push("Esc: Back"); } else { hints.push("Esc: Close"); };
+    };
+    var[mut] hi: int = 0;
+    loop (hi < .len(hints) and fx < inner_x + inner_w - 40) {
+        var hw: int = cpu_menu_keycap(buf, bw, bh, face, has_face, [bor]bm, fx, foot_y, cw, ch, hints[hi], 0x20253a, 0x9aa5ce);
+        fx = fx + hw + 8;
+        hi = hi + 1;
+    };
+    return;
+};
+
+// Direct RGBA8 framebuffer entry point (used by headless PNG `term +screenshot`).
+pro draw_osc_menu_rgba(
+    buf[mut, bor]: vec[u8],
+    fb_w: int,
+    fb_h: int,
+    face[mut, bor]: pfont::FontFace,
+    has_face: bol,
+    pad_l: int,
+    pad_t: int,
+    cw: int,
+    ch: int,
+    cfg: app::Config,
+    screen[bor]: grid::Screen,
+    blink_on: bol,
+): non = {
+    draw_osc_menu_rgba_core(buf, fb_w, fb_h, 0, 0, face, has_face, fb_w, fb_h, pad_l, pad_t, cw, ch, cfg, screen, blink_on, true);
+    return;
+};
+
+// Dim a region of an XRGB/ARGB mmap framebuffer with a dark scrim.
+pro mmap_dim_scrim(map: int, stride: int, fb_w: int, fb_h: int, scrim_pct: int): non = {
+    if (map <= 0 or scrim_pct <= 0 or fb_w <= 0 or fb_h <= 0) { return; } else {};
+    var inv: int = .max(0, 255 - .min(220, (scrim_pct * 255) / 100));
+    var[mut] py: int = 0;
+    loop (py < fb_h) {
+        var row: int = py * stride;
+        var[mut] px: int = 0;
+        loop (px < fb_w) {
+            var off: int = (row + px) * 4;
+            var dp: int = std::unix::mmap_read_u32(map, off);
+            var da: int = .bit_and(.shr(dp, 24), 255);
+            var dr: int = (.bit_and(.shr(dp, 16), 255) * inv) / 255;
+            var dg: int = (.bit_and(.shr(dp, 8), 255) * inv) / 255;
+            var db: int = (.bit_and(dp, 255) * inv) / 255;
+            var _w: int = std::unix::mmap_write_u32(map, off, .shl(da, 24) + .shl(dr, 16) + .shl(dg, 8) + db);
+            px = px + 1;
+        };
+        py = py + 1;
+    };
+    return;
+};
+
+// Blit a tight RGBA8 menu surface over an XRGB/ARGB mmap framebuffer.
+pro mmap_blit_rgba_over(map: int, stride: int, fb_w: int, fb_h: int, ox: int, oy: int, bw: int, bh: int, rgba[bor]: vec[u8]): non = {
+    if (map <= 0 or bw <= 0 or bh <= 0) { return; } else {};
+    var[mut] ry: int = 0;
+    loop (ry < bh) {
+        var ty: int = oy + ry;
+        if (ty >= 0 and ty < fb_h) {
+            var srow: int = ry * bw;
+            var drow: int = ty * stride;
+            var[mut] rx: int = 0;
+            loop (rx < bw) {
+                var tx: int = ox + rx;
+                if (tx >= 0 and tx < fb_w) {
+                    var so: int = (srow + rx) * 4;
+                    var a: int = sc_u8_i(rgba[so + 3]);
+                    if (a > 0) {
+                        var sr: int = sc_u8_i(rgba[so]);
+                        var sg: int = sc_u8_i(rgba[so + 1]);
+                        var sb: int = sc_u8_i(rgba[so + 2]);
+                        var doff: int = (drow + tx) * 4;
+                        if (a >= 255) {
+                            var _w0: int = std::unix::mmap_write_u32(map, doff, app::rgb_to_xrgb(.shl(sr, 16) + .shl(sg, 8) + sb));
+                        } else {
+                            var dp: int = std::unix::mmap_read_u32(map, doff);
+                            var da: int = .bit_and(.shr(dp, 24), 255);
+                            var dr: int = .bit_and(.shr(dp, 16), 255);
+                            var dg: int = .bit_and(.shr(dp, 8), 255);
+                            var db: int = .bit_and(dp, 255);
+                            var inv: int = 255 - a;
+                            var rr: int = (sr * a + dr * inv + 127) / 255;
+                            var gg: int = (sg * a + dg * inv + 127) / 255;
+                            var bb: int = (sb * a + db * inv + 127) / 255;
+                            var oa: int = a + ((da * inv + 127) / 255);
+                            var _w1: int = std::unix::mmap_write_u32(map, doff, .shl(oa, 24) + .shl(rr, 16) + .shl(gg, 8) + bb);
+                        };
+                    } else {};
+                } else {};
+                rx = rx + 1;
+            };
+        } else {};
+        ry = ry + 1;
+    };
+    return;
+};
+
+// Wayland wl_shm mmap software fallback entry point.
+pro[exp] draw_osc_menu_mmap(
+    map: int,
+    stride: int,
+    fb_w: int,
+    fb_h: int,
+    face[mut, bor]: pfont::FontFace,
+    has_face: bol,
+    pad_l: int,
+    pad_t: int,
+    cw: int,
+    ch: int,
+    cfg: app::Config,
+    screen[bor]: grid::Screen,
+    blink_on: bol,
+): non = {
+    if (map <= 0 or not cfg.instance.menu_enabled or not screen.osc_menu_active()) { return; } else {};
+    var sn: int = .len(screen.palette.menu.stack);
+    var s: grid::OscMenuSession = screen.palette.menu.stack[sn - 1];
+    if (s.kind != osc::MENU_KIND_CONTEXT and cfg.instance.menu_scrim > 0) {
+        mmap_dim_scrim(map, stride, fb_w, fb_h, cfg.instance.menu_scrim);
+    } else {};
+    var g: grid::OscMenuGeom = grid::compute_osc_menu_geom(
+        [bor]s, fb_w, fb_h, pad_l, pad_t, cw, ch,
+        screen.cur_col, screen.cur_row, 0, 0,
+        cfg.instance.menu_max_width, cfg.instance.menu_max_rows,
+    );
+    var ox: int = .max(0, g.px - 8);
+    var oy: int = .max(0, g.py - 8);
+    var bw: int = .min(fb_w - ox, g.pw + 20);
+    var bh: int = .min(fb_h - oy, g.ph + 20);
+    if (bw <= 0 or bh <= 0) { return; } else {};
+    var[mut] pbuf: vec[u8] = {};
+    var total: int = bw * bh * 4;
+    pbuf.reserve(total);
+    var[mut] z: int = 0;
+    loop (z < total) { pbuf.push(0); z = z + 1; };
+    draw_osc_menu_rgba_core([mut, bor]pbuf, bw, bh, ox, oy, face, has_face, fb_w, fb_h, pad_l, pad_t, cw, ch, cfg, screen, blink_on, false);
+    mmap_blit_rgba_over(map, stride, fb_w, fb_h, ox, oy, bw, bh, [bor]pbuf);
+    return;
+};
+
+// DRM/KMS dumb-buffer CPU fallback entry point.
+pro[exp] draw_osc_menu_kms(
+    kms[mut, bor]: pkms::KmsSession,
+    face[mut, bor]: pfont::FontFace,
+    has_face: bol,
+    pad_l: int,
+    pad_t: int,
+    cw: int,
+    ch: int,
+    cfg: app::Config,
+    screen[bor]: grid::Screen,
+    blink_on: bol,
+): non = {
+    if (not cfg.instance.menu_enabled or not screen.osc_menu_active()) { return; } else {};
+    var[mut] map: int = kms.fb0.map;
+    if (kms.front == 0) { map = kms.fb1.map; } else {};
+    if (map <= 0 or kms.stride_px <= 0) { return; } else {};
+    draw_osc_menu_mmap(map, kms.stride_px, kms.width, kms.height, face, has_face, pad_l, pad_t, cw, ch, cfg, screen, blink_on);
+    return;
+};

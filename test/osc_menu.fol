@@ -1,0 +1,346 @@
+// OSC 44500 universal native GPU menu protocol and term.menu.* configuration tests.
+
+pro[] run_osc_menu_tests(): int = {
+    var[mut] bad: int = 0;
+    var esc: str = .byte_to_str(27);
+    var st: str = esc + "\\";
+
+    // 1. Discovery: OSC 44000;ask, TERM_EXT_OSC, and OSC 44500;ask advertise 44500:1 and all 9 kinds.
+    var[mut] s0: grid::Screen = grid::new_screen(80, 24, 0xd8dee9, 0x0e1015);
+    var q0: vec[int] = sbytes(esc + "]44000;ask" + st + esc + "]44500;ask" + st);
+    s0.feed([bor]q0);
+    var r0: str = bstr(s0.take_replies());
+    bad = bad + expect_true(
+        "OSC 44000;ask and OSC 44500;ask advertise 44500:1, all 11 kinds, and traits",
+        std::strn::contains(r0, "44500:1")
+        and std::strn::contains(r0, "44501:1")
+        and std::strn::contains(osc::TERM_EXT_OSC_SPEC, "44500:1")
+        and std::strn::contains(osc::TERM_EXT_OSC_SPEC, "44501:1")
+        and std::strn::contains(r0, "]44500;have;1;")
+        and std::strn::contains(r0, "kinds=fuzzy,list,confirm,input,context,tree,grid,form,keybind,progress,color")
+        and std::strn::contains(r0, "traits=live,preview,multi,actions,nested,blur,mouse,pointer,cursor")
+    );
+
+    // 2. Fuzzy spotlight: bulk base64 items, query filtering, Enter select, Esc cancel.
+    var[mut] sf: grid::Screen = grid::new_screen(100, 30, 0xd8dee9, 0x0e1015);
+    var bulk: str = "src/main.fol\tmain.fol\tEntry point\t\t\t\tfol\n"
+        + "src/render/osc_menu.fol\tosc_menu.fol\tGPU menu renderer\t\t\t\tgpu\n"
+        + "book/src/SUMMARY.md\tSUMMARY.md\tDocs index\t\t\t\tdoc";
+    var seq_f: vec[int] = sbytes(
+        esc + "]44500;open;id=m1;kind=fuzzy;title=Find File;preview=right" + st
+        + esc + "]44500;items;id=m1;data=" + osc::base64_encode(bulk) + st
+        + esc + "]44500;action;id=m1;key=ctrl+v;val=vsplit;label=VSplit" + st
+        + esc + "]44500;show;id=m1" + st
+    );
+    sf.feed([bor]seq_f);
+    var active_f: bol = sf.osc_menu_active();
+    // Type "osc" -> filters down to osc_menu.fol, press Enter (evdev 28).
+    var _k1: bol = sf.osc_menu_handle_key(24, 0, 111, 10);
+    var _k2: bol = sf.osc_menu_handle_key(31, 0, 115, 10);
+    var _k3: bol = sf.osc_menu_handle_key(46, 0, 99, 10);
+    var _ke: bol = sf.osc_menu_handle_key(28, 0, 13, 10);
+    var rf: str = bstr(sf.take_replies());
+    bad = bad + expect_true(
+        "OSC 44500 fuzzy menu decodes base64 items, filters query, and emits select reply",
+        active_f and (not sf.osc_menu_active())
+        and std::strn::contains(rf, "]44500;select;id=m1;val=src/render/osc_menu.fol;")
+    );
+
+    // 3. Secondary action keybind (Ctrl+V with control code 22).
+    var seq_a: vec[int] = sbytes(
+        esc + "]44500;open;id=ma;kind=fuzzy;title=Actions" + st
+        + esc + "]44500;item;id=ma;val=alpha;label=Alpha" + st
+        + esc + "]44500;action;id=ma;key=ctrl+v;val=vsplit;label=VSplit" + st
+        + esc + "]44500;show;id=ma" + st
+    );
+    sf.feed([bor]seq_a);
+    var _ka: bol = sf.osc_menu_handle_key(47, 2, 22, 10);
+    var ra: str = bstr(sf.take_replies());
+    bad = bad + expect_true(
+        "OSC 44500 secondary action Ctrl+V emits action reply",
+        (not sf.osc_menu_active()) and std::strn::contains(ra, "]44500;action;id=ma;act=vsplit;val=alpha")
+    );
+
+    // 4. List with multi=1: Tab marks multiple items, Enter emits comma-separated values.
+    var seq_m: vec[int] = sbytes(
+        esc + "]44500;open;id=ml;kind=list;multi=1;title=Pick Packages" + st
+        + esc + "]44500;item;id=ml;val=a;label=Pkg A" + st
+        + esc + "]44500;item;id=ml;val=b;label=Pkg B" + st
+        + esc + "]44500;item;id=ml;val=c;label=Pkg C" + st
+        + esc + "]44500;show;id=ml" + st
+    );
+    sf.feed([bor]seq_m);
+    var _m1: bol = sf.osc_menu_handle_key(15, 0, 9, 10);
+    var _m2: bol = sf.osc_menu_handle_key(108, 0, 0, 10);
+    var _m3: bol = sf.osc_menu_handle_key(15, 0, 9, 10);
+    var _m4: bol = sf.osc_menu_handle_key(28, 0, 13, 10);
+    var rm: str = bstr(sf.take_replies());
+    bad = bad + expect_true(
+        "OSC 44500 multi-select list marks with Tab and emits comma-separated selection",
+        (not sf.osc_menu_active()) and std::strn::contains(rm, "]44500;select;id=ml;val=a,c;")
+    );
+
+    // 5. Confirm dialog (danger=1): shortcut 'y' selects confirm button; Esc cancels.
+    var seq_c: vec[int] = sbytes(
+        esc + "]44500;open;id=mc;kind=confirm;danger=1;title=Delete?;msg=Drop table users;confirm=Delete;cancel=Keep" + st
+        + esc + "]44500;show;id=mc" + st
+    );
+    sf.feed([bor]seq_c);
+    var confirm_lbl_ok: bol = .len(sf.palette.menu.stack) == 1 and .len(sf.palette.menu.stack[0].items) == 2
+        and sf.palette.menu.stack[0].items[0].label == "Delete"
+        and sf.palette.menu.stack[0].items[1].label == "Keep";
+    var _cy: bol = sf.osc_menu_handle_key(21, 0, 121, 10);
+    var rc: str = bstr(sf.take_replies());
+    bad = bad + expect_true(
+        "OSC 44500 confirm dialog supports custom button labels and y shortcut",
+        confirm_lbl_ok and (not sf.osc_menu_active()) and std::strn::contains(rc, "]44500;select;id=mc;val=yes;")
+    );
+
+    // 6. Input prompt (secret=1): default + edit + Backspace + Enter emits submit.
+    var seq_i: vec[int] = sbytes(
+        esc + "]44500;open;id=mi;kind=input;secret=1;title=Token;default=ab" + st
+        + esc + "]44500;show;id=mi" + st
+    );
+    sf.feed([bor]seq_i);
+    var _i1: bol = sf.osc_menu_handle_key(46, 0, 99, 10);
+    var _i2: bol = sf.osc_menu_handle_key(14, 0, 8, 10);
+    var _i3: bol = sf.osc_menu_handle_key(32, 0, 100, 10);
+    var _i4: bol = sf.osc_menu_handle_key(28, 0, 13, 10);
+    var ri: str = bstr(sf.take_replies());
+    bad = bad + expect_true(
+        "OSC 44500 secret input supports default text, editing, Backspace, and submit",
+        (not sf.osc_menu_active()) and std::strn::contains(ri, "]44500;submit;id=mi;val=abd")
+    );
+
+    // 7. Tree: Left collapses parent hiding children, Right expands again.
+    var seq_t: vec[int] = sbytes(
+        esc + "]44500;open;id=mt;kind=tree;title=Explorer" + st
+        + esc + "]44500;node;id=mt;val=src;label=src;depth=0" + st
+        + esc + "]44500;node;id=mt;val=src/a.fol;label=a.fol;depth=1" + st
+        + esc + "]44500;node;id=mt;val=docs;label=docs;depth=0" + st
+        + esc + "]44500;show;id=mt" + st
+    );
+    sf.feed([bor]seq_t);
+    var vis_before: int = .len(sf.palette.menu.stack[0].filtered);
+    var _tl: bol = sf.osc_menu_handle_key(105, 0, 0, 10);
+    var vis_collapsed: int = .len(sf.palette.menu.stack[0].filtered);
+    var _tr: bol = sf.osc_menu_handle_key(106, 0, 0, 10);
+    var vis_expanded: int = .len(sf.palette.menu.stack[0].filtered);
+    var _te: bol = sf.osc_menu_handle_key(1, 0, 27, 10);
+    var _rt: vec[int] = sf.take_replies();
+    bad = bad + expect_true(
+        "OSC 44500 tree collapses and expands children cleanly",
+        vis_before == 3 and vis_collapsed == 2 and vis_expanded == 3
+    );
+
+    // 8. Grid: 2D Right + Down navigation picks card at (col=1, row=1) -> index 3.
+    var seq_g: vec[int] = sbytes(
+        esc + "]44500;open;id=mg;kind=grid;cols=2;title=Sessions" + st
+        + esc + "]44500;item;id=mg;val=c0;label=Card 0" + st
+        + esc + "]44500;item;id=mg;val=c1;label=Card 1" + st
+        + esc + "]44500;item;id=mg;val=c2;label=Card 2" + st
+        + esc + "]44500;item;id=mg;val=c3;label=Card 3" + st
+        + esc + "]44500;show;id=mg" + st
+    );
+    sf.feed([bor]seq_g);
+    var _g1: bol = sf.osc_menu_handle_key(106, 0, 0, 10);
+    var _g2: bol = sf.osc_menu_handle_key(108, 0, 0, 10);
+    var _g3: bol = sf.osc_menu_handle_key(28, 0, 13, 10);
+    var rg: str = bstr(sf.take_replies());
+    bad = bad + expect_true(
+        "OSC 44500 grid navigates 2D with Right and Down",
+        std::strn::contains(rg, "]44500;select;id=mg;val=c3;")
+    );
+
+    // 9. Form: text, toggle (Space), select (Right), submit with Ctrl+Enter.
+    var seq_fm: vec[int] = sbytes(
+        esc + "]44500;open;id=mf;kind=form;title=Deploy" + st
+        + esc + "]44500;field;id=mf;key=host;type=text;label=Host;default=api" + st
+        + esc + "]44500;field;id=mf;key=tls;type=toggle;label=TLS;default=0" + st
+        + esc + "]44500;field;id=mf;key=env;type=select;label=Env;default=dev;options=dev,stage,prod" + st
+        + esc + "]44500;show;id=mf" + st
+    );
+    sf.feed([bor]seq_fm);
+    var _f1: bol = sf.osc_menu_handle_key(2, 0, 49, 10);
+    var _f2: bol = sf.osc_menu_handle_key(15, 0, 9, 10);
+    var _f3: bol = sf.osc_menu_handle_key(57, 0, 32, 10);
+    var _f4: bol = sf.osc_menu_handle_key(15, 0, 9, 10);
+    var _f5: bol = sf.osc_menu_handle_key(106, 0, 0, 10);
+    var _f6: bol = sf.osc_menu_handle_key(28, 2, 13, 10);
+    var rfm: str = bstr(sf.take_replies());
+    bad = bad + expect_true(
+        "OSC 44500 form edits text, toggle, and select fields and submits URL-style payload",
+        (not sf.osc_menu_active()) and std::strn::contains(rfm, "]44500;submit;id=mf;val=host=api1&tls=1&env=stage")
+    );
+
+    // 10. Keybind which-key bar: single accelerator key triggers immediate select.
+    var seq_kb: vec[int] = sbytes(
+        esc + "]44500;open;id=mk;kind=keybind;title=Leader" + st
+        + esc + "]44500;item;id=mk;key=f;val=find_files;label=Find Files" + st
+        + esc + "]44500;item;id=mk;key=g;val=live_grep;label=Live Grep" + st
+        + esc + "]44500;show;id=mk" + st
+    );
+    sf.feed([bor]seq_kb);
+    var _kb1: bol = sf.osc_menu_handle_key(34, 0, 103, 10);
+    var rkb: str = bstr(sf.take_replies());
+    bad = bad + expect_true(
+        "OSC 44500 keybind triggers immediate select on matching accelerator key",
+        (not sf.osc_menu_active()) and std::strn::contains(rkb, "]44500;select;id=mk;val=live_grep;")
+    );
+
+    // 11. Nested push/pop stack + Esc pops child first, second Esc cancels root.
+    var seq_st: vec[int] = sbytes(
+        esc + "]44500;open;id=root;kind=list;title=Main" + st
+        + esc + "]44500;item;id=root;val=sub;label=Submenu;submenu=1" + st
+        + esc + "]44500;show;id=root" + st
+        + esc + "]44500;push;id=child;kind=list;title=Git" + st
+        + esc + "]44500;item;id=child;val=status;label=Status" + st
+        + esc + "]44500;show;id=child" + st
+    );
+    sf.feed([bor]seq_st);
+    var depth2: int = .len(sf.palette.menu.stack);
+    var _p1: bol = sf.osc_menu_handle_key(1, 0, 27, 10);
+    var depth1: int = .len(sf.palette.menu.stack);
+    var _p2: bol = sf.osc_menu_handle_key(1, 0, 27, 10);
+    var rst: str = bstr(sf.take_replies());
+    bad = bad + expect_true(
+        "OSC 44500 nested push/pop stack pops child on Esc then cancels root",
+        depth2 == 2 and depth1 == 1 and (not sf.osc_menu_active())
+        and std::strn::contains(rst, "]44500;pop;id=child")
+        and std::strn::contains(rst, "]44500;cancel;id=root")
+    );
+
+    // 12. Live mode + replace + preview + click-outside cancel.
+    var seq_lv: vec[int] = sbytes(
+        esc + "]44500;open;id=lv;kind=fuzzy;live=1;preview=right;title=Live Grep" + st
+        + esc + "]44500;item;id=lv;val=r1;label=Hit 1" + st
+        + esc + "]44500;show;id=lv" + st
+    );
+    sf.feed([bor]seq_lv);
+    var _lv1: bol = sf.osc_menu_handle_key(30, 0, 97, 10);
+    var rlv1: str = bstr(sf.take_replies());
+    var seq_rep: vec[int] = sbytes(
+        esc + "]44500;replace;id=lv;data=" + osc::base64_encode("r2\tUpdated Hit\tline 42") + st
+        + esc + "]44500;preview;id=lv;b64=1;text=" + osc::base64_encode("fn main() {}") + st
+    );
+    sf.feed([bor]seq_rep);
+    var got_prev: str = sf.palette.menu.stack[0].preview_override;
+    var got_lbl: str = sf.palette.menu.stack[0].items[0].label;
+    var _mc_out: bol = sf.osc_menu_handle_mouse_click(2, 2, 272, 1280, 720, 0, 0, 10, 20, 76, 12);
+    var rlv2: str = bstr(sf.take_replies());
+    bad = bad + expect_true(
+        "OSC 44500 live mode emits query, applies replace/preview, and cancels on click outside",
+        std::strn::contains(rlv1, "]44500;query;id=lv;text=a")
+        and got_lbl == "Updated Hit" and got_prev == "fn main() {}"
+        and (not sf.osc_menu_active()) and std::strn::contains(rlv2, "]44500;cancel;id=lv")
+    );
+
+    // 13. term.menu.* Lua configuration extraction and validation.
+    var menu_lua: str =
+        "local term = require('term')\n" +
+        "term.menu.enabled = false\n" +
+        "term.menu.blur = 14\n" +
+        "term.menu.scrim = 55\n" +
+        "term.menu.radius = 16\n" +
+        "term.menu.accent = '#ff55aa'\n" +
+        "term.menu.max_width = 96\n" +
+        "term.menu.max_rows = 18\n";
+    var ml_res: config::LoadResult = config::apply_lua_validated(app::default_config(), menu_lua, "init.lua", "/home/u", true);
+    var mi: app::InstanceConfig = ml_res.cfg.instance;
+    bad = bad + expect_true(
+        "term.menu.* Lua configuration extracts enabled, blur, scrim, radius, accent, max_width, max_rows",
+        (not ml_res.had_errors) and (not mi.menu_enabled) and mi.menu_blur == 14 and mi.menu_scrim == 55
+        and mi.menu_radius == 16 and mi.menu_accent_rgb == 0xff55aa and mi.menu_max_width == 96 and mi.menu_max_rows == 18
+    );
+
+    // 14. OSC 44500 progress modal: live update progress + msg, Esc cancels.
+    var seq_pr: vec[int] = sbytes(
+        esc + "]44500;open;id=mp;kind=progress;title=Building;msg=Step 1;progress=25" + st
+        + esc + "]44500;show;id=mp" + st
+        + esc + "]44500;update;id=mp;progress=80;msg=Linking binary" + st
+    );
+    sf.feed([bor]seq_pr);
+    var pr_ok: bol = .len(sf.palette.menu.stack) == 1
+        and sf.palette.menu.stack[0].progress == 80
+        and sf.palette.menu.stack[0].msg == "Linking binary";
+    var _pe: bol = sf.osc_menu_handle_key(1, 0, 27, 10);
+    var rpr: str = bstr(sf.take_replies());
+    bad = bad + expect_true(
+        "OSC 44500 progress modal supports live progress updates and Esc cancel",
+        pr_ok and (not sf.osc_menu_active()) and std::strn::contains(rpr, "]44500;cancel;id=mp")
+    );
+
+    // 15. OSC 44500 color swatch picker & fuzzy match highlight positions.
+    var seq_cl: vec[int] = sbytes(
+        esc + "]44500;open;id=mcol;kind=color;title=Pick Accent" + st
+        + esc + "]44500;show;id=mcol" + st
+    );
+    sf.feed([bor]seq_cl);
+    var col_sw_n: int = .len(sf.palette.menu.stack[0].items);
+    var _cr: bol = sf.osc_menu_handle_key(106, 0, 0, 10);
+    var _ce: bol = sf.osc_menu_handle_key(28, 0, 13, 10);
+    var rcl: str = bstr(sf.take_replies());
+    var mpos: vec[int] = grid::osc_menu_fuzzy_match_positions("omf", "osc_menu.fol");
+    bad = bad + expect_true(
+        "OSC 44500 color picker populates 16 swatches, selects #bb9af7, and fuzzy match positions resolve",
+        col_sw_n == 16 and std::strn::contains(rcl, "]44500;select;id=mcol;val=#bb9af7;")
+        and .len(mpos) == 3 and mpos[0] == 0 and mpos[1] == 4 and mpos[2] == 9
+    );
+
+    // 16. OSC 44501 ask, show, in-place upsert by id, TTL timeout dismiss.
+    var[mut] st_s: grid::Screen = grid::new_screen(100, 30, 0xd8dee9, 0x0e1015);
+    var seq_t1: vec[int] = sbytes(
+        esc + "]44501;ask" + st
+        + esc + "]44501;show;id=b1;title=Build;msg=Compiling;level=info;progress=35;ttl=2000;action=log:View Log" + st
+        + esc + "]44501;show;id=b1;msg=Done;level=ok;progress=100;ttl=1500" + st
+    );
+    st_s.feed([bor]seq_t1);
+    var rt_ask: str = bstr(st_s.take_replies());
+    var up_ok: bol = .len(st_s.palette.toasts.items) == 1
+        and st_s.palette.toasts.items[0].msg == "Done"
+        and st_s.palette.toasts.items[0].level == osc::TOAST_LVL_OK
+        and st_s.palette.toasts.items[0].progress == 100;
+    var exp_t: int = st_s.palette.toasts.items[0].created_ms + 2000;
+    var ticked: bol = st_s.tick_osc_toasts(exp_t, 4000);
+    var rt_exp: str = bstr(st_s.take_replies());
+    bad = bad + expect_true(
+        "OSC 44501 ask, in-place id upsert, and TTL auto-dismiss reply work",
+        std::strn::contains(rt_ask, "]44501;have;1;")
+        and up_ok and ticked and (not st_s.osc_toasts_active())
+        and std::strn::contains(rt_exp, "]44501;dismiss;id=b1;reason=timeout")
+    );
+
+    // 17. OSC 44501 non-blocking click: outside returns false, action button emits action reply.
+    var seq_t2: vec[int] = sbytes(
+        esc + "]44501;show;id=c1;title=Alert;msg=Check logs;level=warn;ttl=0;action=retry:Retry" + st
+    );
+    st_s.feed([bor]seq_t2);
+    var miss: bol = st_s.osc_toast_handle_click(5, 5, 1280, 720, 10, 20, 0, 5);
+    var rects: vec[grid::OscToastRect] = grid::compute_osc_toast_rects([bor]st_s.palette.toasts.items, 1280, 720, 10, 20, 0, 5);
+    var hit_act: bol = st_s.osc_toast_handle_click(rects[0].btn1_x + 4, rects[0].btn1_y + 4, 1280, 720, 10, 20, 0, 5);
+    var rt_act: str = bstr(st_s.take_replies());
+    bad = bad + expect_true(
+        "OSC 44501 non-blocking click ignores outside clicks and emits action on button hit",
+        (not miss) and hit_act and (not st_s.osc_toasts_active())
+        and std::strn::contains(rt_act, "]44501;action;id=c1;act=retry")
+    );
+
+    // 18. term.toast.* Lua configuration extraction and validation.
+    var toast_lua: str =
+        "local term = require('term')\n" +
+        "term.toast.enabled = true\n" +
+        "term.toast.in_terminal = 'always'\n" +
+        "term.toast.anchor = 'bottom-right'\n" +
+        "term.toast.ttl = 5500\n" +
+        "term.toast.max_visible = 4\n" +
+        "term.toast.blur = 12\n";
+    var tl_res: config::LoadResult = config::apply_lua_validated(app::default_config(), toast_lua, "init.lua", "/home/u", true);
+    var ti: app::InstanceConfig = tl_res.cfg.instance;
+    bad = bad + expect_true(
+        "term.toast.* Lua configuration extracts enabled, in_terminal, anchor, ttl, max_visible, blur",
+        (not tl_res.had_errors) and ti.toast_enabled and ti.toast_bridge == app::TOAST_BRIDGE_ALWAYS
+        and ti.toast_anchor == 1 and ti.toast_ttl_ms == 5500 and ti.toast_max_visible == 4 and ti.toast_blur == 12
+    );
+
+    return bad;
+};

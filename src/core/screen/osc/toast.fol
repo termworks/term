@@ -1,0 +1,186 @@
+// OSC 44501 native frosted-glass toast & in-terminal notification parser and reply formatter.
+
+con[exp] TOAST_CMD_NONE: int = 0;
+con[exp] TOAST_CMD_ASK: int = 1;
+con[exp] TOAST_CMD_SHOW: int = 2;
+con[exp] TOAST_CMD_DISMISS: int = 3;
+
+con[exp] TOAST_LVL_INFO: int = 0;
+con[exp] TOAST_LVL_OK: int = 1;
+con[exp] TOAST_LVL_WARN: int = 2;
+con[exp] TOAST_LVL_ERROR: int = 3;
+
+con[exp] TOAST_ANCHOR_TOP_RIGHT: int = 0;
+con[exp] TOAST_ANCHOR_BOTTOM_RIGHT: int = 1;
+con[exp] TOAST_ANCHOR_TOP_LEFT: int = 2;
+con[exp] TOAST_ANCHOR_BOTTOM_LEFT: int = 3;
+con[exp] TOAST_ANCHOR_TOP_CENTER: int = 4;
+con[exp] TOAST_ANCHOR_BOTTOM_CENTER: int = 5;
+
+typ[exp] OscToastCmd: rec = {
+    cmd: int,
+    id: str,
+    title: str,
+    msg: str,
+    icon: str,
+    level: int,
+    anchor: int,
+    has_anchor: bol,
+    ttl_ms: int,
+    has_ttl: bol,
+    progress: int,
+    has_progress: bol,
+    accent_rgb: int,
+    act1_val: str,
+    act1_label: str,
+    act2_val: str,
+    act2_label: str,
+    b64: bol,
+};
+
+fun empty_osc44501(): OscToastCmd = {
+    return {
+        cmd = TOAST_CMD_NONE, id = "", title = "", msg = "", icon = "",
+        level = TOAST_LVL_INFO, anchor = TOAST_ANCHOR_TOP_RIGHT, has_anchor = false,
+        ttl_ms = 4000, has_ttl = false, progress = 0 - 1, has_progress = false,
+        accent_rgb = 0 - 1, act1_val = "", act1_label = "", act2_val = "", act2_label = "",
+        b64 = false,
+    };
+};
+
+fun[exp] parse_toast_level(s: str): int = {
+    var l: str = ascii_lower(std::strn::trim(s));
+    if (l == "ok" or l == "success" or l == "pass" or l == "done") { return TOAST_LVL_OK; } else {};
+    if (l == "warn" or l == "warning" or l == "caution") { return TOAST_LVL_WARN; } else {};
+    if (l == "error" or l == "err" or l == "fail" or l == "danger" or l == "critical") { return TOAST_LVL_ERROR; } else {};
+    return TOAST_LVL_INFO;
+};
+
+fun[exp] parse_toast_anchor(s: str): int = {
+    var a: str = ascii_lower(std::strn::trim(s));
+    if (a == "bottom-right" or a == "br" or a == "bottom_right") { return TOAST_ANCHOR_BOTTOM_RIGHT; } else {};
+    if (a == "top-left" or a == "tl" or a == "top_left") { return TOAST_ANCHOR_TOP_LEFT; } else {};
+    if (a == "bottom-left" or a == "bl" or a == "bottom_left") { return TOAST_ANCHOR_BOTTOM_LEFT; } else {};
+    if (a == "top-center" or a == "tc" or a == "top" or a == "top_center") { return TOAST_ANCHOR_TOP_CENTER; } else {};
+    if (a == "bottom-center" or a == "bc" or a == "bottom" or a == "bottom_center") { return TOAST_ANCHOR_BOTTOM_CENTER; } else {};
+    return TOAST_ANCHOR_TOP_RIGHT;
+};
+
+fun toast_maybe_b64(s: str, use_b64: bol): str = {
+    if (use_b64 and .len(s) > 0 and is_valid_base64(s)) {
+        return std::codec::base64_decode(s);
+    } else {};
+    return s;
+};
+
+fun parse_toast_action_pair(raw: str): vec[str] = {
+    var col: int = std::strn::find(raw, ":");
+    if (col > 0) {
+        var v: str = std::strn::trim(std::strn::sub(raw, 0, col));
+        var l: str = std::strn::trim(std::strn::sub(raw, col + 1, .len(raw) - col - 1));
+        if (.len(l) == 0) { l = v; } else {};
+        return { v, l };
+    } else {};
+    var t: str = std::strn::trim(raw);
+    return { t, t };
+};
+
+fun[exp] parse_osc44501(body: str): OscToastCmd = {
+    var trimmed_all: str = std::strn::trim(body);
+    if (.len(trimmed_all) == 0 or trimmed_all == "?" or ascii_lower(trimmed_all) == "ask") {
+        var[mut] q: OscToastCmd = empty_osc44501();
+        q.cmd = TOAST_CMD_ASK;
+        return q;
+    } else {};
+    var parts: vec[str] = split_by(body, ";");
+    var n: int = .len(parts);
+    if (n == 0) { return empty_osc44501(); } else {};
+    var[mut] out: OscToastCmd = empty_osc44501();
+    var p0: str = std::strn::trim(parts[0]);
+    var v0: str = ascii_lower(p0);
+    var[mut] start_i: int = 1;
+    if (v0 == "ask" or v0 == "?") {
+        out.cmd = TOAST_CMD_ASK;
+        return out;
+    } else if (v0 == "show" or v0 == "push" or v0 == "update" or v0 == "notify") {
+        out.cmd = TOAST_CMD_SHOW;
+    } else if (v0 == "dismiss" or v0 == "close" or v0 == "clear") {
+        out.cmd = TOAST_CMD_DISMISS;
+    } else if (std::strn::find(p0, "=") > 0) {
+        out.cmd = TOAST_CMD_SHOW;
+        start_i = 0;
+    } else {
+        out.cmd = TOAST_CMD_SHOW;
+        out.msg = p0;
+    };
+
+    var[mut] i: int = start_i;
+    loop (i < n) {
+        var kv: str = parts[i];
+        var eq: int = std::strn::find(kv, "=");
+        if (eq > 0) {
+            var k: str = ascii_lower(std::strn::trim(std::strn::sub(kv, 0, eq)));
+            var v: str = std::strn::sub(kv, eq + 1, .len(kv) - eq - 1);
+            var vt: str = std::strn::trim(v);
+            var vl: str = ascii_lower(vt);
+            if (k == "id") { out.id = vt; }
+            else if (k == "title" or k == "t") { out.title = v; }
+            else if (k == "msg" or k == "body" or k == "text" or k == "m") { out.msg = v; }
+            else if (k == "icon" or k == "ic") { out.icon = vt; }
+            else if (k == "level" or k == "lvl" or k == "severity") { out.level = parse_toast_level(vl); }
+            else if (k == "anchor" or k == "pos") { out.anchor = parse_toast_anchor(vl); out.has_anchor = true; }
+            else if (k == "ttl" or k == "timeout") {
+                var iv: int = parse_int_strict(vt);
+                if (iv >= 0 and iv <= 600000) { out.ttl_ms = iv; out.has_ttl = true; } else {};
+            } else if (k == "progress" or k == "pct") {
+                if (vl == "none" or vl == "off" or vl == "-1") {
+                    out.progress = 0 - 1;
+                    out.has_progress = true;
+                } else {
+                    var iv: int = parse_int_strict(vt);
+                    if (iv >= 0 and iv <= 100) { out.progress = iv; out.has_progress = true; } else {};
+                };
+            } else if (k == "accent" or k == "color") {
+                var col: int = parse_ext_color(vt);
+                if (col >= 0) { out.accent_rgb = col; } else {};
+            } else if (k == "action" or k == "action1" or k == "btn" or k == "btn1") {
+                var pr: vec[str] = parse_toast_action_pair(v);
+                out.act1_val = pr[0];
+                out.act1_label = pr[1];
+            } else if (k == "action2" or k == "btn2") {
+                var pr2: vec[str] = parse_toast_action_pair(v);
+                out.act2_val = pr2[0];
+                out.act2_label = pr2[1];
+            } else if (k == "b64") {
+                out.b64 = vl == "1" or vl == "true" or vl == "yes";
+            } else {};
+        } else if (out.cmd == TOAST_CMD_DISMISS and .len(out.id) == 0) {
+            out.id = std::strn::trim(kv);
+        } else {};
+        i = i + 1;
+    };
+
+    if (out.b64) {
+        out.title = toast_maybe_b64(out.title, true);
+        out.msg = toast_maybe_b64(out.msg, true);
+    } else {};
+    return out;
+};
+
+fun[exp] format_osc44501_have(use_bel: bol): str = {
+    return .byte_to_str(27)
+        + "]44501;have;1;anchors=top-right,bottom-right,top-left,bottom-left,top-center,bottom-center;levels=info,ok,warn,error;traits=progress,ttl,actions,blur,mouse"
+        + osc_term(use_bel);
+};
+
+fun[exp] format_osc44501_click(id: str, use_bel: bol): str = {
+    return .byte_to_str(27) + "]44501;click;id=" + id + osc_term(use_bel);
+};
+
+fun[exp] format_osc44501_action(id: str, act: str, use_bel: bol): str = {
+    return .byte_to_str(27) + "]44501;action;id=" + id + ";act=" + act + osc_term(use_bel);
+};
+
+fun[exp] format_osc44501_dismiss(id: str, reason: str, use_bel: bol): str = {
+    return .byte_to_str(27) + "]44501;dismiss;id=" + id + ";reason=" + reason + osc_term(use_bel);
+};

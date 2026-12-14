@@ -139,6 +139,11 @@ pro kms_gpu_loop(
         var now_anim_ms: int = std::time::now_ms();
         if (ctx.screen.tick_kitty_animations(now_anim_ms)) { dirty = true; } else {};
         if (ctx.screen.tick_layer_animations(now_anim_ms)) { dirty = true; } else {};
+        if (ctx.screen.tick_osc_toasts(now_anim_ms, cfg.instance.toast_ttl_ms)) {
+            dirty = true;
+            ctx.flush_screen_io(master);
+        } else {};
+        if (kms_bridge_hud_notifs([mut, bor]ctx.screen, cfg)) { dirty = true; } else {};
         var[mut] gops: vec[kitty::KittyGfxOp] = ctx.screen.take_gfx_ops();
         if (.len(gops) > 0) {
             render::sync_kitty_media([mut, bor]store, gpu, [mut, bor]gops);
@@ -192,6 +197,7 @@ pro kms_gpu_loop(
 
             poll_ms = sync_w.poll_timeout(ctx.screen.sync_output, poll_ms);
             poll_ms = kms_fold_timeout(poll_ms, ctx.screen.next_kitty_anim_ms(std::time::now_ms()));
+            poll_ms = kms_fold_timeout(poll_ms, ctx.screen.next_osc_toast_ms(std::time::now_ms(), cfg.instance.toast_ttl_ms));
             if (anim_active or ctx.screen.has_active_layer_anims()) { poll_ms = kms_fold_timeout(poll_ms, 16); } else {};
             var ready: vec[int] = std::unix::poll(handles, events, poll_ms);
             var[mut] check_kms: bol = kms_fd < 0;
@@ -357,6 +363,14 @@ pro kms_gpu_loop(
                                                 fb_w, fb_h, cfg.padding, cfg.cell_w, cfg.cell_h,
                                                 ctx.screen.cols, ctx.screen.rows, cfg.window_padding_balance, cfg.vis,
                                             );
+                                            if (cfg.instance.menu_enabled and ctx.screen.osc_menu_active()) {
+                                                var _kmm: bol = ctx.screen.osc_menu_handle_mouse_move(
+                                                    kms_ptr_x, kms_ptr_y, fb_w, fb_h, mpr.left, mpr.top, cfg.cell_w, cfg.cell_h,
+                                                    cfg.instance.menu_max_width, cfg.instance.menu_max_rows,
+                                                );
+                                                ctx.flush_screen_io(master);
+                                                dirty = true;
+                                            } else {
                                             var mcol: int = app::clamp_cursor((kms_ptr_x - mpr.left) / cfg.cell_w, ctx.screen.cols);
                                             var mrow: int = app::clamp_cursor((kms_ptr_y - mpr.top) / cfg.cell_h, ctx.screen.rows);
                                             var mmods: int = pkms::mods(kms);
@@ -378,6 +392,7 @@ pro kms_gpu_loop(
                                                 } else {};
                                             };
                                             dirty = true;
+                                            };
                                         } else {
                                             if (ev == KMS_EV_POINTER_BUTTON) {
                                                 kms_ptr_vis = true;
@@ -386,11 +401,29 @@ pro kms_gpu_loop(
                                                     fb_w, fb_h, cfg.padding, cfg.cell_w, cfg.cell_h,
                                                     ctx.screen.cols, ctx.screen.rows, cfg.window_padding_balance, cfg.vis,
                                                 );
+                                                var[mut] b_handled: bol = false;
+                                                if (cfg.instance.menu_enabled and ctx.screen.osc_menu_active()) {
+                                                    if (pressed) {
+                                                        var _kmc: bol = ctx.screen.osc_menu_handle_mouse_click(
+                                                            kms_ptr_x, kms_ptr_y, a, fb_w, fb_h, bpr.left, bpr.top, cfg.cell_w, cfg.cell_h,
+                                                            cfg.instance.menu_max_width, cfg.instance.menu_max_rows,
+                                                        );
+                                                        ctx.flush_screen_io(master);
+                                                    } else {};
+                                                    b_handled = true;
+                                                } else if (pressed and a == 272 and cfg.instance.toast_enabled and ctx.screen.osc_toasts_active()) {
+                                                    if (ctx.screen.osc_toast_handle_click(
+                                                        kms_ptr_x, kms_ptr_y, fb_w, fb_h, cfg.cell_w, cfg.cell_h,
+                                                        cfg.instance.toast_anchor, cfg.instance.toast_max_visible,
+                                                    )) {
+                                                        ctx.flush_screen_io(master);
+                                                        b_handled = true;
+                                                    } else {};
+                                                } else {};
                                                 var bcol: int = app::clamp_cursor((kms_ptr_x - bpr.left) / cfg.cell_w, ctx.screen.cols);
                                                 var brow: int = app::clamp_cursor((kms_ptr_y - bpr.top) / cfg.cell_h, ctx.screen.rows);
                                                 var bmods: int = pkms::mods(kms);
-                                                var[mut] b_handled: bol = false;
-                                                if (pressed and ctx.screen.has_visible_vectors()) {
+                                                if (not b_handled and pressed and ctx.screen.has_visible_vectors()) {
                                                     var vhit: str = ctx.screen.hit_test_vector(kms_ptr_x, kms_ptr_y, bpr.left, bpr.top, cfg.cell_w, cfg.cell_h);
                                                     if (.len(vhit) > 0) {
                                                         var[mut] hbtn: int = 0;
@@ -450,6 +483,11 @@ pro kms_gpu_loop(
                                                         kms_wheel_h = kms_wheel_h - (steps * 120);
                                                     };
                                                     if (steps != 0) {
+                                                        if (cfg.instance.menu_enabled and ctx.screen.osc_menu_active() and a == 0) {
+                                                            var _kmw: bol = ctx.screen.osc_menu_handle_wheel(steps, cfg.instance.menu_max_rows);
+                                                            ctx.flush_screen_io(master);
+                                                            dirty = true;
+                                                        } else {
                                                         var wpr: app::PadRect = app::compute_padding_ex(
                                                             fb_w, fb_h, cfg.padding, cfg.cell_w, cfg.cell_h,
                                                             ctx.screen.cols, ctx.screen.rows, cfg.window_padding_balance, cfg.vis,
@@ -477,6 +515,7 @@ pro kms_gpu_loop(
                                                                 dirty = true;
                                                             } else {};
                                                         };
+                                                        };
                                                     } else {};
                                                 } else {
                                         if (ev == KMS_EV_KEY_PRESS or ev == KMS_EV_KEY_REPEAT) {
@@ -492,6 +531,10 @@ pro kms_gpu_loop(
                                                 if (lua_live.ui_st.modal.kind != lui::MODAL_NONE) {
                                                     var _mh: bol = lua_live.handle_modal_key_queue([mut, bor]lua_rt, a, cp_u, std::time::now_ms());
                                                     full_upload = true;
+                                                    dirty = true;
+                                                } else if (cfg.instance.menu_enabled and ctx.screen.osc_menu_active()) {
+                                                    var _kmh: bol = ctx.screen.osc_menu_handle_key(a, b, cp_u, cfg.instance.menu_max_rows);
+                                                    ctx.flush_screen_io(master);
                                                     dirty = true;
                                                 } else {
                                                     if (ctx.screen.search_active) {

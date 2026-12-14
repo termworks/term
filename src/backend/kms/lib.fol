@@ -20,6 +20,28 @@ use lrt: loc = {"../../core/lua/runtime"};
 use render: loc = {"../../render"};
 use xkb_mod: loc = {"../../platform/xkb"};
 
+// Bridge standard OSC 9 / 99 / 777 notifications to in-terminal HUD toasts on KMS consoles.
+pro kms_bridge_hud_notifs(screen[mut, bor]: grid::Screen, cfg: app::Config): bol = {
+    var notifs: vec[osc::NotifyEvent] = screen.take_notifications();
+    var nn: int = .len(notifs);
+    if (nn == 0 or not cfg.instance.toast_enabled or cfg.instance.toast_bridge == app::TOAST_BRIDGE_NEVER) { return false; } else {};
+    var[mut] pushed: bol = false;
+    var[mut] i: int = 0;
+    loop (i < nn) {
+        var ev: osc::NotifyEvent = notifs[i];
+        if (ev.kind != osc::NOTIFY_CLOSE) {
+            var[mut] tlvl: int = osc::TOAST_LVL_INFO;
+            if (ev.urgency >= 2) { tlvl = osc::TOAST_LVL_ERROR; } else {};
+            var[mut] tttl: int = cfg.instance.toast_ttl_ms;
+            if (ev.timeout_ms > 0) { tttl = ev.timeout_ms; } else {};
+            screen.push_hud_toast(ev.id, ev.title, ev.body, tlvl, tttl);
+            pushed = true;
+        } else {};
+        i = i + 1;
+    };
+    return pushed;
+};
+
 con KMS_EV_NONE: int = 0;
 con KMS_EV_KEY_PRESS: int = 1;
 con KMS_EV_KEY_RELEASE: int = 2;
@@ -301,6 +323,11 @@ pro kms_event_loop(
         var now_anim_ms: int = std::time::now_ms();
         if (ctx.screen.tick_kitty_animations(now_anim_ms)) { dirty = true; } else {};
         if (ctx.screen.tick_layer_animations(now_anim_ms)) { dirty = true; } else {};
+        if (ctx.screen.tick_osc_toasts(now_anim_ms, cfg.instance.toast_ttl_ms)) {
+            dirty = true;
+            ctx.flush_screen_io(master);
+        } else {};
+        if (kms_bridge_hud_notifs([mut, bor]ctx.screen, cfg)) { dirty = true; } else {};
         var[mut] gops: vec[kitty::KittyGfxOp] = ctx.screen.take_gfx_ops();
         if (.len(gops) > 0) {
             render::sync_kitty_media_cpu([mut, bor]store, [mut, bor]gops);
@@ -314,6 +341,12 @@ pro kms_event_loop(
                 render::draw_screen_kms(kms, [bor]store, cfg, [bor]ctx.screen, [bor]atlas, blink_on);
             };
             render::draw_lua_ui_kms(kms, fb_w, fb_h, cfg.padding, cfg.padding, cfg.cell_w, cfg.cell_h, [bor]lua_live.ui_st);
+            if (ctx.screen.osc_menu_active()) {
+                render::draw_osc_menu_kms(kms, face, live_face, cfg.padding, cfg.padding, cfg.cell_w, cfg.cell_h, cfg, [bor]ctx.screen, blink_on);
+            } else {};
+            if (ctx.screen.osc_toasts_active()) {
+                render::draw_osc_toasts_kms(kms, face, live_face, cfg.cell_w, cfg.cell_h, cfg, [bor]ctx.screen);
+            } else {};
             var fl: int = pkms::present(kms);
             ctx.screen.clear_dirty();
             dirty = false;
@@ -337,6 +370,7 @@ pro kms_event_loop(
 
             poll_ms = sync_w.poll_timeout(ctx.screen.sync_output, poll_ms);
             poll_ms = kms_fold_timeout(poll_ms, ctx.screen.next_kitty_anim_ms(std::time::now_ms()));
+            poll_ms = kms_fold_timeout(poll_ms, ctx.screen.next_osc_toast_ms(std::time::now_ms(), cfg.instance.toast_ttl_ms));
             if (ctx.screen.has_active_layer_anims()) { poll_ms = kms_fold_timeout(poll_ms, 16); } else {};
             var ready: vec[int] = std::unix::poll(handles, events, poll_ms);
             var[mut] check_kms: bol = kms_fd < 0;
@@ -484,6 +518,11 @@ pro kms_event_loop(
                                             if (lua_live.ui_st.modal.kind != lui::MODAL_NONE) {
                                                 var _mh: bol = lua_live.handle_modal_key_queue([mut, bor]lua_rt, a, cp_u, std::time::now_ms());
                                                 dirty = true;
+                                            } else if (cfg.instance.menu_enabled and ctx.screen.osc_menu_active()) {
+                                                var _omk: bol = ctx.screen.osc_menu_handle_key(a, b, cp_u, cfg.instance.menu_max_rows);
+                                                var omr: vec[int] = ctx.screen.take_replies();
+                                                if (.len(omr) > 0 and master >= 0) { write_all_pty(master, [bor]omr); } else {};
+                                                dirty = true;
                                             } else {
                                                 if (ctx.screen.search_active) {
                                                     ctx.screen.search_handle_key(a, b, cp_u);
@@ -572,9 +611,42 @@ pro kms_event_loop(
                                                 if (gro.dirty) { dirty = true; } else {};
                                             } else {};
                                             lua_live.arm_next_timer(rnow);
-                                            if (not grstep.consumed and ctx.screen.kitty_kbd_flags > 0) {
+                                            if (not grstep.consumed and ctx.screen.kitty_kbd_flags > 0 and not ctx.screen.osc_menu_active()) {
                                                 var rel: vec[int] = kms_encode_xkb_key(xkb, [bor]ctx.screen, a, b, input::KEY_EV_RELEASE);
                                                 if (.len(rel) > 0) { write_all_pty(master, [bor]rel); } else {};
+                                            } else {};
+                                        } else if (cfg.instance.menu_enabled and ctx.screen.osc_menu_active()) {
+                                            if (ev == KMS_EV_POINTER_MOTION) {
+                                                var _mm: bol = ctx.screen.osc_menu_handle_mouse_move(
+                                                    a, b, fb_w, fb_h, cfg.padding, cfg.padding, cfg.cell_w, cfg.cell_h,
+                                                    cfg.instance.menu_max_width, cfg.instance.menu_max_rows,
+                                                );
+                                                var mr: vec[int] = ctx.screen.take_replies();
+                                                if (.len(mr) > 0 and master >= 0) { write_all_pty(master, [bor]mr); } else {};
+                                                dirty = true;
+                                            } else if (ev == KMS_EV_POINTER_BUTTON and b != 0) {
+                                                var _mc: bol = ctx.screen.osc_menu_handle_mouse_click(
+                                                    kms.ptr_x, kms.ptr_y, a, fb_w, fb_h, cfg.padding, cfg.padding, cfg.cell_w, cfg.cell_h,
+                                                    cfg.instance.menu_max_width, cfg.instance.menu_max_rows,
+                                                );
+                                                var cr: vec[int] = ctx.screen.take_replies();
+                                                if (.len(cr) > 0 and master >= 0) { write_all_pty(master, [bor]cr); } else {};
+                                                dirty = true;
+                                            } else if (ev == KMS_EV_POINTER_WHEEL and a != 0) {
+                                                var[mut] wd: int = 1;
+                                                if (a > 0) { wd = 0 - 1; } else {};
+                                                var _mw: bol = ctx.screen.osc_menu_handle_wheel(wd, cfg.instance.menu_max_rows);
+                                                var wr2: vec[int] = ctx.screen.take_replies();
+                                                if (.len(wr2) > 0 and master >= 0) { write_all_pty(master, [bor]wr2); } else {};
+                                                dirty = true;
+                                            } else {};
+                                        } else if (ev == KMS_EV_POINTER_BUTTON and b != 0 and a == 272 and cfg.instance.toast_enabled and ctx.screen.osc_toasts_active()) {
+                                            if (ctx.screen.osc_toast_handle_click(
+                                                kms.ptr_x, kms.ptr_y, fb_w, fb_h, cfg.cell_w, cfg.cell_h,
+                                                cfg.instance.toast_anchor, cfg.instance.toast_max_visible,
+                                            )) {
+                                                ctx.flush_screen_io(master);
+                                                dirty = true;
                                             } else {};
                                         } else {};
                                     };
