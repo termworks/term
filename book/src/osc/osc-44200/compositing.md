@@ -36,7 +36,15 @@ Give any layer region a polished card surface in a single `cfg` call — no spac
 | --- | --- | --- |
 | `panel_bg` | `#RRGGBB`, `idx:N`, `default` | Background color of the layer's region box. |
 | `panel_a` | `0..100` | Opacity of the panel background (defaults to `100` when `panel_bg` is set). |
-| `radius` / `r` | `0..256` px | Rounded corner radius for the panel background, drop shadow, backdrop blur, **and** `clip=1` content clipping. |
+| `border` / `border_rgb` | `#RRGGBB`, `idx:N`, `default` | Rounded SDF border color drawn around the outer panel frame. |
+| `border_a` / `bda` | `0..100` | Opacity of the panel border (defaults to `100` when `border` is set). |
+| `border_w` / `bdw` | `0..16` px | Stroke width of the panel border (defaults to `1` when `border` is set). |
+| `pad` / `pad_x` / `pad_y` | `0..64` px | Outward chrome padding expanding the rendered panel, border, shadow, and frosted blur **outward** from `(rx, ry, rw, rh)` while keeping inner cells integer grid-aligned for exact SGR mouse coordinates. |
+| `radius` / `r` | `0..256` px | Rounded corner radius for the panel background, border, drop shadow, backdrop blur, **and** `clip=1` content clipping. |
+| `cursor_vis` / `show_cursor` | `0` \| `1` | Render the layer's own hardware cursor (`block` / `underline` / `bar`). Also toggled automatically by `DECTCEM` (`?25h`/`?25l`) when `own_cursor=1`. |
+| `cursor_shape` | `inherit`, `block`, `underline`, `bar` | Cursor shape for this layer. Also updated by `DECSCUSR` (`CSI Ps SP q`) when `own_cursor=1`. |
+| `cursor_rgb` / `cursor_color` | `#RRGGBB`, `idx:N`, `default` | Custom cursor color for this layer (`default` inherits terminal cursor color). |
+| `cursor_x` / `cursor_y` | integer col / row | Explicitly position the layer's saved cursor without entering `44201;use`. |
 | `shadow` | `0..128` px | Soft SDF drop shadow blur radius around the panel box (`0` disables). |
 | `shadow_dx` / `shadow_dy` | `-128..128` px | Shadow pixel offset (default `0, 4`). |
 | `shadow_rgb` / `shadow_a` | `#RRGGBB`, `0..100` | Shadow tint color (default `#000000`) and opacity (default `45`). |
@@ -81,5 +89,29 @@ Attach `dur=` (`0..10000ms`, e.g. `200ms`, `0.3s`) and `ease=` (`linear`, `ease`
 | `backdrop_dim` / `backdrop_tint`, `panel_bg`, drop shadows | Full | Full | Full | Full | Full |
 | `backdrop_blur` (frosted glass) | Full (13-tap FBO blit) | Frosted tint scrim | Full (13-tap FBO blit) | Frosted tint scrim | Software box blur |
 | Synced OSC 44103 borders & OSC 44300 vectors | Full | Full | Full | Full | Full |
+| Rounded panel borders (`border_*`) & outward padding (`pad_*`) | Full (SDF shader) | Full (CPU SDF) | Full (SDF shader) | Full (CPU SDF) | Full (CPU SDF) |
+| Layer-bound Kitty/Sixel/iTerm2 media & base-layer occlusion | Full | Full | Full | Full | Full |
+| Per-layer hardware cursor (`cursor_*`, `DECTCEM`, `DECSCUSR`) | Full | Full | Full | Full | Full |
+| Layer-aware text selection & `OSC 8` hyperlinks | Full | Full | Full | Full | N/A |
 | Native `dur=`/`ease=` animations | Full (vsync DRM flip) | Full (16ms poll) | Full (frame cb) | Full (16ms poll) | Snapshot at `t` |
 | FreeType glyphs & grapheme clusters | Full | Full | Full | Full | Full |
+
+---
+
+## Render-Only Floating Surfaces (Multiplexer & Editor Integration)
+
+Multiplexers (`hexe`) and editors (Neovim) can keep 100% of PTY ownership, scrollback, key routing, and focus state in their own process while delegating floating pane compositing to `term` via `OSC 44200–44204`:
+
+1. **Probe once** at startup with `ESC ] 44200 ; ask ST` and check `have;1;...` for `media,cursor-render,border,pad,sel-layer,link-layer`. If unsupported, fall back cleanly to in-grid box drawing.
+2. **Allocate & configure** a floating surface with integer cell-aligned `(rx, ry, rw, rh)` and outward pixel padding (`pad_x`, `pad_y`) so mouse events sent to the float map 1:1 to cell coordinates:
+   ```bash
+   printf '\033]44200;alloc;name=float_1;z=50;pin=1\033\\'
+   printf '\033]44200;cfg;layer=float_1;rx=10c;ry=4c;rw=50c;rh=16c;clip=1;local=1;own_cursor=1;panel_bg=#1a1b26;panel_a=92;backdrop_blur=10;border=#7aa2f7;border_a=90;border_w=2;pad_x=10;pad_y=8;radius=10;shadow=16;shadow_dy=6;cursor_vis=1;cursor_shape=bar\033\\'
+   ```
+3. **Stream pane content** inside `44201;use` … `44201;end` — standard VT text, SGR, `OSC 8` hyperlinks, `DECTCEM`/`DECSCUSR` cursor state, and Kitty/Sixel/iTerm2 inline images all bind automatically to `float_1` without disturbing layer `0`:
+   ```bash
+   printf '\033]44201;use;layer=float_1\033\\'
+   printf '\033[1;1H\033[1;38;2;122;162;247mFloating Shell\033[0m\r\n$ '
+   printf '\033]44201;end\033\\'
+   ```
+4. **Move, restack, or close** atomically: raise focus with `44200;cfg;layer=float_1;z=60;border=#7aa2f7`, dim unfocused floats by changing `border=`/`a=`, animate drag/resize with `tx=`/`ty=`/`dur=`, and destroy cells + media + borders cleanly with `44200;free;layer=float_1`.

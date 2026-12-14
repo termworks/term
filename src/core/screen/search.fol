@@ -19,21 +19,41 @@ pro[exp] (Screen[mut, bor])select_word(col: int, row: int): non = {
     if (col < 0 or col >= self.cols or row < 0 or row >= self.rows) { return; } else {};
     var raw_extra: vec[u8] = .str_bytes(self.sel_word_chars);
     var extra: vec[int] = bytes_u8_to_int([bor]raw_extra);
-    var c0_cell: Cell = self.cell_at(col, row);
-    var want_word: bol = is_word_cp_with(c0_cell.cp, [bor]extra);
+    var use_lay: bol = self.has_visible_layers() and (self.in_alt or self.view_offset == 0);
+    var cw: int = .max(1, self.cell_w);
+    var ch: int = .max(1, self.cell_h);
+    var st_w: LayerStore = self.active_layer_store_ref();
+    var[mut] ov_w: vec[ResolvedLayerPass] = {};
+    if (use_lay) { ov_w = self.resolve_layer_passes(0, 0, cw, ch, 120, 0, false); } else {};
+    var[mut] top_w: int = self.sb_rows;
+    if (self.in_alt) { top_w = 0; } else {};
+    var[mut] c0_cp: int = self.cell_at(col, row).cp;
+    if (use_lay and .len(ov_w) > 0) {
+        var h0: TopmostLayerHit = self.topmost_layer_cell_with([bor]st_w, [bor]ov_w, top_w, cw, ch, col, row);
+        if (h0.hit) { c0_cp = h0.cp; } else {};
+    } else {};
+    var want_word: bol = is_word_cp_with(c0_cp, [bor]extra);
     var[mut] left: int = col;
     var[mut] right: int = col;
     loop (left > 0) {
-        var prev: Cell = self.cell_at(left - 1, row);
-        if (is_word_cp_with(prev.cp, [bor]extra) == want_word and (want_word or prev.cp == c0_cell.cp)) {
+        var[mut] pcp: int = self.cell_at(left - 1, row).cp;
+        if (use_lay and .len(ov_w) > 0) {
+            var hp: TopmostLayerHit = self.topmost_layer_cell_with([bor]st_w, [bor]ov_w, top_w, cw, ch, left - 1, row);
+            if (hp.hit) { pcp = hp.cp; } else {};
+        } else {};
+        if (is_word_cp_with(pcp, [bor]extra) == want_word and (want_word or pcp == c0_cp)) {
             left = left - 1;
         } else {
             break;
         };
     };
     loop (right + 1 < self.cols) {
-        var nxt: Cell = self.cell_at(right + 1, row);
-        if (is_word_cp_with(nxt.cp, [bor]extra) == want_word and (want_word or nxt.cp == c0_cell.cp)) {
+        var[mut] ncp: int = self.cell_at(right + 1, row).cp;
+        if (use_lay and .len(ov_w) > 0) {
+            var hn: TopmostLayerHit = self.topmost_layer_cell_with([bor]st_w, [bor]ov_w, top_w, cw, ch, right + 1, row);
+            if (hn.hit) { ncp = hn.cp; } else {};
+        } else {};
+        if (is_word_cp_with(ncp, [bor]extra) == want_word and (want_word or ncp == c0_cp)) {
             right = right + 1;
         } else {
             break;
@@ -77,6 +97,39 @@ fun[exp] (Screen[bor])row_ascii_line(row: int): str = {
     return .str_from_bytes(out);
 };
 
+fun (Screen[bor])row_ascii_line_composited(row: int): str = {
+    if (not self.has_visible_layers() or (not self.in_alt and self.view_offset != 0)) {
+        return self.row_ascii_line(row);
+    } else {};
+    if (row < 0 or row >= self.rows) { return ""; } else {};
+    var cw: int = .max(1, self.cell_w);
+    var ch: int = .max(1, self.cell_h);
+    var st: LayerStore = self.active_layer_store_ref();
+    var ov: vec[ResolvedLayerPass] = self.resolve_layer_passes(0, 0, cw, ch, 120, 0, false);
+    if (.len(ov) == 0) { return self.row_ascii_line(row); } else {};
+    var[mut] top_abs: int = self.sb_rows;
+    if (self.in_alt) { top_abs = 0; } else {};
+    var sp: u8 = .narrow(.bit_and(32, 255)) || 0;
+    var[mut] out: vec[u8] = {};
+    var[mut] c: int = 0;
+    loop (c < self.cols) {
+        var th: TopmostLayerHit = self.topmost_layer_cell_with([bor]st, [bor]ov, top_abs, cw, ch, c, row);
+        var[mut] cp: int = 32;
+        if (th.hit) {
+            cp = th.cp;
+        } else {
+            cp = self.cell_at(c, row).cp;
+        };
+        if (cp >= 32 and cp < 127) {
+            out.push(.narrow(.bit_and(cp, 255)) || 0);
+        } else {
+            out.push(sp);
+        };
+        c = c + 1;
+    };
+    return .str_from_bytes(out);
+};
+
 fun (Screen[bor])find_custom_link_span(line: str, col: int): vec[int] = {
     var pats: vec[str] = self.link_patterns;
     var pn: int = .len(pats);
@@ -106,13 +159,24 @@ fun (Screen[bor])find_custom_link_span(line: str, col: int): vec[int] = {
 
 fun[exp] (Screen[bor])url_at(col: int, row: int): str = {
     if (col >= 0 and col < self.cols and row >= 0 and row < self.rows) {
-        var cell: Cell = self.cell_at(col, row);
-        if (cell.link_id > 0) {
-            var uri: str = self.link_uri_of(cell.link_id);
+        var[mut] eff_lid: int = 0;
+        var[mut] occluded: bol = false;
+        if (self.has_visible_layers() and (self.in_alt or self.view_offset == 0)) {
+            var th: TopmostLayerHit = self.topmost_layer_cell_at(col, row);
+            if (th.hit) {
+                eff_lid = th.link_id;
+                occluded = true;
+            } else {};
+        } else {};
+        if (not occluded) {
+            eff_lid = self.cell_at(col, row).link_id;
+        } else {};
+        if (eff_lid > 0) {
+            var uri: str = self.link_uri_of(eff_lid);
             if (.len(uri) > 0) { return uri; } else {};
         } else {};
     } else {};
-    var line: str = self.row_ascii_line(row);
+    var line: str = self.row_ascii_line_composited(row);
     var builtin_u: str = osc::find_url_at(line, col);
     if (.len(builtin_u) > 0) { return builtin_u; } else {};
     var cspan: vec[int] = self.find_custom_link_span(line, col);
@@ -135,19 +199,30 @@ pro[exp] (Screen[mut, bor])set_hover_url(col: int, row: int, active: bol): non =
     var[mut] new_lid: int = 0;
     var[mut] new_url: str = "";
     if (row >= 0 and row < self.rows and col >= 0 and col < self.cols) {
-        var cell: Cell = self.cell_at(col, row);
-        if (cell.link_id > 0) {
-            var uri: str = self.link_uri_of(cell.link_id);
+        var[mut] eff_lid: int = 0;
+        var[mut] occluded: bol = false;
+        if (self.has_visible_layers() and (self.in_alt or self.view_offset == 0)) {
+            var th: TopmostLayerHit = self.topmost_layer_cell_at(col, row);
+            if (th.hit) {
+                eff_lid = th.link_id;
+                occluded = true;
+            } else {};
+        } else {};
+        if (not occluded) {
+            eff_lid = self.cell_at(col, row).link_id;
+        } else {};
+        if (eff_lid > 0) {
+            var uri: str = self.link_uri_of(eff_lid);
             if (.len(uri) > 0) {
                 new_r = row;
                 new_c0 = col;
                 new_c1 = col;
-                new_lid = cell.link_id;
+                new_lid = eff_lid;
                 new_url = uri;
             } else {};
         } else {
             if (active) {
-                var line: str = self.row_ascii_line(row);
+                var line: str = self.row_ascii_line_composited(row);
                 var[mut] span: vec[int] = osc::find_url_span(line, col);
                 if (.len(span) != 2) {
                     span = self.find_custom_link_span(line, col);

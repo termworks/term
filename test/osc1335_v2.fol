@@ -167,5 +167,100 @@ pro run_osc1335_v2_tests(): int = {
         started_ok and mid_tx >= 45 and mid_tx <= 55 and settled_ok
     );
 
+    // 10. Capabilities advertisement keeps version 1 and advertises float surface traits.
+    var[mut] caps_s: grid::Screen = grid::new_screen(20, 8, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    ext_feed([mut, bor]caps_s, esc + "]44200;ask" + st);
+    var caps_rep: str = ext_reply_str([mut, bor]caps_s);
+    bad = bad + expect_true(
+        "osc44200 ask keeps have;1 and advertises media/cursor-render/border/pad/sel-layer/link-layer",
+        std::strn::contains(caps_rep, "44200;have;1;")
+        and std::strn::contains(caps_rep, "media")
+        and std::strn::contains(caps_rep, "cursor-render")
+        and std::strn::contains(caps_rep, "border")
+        and std::strn::contains(caps_rep, "pad")
+        and std::strn::contains(caps_rep, "sel-layer")
+        and std::strn::contains(caps_rep, "link-layer")
+    );
+
+    // 11. Chrome border & outward padding preserve cell-aligned content box and clip rect.
+    var[mut] ps: grid::Screen = grid::new_screen(40, 12, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    ps.set_pixel_size(400, 240, 10, 20);
+    ext_feed([mut, bor]ps, esc + "]44200;cfg;layer=2;pin=1;z=50;rx=5c;ry=2c;rw=10c;rh=4c;clip=1;local=1;panel_bg=#1a1b26;panel_a=90;border=#7aa2f7;border_a=80;border_w=2;pad_x=10;pad_y=8" + st);
+    var rp_p: grid::ResolvedLayerPass = ps.resolve_single_layer_pass([bor]ps.layers_main, 2, 0, 0, 10, 20, 120, 0);
+    // Content box is x=50, y=40, w=100, h=80; outward pad expands panel to x=40, y=32, w=120, h=96.
+    bad = bad + expect_true(
+        "osc44200 border and outward pad expand panel chrome while keeping content box cell-aligned",
+        rp_p.border_rgb == 0x7aa2f7 and rp_p.border_a == 80 and rp_p.border_w == 2
+        and .flt_to_int(rp_p.panel_x) == 40 and .flt_to_int(rp_p.panel_y) == 32
+        and .flt_to_int(rp_p.panel_w) == 120 and .flt_to_int(rp_p.panel_h) == 96
+        and rp_p.clip_x == 50 and rp_p.clip_y == 40 and rp_p.clip_w == 100 and rp_p.clip_h == 80
+        and .flt_to_int(rp_p.tx_px) == 50 and .flt_to_int(rp_p.ty_px) == 40
+    );
+
+    // 12. Per-layer hardware cursor & DECTCEM/DECSCUSR isolation when own_cursor=1.
+    var[mut] curs: grid::Screen = grid::new_screen(30, 10, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    curs.set_pixel_size(300, 200, 10, 20);
+    curs.cur_visible = true;
+    curs.cursor_shape = grid::CURSOR_BLOCK;
+    ext_feed([mut, bor]curs, esc + "]44200;cfg;layer=3;pin=1;z=40;rx=2c;ry=1c;rw=12c;rh=4c;local=1;own_cursor=1;cursor_rgb=#f7768e;cursor_x=4;cursor_y=2" + st);
+    ext_feed([mut, bor]curs, esc + "]44201;use;layer=3" + st + esc + "[?25h" + esc + "[5 q" + "AB" + esc + "]44201;end" + st);
+    var rp_c: grid::ResolvedLayerPass = curs.resolve_single_layer_pass([bor]curs.layers_main, 3, 0, 0, 10, 20, 120, 0);
+    // Layer 3 cursor moved from col 4 by 2 chars -> col 6, row 2, shape=bar(3), vis=true; layer 0 stays block & vis=true.
+    ext_feed([mut, bor]curs, esc + "]44201;use;layer=3" + st + esc + "[?25l" + esc + "]44201;end" + st);
+    var rp_c2: grid::ResolvedLayerPass = curs.resolve_single_layer_pass([bor]curs.layers_main, 3, 0, 0, 10, 20, 120, 0);
+    bad = bad + expect_true(
+        "osc44200 per-layer cursor and DECTCEM/DECSCUSR isolate layer cursor from base layer 0",
+        rp_c.cursor_vis and rp_c.cursor_shape == 3 and rp_c.cursor_rgb == 0xf7768e
+        and rp_c.cur_col == 6 and rp_c.cur_row == 2
+        and not rp_c2.cursor_vis and curs.cur_visible and curs.cursor_shape == grid::CURSOR_BLOCK
+    );
+
+    // 13. Layer-bound Kitty media binds to active layer, survives base erase/scroll, and frees on 44200;free.
+    var[mut] ms: grid::Screen = grid::new_screen(30, 10, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    ms.set_pixel_size(300, 200, 10, 20);
+    // 1x1 RGBA pixel (4 bytes = "AAAA" in base64 -> 0x00,0x00,0x00,0x00 -> use "/wAA/w==" for red opaque).
+    var kitty_base: str = esc + "_Ga=T,f=32,s=1,v=1,i=10,q=2;/wAA/w==" + st;
+    var kitty_flt: str = esc + "_Ga=T,f=32,s=1,v=1,i=20,q=2;/wAA/w==" + st;
+    ext_feed([mut, bor]ms, esc + "[1;1H" + kitty_base);
+    ext_feed([mut, bor]ms, esc + "]44200;alloc;name=imgflt;z=50;pin=1" + st);
+    var _ma: str = ext_reply_str([mut, bor]ms);
+    ext_feed([mut, bor]ms, esc + "]44200;cfg;layer=imgflt;rx=4c;ry=2c;rw=10c;rh=4c;clip=1;local=1;own_cursor=1" + st);
+    ext_feed([mut, bor]ms, esc + "]44201;use;layer=imgflt" + st + esc + "[1;1H" + kitty_flt + esc + "]44201;end" + st);
+    var draws_before = ms.resolve_kitty_draws(0, 0, 10, 20);
+    var[mut] saw_l0: bol = false;
+    var[mut] saw_l1: bol = false;
+    var[mut] di: int = 0;
+    loop (di < .len(draws_before)) {
+        if (draws_before[di].image_id == 10 and draws_before[di].layer == 0) { saw_l0 = true; } else {};
+        if (draws_before[di].image_id == 20 and draws_before[di].layer == 1) { saw_l1 = true; } else {};
+        di = di + 1;
+    };
+    // Clear base display (ED 2) — layer-0 image clears, float image survives!
+    ext_feed([mut, bor]ms, esc + "[2J");
+    var has_flt_after_ed: bol = ms.has_kitty_on_layer(1);
+    // Now free the float — float image is removed!
+    ext_feed([mut, bor]ms, esc + "]44200;free;layer=imgflt" + st);
+    var has_flt_after_free: bol = ms.has_kitty_on_layer(1);
+    bad = bad + expect_true(
+        "osc44200 layer-bound Kitty media binds to layer, survives base ED 2, and cleans up on free",
+        saw_l0 and saw_l1 and has_flt_after_ed and not has_flt_after_free
+    );
+
+    // 14. Layer-aware selection & OSC 8 hyperlink resolution (including opaque panel occlusion).
+    var[mut] sls: grid::Screen = grid::new_screen(40, 10, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    sls.set_pixel_size(400, 200, 10, 20);
+    ext_feed([mut, bor]sls, esc + "[3;1H" + esc + "]8;;https://base.example" + st + "BASE_SECRET_TEXT" + esc + "]8;;" + st);
+    ext_feed([mut, bor]sls, esc + "]44200;cfg;layer=2;pin=1;z=50;rx=0c;ry=2c;rw=20c;rh=2c;clip=1;local=1;own_cursor=1;panel_bg=#1a1b26;panel_a=95" + st);
+    ext_feed([mut, bor]sls, esc + "]44201;use;layer=2" + st + esc + "[1;1H" + esc + "]8;;https://float.example" + st + "FLOAT" + esc + "]8;;" + st + esc + "]44201;end" + st);
+    sls.start_selection(0, 2, 1, false);
+    sls.extend_selection(15, 2);
+    var sel_txt: str = sls.selected_text();
+    var u_flt: str = sls.url_at(2, 2);
+    var u_occ: str = sls.url_at(10, 2);
+    bad = bad + expect_true(
+        "osc44200 selection and OSC 8 hyperlinks read topmost overlay and occlude base text underneath",
+        sel_txt == "FLOAT" and u_flt == "https://float.example" and .len(u_occ) == 0
+    );
+
     return bad;
 };

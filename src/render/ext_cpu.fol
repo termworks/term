@@ -268,6 +268,133 @@ pro mmap_draw_panel_chrome(
         var pa_u8: int = (rp.panel_a * 255 + 50) / 100;
         mmap_blend_rect_v2(map, stride, fb_w, fb_h, px_i, py_i, pw_i, ph_i, rp.panel_bg, pa_u8, rp.blend, true, px_i, py_i, pw_i, ph_i, rp.radius_px);
     } else {};
+
+    if (rp.border_a > 0 and rp.border_w > 0) {
+        var bda_u8: int = (rp.border_a * 255 + 50) / 100;
+        var bw_f: flt = .int_to_flt(rp.border_w);
+        var bx0: int = .max(0, px_i - 1);
+        var by0: int = .max(0, py_i - 1);
+        var bx1: int = .min(fb_w, px_i + pw_i + 1);
+        var by1: int = .min(fb_h, py_i + ph_i + 1);
+        var skip_m: int = rp.border_w + rp.radius_px + 2;
+        var ix0: int = px_i + skip_m;
+        var iy0: int = py_i + skip_m;
+        var ix1: int = px_i + pw_i - skip_m;
+        var iy1: int = py_i + ph_i - skip_m;
+        var[mut] py: int = by0;
+        loop (py < by1) {
+            var in_iy: bol = py >= iy0 and py < iy1;
+            var[mut] px: int = bx0;
+            loop (px < bx1) {
+                if (in_iy and px >= ix0 and px < ix1) {
+                    px = ix1;
+                } else {
+                    var sd: flt = v_sd_rbox(.int_to_flt(px) + 0.5 - ctr_x, .int_to_flt(py) + 0.5 - ctr_y, hx, hy, eff_r);
+                    var outer: flt = v_smoothstep(0.55, 0.0 - 0.55, sd);
+                    var inner: flt = v_smoothstep(0.55 - bw_f, (0.0 - 0.55) - bw_f, sd);
+                    var ring: flt = outer - inner;
+                    if (ring > 0.0) {
+                        var ea: int = .min(255, .flt_to_int(ring * .int_to_flt(bda_u8) + 0.5));
+                        if (ea > 0) { mmap_blend_px_mode(map, stride, fb_w, fb_h, px, py, rp.border_rgb, ea, 0); } else {};
+                    } else {};
+                    px = px + 1;
+                };
+            };
+            py = py + 1;
+        };
+    } else {};
+    return;
+};
+
+pro mmap_draw_kitty_layer(
+    map: int, stride: int, fb_w: int, fb_h: int,
+    store[bor]: media::MediaStore,
+    draws[bor]: vec[kitty::KittyResolvedDraw],
+    rp: grid::ResolvedLayerPass,
+    pad_l: int, pad_t: int,
+    above_cells: bol,
+): non = {
+    var n: int = .len(draws);
+    if (n == 0) { return; } else {};
+    var[mut] cl_x: int = 0;
+    var[mut] cl_y: int = 0;
+    var[mut] cl_w: int = fb_w;
+    var[mut] cl_h: int = fb_h;
+    if (rp.has_clip) {
+        cl_x = rp.clip_x;
+        cl_y = rp.clip_y;
+        cl_w = rp.clip_w;
+        cl_h = rp.clip_h;
+    } else {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var d0: kitty::KittyResolvedDraw = draws[i];
+        var z_ok: bol = (above_cells and d0.z_index >= 0) or (not above_cells and d0.z_index < 0);
+        if (d0.layer == rp.layer and z_ok and store.has_frame(d0.storage_id, d0.frame_idx)) {
+            var[mut] d: kitty::KittyResolvedDraw = d0;
+            var rel_x: int = d.dst_x - pad_l;
+            var rel_y: int = d.dst_y - pad_t;
+            d.dst_x = pad_l + .flt_to_int(rp.tx_px + (.int_to_flt(rel_x) * rp.sx));
+            d.dst_y = pad_t + .flt_to_int(rp.ty_px + (.int_to_flt(rel_y) * rp.sy));
+            d.dst_w = .max(1, .flt_to_int(.int_to_flt(d.dst_w) * rp.sx + 0.5));
+            d.dst_h = .max(1, .flt_to_int(.int_to_flt(d.dst_h) * rp.sy + 0.5));
+            var cd: kitty::KittyResolvedDraw = kitty::clip_draw_to_viewport(d, cl_x, cl_y, cl_w, cl_h);
+            if (cd.dst_w > 0 and cd.dst_h > 0) {
+                var iw: int = store.frame_width(cd.storage_id);
+                var ih: int = store.frame_height(cd.storage_id);
+                var rgba: vec[u8] = store.frame_rgba(cd.storage_id, cd.frame_idx);
+                if (iw > 0 and ih > 0 and .len(rgba) >= iw * ih * 4) {
+                    mmap_blit_kitty_scaled(
+                        map, stride, fb_w, fb_h, [bor]rgba, iw, ih,
+                        cd.src_x, cd.src_y, cd.src_w, cd.src_h,
+                        cd.dst_x, cd.dst_y, cd.dst_w, cd.dst_h,
+                    );
+                } else {};
+            } else {};
+        } else {};
+        i = i + 1;
+    };
+    return;
+};
+
+pro mmap_draw_layer_cursor(
+    map: int, stride: int, fb_w: int, fb_h: int,
+    pad_l: int, pad_t: int, cw: int, ch: int,
+    cfg: app::Config, screen[bor]: grid::Screen,
+    rp: grid::ResolvedLayerPass, blink_on: bol,
+): non = {
+    if (not rp.cursor_vis) { return; } else {};
+    if (screen.cursor_blink and not blink_on) { return; } else {};
+    var[mut] cshape: int = rp.cursor_shape;
+    if (cshape == 0) {
+        if (screen.cursor_shape == grid::CURSOR_UNDERLINE) { cshape = 2; }
+        else if (screen.cursor_shape == grid::CURSOR_BAR) { cshape = 3; }
+        else { cshape = 1; };
+    } else {};
+    var[mut] crgb: int = cfg.cursor_rgb;
+    if (screen.cursor_rgb_override >= 0) { crgb = screen.cursor_rgb_override; } else {};
+    if (rp.cursor_rgb >= 0) { crgb = rp.cursor_rgb; } else {};
+    var ccw: int = .max(1, .flt_to_int(.int_to_flt(cw) * rp.sx + 0.5));
+    var cch: int = .max(1, .flt_to_int(.int_to_flt(ch) * rp.sy + 0.5));
+    var cx_p: int = pad_l + .flt_to_int(rp.tx_px + (.int_to_flt(rp.cur_col) * .int_to_flt(cw) * rp.sx));
+    var cy_p: int = pad_t + .flt_to_int(rp.ty_px + (.int_to_flt(rp.cur_row) * .int_to_flt(ch) * rp.sy));
+    var[mut] rx0: int = cx_p;
+    var[mut] ry0: int = cy_p;
+    var[mut] rw0: int = ccw;
+    var[mut] rh0: int = cch;
+    var[mut] ca_base: int = 210;
+    if (cshape == 2) {
+        ry0 = cy_p + .max(0, cch - 2);
+        rh0 = 2;
+        ca_base = 255;
+    } else if (cshape == 3) {
+        rw0 = 2;
+        ca_base = 255;
+    } else {};
+    var ca_u8: int = (ca_base * rp.opacity_pct + 50) / 100;
+    if (ca_u8 > 0) {
+        mmap_blend_rect_v2(map, stride, fb_w, fb_h, rx0, ry0, rw0, rh0, crgb, ca_u8, 0, rp.has_clip, rp.clip_x, rp.clip_y, rp.clip_w, rp.clip_h, rp.radius_px);
+    } else {};
     return;
 };
 
@@ -281,8 +408,11 @@ pro draw_layer_band_mmap_ft(
     ch: int,
     cfg: app::Config,
     screen[bor]: grid::Screen,
+    store[bor]: media::MediaStore,
+    draws[bor]: vec[kitty::KittyResolvedDraw],
     atlas[bor]: FontAtlas,
     face[mut, bor]: pfont::FontFace,
+    blink_on: bol,
     underlays: bol,
 ): non = {
     if (map <= 0 or stride <= 0) { return; } else {};
@@ -304,6 +434,7 @@ pro draw_layer_band_mmap_ft(
     loop (pi < np) {
         var rp: grid::ResolvedLayerPass = passes[pi];
         mmap_draw_panel_chrome(map, stride, fb_w, fb_h, rp);
+        mmap_draw_kitty_layer(map, stride, fb_w, fb_h, store, draws, rp, pr.left, pr.top, false);
         var allow_ov: bol = rp.local or rp.has_region or rp.tx_px != 0.0 or rp.ty_px != 0.0 or rp.sx != 1.0 or rp.sy != 1.0;
         var lcells: vec[grid::VisibleLayerCell] = screen.visible_layer_cells_for(rp.layer, rp.opacity_pct, allow_ov, cfg.bold_is_bright, cfg.bold_color);
         var eff_cw_f: flt = .int_to_flt(cw) * rp.sx;
@@ -354,6 +485,8 @@ pro draw_layer_band_mmap_ft(
             mmap_draw_cell_border_v2(map, stride, fb_w, fb_h, bpx, bpy, cell_dw, cell_dh, b, rp.blend, rp.has_clip, rp.clip_x, rp.clip_y, rp.clip_w, rp.clip_h, rp.radius_px);
             bi = bi + 1;
         };
+        mmap_draw_kitty_layer(map, stride, fb_w, fb_h, store, draws, rp, pr.left, pr.top, true);
+        mmap_draw_layer_cursor(map, stride, fb_w, fb_h, pr.left, pr.top, cw, ch, cfg, screen, rp, blink_on);
         pi = pi + 1;
     };
     return;
@@ -369,7 +502,10 @@ pro draw_layer_band_mmap(
     ch: int,
     cfg: app::Config,
     screen[bor]: grid::Screen,
+    store[bor]: media::MediaStore,
+    draws[bor]: vec[kitty::KittyResolvedDraw],
     atlas[bor]: FontAtlas,
+    blink_on: bol,
     underlays: bol,
 ): non = {
     if (map <= 0 or stride <= 0) { return; } else {};
@@ -394,6 +530,7 @@ pro draw_layer_band_mmap(
     loop (pi < np) {
         var rp: grid::ResolvedLayerPass = passes[pi];
         mmap_draw_panel_chrome(map, stride, fb_w, fb_h, rp);
+        mmap_draw_kitty_layer(map, stride, fb_w, fb_h, store, draws, rp, pr.left, pr.top, false);
         var allow_ov: bol = rp.local or rp.has_region or rp.tx_px != 0.0 or rp.ty_px != 0.0 or rp.sx != 1.0 or rp.sy != 1.0;
         var lcells: vec[grid::VisibleLayerCell] = screen.visible_layer_cells_for(rp.layer, rp.opacity_pct, allow_ov, cfg.bold_is_bright, cfg.bold_color);
         var eff_cw_f: flt = .int_to_flt(cw) * rp.sx;
@@ -425,6 +562,8 @@ pro draw_layer_band_mmap(
             mmap_draw_cell_border_v2(map, stride, fb_w, fb_h, bpx, bpy, cell_dw, cell_dh, b, rp.blend, rp.has_clip, rp.clip_x, rp.clip_y, rp.clip_w, rp.clip_h, rp.radius_px);
             bi = bi + 1;
         };
+        mmap_draw_kitty_layer(map, stride, fb_w, fb_h, store, draws, rp, pr.left, pr.top, true);
+        mmap_draw_layer_cursor(map, stride, fb_w, fb_h, pr.left, pr.top, cw, ch, cfg, screen, rp, blink_on);
         pi = pi + 1;
     };
     return;
@@ -677,6 +816,132 @@ pro rgba_draw_panel_chrome(
         var pa_u8: int = (rp.panel_a * 255 + 50) / 100;
         rgba_blend_rect_v2(buf, fb_w, fb_h, px_i, py_i, pw_i, ph_i, rp.panel_bg, pa_u8, rp.blend, true, px_i, py_i, pw_i, ph_i, rp.radius_px);
     } else {};
+
+    if (rp.border_a > 0 and rp.border_w > 0) {
+        var bda_u8: int = (rp.border_a * 255 + 50) / 100;
+        var bw_f: flt = .int_to_flt(rp.border_w);
+        var bx0: int = .max(0, px_i - 1);
+        var by0: int = .max(0, py_i - 1);
+        var bx1: int = .min(fb_w, px_i + pw_i + 1);
+        var by1: int = .min(fb_h, py_i + ph_i + 1);
+        var skip_m: int = rp.border_w + rp.radius_px + 2;
+        var ix0: int = px_i + skip_m;
+        var iy0: int = py_i + skip_m;
+        var ix1: int = px_i + pw_i - skip_m;
+        var iy1: int = py_i + ph_i - skip_m;
+        var[mut] py: int = by0;
+        loop (py < by1) {
+            var in_iy: bol = py >= iy0 and py < iy1;
+            var[mut] px: int = bx0;
+            loop (px < bx1) {
+                if (in_iy and px >= ix0 and px < ix1) {
+                    px = ix1;
+                } else {
+                    var sd: flt = v_sd_rbox(.int_to_flt(px) + 0.5 - ctr_x, .int_to_flt(py) + 0.5 - ctr_y, hx, hy, eff_r);
+                    var outer: flt = v_smoothstep(0.55, 0.0 - 0.55, sd);
+                    var inner: flt = v_smoothstep(0.55 - bw_f, (0.0 - 0.55) - bw_f, sd);
+                    var ring: flt = outer - inner;
+                    if (ring > 0.0) {
+                        var ea: int = .min(255, .flt_to_int(ring * .int_to_flt(bda_u8) + 0.5));
+                        if (ea > 0) { rgba_blend_px_mode(buf, fb_w, fb_h, px, py, rp.border_rgb, ea, 0); } else {};
+                    } else {};
+                    px = px + 1;
+                };
+            };
+            py = py + 1;
+        };
+    } else {};
+    return;
+};
+
+pro rgba_draw_kitty_layer(
+    buf[mut, bor]: vec[u8], fb_w: int, fb_h: int,
+    store[bor]: media::MediaStore,
+    draws[bor]: vec[kitty::KittyResolvedDraw],
+    rp: grid::ResolvedLayerPass,
+    pad: int,
+    above_cells: bol,
+): non = {
+    var n: int = .len(draws);
+    if (n == 0) { return; } else {};
+    var[mut] cl_x: int = 0;
+    var[mut] cl_y: int = 0;
+    var[mut] cl_w: int = fb_w;
+    var[mut] cl_h: int = fb_h;
+    if (rp.has_clip) {
+        cl_x = rp.clip_x;
+        cl_y = rp.clip_y;
+        cl_w = rp.clip_w;
+        cl_h = rp.clip_h;
+    } else {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var d0: kitty::KittyResolvedDraw = draws[i];
+        var z_ok: bol = (above_cells and d0.z_index >= 0) or (not above_cells and d0.z_index < 0);
+        if (d0.layer == rp.layer and z_ok and store.has_frame(d0.storage_id, d0.frame_idx)) {
+            var[mut] d: kitty::KittyResolvedDraw = d0;
+            var rel_x: int = d.dst_x - pad;
+            var rel_y: int = d.dst_y - pad;
+            d.dst_x = pad + .flt_to_int(rp.tx_px + (.int_to_flt(rel_x) * rp.sx));
+            d.dst_y = pad + .flt_to_int(rp.ty_px + (.int_to_flt(rel_y) * rp.sy));
+            d.dst_w = .max(1, .flt_to_int(.int_to_flt(d.dst_w) * rp.sx + 0.5));
+            d.dst_h = .max(1, .flt_to_int(.int_to_flt(d.dst_h) * rp.sy + 0.5));
+            var cd: kitty::KittyResolvedDraw = kitty::clip_draw_to_viewport(d, cl_x, cl_y, cl_w, cl_h);
+            if (cd.dst_w > 0 and cd.dst_h > 0) {
+                var iw: int = store.frame_width(cd.storage_id);
+                var ih: int = store.frame_height(cd.storage_id);
+                var rgba: vec[u8] = store.frame_rgba(cd.storage_id, cd.frame_idx);
+                if (iw > 0 and ih > 0 and .len(rgba) >= iw * ih * 4) {
+                    rgba_blit_kitty_scaled(
+                        buf, fb_w, fb_h, [bor]rgba, iw, ih,
+                        cd.src_x, cd.src_y, cd.src_w, cd.src_h,
+                        cd.dst_x, cd.dst_y, cd.dst_w, cd.dst_h,
+                    );
+                } else {};
+            } else {};
+        } else {};
+        i = i + 1;
+    };
+    return;
+};
+
+pro rgba_draw_layer_cursor(
+    buf[mut, bor]: vec[u8], fb_w: int, fb_h: int,
+    pad: int, cw: int, ch: int,
+    cfg: app::Config, screen[bor]: grid::Screen,
+    rp: grid::ResolvedLayerPass, show_cursor: bol,
+): non = {
+    if (not show_cursor or not rp.cursor_vis) { return; } else {};
+    var[mut] cshape: int = rp.cursor_shape;
+    if (cshape == 0) {
+        if (screen.cursor_shape == grid::CURSOR_UNDERLINE) { cshape = 2; }
+        else if (screen.cursor_shape == grid::CURSOR_BAR) { cshape = 3; }
+        else { cshape = 1; };
+    } else {};
+    var[mut] crgb: int = cfg.cursor_rgb;
+    if (screen.cursor_rgb_override >= 0) { crgb = screen.cursor_rgb_override; } else {};
+    if (rp.cursor_rgb >= 0) { crgb = rp.cursor_rgb; } else {};
+    var ccw: int = .max(1, .flt_to_int(.int_to_flt(cw) * rp.sx + 0.5));
+    var cch: int = .max(1, .flt_to_int(.int_to_flt(ch) * rp.sy + 0.5));
+    var cx_p: int = pad + .flt_to_int(rp.tx_px + (.int_to_flt(rp.cur_col) * .int_to_flt(cw) * rp.sx));
+    var cy_p: int = pad + .flt_to_int(rp.ty_px + (.int_to_flt(rp.cur_row) * .int_to_flt(ch) * rp.sy));
+    var[mut] rx0: int = cx_p;
+    var[mut] ry0: int = cy_p;
+    var[mut] rw0: int = ccw;
+    var[mut] rh0: int = cch;
+    var[mut] ca_base: int = 210;
+    if (cshape == 2) {
+        ry0 = cy_p + .max(0, cch - 2);
+        rh0 = 2;
+        ca_base = 255;
+    } else if (cshape == 3) {
+        rw0 = 2;
+        ca_base = 255;
+    } else {};
+    var ca_u8: int = (ca_base * rp.opacity_pct + 50) / 100;
+    if (ca_u8 > 0) {
+        rgba_blend_rect_v2(buf, fb_w, fb_h, rx0, ry0, rw0, rh0, crgb, ca_u8, 0, rp.has_clip, rp.clip_x, rp.clip_y, rp.clip_w, rp.clip_h, rp.radius_px);
+    } else {};
     return;
 };
 
@@ -689,10 +954,13 @@ pro draw_layer_band_rgba(
     ch: int,
     cfg: app::Config,
     screen[bor]: grid::Screen,
+    store[bor]: media::MediaStore,
+    draws[bor]: vec[kitty::KittyResolvedDraw],
     has_face: bol,
     face[mut, bor]: pfont::FontFace,
     bm[bor]: font::BitmapFont,
     scale_120: int,
+    show_cursor: bol,
     underlays: bol,
 ): non = {
     if (not underlays and screen.has_visible_borders()) {
@@ -713,6 +981,7 @@ pro draw_layer_band_rgba(
     loop (pi < np) {
         var rp: grid::ResolvedLayerPass = passes[pi];
         rgba_draw_panel_chrome(buf, fb_w, fb_h, rp);
+        rgba_draw_kitty_layer(buf, fb_w, fb_h, store, draws, rp, pad, false);
         var allow_ov: bol = rp.local or rp.has_region or rp.tx_px != 0.0 or rp.ty_px != 0.0 or rp.sx != 1.0 or rp.sy != 1.0;
         var lcells: vec[grid::VisibleLayerCell] = screen.visible_layer_cells_for(rp.layer, rp.opacity_pct, allow_ov, cfg.bold_is_bright, cfg.bold_color);
         var eff_cw_f: flt = .int_to_flt(cw) * rp.sx;
@@ -763,6 +1032,8 @@ pro draw_layer_band_rgba(
             rgba_draw_border_v2(buf, fb_w, fb_h, bpx, bpy, cell_dw, cell_dh, b, rp.blend, rp.has_clip, rp.clip_x, rp.clip_y, rp.clip_w, rp.clip_h, rp.radius_px);
             bi = bi + 1;
         };
+        rgba_draw_kitty_layer(buf, fb_w, fb_h, store, draws, rp, pad, true);
+        rgba_draw_layer_cursor(buf, fb_w, fb_h, pad, cw, ch, cfg, screen, rp, show_cursor);
         pi = pi + 1;
     };
     return;

@@ -48,7 +48,9 @@ pro (LayerStore[mut, bor])refresh_chrome_count(): non = {
     var[mut] l: int = 1;
     loop (l < MAX_LAYERS) {
         var m: LayerMeta = self.meta[l];
-        if (m.panel_a > 0 or m.backdrop_a > 0 or m.backdrop_dim > 0 or m.backdrop_blur > 0 or (m.shadow_a > 0 and m.shadow_blur > 0) or .len(m.shader_key) > 0) {
+        if (m.panel_a > 0 or m.backdrop_a > 0 or m.backdrop_dim > 0 or m.backdrop_blur > 0
+            or (m.shadow_a > 0 and m.shadow_blur > 0) or (m.border_a > 0 and m.border_w > 0)
+            or m.cursor_vis or .len(m.shader_key) > 0) {
             cc = cc + 1;
         } else {};
         if (m.anim_dur_ms > 0 or (m.shader_anim and .len(m.shader_key) > 0)) { aa = aa + 1; } else {};
@@ -129,6 +131,7 @@ pro (Screen[mut, bor])layer_free_recursive(layer: int, depth: int): non = {
     };
     self.borders_on_clear_layer(layer);
     self.canvas_on_clear_layer(layer);
+    self.clear_kitty_for_layer(layer);
     if (self.active_layer == layer) {
         self.active_layer = 0;
     } else {};
@@ -213,8 +216,12 @@ fun (Screen[bor])layer_local_bounds(layer: int): vec[int] = {
     var cw: int = .max(1, self.cell_w);
     var ch: int = .max(1, self.cell_h);
     var rp: ResolvedLayerPass = self.resolve_single_layer_pass([bor]st, layer, 0, 0, cw, ch, 120, 0);
-    var rw_c: int = .max(1, .flt_to_int((rp.panel_w / .int_to_flt(cw)) + 0.5));
-    var rh_c: int = .max(1, .flt_to_int((rp.panel_h / .int_to_flt(ch)) + 0.5));
+    var[mut] content_w: flt = rp.panel_w - (2.0 * rp.pad_x_px);
+    var[mut] content_h: flt = rp.panel_h - (2.0 * rp.pad_y_px);
+    if (content_w < 1.0) { content_w = 1.0; } else {};
+    if (content_h < 1.0) { content_h = 1.0; } else {};
+    var rw_c: int = .max(1, .flt_to_int((content_w / .int_to_flt(cw)) + 0.5));
+    var rh_c: int = .max(1, .flt_to_int((content_h / .int_to_flt(ch)) + 0.5));
     return { 0, 0, rw_c, rh_c };
 };
 
@@ -293,7 +300,7 @@ pro (Screen[mut, bor])layer_op_copy(
                                 fg = bc.fg, fg_tag = fg_t, fg_ns = ns_i,
                                 bg = bc.bg, bg_tag = bg_t, bg_ns = ns_i,
                                 fg_alpha = eff_fa, bg_alpha = eff_ba,
-                                flags = bc.flags, ul_color = bc.ul_color, ox = 0, oy = 0,
+                                flags = bc.flags, ul_color = bc.ul_color, link_id = bc.link_id, ox = 0, oy = 0,
                             });
                         } else {};
                     } else {};
@@ -642,4 +649,95 @@ pro (Screen[mut, bor])layer_reply_hit(cmd: osc::Osc1335Cmd): non = {
         + osc::osc_term(self.osc_term_bel)
     );
     return;
+};
+
+typ[exp] TopmostLayerHit: rec = {
+    hit: bol,
+    occludes: bol,
+    layer: int,
+    cp: int,
+    cluster_id: int,
+    flags: int,
+    link_id: int,
+};
+
+fun[exp] (Screen[bor])topmost_layer_cell_with(
+    st[bor]: LayerStore,
+    overlays[bor]: vec[ResolvedLayerPass],
+    top_abs: int,
+    cw: int,
+    ch: int,
+    col: int,
+    vis_row: int,
+): TopmostLayerHit = {
+    var none: TopmostLayerHit = {
+        hit = false, occludes = false, layer = 0, cp = 32, cluster_id = 0, flags = 0, link_id = 0,
+    };
+    var n: int = .len(overlays);
+    if (n == 0) { return none; } else {};
+    var qx: int = (col * cw) + (cw / 2);
+    var qy: int = (vis_row * ch) + (ch / 2);
+    var[mut] k: int = n - 1;
+    loop (k >= 0) {
+        var rp: ResolvedLayerPass = overlays[k];
+        if (rp.visible) {
+            var[mut] in_clip: bol = true;
+            if (rp.has_clip) {
+                in_clip = qx >= rp.clip_x and qx < rp.clip_x + rp.clip_w and qy >= rp.clip_y and qy < rp.clip_y + rp.clip_h;
+            } else {};
+            if (in_clip) {
+                var[mut] eff_cw: flt = .int_to_flt(cw) * rp.sx;
+                var[mut] eff_ch: flt = .int_to_flt(ch) * rp.sy;
+                if (eff_cw < 1.0) { eff_cw = 1.0; } else {};
+                if (eff_ch < 1.0) { eff_ch = 1.0; } else {};
+                var rel_x: flt = .int_to_flt(qx) - rp.tx_px;
+                var rel_y: flt = .int_to_flt(qy) - rp.ty_px;
+                if (rel_x >= 0.0 and rel_y >= 0.0) {
+                    var lc: int = .flt_to_int(rel_x / eff_cw);
+                    var lr: int = .flt_to_int(rel_y / eff_ch);
+                    if (lc >= 0 and lr >= 0) {
+                        var[mut] srow: int = top_abs + lr;
+                        if (rp.pin) { srow = lr; } else {};
+                        var idx: int = st.find_idx(rp.layer, srow, lc);
+                        if (idx >= 0) {
+                            var e: LayerCell = st.entries[idx];
+                            var[mut] ecp: int = e.cp;
+                            if (ecp <= 0) { ecp = 32; } else {};
+                            return {
+                                hit = true, occludes = true, layer = rp.layer,
+                                cp = ecp, cluster_id = e.cluster_id, flags = e.flags, link_id = e.link_id,
+                            };
+                        } else {};
+                    } else {};
+                } else {};
+            } else {};
+            if (rp.has_region and rp.panel_a > 0) {
+                var px0: int = .flt_to_int(rp.panel_x);
+                var py0: int = .flt_to_int(rp.panel_y);
+                var px1: int = .flt_to_int(rp.panel_x + rp.panel_w);
+                var py1: int = .flt_to_int(rp.panel_y + rp.panel_h);
+                if (qx >= px0 and qx < px1 and qy >= py0 and qy < py1) {
+                    return {
+                        hit = true, occludes = true, layer = rp.layer,
+                        cp = 32, cluster_id = 0, flags = 0, link_id = 0,
+                    };
+                } else {};
+            } else {};
+        } else {};
+        k = k - 1;
+    };
+    return none;
+};
+
+fun[exp] (Screen[bor])topmost_layer_cell_at(col: int, vis_row: int): TopmostLayerHit = {
+    if (not self.has_visible_layers()) {
+        return { hit = false, occludes = false, layer = 0, cp = 32, cluster_id = 0, flags = 0, link_id = 0 };
+    } else {};
+    var cw: int = .max(1, self.cell_w);
+    var ch: int = .max(1, self.cell_h);
+    var st: LayerStore = self.active_layer_store_ref();
+    var overlays: vec[ResolvedLayerPass] = self.resolve_layer_passes(0, 0, cw, ch, 120, 0, false);
+    var[mut] top_abs: int = self.sb_rows - self.view_offset;
+    if (self.in_alt) { top_abs = 0; } else {};
+    return self.topmost_layer_cell_with([bor]st, [bor]overlays, top_abs, cw, ch, col, vis_row);
 };
