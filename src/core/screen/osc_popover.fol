@@ -14,6 +14,10 @@ typ[exp] OscPopoverState: rec = {
     scroll: int,
     accent_rgb: int,
     blur_px: int,
+    has_blur: bol,
+    ttl_ms: int,
+    elapsed_ms: int,
+    last_tick_ms: int,
     use_bel: bol,
     pointer_x: int,
     pointer_y: int,
@@ -38,9 +42,10 @@ fun[exp] new_osc_popover_state(): OscPopoverState = {
     return {
         active = false, id = "", title = "", subtitle = "", lines = {},
         anchor = osc::POPOVER_ANCHOR_CURSOR, cell_x = 0, cell_y = 0,
-        pref_cols = 58, max_rows = 16, scroll = 0,
-        accent_rgb = 0x7aa2f7, blur_px = 14, use_bel = false,
-        pointer_x = 0, pointer_y = 0,
+        pref_cols = 0, max_rows = 0, scroll = 0,
+        accent_rgb = 0 - 1, blur_px = 0 - 1, has_blur = false,
+        ttl_ms = 0, elapsed_ms = 0, last_tick_ms = 0,
+        use_bel = false, pointer_x = 0, pointer_y = 0,
     };
 };
 
@@ -92,7 +97,10 @@ pro (Screen[mut, bor])apply_osc44502(body: str): non = {
     if (cmd.cmd == osc::POPOVER_CMD_SCROLL) {
         if (not self.palette.popover.active) { return; } else {};
         var total: int = .len(self.palette.popover.lines);
-        var max_sc: int = .max(0, total - self.palette.popover.max_rows);
+        var mr: int = self.palette.popover.max_rows;
+        var eff_mr: int = 16;
+        if (mr >= 3) { eff_mr = mr; } else {};
+        var max_sc: int = .max(0, total - eff_mr);
         var ns: int = .max(0, .min(max_sc, self.palette.popover.scroll + cmd.delta));
         self.palette.popover.scroll = ns;
         self.mark_all_dirty();
@@ -110,8 +118,12 @@ pro (Screen[mut, bor])apply_osc44502(body: str): non = {
         p.pref_cols = cmd.pref_cols;
         p.max_rows = cmd.max_rows;
         p.scroll = 0;
-        if (cmd.accent_rgb >= 0) { p.accent_rgb = cmd.accent_rgb; } else { p.accent_rgb = 0x7aa2f7; };
-        if (cmd.has_blur) { p.blur_px = cmd.blur_px; } else { p.blur_px = 14; };
+        p.accent_rgb = cmd.accent_rgb;
+        p.blur_px = cmd.blur_px;
+        p.has_blur = cmd.has_blur;
+        if (cmd.has_ttl) { p.ttl_ms = cmd.ttl_ms; } else { p.ttl_ms = 0; };
+        p.elapsed_ms = 0;
+        p.last_tick_ms = std::time::now_ms();
         p.use_bel = bel;
         self.palette.popover = p;
         self.mark_all_dirty();
@@ -120,7 +132,38 @@ pro (Screen[mut, bor])apply_osc44502(body: str): non = {
     return;
 };
 
-fun[exp] compute_osc_popover_rect(
+pro[exp] (Screen[mut, bor])tick_osc_popover(now_ms: int): bol = {
+    if (not self.palette.popover.active or self.palette.popover.ttl_ms <= 0) {
+        self.palette.popover.last_tick_ms = now_ms;
+        return false;
+    } else {};
+    var prev_t: int = self.palette.popover.last_tick_ms;
+    var[mut] dt: int = 0;
+    if (prev_t > 0 and now_ms > prev_t) { dt = now_ms - prev_t; } else {};
+    self.palette.popover.last_tick_ms = now_ms;
+    self.palette.popover.elapsed_ms = self.palette.popover.elapsed_ms + dt;
+    if (self.palette.popover.elapsed_ms >= self.palette.popover.ttl_ms) {
+        var pid: str = self.palette.popover.id;
+        var bel: bol = self.palette.popover.use_bel;
+        self.palette.popover.active = false;
+        self.palette.popover.lines = {};
+        self.palette.popover.scroll = 0;
+        self.palette.popover.ttl_ms = 0;
+        self.palette.popover.elapsed_ms = 0;
+        self.push_reply(osc::format_osc44502_close(pid, "timeout", bel));
+        self.mark_all_dirty();
+        return true;
+    } else {};
+    return false;
+};
+
+fun[exp] (Screen[bor])next_osc_popover_ms(now_ms: int): int = {
+    if (not self.palette.popover.active or self.palette.popover.ttl_ms <= 0) { return 0 - 1; } else {};
+    var rem: int = .max(16, self.palette.popover.ttl_ms - self.palette.popover.elapsed_ms);
+    return .min(rem, 100);
+};
+
+fun[exp] compute_osc_popover_rect_ex(
     p[bor]: OscPopoverState,
     fb_w: int,
     fb_h: int,
@@ -130,12 +173,16 @@ fun[exp] compute_osc_popover_rect(
     ch: int,
     cur_col: int,
     cur_row: int,
+    cfg_max_w: int,
+    cfg_max_rows: int,
+    pad_scale: int,
 ): OscPopoverRect = {
     var safe_cw: int = .max(6, cw);
     var safe_ch: int = .max(10, ch);
-    var pad_x: int = .max(22, (safe_ch * 8) / 10);
-    var pad_y: int = .max(16, (safe_ch * 6) / 10);
-    var line_h: int = safe_ch + .max(10, (safe_ch * 45) / 100);
+    var ps: int = .max(50, .min(200, pad_scale));
+    var pad_x: int = .max(12, (.max(22, (safe_ch * 8) / 10) * ps) / 100);
+    var pad_y: int = .max(10, (.max(16, (safe_ch * 6) / 10) * ps) / 100);
+    var line_h: int = safe_ch + .max(6, (.max(10, (safe_ch * 45) / 100) * ps) / 100);
     var has_hdr: bol = .len(p.title) > 0 or .len(p.subtitle) > 0;
     var[mut] hdr_h: int = 0;
     if (has_hdr) { hdr_h = safe_ch + (pad_y * 2); } else {};
@@ -148,9 +195,13 @@ fun[exp] compute_osc_popover_rect(
         if (ll > max_len) { max_len = ll; } else {};
         li = li + 1;
     };
-    var cols_w: int = .min(.max(30, p.pref_cols), .max(30, max_len + 4));
+    var[mut] pref_c: int = .max(20, cfg_max_w);
+    if (p.pref_cols >= 20) { pref_c = p.pref_cols; } else {};
+    var[mut] lim_rows: int = .max(3, cfg_max_rows);
+    if (p.max_rows >= 3) { lim_rows = p.max_rows; } else {};
+    var cols_w: int = .min(.max(30, pref_c), .max(30, max_len + 4));
     var w: int = .min(.max(260, fb_w - (pad_x * 2)), (cols_w * safe_cw) + (pad_x * 2));
-    var vis_lines: int = .max(1, .min(p.max_rows, .max(1, nlines)));
+    var vis_lines: int = .max(1, .min(lim_rows, .max(1, nlines)));
     var h: int = .min(.max(88, fb_h - (pad_y * 2)), hdr_h + (vis_lines * line_h) + (pad_y * 2));
 
     var[mut] x: int = 14;
@@ -198,6 +249,20 @@ fun[exp] compute_osc_popover_rect(
         body_y = y + hdr_h + pad_y, vis_lines = vis_lines, line_h = line_h,
         close_x = close_x, close_y = close_y, close_w = close_w, close_h = close_h,
     };
+};
+
+fun[exp] compute_osc_popover_rect(
+    p[bor]: OscPopoverState,
+    fb_w: int,
+    fb_h: int,
+    pad_l: int,
+    pad_t: int,
+    cw: int,
+    ch: int,
+    cur_col: int,
+    cur_row: int,
+): OscPopoverRect = {
+    return compute_osc_popover_rect_ex(p, fb_w, fb_h, pad_l, pad_t, cw, ch, cur_col, cur_row, 58, 16, 100);
 };
 
 pro[exp] (Screen[mut, bor])osc_popover_handle_wheel(

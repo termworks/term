@@ -127,3 +127,56 @@ Every configuration field below is valid inside `init.lua` (`local term = requir
 - **`term.advanced`**: `editor` (`"."`), `close_on_child_death` (`false`), `exe_search_path` (`""`), `auto_reload_config` (`1000ms`), `clipboard_control`, `clipboard_max_size` (`512` MB), `allow_hyperlinks` (`"yes"`), `allow_cloning` (`"ask"`), `clone_source_strategies`, `terminfo_type` (`"path"`), `forward_stdio` (`false`), `wayland_titlebar_color` (`"system"`), `wayland_enable_ime` (`true`), `filter_notifications` (`{}`), `file_transfer_bypass` (`{}`).
 - **`term.shortcuts`**: `kitty_mod` (`"ctrl+shift"`), `remap_modifiers` (`""`), `action_aliases` (`{}`), `kitten_aliases` (`{}`).
 - **`term.env`**: `{ VAR = "value", REMOVE_ME = false }`.
+
+## Native UI Overlays (`term.menu`, `term.toast`, `term.popover`, `term.pill`)
+
+Every `OSC 44500–44503` native frosted-glass UI surface is fully themeable in Lua (colors, borders, opacity, blur, radius, and proportional spacing scale) with identical GPU and CPU fallback rendering.
+
+### `term.menu` (`OSC 44500`)
+
+| Key | Type / Values | Default |
+| --- | --- | --- |
+| `enabled` | `bool` | `true` |
+| `accent` | `"#RRGGBB"` | `"#7aa2f7"` |
+| `bg`, `bg_alt` | `"#RRGGBB"` (top / bottom gradient surface) | `"#1b1f30"`, `"#131622"` |
+| `fg`, `fg_dim` | `"#RRGGBB"` (primary / secondary text) | `"#dce2f8"`, `"#7f88ab"` |
+| `border`, `border_width` | `"#RRGGBB"` (unset = `accent`), `0..4` px | `accent`, `2` |
+| `selection_bg`, `selection_fg` | `"#RRGGBB"` | `"#2d3c68"`, `"#ffffff"` |
+| `danger` | `"#RRGGBB"` (`danger=1` confirm accent) | `"#f7768e"` |
+| `hint_bg`, `hint_fg` | `"#RRGGBB"` (`kind=hints` badge fill/text) | `accent`, `"#11131e"` |
+| `blur`, `scrim`, `radius` | `0..48` px, `0..100` %, `0..32` px | `14`, `48`, `12` |
+| `opacity`, `padding` | `0..100 \| 0.0..1.0`, `50..200` % | `94`, `100` |
+| `max_width`, `max_rows` | `24..240` cols, `3..40` rows | `72`, `12` |
+
+### `term.toast` (`OSC 44501`)
+
+| Key | Type / Values | Default |
+| --- | --- | --- |
+| `enabled` | `bool` | `true` |
+| `in_terminal` | `"auto" \| "always" \| "kms" \| "never"` | `"auto"` |
+| `anchor` | `"top-right" \| "bottom-right" \| "top-left" \| "bottom-left" \| "top-center" \| "bottom-center"` | `"top-right"` |
+| `ttl`, `max_visible`, `blur` | `0..600000` ms, `1..8`, `0..48` px | `4000`, `5`, `10` |
+| `bg`, `bg_alt`, `fg`, `fg_dim` | `"#RRGGBB"` | `"#1c2033"`, `"#141726"`, `"#f0f4ff"`, `"#b8c2e8"` |
+| `accent` (`info_color`), `ok_color`, `warn_color`, `error_color` | `"#RRGGBB"` | `"#7aa2f7"`, `"#9ece6a"`, `"#e0af68"`, `"#f7768e"` |
+| `border_width`, `radius`, `opacity`, `padding` | `0..4` px, `0..32` px, `0..100 \| 0.0..1.0`, `50..200` % | `1`, `10`, `93`, `100` |
+
+### `term.popover` (`OSC 44502`)
+
+| Key | Type / Values | Default |
+| --- | --- | --- |
+| `enabled` | `bool` | `true` |
+| `accent`, `bg`, `bg_alt`, `fg`, `fg_dim` | `"#RRGGBB"` | `"#7aa2f7"`, `"#1a1e30"`, `"#131624"`, `"#c0caf5"`, `"#7f88ab"` |
+| `code_bg`, `code_fg` | `"#RRGGBB"` (fenced & inline code blocks) | `"#10131f"`, `"#7dcfff"` |
+| `border`, `border_width` | `"#RRGGBB"` (unset = `accent`), `0..4` px | `accent`, `1` |
+| `radius`, `blur`, `opacity`, `padding` | `0..32` px, `0..48` px, `0..100 \| 0.0..1.0`, `50..200` % | `10`, `14`, `94`, `100` |
+| `max_width`, `max_rows` | `20..140` cols, `3..40` rows | `58`, `16` |
+
+### `term.pill` (`OSC 44503`)
+
+| Key | Type / Values | Default |
+| --- | --- | --- |
+| `enabled` | `bool` | `true` |
+| `anchor` | `"top-right" \| "bottom-right" \| "top-left" \| "bottom-left" \| "top-center" \| "bottom-center"` | `"top-right"` |
+| `accent`, `bg`, `bg_alt`, `fg` | `"#RRGGBB"` | `"#7aa2f7"`, `"#1a1e30"`, `"#131624"`, `"#dce2f8"` |
+| `border`, `border_width` | `"#RRGGBB"` (unset = `accent`), `0..4` px | `accent`, `1` |
+| `blur`, `opacity`, `padding`, `max_pills` | `0..48` px, `0..100 \| 0.0..1.0`, `50..200` %, `1..24` | `12`, `92`, `100`, `12` |
