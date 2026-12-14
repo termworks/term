@@ -68,8 +68,10 @@ term --start-as=maximized --opacity=92 --background-blur=true
 | `term +show-face [--font NAME] [--size N] <text>` | Show which font face resolves each UTF-8 codepoint in `<text>` |
 | `term +screenshot [OPTIONS] <out.png>` | Render a VT/OSC stream (`--file`, `--cmd`, or `stdin`) headlessly to a PNG image (`--cols`, `--rows`, `--font`, `--font-size`, `--theme`, `--padding`, `--scale`, `--no-cursor`) |
 | `term +unicode-input [-l\|--list] [-1\|--first] [query\|hex]` | Search Unicode names, resolve hex codepoints, or open an interactive picker |
-| `term +menu [KIND] [OPTIONS]` | Shell-friendly launcher for native GPU/CPU menus (`OSC 44500`: `fuzzy`, `list`, `confirm`, `input`, `context`, `tree`, `grid`, `form`, `keybind`, `progress`, `color`); reads piped stdin and prints selection to stdout |
-| `term +notify [OPTIONS] [MSG...]` | Emit a non-blocking frosted-glass in-terminal toast (`OSC 44501`) with severity, live progress bar, TTL, and clickable action buttons |
+| `term +menu [KIND] [OPTIONS]` | Shell-friendly launcher for native GPU/CPU menus (`OSC 44500`: `fuzzy`, `list`, `confirm`, `input`, `context`, `tree`, `grid`, `form`, `keybind`, `progress`, `color`, `table`, `file`, `dir`, `date`); reads piped stdin and prints selection to stdout |
+| `term +notify [OPTIONS] [MSG...]` | Emit a non-blocking frosted-glass in-terminal toast (`OSC 44501`) with severity, live progress bar, hover-to-pause TTL, `--bell`, `--history`, and clickable action buttons |
+| `term +popover [OPTIONS] [MD...]` | Display a non-blocking frosted-glass floating Markdown popover (`OSC 44502`) anchored at cursor, pointer, cell, or corner |
+| `term +pill [OPTIONS] [LABEL...]` | Pin non-blocking frosted-glass HUD status pills (`OSC 44503`) to any of the 6 screen anchors |
 | `term +install-terminfo` | Compile and install `xterm-term.terminfo` into `~/.terminfo` via `tic -x` |
 | `term +ssh [ARGS...]` | Run `env TERM=xterm-256color ssh [ARGS...]` |
 | `term @ [OPTIONS] <cmd> [ARGS...]` | Send a JSON IPC command to a running `term` instance ([Remote Control](../remote-control/ipc.md)) |

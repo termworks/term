@@ -1,6 +1,7 @@
 // OSC 44501 non-blocking frosted-glass toast & HUD notification stack, TTL ticker, layout, and click hit-testing.
 
 con[exp] OSC_TOAST_MAX_STACK: int = 8;
+con[exp] OSC_TOAST_MAX_HIST: int = 32;
 
 typ[exp] OscToastItem: rec = {
     id: str,
@@ -11,6 +12,7 @@ typ[exp] OscToastItem: rec = {
     anchor: int,
     has_anchor: bol,
     created_ms: int,
+    elapsed_ms: int,
     ttl_ms: int,
     progress: int,
     accent_rgb: int,
@@ -23,6 +25,9 @@ typ[exp] OscToastItem: rec = {
 
 typ[exp] OscToastState: rec = {
     items: vec[OscToastItem],
+    history: vec[OscToastItem],
+    hover_idx: int,
+    last_tick_ms: int,
     next_seq: int,
 };
 
@@ -43,7 +48,61 @@ typ[exp] OscToastRect: rec = {
 };
 
 fun[exp] new_osc_toast_state(): OscToastState = {
-    return { items = {}, next_seq = 1 };
+    return { items = {}, history = {}, hover_idx = 0 - 1, last_tick_ms = 0, next_seq = 1 };
+};
+
+pro (Screen[mut, bor])toast_archive(it: OscToastItem): non = {
+    if (.len(self.palette.toasts.history) >= OSC_TOAST_MAX_HIST) {
+        var[mut] trimmed: vec[OscToastItem] = {};
+        var[mut] k: int = 1;
+        loop (k < .len(self.palette.toasts.history)) {
+            trimmed.push(self.palette.toasts.history[k]);
+            k = k + 1;
+        };
+        self.palette.toasts.history = trimmed;
+    } else {};
+    self.palette.toasts.history.push(it);
+    return;
+};
+
+pro[exp] (Screen[mut, bor])open_toast_history_menu(): non = {
+    var[mut] items: vec[OscMenuItem] = {};
+    var hn: int = .len(self.palette.toasts.history);
+    var[mut] i: int = hn - 1;
+    loop (i >= 0) {
+        var h: OscToastItem = self.palette.toasts.history[i];
+        var[mut] lvl_s: str = "info";
+        if (h.level == osc::TOAST_LVL_OK) { lvl_s = "ok"; }
+        else if (h.level == osc::TOAST_LVL_WARN) { lvl_s = "warn"; }
+        else if (h.level == osc::TOAST_LVL_ERROR) { lvl_s = "error"; } else {};
+        var[mut] lbl: str = h.title;
+        if (.len(lbl) == 0) { lbl = h.msg; } else {};
+        items.push({
+            val = h.id, label = lbl, desc = h.msg, icon = h.icon, key_hint = "", group = lvl_s,
+            preview_text = h.title + "\n\n" + h.msg, preview_img = "", parent = "", depth = 0, expanded = true,
+            disabled = false, is_sep = false, has_submenu = false, checked = false,
+            ftype = osc::MENU_FTYPE_TEXT, options = "", field_val = "",
+            min_val = 0, max_val = 100, step_val = 1, required = false,
+        });
+        i = i - 1;
+    };
+    var sess: OscMenuSession = {
+        id = "__toast_history", kind = osc::MENU_KIND_FUZZY, kind_name = "fuzzy",
+        title = "Notification History", subtitle = "", placeholder = "Filter past notifications...",
+        prompt = "", msg = "", anchor = osc::MENU_ANCHOR_SPOTLIGHT,
+        x = 0 - 1, y = 0 - 1, w = 0, h = 0, grid_cols = 3,
+        multi = false, live = false, secret = false, danger = false,
+        preview_pos = osc::MENU_PREVIEW_RIGHT, preview_live = false,
+        accent_rgb = 0 - 1, blur_px = 0 - 1, has_blur = false,
+        progress = 0 - 1, headers = "", cwd = "", show_hidden = false,
+        items = items, actions = {}, filtered = {},
+        query = "", cursor_pos = 0, selected = 0, scroll = 0,
+        preview_override = "", preview_img_override = "", preview_scroll = 0,
+        error_msg = "", date_y = 2026, date_m = 12, date_d = 14, visible = true,
+    };
+    self.palette.menu.stack = { menu_refilter_session(sess) };
+    self.mark_gfx_dirty();
+    return;
 };
 
 fun[exp] (Screen[bor])osc_toasts_active(): bol = {
@@ -68,25 +127,42 @@ pro (Screen[mut, bor])apply_osc44501(body: str): non = {
         self.push_reply(osc::format_osc44501_have(bel));
         return;
     } else {};
+    if (cmd.cmd == osc::TOAST_CMD_HISTORY) {
+        self.open_toast_history_menu();
+        return;
+    } else {};
     if (cmd.cmd == osc::TOAST_CMD_DISMISS) {
         if (.len(cmd.id) == 0) {
+            var[mut] ai: int = 0;
+            loop (ai < .len(self.palette.toasts.items)) {
+                var old_t: OscToastItem = self.palette.toasts.items[ai];
+                self.toast_archive(old_t);
+                ai = ai + 1;
+            };
             self.palette.toasts.items = {};
+            self.palette.toasts.hover_idx = 0 - 1;
         } else {
             var[mut] next: vec[OscToastItem] = {};
             var[mut] i: int = 0;
             loop (i < .len(self.palette.toasts.items)) {
-                if (self.palette.toasts.items[i].id != cmd.id) {
-                    next.push(self.palette.toasts.items[i]);
-                } else {};
+                var cur_i: OscToastItem = self.palette.toasts.items[i];
+                if (cur_i.id != cmd.id) {
+                    next.push(cur_i);
+                } else {
+                    self.toast_archive(cur_i);
+                };
                 i = i + 1;
             };
             self.palette.toasts.items = next;
+            self.palette.toasts.hover_idx = 0 - 1;
         };
         self.mark_gfx_dirty();
         return;
     } else {};
     if (cmd.cmd == osc::TOAST_CMD_SHOW) {
+        if (cmd.bell) { self.bell_pending = true; } else {};
         var now_ms: int = std::time::now_ms();
+        self.palette.toasts.last_tick_ms = now_ms;
         var[mut] tid: str = cmd.id;
         if (.len(tid) == 0) {
             tid = "t" + std::fmt::int_to_str(self.palette.toasts.next_seq);
@@ -106,6 +182,7 @@ pro (Screen[mut, bor])apply_osc44501(body: str): non = {
             if (.len(cmd.act1_val) > 0) { cur.act1_val = cmd.act1_val; cur.act1_label = cmd.act1_label; } else {};
             if (.len(cmd.act2_val) > 0) { cur.act2_val = cmd.act2_val; cur.act2_label = cmd.act2_label; } else {};
             cur.created_ms = now_ms;
+            cur.elapsed_ms = 0;
             self.palette.toasts.items[existing] = cur;
         } else {
             var[mut] ttl_use: int = 0 - 1;
@@ -113,7 +190,7 @@ pro (Screen[mut, bor])apply_osc44501(body: str): non = {
             var item: OscToastItem = {
                 id = tid, title = cmd.title, msg = cmd.msg, icon = cmd.icon,
                 level = cmd.level, anchor = cmd.anchor, has_anchor = cmd.has_anchor,
-                created_ms = now_ms, ttl_ms = ttl_use, progress = cmd.progress,
+                created_ms = now_ms, elapsed_ms = 0, ttl_ms = ttl_use, progress = cmd.progress,
                 accent_rgb = cmd.accent_rgb,
                 act1_val = cmd.act1_val, act1_label = cmd.act1_label,
                 act2_val = cmd.act2_val, act2_label = cmd.act2_label,
@@ -152,6 +229,7 @@ pro[exp] (Screen[mut, bor])push_hud_toast(id_in: str, title: str, msg: str, leve
         cur.level = level;
         cur.ttl_ms = ttl_ms;
         cur.created_ms = now_ms;
+        cur.elapsed_ms = 0;
         self.palette.toasts.items[existing] = cur;
     } else {
         if (.len(self.palette.toasts.items) >= OSC_TOAST_MAX_STACK) {
@@ -166,39 +244,56 @@ pro[exp] (Screen[mut, bor])push_hud_toast(id_in: str, title: str, msg: str, leve
         self.palette.toasts.items.push({
             id = tid, title = title, msg = msg, icon = "",
             level = level, anchor = osc::TOAST_ANCHOR_TOP_RIGHT, has_anchor = false,
-            created_ms = now_ms, ttl_ms = ttl_ms, progress = 0 - 1,
+            created_ms = now_ms, elapsed_ms = 0, ttl_ms = ttl_ms, progress = 0 - 1,
             accent_rgb = 0 - 1, act1_val = "", act1_label = "", act2_val = "", act2_label = "",
             from_osc44501 = false,
         });
     };
+    self.palette.toasts.last_tick_ms = now_ms;
     self.mark_gfx_dirty();
     return;
 };
 
-// Expire finished TTLs and emit dismiss replies; returns true when redraw is needed.
+// Advance non-hovered TTLs, expire finished toasts into history, and emit dismiss replies.
 pro[exp] (Screen[mut, bor])tick_osc_toasts(now_ms: int, default_ttl_ms: int): bol = {
     var n: int = .len(self.palette.toasts.items);
-    if (n == 0) { return false; } else {};
+    if (n == 0) {
+        self.palette.toasts.last_tick_ms = now_ms;
+        return false;
+    } else {};
+    var prev_t: int = self.palette.toasts.last_tick_ms;
+    var[mut] dt: int = 0;
+    if (prev_t > 0 and now_ms > prev_t) { dt = now_ms - prev_t; } else {};
+    self.palette.toasts.last_tick_ms = now_ms;
+    var hov: int = self.palette.toasts.hover_idx;
     var[mut] kept: vec[OscToastItem] = {};
     var[mut] expired_ids: vec[str] = {};
+    var[mut] archived: vec[OscToastItem] = {};
     var[mut] changed: bol = false;
     var[mut] has_timed: bol = false;
     var[mut] i: int = 0;
     loop (i < n) {
-        var it: OscToastItem = self.palette.toasts.items[i];
+        var[mut] it: OscToastItem = self.palette.toasts.items[i];
         var[mut] ttl: int = it.ttl_ms;
         if (ttl < 0) { ttl = default_ttl_ms; } else {};
-        if (ttl > 0 and now_ms - it.created_ms >= ttl) {
+        if (ttl > 0 and i != hov) {
+            it.elapsed_ms = it.elapsed_ms + dt;
+        } else {};
+        if (ttl > 0 and it.elapsed_ms >= ttl) {
             changed = true;
+            archived.push(it);
             if (it.from_osc44501) { expired_ids.push(it.id); } else {};
         } else {
-            if (ttl > 0) { has_timed = true; } else {};
+            if (ttl > 0 and i != hov) { has_timed = true; } else {};
             kept.push(it);
         };
         i = i + 1;
     };
+    self.palette.toasts.items = kept;
     if (changed) {
-        self.palette.toasts.items = kept;
+        self.palette.toasts.hover_idx = 0 - 1;
+        var[mut] ai: int = 0;
+        loop (ai < .len(archived)) { self.toast_archive(archived[ai]); ai = ai + 1; };
         var bel: bol = self.osc_term_bel;
         var[mut] ei: int = 0;
         loop (ei < .len(expired_ids)) {
@@ -211,18 +306,19 @@ pro[exp] (Screen[mut, bor])tick_osc_toasts(now_ms: int, default_ttl_ms: int): bo
     return has_timed;
 };
 
-// Return poll timeout in ms for smooth TTL countdown & expiry (-1 if no timed toasts).
+// Return poll timeout in ms for smooth TTL countdown & expiry (-1 if no active unpaused timers).
 fun[exp] (Screen[bor])next_osc_toast_ms(now_ms: int, default_ttl_ms: int): int = {
     var n: int = .len(self.palette.toasts.items);
     if (n == 0) { return 0 - 1; } else {};
+    var hov: int = self.palette.toasts.hover_idx;
     var[mut] soonest: int = 0 - 1;
     var[mut] i: int = 0;
     loop (i < n) {
         var it: OscToastItem = self.palette.toasts.items[i];
         var[mut] ttl: int = it.ttl_ms;
         if (ttl < 0) { ttl = default_ttl_ms; } else {};
-        if (ttl > 0) {
-            var rem: int = .max(16, (it.created_ms + ttl) - now_ms);
+        if (ttl > 0 and i != hov) {
+            var rem: int = .max(16, ttl - it.elapsed_ms);
             var step: int = .min(rem, 80);
             if (soonest < 0 or step < soonest) { soonest = step; } else {};
         } else {};
@@ -248,9 +344,9 @@ fun[exp] compute_osc_toast_rects(
     var cellh: int = .max(12, ch);
     var lim: int = .max(1, .min(OSC_TOAST_MAX_STACK, max_vis));
     var start_idx: int = .max(0, n - lim);
-    var card_w: int = .min(.max(240, fb_w - 32), .max(320, cellw * 42));
-    var margin: int = 16;
-    var gap: int = 10;
+    var card_w: int = .min(.max(280, fb_w - (cellh * 2)), .max(380, cellw * 48));
+    var margin: int = .max(22, cellh);
+    var gap: int = .max(14, (cellh * 5) / 10);
 
     // Track stacking Y offset independently per anchor (0..5).
     var[mut] stack_y: vec[int] = { margin, margin, margin, margin, margin, margin };
@@ -261,20 +357,21 @@ fun[exp] compute_osc_toast_rects(
         if (it.has_anchor) { anc = it.anchor; } else {};
         anc = .max(0, .min(5, anc));
 
-        var[mut] h: int = 18;
-        if (.len(it.title) > 0) { h = h + cellh + 4; } else {};
+        var pad_v: int = .max(16, (cellh * 6) / 10);
+        var[mut] h: int = pad_v * 2;
+        if (.len(it.title) > 0) { h = h + cellh + .max(10, (cellh * 4) / 10); } else {};
         if (.len(it.msg) > 0) {
-            var max_c: int = .max(14, (card_w - 36) / cellw);
+            var max_c: int = .max(14, (card_w - (cellh * 2)) / cellw);
             if (.len(it.msg) > max_c or std::strn::find(it.msg, "\n") >= 0) {
-                h = h + (cellh * 2) + 6;
+                h = h + (cellh * 2) + .max(16, (cellh * 6) / 10);
             } else {
-                h = h + cellh + 4;
+                h = h + cellh + .max(10, (cellh * 4) / 10);
             };
         } else {};
-        if (it.progress >= 0) { h = h + 14; } else {};
+        if (it.progress >= 0) { h = h + .max(20, (cellh * 7) / 10); } else {};
         var has_acts: bol = .len(it.act1_val) > 0 or .len(it.act2_val) > 0;
-        if (has_acts) { h = h + cellh + 12; } else {};
-        h = .max(cellh + 24, h);
+        if (has_acts) { h = h + cellh + .max(22, (cellh * 8) / 10); } else {};
+        h = .max(cellh + (pad_v * 2), h);
 
         var[mut] x: int = fb_w - card_w - margin;
         if (anc == osc::TOAST_ANCHOR_TOP_LEFT or anc == osc::TOAST_ANCHOR_BOTTOM_LEFT) {
@@ -298,19 +395,20 @@ fun[exp] compute_osc_toast_rects(
         var[mut] b2w: int = 0;
         var[mut] b2h: int = 0;
         if (has_acts) {
-            var by: int = y + h - cellh - 12;
-            var bh: int = cellh + 4;
+            var pad_x: int = .max(22, (cellh * 8) / 10);
+            var kp_h: int = cellh + .max(8, (cellh * 3) / 10);
+            var by: int = y + h - kp_h - pad_v;
             if (.len(it.act1_val) > 0) {
-                b1x = x + 16;
+                b1x = x + pad_x;
                 b1y = by;
-                b1w = (.len(it.act1_label) * cellw) + 16;
-                b1h = bh;
+                b1w = (.len(it.act1_label) * cellw) + .max(20, (cellh * 7) / 10);
+                b1h = kp_h;
             } else {};
             if (.len(it.act2_val) > 0) {
-                b2x = x + 16 + b1w + 8;
+                b2x = x + pad_x + b1w + .max(12, cellh / 2);
                 b2y = by;
-                b2w = (.len(it.act2_label) * cellw) + 16;
-                b2h = bh;
+                b2w = (.len(it.act2_label) * cellw) + .max(20, (cellh * 7) / 10);
+                b2h = kp_h;
             } else {};
         } else {};
 
@@ -322,6 +420,43 @@ fun[exp] compute_osc_toast_rects(
         idx = idx - 1;
     };
     return out;
+};
+
+// Hover handler: pauses the hovered toast's TTL countdown without blocking mouse motion.
+pro[exp] (Screen[mut, bor])osc_toast_handle_mouse_move(
+    px: int,
+    py: int,
+    fb_w: int,
+    fb_h: int,
+    cw: int,
+    ch: int,
+    default_anchor: int,
+    max_vis: int,
+): bol = {
+    var prev_h: int = self.palette.toasts.hover_idx;
+    if (.len(self.palette.toasts.items) == 0) {
+        self.palette.toasts.hover_idx = 0 - 1;
+        return prev_h >= 0;
+    } else {};
+    var rects: vec[OscToastRect] = compute_osc_toast_rects(
+        [bor]self.palette.toasts.items, fb_w, fb_h, cw, ch, default_anchor, max_vis,
+    );
+    var[mut] found: int = 0 - 1;
+    var[mut] ri: int = 0;
+    loop (ri < .len(rects)) {
+        var r: OscToastRect = rects[ri];
+        if (px >= r.x and px <= r.x + r.w and py >= r.y and py <= r.y + r.h) {
+            found = r.item_idx;
+            break;
+        } else {};
+        ri = ri + 1;
+    };
+    self.palette.toasts.hover_idx = found;
+    if (found != prev_h) {
+        self.mark_gfx_dirty();
+        return true;
+    } else {};
+    return false;
 };
 
 // Non-blocking click handler: returns true only when pointer actually hit a toast or its action button.
@@ -357,6 +492,8 @@ pro[exp] (Screen[mut, bor])osc_toast_handle_click(
                 j = j + 1;
             };
             self.palette.toasts.items = next;
+            self.palette.toasts.hover_idx = 0 - 1;
+            self.toast_archive(it);
             var bel: bol = self.osc_term_bel;
             if (it.from_osc44501) {
                 if (.len(hit_act) > 0) {

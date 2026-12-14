@@ -14,7 +14,7 @@ ESC ] <code> ; <payload> <ST | BEL>
 - **Terminator**: Either `BEL` (`0x07`) or 7-bit String Terminator `ST` (`ESC \`, `0x1B 0x5C`).
 - **Reply terminator mirroring**: Synchronous replies mirror the terminator used by the caller (`BEL` -> `BEL`, `ST` -> `ST`). Asynchronous replies emitted later from D-Bus callbacks (such as OSC 99 click/close notifications) always terminate with `ST` (`ESC \`).
 - **Maximum payload size**: **`osc_buf` is capped at 256 KiB** (262,144 bytes). Sequences exceeding this limit are safely truncated/aborted without stalling the parser.
-- **Zero-round-trip discovery (`TERM_EXT_OSC`)**: `term` exports `TERM_EXT_OSC=44000:1,44001:1,44100:1,44101:2,44102:1,44103:1,44200:2,44201:2,44202:2,44203:2,44204:2,44300:1,44400:1,44401:1` in the PTY environment so TUIs and shells can detect extended protocol versions without blocking on `ask` queries (and over SSH, `OSC 44000;ask` returns the exact same table).
+- **Zero-round-trip discovery (`TERM_EXT_OSC`)**: `term` exports `TERM_EXT_OSC=44000:1,44001:1,44100:1,44101:1,44102:1,44103:1,44200:1,44201:1,44202:1,44203:1,44204:1,44205:1,44300:1,44400:1,44401:1,44500:1,44501:1,44502:1,44503:1` in the PTY environment so TUIs and shells can detect extended protocol versions without blocking on `ask` queries (and over SSH, `OSC 44000;ask` returns the exact same table).
 
 ## Universal Color Specification Parser (`osc::parse_hex_color`)
 

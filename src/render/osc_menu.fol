@@ -73,6 +73,48 @@ fun osc_menu_checked_count(s[bor]: grid::OscMenuSession): int = {
     return c;
 };
 
+fun osc_menu_split_cols(row: str): vec[str] = {
+    if (std::strn::find(row, "|") >= 0) {
+        return osc::split_by(row, "|");
+    } else if (std::strn::find(row, "\t") >= 0) {
+        return osc::split_by(row, "\t");
+    } else {};
+    return { row };
+};
+
+fun osc_menu_path_hash(s: str): int = {
+    var bs: vec[u8] = .str_bytes(s);
+    var[mut] h: int = 216613626;
+    var[mut] i: int = 0;
+    loop (i < .len(bs)) {
+        var b: int = .widen(bs[i]);
+        h = .bit_and((h * 33) + b + 7, 1073741823);
+        i = i + 1;
+    };
+    if (h <= 0) { h = 1; } else {};
+    return h;
+};
+
+fun osc_menu_caret_cells(s[bor]: grid::OscMenuSession): int = {
+    var n: int = .len(s.query);
+    var pos: int = .max(0, .min(n, s.cursor_pos));
+    if (s.secret) { return pos; } else {};
+    if (pos == 0) { return 0; } else {};
+    return osc_menu_utf8_cells(std::strn::sub(s.query, 0, pos));
+};
+
+fun osc_menu_active_preview_img(s[bor]: grid::OscMenuSession): str = {
+    if (.len(s.preview_img_override) > 0) { return s.preview_img_override; } else {};
+    if (.len(s.filtered) > 0 and s.selected >= 0 and s.selected < .len(s.filtered)) {
+        var it: grid::OscMenuItem = s.items[s.filtered[s.selected]];
+        if (.len(it.preview_img) > 0) { return it.preview_img; } else {};
+        if ((s.kind == osc::MENU_KIND_FILE or s.kind == osc::MENU_KIND_DIR) and grid::menu_is_img_path(it.val)) {
+            return it.val;
+        } else {};
+    } else {};
+    return "";
+};
+
 pro draw_menu_keycap_gpu(
     gpu[mut, bor]: pgpu::GpuRenderer,
     face[mut, bor]: pfont::FontFace,
@@ -85,10 +127,12 @@ pro draw_menu_keycap_gpu(
     fg_rgb: int,
 ): int = {
     if (.len(text) == 0) { return 0; } else {};
-    var kw: int = (osc_menu_utf8_cells(text) * cw) + 12;
-    var kh: int = ch + 2;
-    pgpu::draw_rect_rounded_blend(gpu, x, y, kw, kh, bg_rgb, 220, 4.0);
-    pgpu::draw_sized_text(gpu, face, x + 6, y + 1, kw - 8, ch, 1, 0, 0, 1, 0, fg_rgb, grid::FLAG_BOLD, text);
+    var pad_h: int = .max(16, (ch * 7) / 10);
+    var pad_v: int = .max(6, (ch * 3) / 10);
+    var kw: int = (osc_menu_utf8_cells(text) * cw) + pad_h;
+    var kh: int = ch + pad_v;
+    pgpu::draw_rect_rounded_blend(gpu, x, y, kw, kh, bg_rgb, 225, .int_to_flt(.max(6, ch / 4)));
+    pgpu::draw_sized_text(gpu, face, x + (pad_h / 2), y + (pad_v / 2), kw - (pad_h / 2), ch, 1, 0, 0, 1, 0, fg_rgb, grid::FLAG_BOLD, text);
     return kw;
 };
 
@@ -119,7 +163,7 @@ pro[exp] draw_osc_menu_gpu(
     var[mut] accent: int = cfg.instance.menu_accent_rgb;
     if (s.accent_rgb >= 0) { accent = s.accent_rgb; } else {};
     if (s.danger) { accent = 0xf7768e; } else {};
-    var rad: int = .max(0, cfg.instance.menu_radius);
+    var rad: int = .max(0, .max(cfg.instance.menu_radius, (ch * 45) / 100));
     var[mut] blur_px: int = cfg.instance.menu_blur;
     if (s.has_blur) { blur_px = s.blur_px; } else {};
 
@@ -150,12 +194,19 @@ pro[exp] draw_osc_menu_gpu(
         var bc: str = screen.osc_menu_breadcrumb();
         var[mut] hdr_txt: str = s.title;
         if (.len(bc) > 0) { hdr_txt = bc; } else {};
+        if (s.kind == osc::MENU_KIND_DATE and .len(hdr_txt) == 0) {
+            hdr_txt = "Pick Date";
+        } else if ((s.kind == osc::MENU_KIND_FILE or s.kind == osc::MENU_KIND_DIR) and .len(s.cwd) > 0) {
+            if (.len(hdr_txt) > 0) { hdr_txt = hdr_txt + " · " + s.cwd; } else { hdr_txt = s.cwd; };
+        } else {};
         pgpu::draw_sized_text(gpu, face, inner_x, g.header_y + 2, inner_w - (cw * 12), ch, 1, 0, 0, 1, 0, accent, grid::FLAG_BOLD, osc_menu_trunc(hdr_txt, max_ch_full - 12));
         var[mut] badge: str = "";
         if (s.kind == osc::MENU_KIND_PROGRESS) {
             if (s.progress >= 0) { badge = std::fmt::int_to_str(s.progress) + "%"; }
             else if (.len(s.subtitle) > 0) { badge = osc_menu_trunc(s.subtitle, 20); }
             else { badge = "Working…"; };
+        } else if (s.kind == osc::MENU_KIND_DATE) {
+            badge = grid::menu_format_ymd(s.date_y, s.date_m, s.date_d);
         } else if (s.kind != osc::MENU_KIND_CONFIRM and s.kind != osc::MENU_KIND_INPUT and s.kind != osc::MENU_KIND_FORM) {
             var cc: int = osc_menu_checked_count([bor]s);
             if (s.multi and cc > 0) {
@@ -168,18 +219,20 @@ pro[exp] draw_osc_menu_gpu(
             badge = osc_menu_trunc(s.subtitle, sub_max);
         } else {};
         if (.len(badge) > 0) {
-            var bw_b: int = (.len(badge) * cw) + 12;
-            var _kw: int = draw_menu_keycap_gpu(gpu, face, (inner_x + inner_w) - bw_b, g.header_y + 1, cw, ch, badge, 0x262c42, 0x9aa5ce);
+            var bw_b: int = (osc_menu_utf8_cells(badge) * cw) + .max(16, (ch * 7) / 10);
+            var _kw: int = draw_menu_keycap_gpu(gpu, face, (inner_x + inner_w) - bw_b, g.header_y - 2, cw, ch, badge, 0x262c42, 0x9aa5ce);
         } else {};
     } else {};
 
     // 4. Spotlight search / text input bar.
     if (g.search_h > 0) {
-        var box_h: int = ch + 10;
+        var box_h: int = ch + .max(16, (ch * 7) / 10);
+        var box_pad: int = .max(14, (ch * 6) / 10);
+        var box_ty: int = g.search_y + ((box_h - ch) / 2);
         pgpu::draw_vector_shape(
             gpu, 1, inner_x, g.search_y, inner_w, box_h,
             0x23283d, 245, 0x1e2234, 245, 1,
-            accent, 180, 1, 7,
+            accent, 180, 1, .max(9, ch / 3),
             0, 0, 0, 0, 0, 100, 0, true,
         );
         var[mut] pfx: str = "> ";
@@ -195,14 +248,14 @@ pro[exp] draw_osc_menu_gpu(
             else { shown = "Type to filter..."; };
             q_fg = 0x565f89;
         } else {};
-        pgpu::draw_sized_text(gpu, face, inner_x + 10, g.search_y + 5, cw * (.len(pfx) + 1), ch, 1, 0, 0, 1, 0, accent, grid::FLAG_BOLD, pfx);
-        var qx: int = inner_x + 10 + (.len(pfx) * cw);
-        var q_max: int = .max(6, (inner_w - 20 - (.len(pfx) * cw)) / .max(1, cw));
-        pgpu::draw_sized_text(gpu, face, qx, g.search_y + 5, inner_w - 24, ch, 1, 0, 0, 1, 0, q_fg, 0, osc_menu_trunc(shown, q_max));
+        pgpu::draw_sized_text(gpu, face, inner_x + box_pad, box_ty, cw * (.len(pfx) + 1), ch, 1, 0, 0, 1, 0, accent, grid::FLAG_BOLD, pfx);
+        var qx: int = inner_x + box_pad + (.len(pfx) * cw);
+        var q_max: int = .max(6, (inner_w - (box_pad * 2) - (.len(pfx) * cw)) / .max(1, cw));
+        pgpu::draw_sized_text(gpu, face, qx, box_ty, inner_w - (box_pad * 2), ch, 1, 0, 0, 1, 0, q_fg, 0, osc_menu_trunc(shown, q_max));
         if (blink_on) {
             var[mut] cur_x: int = qx - 3;
-            if (not is_ph) { cur_x = qx + (.min(q_max, .len(shown)) * cw); } else {};
-            pgpu::draw_rect_blend(gpu, cur_x, g.search_y + 4, 2, ch + 2, accent, 255);
+            if (not is_ph) { cur_x = qx + (.min(q_max, osc_menu_caret_cells([bor]s)) * cw); } else {};
+            pgpu::draw_rect_blend(gpu, cur_x, box_ty - 1, 2, ch + 2, accent, 255);
         } else {};
     } else {};
 
@@ -263,40 +316,153 @@ pro[exp] draw_osc_menu_gpu(
             };
         } else {};
     } else if (s.kind == osc::MENU_KIND_FORM) {
+        if (.len(s.error_msg) > 0) {
+            var err_y: int = g.search_y + g.search_h + 1;
+            pgpu::draw_rect_rounded_blend(gpu, inner_x, err_y, inner_w, ch + 5, 0x3b1b28, 240, 5.0);
+            pgpu::draw_sized_text(gpu, face, inner_x + 8, err_y + 2, inner_w - 16, ch, 1, 0, 0, 1, 0, 0xf7768e, grid::FLAG_BOLD, osc_menu_trunc("! " + s.error_msg, max_ch_full - 2));
+        } else {};
         var fn: int = .len(s.items);
         var[mut] r: int = 0;
         loop (r < g.vis_rows and (s.scroll + r) < fn) {
             var fi: int = s.scroll + r;
             var fld: grid::OscMenuItem = s.items[fi];
             var ry: int = g.list_y + (r * g.row_h);
+            var ty_f: int = ry + ((g.row_h - ch) / 2);
             var is_sel: bol = fi == s.selected;
             if (is_sel) {
-                pgpu::draw_rect_rounded_blend(gpu, g.list_x - 4, ry, g.list_w + 8, g.row_h - 4, 0x293352, 220, 6.0);
-                pgpu::draw_rect_rounded_blend(gpu, g.list_x - 4, ry + 3, 3, g.row_h - 10, accent, 255, 2.0);
+                pgpu::draw_rect_rounded_blend(gpu, g.list_x - 6, ry + 2, g.list_w + 12, g.row_h - 4, 0x293352, 220, 8.0);
+                pgpu::draw_rect_rounded_blend(gpu, g.list_x - 6, ry + 6, 3, g.row_h - 12, accent, 255, 2.0);
             } else {};
             var lbl_w: int = .min(g.list_w / 3, .max(cw * 12, g.list_w * 35 / 100));
-            pgpu::draw_sized_text(gpu, face, g.list_x + 6, ry + 6, lbl_w - 8, ch, 1, 0, 0, 1, 0, 0xa9b1d6, grid::FLAG_BOLD, osc_menu_trunc(fld.label, lbl_w / .max(1, cw)));
-            var vx: int = g.list_x + lbl_w + 8;
-            var vw: int = .max(60, g.list_w - lbl_w - 14);
+            var[mut] flbl: str = fld.label;
+            if (fld.required) { flbl = flbl + " *"; } else {};
+            pgpu::draw_sized_text(gpu, face, g.list_x + 8, ty_f, lbl_w - 8, ch, 1, 0, 0, 1, 0, 0xa9b1d6, grid::FLAG_BOLD, osc_menu_trunc(flbl, lbl_w / .max(1, cw)));
+            var vx: int = g.list_x + lbl_w + 12;
+            var vw: int = .max(60, g.list_w - lbl_w - 18);
             if (fld.ftype == osc::MENU_FTYPE_TOGGLE) {
                 var[mut] tbg: int = 0x3b4261;
                 var[mut] tfg: int = 0xa9b1d6;
                 var[mut] tlbl: str = "OFF";
                 if (fld.checked) { tbg = 0x9ece6a; tfg = 0x11131d; tlbl = "ON"; } else {};
-                var _tw: int = draw_menu_keycap_gpu(gpu, face, vx, ry + 5, cw, ch, tlbl, tbg, tfg);
+                var _tw: int = draw_menu_keycap_gpu(gpu, face, vx, ty_f - 3, cw, ch, tlbl, tbg, tfg);
             } else if (fld.ftype == osc::MENU_FTYPE_SELECT) {
                 var slbl: str = "< " + fld.field_val + " >";
-                var _sw: int = draw_menu_keycap_gpu(gpu, face, vx, ry + 5, cw, ch, slbl, 0x24283b, accent);
+                var _sw: int = draw_menu_keycap_gpu(gpu, face, vx, ty_f - 3, cw, ch, slbl, 0x24283b, accent);
+            } else if (fld.ftype == osc::MENU_FTYPE_NUMBER) {
+                var nval: int = std::strn::to_int(fld.field_val, fld.min_val);
+                var span: int = .max(1, fld.max_val - fld.min_val);
+                var pct: int = .max(0, .min(100, ((nval - fld.min_val) * 100) / span));
+                var nlbl: str = "- " + std::fmt::int_to_str(nval) + " +";
+                var nw: int = draw_menu_keycap_gpu(gpu, face, vx, ty_f - 3, cw, ch, nlbl, 0x24283b, accent);
+                var track_x: int = vx + nw + 14;
+                var track_w: int = .max(36, vw - nw - 18);
+                var track_y: int = ry + (g.row_h / 2) - 3;
+                pgpu::draw_rect_rounded_blend(gpu, track_x, track_y, track_w, 6, 0x242a40, 240, 3.0);
+                var fw_n: int = (track_w * pct) / 100;
+                if (fw_n > 0) {
+                    pgpu::draw_rect_rounded_blend(gpu, track_x, track_y, .max(6, fw_n), 6, accent, 255, 3.0);
+                } else {};
             } else {
-                pgpu::draw_rect_rounded_blend(gpu, vx, ry + 3, vw, ch + 6, 0x1a1e2e, 240, 5.0);
+                pgpu::draw_rect_rounded_blend(gpu, vx, ty_f - 5, vw, ch + 10, 0x1a1e2e, 240, 7.0);
                 var[mut] fv: str = fld.field_val;
                 if (fld.ftype == osc::MENU_FTYPE_PASSWORD) { fv = osc_menu_mask_str(.len(fv)); } else {};
-                pgpu::draw_sized_text(gpu, face, vx + 6, ry + 6, vw - 12, ch, 1, 0, 0, 1, 0, 0xf4f6fc, 0, osc_menu_trunc(fv, (vw - 12) / .max(1, cw)));
+                if (fld.ftype == osc::MENU_FTYPE_TEXTAREA) { fv = "¶ " + fv; } else {};
+                pgpu::draw_sized_text(gpu, face, vx + 10, ty_f, vw - 20, ch, 1, 0, 0, 1, 0, 0xf4f6fc, 0, osc_menu_trunc(fv, (vw - 20) / .max(1, cw)));
                 if (is_sel and blink_on) {
-                    pgpu::draw_rect_blend(gpu, vx + 6 + (.len(fv) * cw), ry + 5, 2, ch + 2, accent, 255);
+                    pgpu::draw_rect_blend(gpu, vx + 10 + (osc_menu_utf8_cells(fv) * cw), ty_f - 1, 2, ch + 2, accent, 255);
                 } else {};
             };
             r = r + 1;
+        };
+    } else if (s.kind == osc::MENU_KIND_DATE) {
+        var col_w: int = .max(24, g.list_w / 7);
+        var m_title: str = "<  " + grid::menu_month_name(s.date_m) + " " + std::fmt::int_to_str(s.date_y) + "  >";
+        var mt_x: int = g.list_x + .max(4, (g.list_w - (osc_menu_utf8_cells(m_title) * cw)) / 2);
+        pgpu::draw_sized_text(gpu, face, mt_x, g.list_y + 2, g.list_w - 8, ch, 1, 0, 0, 1, 0, 0xf4f6fc, grid::FLAG_BOLD, m_title);
+        var wdays: vec[str] = { "Mo", "Tu", "We", "Th", "Fr", "Sa", "Su" };
+        var[mut] wi: int = 0;
+        loop (wi < 7) {
+            var wx: int = g.list_x + (wi * col_w) + .max(2, (col_w - (cw * 2)) / 2);
+            pgpu::draw_sized_text(gpu, face, wx, g.list_y + g.row_h + 2, col_w, ch, 1, 0, 0, 1, 0, 0x7aa2f7, grid::FLAG_BOLD, wdays[wi]);
+            wi = wi + 1;
+        };
+        var first_wd: int = grid::menu_weekday_mon0(s.date_y, s.date_m, 1);
+        var dim: int = grid::menu_days_in_month(s.date_y, s.date_m);
+        var[mut] d: int = 1;
+        loop (d <= dim) {
+            var idx: int = first_wd + d - 1;
+            var dr: int = (idx / 7) + 2;
+            var dc: int = idx % 7;
+            if (dr < 8) {
+                var dx: int = g.list_x + (dc * col_w);
+                var dy: int = g.list_y + (dr * g.row_h);
+                var dty: int = dy + ((g.row_h - ch) / 2);
+                var dstr: str = std::fmt::int_to_str(d);
+                var is_sel_d: bol = d == s.date_d;
+                if (is_sel_d) {
+                    pgpu::draw_rect_rounded_blend(gpu, dx + 4, dy + 2, col_w - 8, g.row_h - 4, accent, 255, 8.0);
+                    pgpu::draw_sized_text(gpu, face, dx + .max(4, (col_w - (.len(dstr) * cw)) / 2), dty, col_w - 8, ch, 1, 0, 0, 1, 0, 0x11131d, grid::FLAG_BOLD, dstr);
+                } else {
+                    var[mut] dfg: int = 0xdce2f8;
+                    if (dc >= 5) { dfg = 0x8992b8; } else {};
+                    pgpu::draw_sized_text(gpu, face, dx + .max(4, (col_w - (.len(dstr) * cw)) / 2), dty, col_w - 8, ch, 1, 0, 0, 1, 0, dfg, 0, dstr);
+                };
+            } else {};
+            d = d + 1;
+        };
+    } else if (s.kind == osc::MENU_KIND_TABLE) {
+        var hdr_cols: vec[str] = osc_menu_split_cols(s.headers);
+        var[mut] ncols: int = .len(hdr_cols);
+        if (ncols <= 1 and .len(s.items) > 0) {
+            ncols = .max(1, .len(osc_menu_split_cols(s.items[0].label)));
+        } else {};
+        var col_w: int = .max(cw * 6, (g.list_w - 16) / .max(1, ncols));
+        if (.len(s.headers) > 0) {
+            var hy: int = g.search_y + g.search_h + 2;
+            var hdr_bh: int = ch + .max(12, (ch * 45) / 100);
+            var hpad: int = .max(14, (ch * 55) / 100);
+            pgpu::draw_rect_rounded_blend(gpu, g.list_x, hy, g.list_w, hdr_bh, 0x20263b, 235, .int_to_flt(.max(7, ch / 4)));
+            var[mut] ci: int = 0;
+            loop (ci < .len(hdr_cols) and ci < ncols) {
+                var hx: int = g.list_x + hpad + (ci * col_w);
+                pgpu::draw_sized_text(gpu, face, hx, hy + ((hdr_bh - ch) / 2), col_w - hpad, ch, 1, 0, 0, 1, 0, accent, grid::FLAG_BOLD, osc_menu_trunc(std::strn::trim(hdr_cols[ci]), .max(4, (col_w - hpad) / .max(1, cw))));
+                ci = ci + 1;
+            };
+        } else {};
+        var fn: int = .len(s.filtered);
+        if (fn == 0) {
+            pgpu::draw_sized_text(gpu, face, g.list_x + 12, g.list_y + 8, g.list_w - 24, ch, 1, 0, 0, 1, 0, 0x565f89, 0, "No matches");
+        } else {
+            var[mut] r: int = 0;
+            loop (r < g.vis_rows and (s.scroll + r) < fn) {
+                var fi: int = s.scroll + r;
+                var it: grid::OscMenuItem = s.items[s.filtered[fi]];
+                var ry: int = g.list_y + (r * g.row_h);
+                var rty: int = ry + ((g.row_h - ch) / 2);
+                var is_sel: bol = fi == s.selected;
+                if (is_sel) {
+                    pgpu::draw_rect_rounded_blend(gpu, g.list_x, ry + 2, g.list_w, g.row_h - 4, 0x2d3c68, 238, 7.0);
+                    pgpu::draw_rect_rounded_blend(gpu, g.list_x, ry + 6, 3, g.row_h - 12, accent, 255, 2.0);
+                } else if ((r % 2) == 1) {
+                    pgpu::draw_rect_rounded_blend(gpu, g.list_x, ry + 2, g.list_w, g.row_h - 4, 0x181c2b, 140, 5.0);
+                } else {};
+                var cells: vec[str] = osc_menu_split_cols(it.label);
+                var[mut] ci: int = 0;
+                loop (ci < .len(cells) and ci < ncols) {
+                    var cx: int = g.list_x + 12 + (ci * col_w);
+                    var[mut] cfg_rgb: int = 0xdce2f8;
+                    if (is_sel) { cfg_rgb = 0xffffff; } else if (ci > 0) { cfg_rgb = 0xa9b1d6; } else {};
+                    var[mut] cfl: int = 0;
+                    if (is_sel or ci == 0) { cfl = grid::FLAG_BOLD; } else {};
+                    var[mut] ctxt: str = std::strn::trim(cells[ci]);
+                    if (ci == 0 and s.multi) {
+                        if (it.checked) { ctxt = "[x] " + ctxt; } else { ctxt = "[ ] " + ctxt; };
+                    } else {};
+                    pgpu::draw_sized_text(gpu, face, cx, rty, col_w - 12, ch, 1, 0, 0, 1, 0, cfg_rgb, cfl, osc_menu_trunc(ctxt, .max(4, (col_w - 12) / .max(1, cw))));
+                    ci = ci + 1;
+                };
+                r = r + 1;
+            };
         };
     } else if (s.kind == osc::MENU_KIND_GRID or s.kind == osc::MENU_KIND_KEYBIND or s.kind == osc::MENU_KIND_COLOR) {
         var fn: int = .len(s.filtered);
@@ -308,7 +474,7 @@ pro[exp] draw_osc_menu_gpu(
                 var fi: int = ((s.scroll + gr) * gc) + gci;
                 if (fi >= fn) { break; } else {};
                 var it: grid::OscMenuItem = s.items[s.filtered[fi]];
-                var cx: int = g.list_x + (gci * (g.card_w + 8));
+                var cx: int = g.list_x + (gci * (g.card_w + .max(14, ch / 2)));
                 var cy: int = g.list_y + (gr * g.row_h);
                 var is_sel: bol = fi == s.selected;
                 var[mut] c_bg: int = 0x22273a;
@@ -366,11 +532,12 @@ pro[exp] draw_osc_menu_gpu(
                     pgpu::draw_rect_blend(gpu, g.list_x + 4, ry + (g.row_h / 2), g.list_w - 8, 1, 0x3b4261, 180);
                 } else {
                     var is_sel: bol = fi == s.selected;
+                    var rty: int = ry + ((g.row_h - ch) / 2);
                     if (is_sel) {
-                        pgpu::draw_rect_rounded_blend(gpu, g.list_x, ry + 1, g.list_w, g.row_h - 2, 0x2d3c68, 238, 6.0);
-                        pgpu::draw_rect_rounded_blend(gpu, g.list_x, ry + 4, 3, g.row_h - 8, accent, 255, 2.0);
+                        pgpu::draw_rect_rounded_blend(gpu, g.list_x, ry + 2, g.list_w, g.row_h - 4, 0x2d3c68, 238, 7.0);
+                        pgpu::draw_rect_rounded_blend(gpu, g.list_x, ry + 6, 3, g.row_h - 12, accent, 255, 2.0);
                     } else {};
-                    var[mut] rx: int = g.list_x + 10;
+                    var[mut] rx: int = g.list_x + 14;
                     if (s.kind == osc::MENU_KIND_TREE and it.depth > 0) {
                         rx = rx + (it.depth * cw * 2);
                     } else {};
@@ -381,18 +548,18 @@ pro[exp] draw_osc_menu_gpu(
                         if (it.checked) { prefix = "[x] "; } else { prefix = "[ ] "; };
                     } else {};
                     if (.len(it.icon) > 0) { prefix = prefix + it.icon + " "; } else {};
-                    var[mut] right_used: int = 8;
+                    var[mut] right_used: int = 12;
                     if (it.has_submenu) {
-                        pgpu::draw_sized_text(gpu, face, (g.list_x + g.list_w) - cw - 8, ry + 4, cw + 4, ch, 1, 0, 0, 1, 0, accent, grid::FLAG_BOLD, ">");
-                        right_used = right_used + cw + 8;
+                        pgpu::draw_sized_text(gpu, face, (g.list_x + g.list_w) - cw - 12, rty, cw + 4, ch, 1, 0, 0, 1, 0, accent, grid::FLAG_BOLD, ">");
+                        right_used = right_used + cw + 10;
                     } else if (.len(it.key_hint) > 0) {
-                        var kw: int = (.len(it.key_hint) * cw) + 12;
-                        var _k: int = draw_menu_keycap_gpu(gpu, face, (g.list_x + g.list_w) - kw - 6, ry + 3, cw, ch, it.key_hint, 0x171b29, 0x9aa5ce);
-                        right_used = right_used + kw + 10;
+                        var kw: int = (osc_menu_utf8_cells(it.key_hint) * cw) + 16;
+                        var _k: int = draw_menu_keycap_gpu(gpu, face, (g.list_x + g.list_w) - kw - 8, rty - 3, cw, ch, it.key_hint, 0x171b29, 0x9aa5ce);
+                        right_used = right_used + kw + 12;
                     } else if (.len(it.group) > 0) {
-                        var gw_g: int = (.len(it.group) * cw) + 12;
-                        var _g: int = draw_menu_keycap_gpu(gpu, face, (g.list_x + g.list_w) - gw_g - 6, ry + 3, cw, ch, it.group, 0x20253a, 0x7aa2f7);
-                        right_used = right_used + gw_g + 10;
+                        var gw_g: int = (osc_menu_utf8_cells(it.group) * cw) + 16;
+                        var _g: int = draw_menu_keycap_gpu(gpu, face, (g.list_x + g.list_w) - gw_g - 8, rty - 3, cw, ch, it.group, 0x20253a, 0x7aa2f7);
+                        right_used = right_used + gw_g + 12;
                     } else {};
 
                     var avail_w: int = .max(cw * 4, (g.list_x + g.list_w - right_used) - rx);
@@ -402,7 +569,7 @@ pro[exp] draw_osc_menu_gpu(
                     if (is_sel) { lbl_fg = 0xffffff; lbl_fl = grid::FLAG_BOLD; } else {};
                     if (it.disabled) { lbl_fg = 0x565f89; } else {};
                     var main_txt: str = osc_menu_trunc(prefix + it.label, avail_ch);
-                    pgpu::draw_sized_text(gpu, face, rx, ry + 4, avail_w, ch, 1, 0, 0, 1, 0, lbl_fg, lbl_fl, main_txt);
+                    pgpu::draw_sized_text(gpu, face, rx, rty, avail_w, ch, 1, 0, 0, 1, 0, lbl_fg, lbl_fl, main_txt);
                     if (.len(s.query) > 0 and not it.disabled) {
                         var mpos: vec[int] = grid::osc_menu_fuzzy_match_positions(s.query, it.label);
                         var pfx_cells: int = osc_menu_utf8_cells(prefix);
@@ -414,7 +581,7 @@ pro[exp] draw_osc_menu_gpu(
                                 var mb: int = .widen(lbs[mp]);
                                 if (mb >= 32 and mb < 127) {
                                     var hx: int = rx + ((pfx_cells + mp) * cw);
-                                    pgpu::draw_sized_text(gpu, face, hx, ry + 4, cw + 2, ch, 1, 0, 0, 1, 0, accent, grid::FLAG_BOLD, .byte_to_str(mb));
+                                    pgpu::draw_sized_text(gpu, face, hx, rty, cw + 2, ch, 1, 0, 0, 1, 0, accent, grid::FLAG_BOLD, .byte_to_str(mb));
                                 } else {};
                             } else {};
                             mpi = mpi + 1;
@@ -424,7 +591,7 @@ pro[exp] draw_osc_menu_gpu(
                     if (.len(it.desc) > 0 and used_ch + 4 < avail_ch) {
                         var dx: int = rx + (used_ch * cw);
                         var d_fg: int = 0x7f88ab;
-                        pgpu::draw_sized_text(gpu, face, dx, ry + 4, avail_w - (used_ch * cw), ch, 1, 0, 0, 1, 0, d_fg, 0, osc_menu_trunc(it.desc, avail_ch - used_ch));
+                        pgpu::draw_sized_text(gpu, face, dx, rty, avail_w - (used_ch * cw), ch, 1, 0, 0, 1, 0, d_fg, 0, osc_menu_trunc(it.desc, avail_ch - used_ch));
                     } else {};
                 };
                 r = r + 1;
@@ -444,20 +611,48 @@ pro[exp] draw_osc_menu_gpu(
         if (.len(ptxt) == 0 and .len(s.filtered) > 0 and s.selected >= 0 and s.selected < .len(s.filtered)) {
             ptxt = s.items[s.filtered[s.selected]].preview_text;
         } else {};
-        pgpu::draw_sized_text(gpu, face, g.prev_x + 10, g.prev_y + 6, g.prev_w - 20, ch, 1, 0, 0, 1, 0, accent, grid::FLAG_BOLD, "PREVIEW");
-        pgpu::draw_rect_blend(gpu, g.prev_x + 10, g.prev_y + ch + 10, g.prev_w - 20, 1, 0x2e354f, 200);
+        var pimg: str = osc_menu_active_preview_img([bor]s);
+        var[mut] pv_hdr: str = "PREVIEW";
+        if (s.preview_scroll > 0) { pv_hdr = "PREVIEW  L" + std::fmt::int_to_str(s.preview_scroll + 1); } else {};
+        var pv_pad: int = .max(18, (ch * 7) / 10);
+        pgpu::draw_sized_text(gpu, face, g.prev_x + pv_pad, g.prev_y + .max(14, ch / 2), g.prev_w - (pv_pad * 2), ch, 1, 0, 0, 1, 0, accent, grid::FLAG_BOLD, pv_hdr);
+        pgpu::draw_rect_blend(gpu, g.prev_x + pv_pad, g.prev_y + ch + .max(22, (ch * 8) / 10), g.prev_w - (pv_pad * 2), 1, 0x2e354f, 200);
+        var[mut] body_top: int = g.prev_y + ch + .max(30, ch + 4);
+        if (.len(pimg) > 0) {
+            var dec: media::DecodedImage = decode_image_file(pimg);
+            if (dec.ok and dec.width > 0 and dec.height > 0) {
+                var box_w: int = .max(32, g.prev_w - (pv_pad * 2));
+                var[mut] box_h: int = .max(32, g.prev_h - ch - (pv_pad * 2) - 16);
+                if (.len(ptxt) > 0) { box_h = .max(48, (box_h * 55) / 100); } else {};
+                var[mut] dw: int = box_w;
+                var[mut] dh: int = (box_w * dec.height) / .max(1, dec.width);
+                if (dh > box_h) {
+                    dh = box_h;
+                    dw = (box_h * dec.width) / .max(1, dec.height);
+                } else {};
+                var dx: int = g.prev_x + pv_pad + ((box_w - dw) / 2);
+                var dy: int = body_top;
+                pgpu::draw_kitty(gpu, 2147483600, 0, dec.width, dec.height, osc_menu_path_hash(pimg), dec.rgba, 0, 0, dec.width, dec.height, dx, dy, dw, dh);
+                body_top = body_top + dh + .max(14, ch / 2);
+            } else {};
+        } else {};
         var plines: vec[str] = std::strn::lines(ptxt);
-        var p_max_r: int = .max(1, (g.prev_h - ch - 22) / .max(1, ch + 2));
-        var p_max_c: int = .max(6, (g.prev_w - 20) / .max(1, cw));
-        var[mut] pi: int = 0;
-        loop (pi < p_max_r and pi < .len(plines)) {
-            pgpu::draw_sized_text(gpu, face, g.prev_x + 10, g.prev_y + ch + 16 + (pi * (ch + 2)), g.prev_w - 20, ch, 1, 0, 0, 1, 0, 0xc0caf5, 0, osc_menu_trunc(plines[pi], p_max_c));
-            pi = pi + 1;
-        };
+        var avail_ph: int = (g.prev_y + g.prev_h - pv_pad) - body_top;
+        var pv_lh: int = ch + .max(8, (ch * 35) / 100);
+        if (avail_ph > ch and .len(plines) > 0) {
+            var p_max_r: int = .max(1, avail_ph / .max(1, pv_lh));
+            var p_max_c: int = .max(6, (g.prev_w - (pv_pad * 2)) / .max(1, cw));
+            var sc_off: int = .max(0, .min(.max(0, .len(plines) - 1), s.preview_scroll));
+            var[mut] pi: int = 0;
+            loop (pi < p_max_r and (sc_off + pi) < .len(plines)) {
+                pgpu::draw_sized_text(gpu, face, g.prev_x + pv_pad, body_top + (pi * pv_lh), g.prev_w - (pv_pad * 2), ch, 1, 0, 0, 1, 0, 0xc0caf5, 0, osc_menu_trunc(plines[sc_off + pi], p_max_c));
+                pi = pi + 1;
+            };
+        } else {};
     } else {};
 
     // 7. Footer bar (built-in key hints + custom secondary actions).
-    pgpu::draw_rect_blend(gpu, inner_x, g.foot_y - 4, inner_w, 1, 0x2e354f, 180);
+    pgpu::draw_rect_blend(gpu, inner_x, g.foot_y - .max(12, (ch * 45) / 100), inner_w, 1, 0x2e354f, 180);
     var[mut] fx: int = inner_x;
     var[mut] hints: vec[str] = {};
     if (s.kind == osc::MENU_KIND_PROGRESS) {
@@ -473,9 +668,19 @@ pro[exp] draw_osc_menu_gpu(
         hints.push("Space: Toggle");
         hints.push("Ctrl+Enter: Submit");
         hints.push("Esc: Cancel");
+    } else if (s.kind == osc::MENU_KIND_DATE) {
+        hints.push("Arrows: Day");
+        hints.push("PgUp/Dn: Month");
+        hints.push("Enter: Pick");
+        hints.push("Esc: Cancel");
+    } else if (s.kind == osc::MENU_KIND_FILE or s.kind == osc::MENU_KIND_DIR) {
+        hints.push("Enter: Open");
+        hints.push("Bksp: Up");
+        hints.push("Ctrl+H: Hidden");
+        hints.push("Esc: Close");
     } else {
         hints.push("Enter: Select");
-        if (s.multi) { hints.push("Tab: Mark"); } else {};
+        if (s.multi) { hints.push("Tab: Mark"); hints.push("Ctrl+A: All"); } else {};
         if (s.kind == osc::MENU_KIND_TREE) { hints.push("Left/Right: Fold"); } else {};
         var[mut] ai: int = 0;
         loop (ai < .len(s.actions)) {
@@ -486,9 +691,12 @@ pro[exp] draw_osc_menu_gpu(
         if (sn > 1) { hints.push("Esc: Back"); } else { hints.push("Esc: Close"); };
     };
     var[mut] hi: int = 0;
-    loop (hi < .len(hints) and fx < inner_x + inner_w - 40) {
+    var kpad_h: int = .max(16, (ch * 7) / 10);
+    loop (hi < .len(hints)) {
+        var next_kw: int = (osc_menu_utf8_cells(hints[hi]) * cw) + kpad_h;
+        if (hi > 0 and fx + next_kw > inner_x + inner_w) { break; } else {};
         var hw: int = draw_menu_keycap_gpu(gpu, face, fx, g.foot_y, cw, ch, hints[hi], 0x20253a, 0x9aa5ce);
-        fx = fx + hw + 8;
+        fx = fx + hw + .max(12, ch / 2);
         hi = hi + 1;
     };
     return;

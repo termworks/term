@@ -1,0 +1,217 @@
+// OSC 44503 non-blocking floating HUD pill store, 6-anchor capsule layout, and click hit-testing.
+
+typ[exp] OscPillItem: rec = {
+    id: str,
+    icon: str,
+    label: str,
+    value: str,
+    anchor: int,
+    accent_rgb: int,
+    bg_rgb: int,
+    clickable: bol,
+    use_bel: bol,
+};
+
+typ[exp] OscPillState: rec = {
+    items: vec[OscPillItem],
+    next_seq: int,
+};
+
+typ[exp] OscPillRect: rec = {
+    item_idx: int,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+};
+
+fun[exp] new_osc_pill_state(): OscPillState = {
+    return { items = {}, next_seq = 1 };
+};
+
+fun[exp] (Screen[bor])osc_pills_active(): bol = {
+    return .len(self.palette.pills.items) > 0;
+};
+
+fun pill_utf8_cells(s: str): int = {
+    var bs: vec[u8] = .str_bytes(s);
+    var n: int = .len(bs);
+    var[mut] i: int = 0;
+    var[mut] cnt: int = 0;
+    loop (i < n) {
+        var b: int = .widen(bs[i]);
+        if (b < 128 or b >= 192) { cnt = cnt + 1; } else {};
+        i = i + 1;
+    };
+    return cnt;
+};
+
+pro (Screen[mut, bor])apply_osc44503(body: str): non = {
+    var cmd: osc::OscPillCmd = osc::parse_osc44503(body);
+    var bel: bol = self.osc_term_bel;
+    if (cmd.cmd == osc::PILL_CMD_NONE) { return; } else {};
+    if (cmd.cmd == osc::PILL_CMD_ASK) {
+        self.push_reply(osc::format_osc44503_have(bel));
+        return;
+    } else {};
+    if (cmd.cmd == osc::PILL_CMD_REMOVE) {
+        if (.len(cmd.id) == 0) {
+            self.palette.pills.items = {};
+        } else {
+            var[mut] kept: vec[OscPillItem] = {};
+            var[mut] i: int = 0;
+            loop (i < .len(self.palette.pills.items)) {
+                if (self.palette.pills.items[i].id != cmd.id) {
+                    kept.push(self.palette.pills.items[i]);
+                } else {};
+                i = i + 1;
+            };
+            self.palette.pills.items = kept;
+        };
+        self.mark_all_dirty();
+        return;
+    } else {};
+    if (cmd.cmd == osc::PILL_CMD_SET) {
+        var[mut] pid: str = cmd.id;
+        if (.len(pid) == 0) {
+            pid = "p" + std::fmt::int_to_str(self.palette.pills.next_seq);
+            self.palette.pills.next_seq = self.palette.pills.next_seq + 1;
+        } else {};
+        var[mut] found: int = 0 - 1;
+        var[mut] i: int = 0;
+        loop (i < .len(self.palette.pills.items)) {
+            if (self.palette.pills.items[i].id == pid) { found = i; break; } else {};
+            i = i + 1;
+        };
+        if (found >= 0) {
+            var[mut] it: OscPillItem = self.palette.pills.items[found];
+            if (.len(cmd.icon) > 0) { it.icon = cmd.icon; } else {};
+            if (.len(cmd.label) > 0) { it.label = cmd.label; } else {};
+            if (.len(cmd.value) > 0) { it.value = cmd.value; } else {};
+            if (cmd.has_anchor) { it.anchor = cmd.anchor; } else {};
+            if (cmd.accent_rgb >= 0) { it.accent_rgb = cmd.accent_rgb; } else {};
+            if (cmd.bg_rgb >= 0) { it.bg_rgb = cmd.bg_rgb; } else {};
+            it.clickable = cmd.clickable;
+            it.use_bel = bel;
+            self.palette.pills.items[found] = it;
+        } else {
+            var[mut] anc: int = osc::TOAST_ANCHOR_TOP_RIGHT;
+            if (cmd.has_anchor) { anc = cmd.anchor; } else {};
+            var[mut] acc: int = 0x7aa2f7;
+            if (cmd.accent_rgb >= 0) { acc = cmd.accent_rgb; } else {};
+            var[mut] bgc: int = 0x1a1e30;
+            if (cmd.bg_rgb >= 0) { bgc = cmd.bg_rgb; } else {};
+            var item: OscPillItem = {
+                id = pid, icon = cmd.icon, label = cmd.label, value = cmd.value,
+                anchor = anc, accent_rgb = acc, bg_rgb = bgc,
+                clickable = cmd.clickable, use_bel = bel,
+            };
+            if (.len(self.palette.pills.items) >= 12) {
+                var[mut] trimmed: vec[OscPillItem] = {};
+                var[mut] k: int = 1;
+                loop (k < .len(self.palette.pills.items)) {
+                    trimmed.push(self.palette.pills.items[k]);
+                    k = k + 1;
+                };
+                self.palette.pills.items = trimmed;
+            } else {};
+            self.palette.pills.items.push(item);
+        };
+        self.mark_all_dirty();
+        return;
+    } else {};
+    return;
+};
+
+fun pill_measure_w(it[bor]: OscPillItem, cw: int, ch: int): int = {
+    var safe_cw: int = .max(6, cw);
+    var pad_x: int = .max(18, (ch * 7) / 10);
+    var inner_gap: int = .max(12, ch / 2);
+    var[mut] w: int = pad_x * 2;
+    if (.len(it.icon) > 0) { w = w + (pill_utf8_cells(it.icon) * safe_cw) + inner_gap; } else { w = w + .max(16, (ch * 6) / 10); };
+    if (.len(it.label) > 0) { w = w + (pill_utf8_cells(it.label) * safe_cw); } else {};
+    if (.len(it.value) > 0) {
+        if (.len(it.label) > 0) { w = w + inner_gap; } else {};
+        w = w + (pill_utf8_cells(it.value) * safe_cw) + 4;
+    } else {};
+    return .max(76, w);
+};
+
+fun[exp] compute_osc_pill_rects(
+    items[bor]: vec[OscPillItem],
+    fb_w: int,
+    fb_h: int,
+    cw: int,
+    ch: int,
+): vec[OscPillRect] = {
+    var[mut] out: vec[OscPillRect] = {};
+    var n: int = .len(items);
+    if (n == 0) { return out; } else {};
+    var pill_h: int = .max(30, ch + ((ch * 7) / 10));
+    var gap: int = .max(14, ch / 2);
+    var margin: int = .max(20, (ch * 7) / 10);
+
+    var[mut] anc: int = 0;
+    loop (anc < 6) {
+        var[mut] idxs: vec[int] = {};
+        var[mut] ws: vec[int] = {};
+        var[mut] total_w: int = 0;
+        var[mut] i: int = 0;
+        loop (i < n) {
+            if (items[i].anchor == anc) {
+                var pw: int = .min(fb_w - (margin * 2), pill_measure_w([bor]items[i], cw, ch));
+                idxs.push(i);
+                ws.push(pw);
+                if (.len(idxs) > 1) { total_w = total_w + gap; } else {};
+                total_w = total_w + pw;
+            } else {};
+            i = i + 1;
+        };
+        var cnt: int = .len(idxs);
+        if (cnt > 0) {
+            var is_bot: bol = anc == osc::TOAST_ANCHOR_BOTTOM_RIGHT or anc == osc::TOAST_ANCHOR_BOTTOM_LEFT or anc == osc::TOAST_ANCHOR_BOTTOM_CENTER;
+            var[mut] py: int = margin;
+            if (is_bot) { py = .max(margin, fb_h - margin - pill_h); } else {};
+            var[mut] cx: int = margin;
+            if (anc == osc::TOAST_ANCHOR_TOP_RIGHT or anc == osc::TOAST_ANCHOR_BOTTOM_RIGHT) {
+                cx = .max(margin, fb_w - margin - total_w);
+            } else if (anc == osc::TOAST_ANCHOR_TOP_CENTER or anc == osc::TOAST_ANCHOR_BOTTOM_CENTER) {
+                cx = .max(margin, (fb_w - total_w) / 2);
+            } else {};
+            var[mut] k: int = 0;
+            loop (k < cnt) {
+                var pw: int = ws[k];
+                out.push({ item_idx = idxs[k], x = cx, y = py, w = pw, h = pill_h });
+                cx = cx + pw + gap;
+                k = k + 1;
+            };
+        } else {};
+        anc = anc + 1;
+    };
+    return out;
+};
+
+pro[exp] (Screen[mut, bor])osc_pill_handle_click(
+    px: int,
+    py: int,
+    fb_w: int,
+    fb_h: int,
+    cw: int,
+    ch: int,
+): bol = {
+    if (.len(self.palette.pills.items) == 0) { return false; } else {};
+    var rects: vec[OscPillRect] = compute_osc_pill_rects([bor]self.palette.pills.items, fb_w, fb_h, cw, ch);
+    var[mut] i: int = 0;
+    loop (i < .len(rects)) {
+        var r: OscPillRect = rects[i];
+        if (px >= r.x and px < r.x + r.w and py >= r.y and py < r.y + r.h) {
+            var it: OscPillItem = self.palette.pills.items[r.item_idx];
+            if (it.clickable) {
+                self.push_reply(osc::format_osc44503_click(it.id, it.use_bel));
+                return true;
+            } else {};
+        } else {};
+        i = i + 1;
+    };
+    return false;
+};

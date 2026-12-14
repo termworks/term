@@ -11,6 +11,7 @@ typ[exp] OscMenuItem: rec = {
     key_hint: str,
     group: str,
     preview_text: str,
+    preview_img: str,
     parent: str,
     depth: int,
     expanded: bol,
@@ -21,6 +22,10 @@ typ[exp] OscMenuItem: rec = {
     ftype: int,
     options: str,
     field_val: str,
+    min_val: int,
+    max_val: int,
+    step_val: int,
+    required: bol,
 };
 
 typ[exp] OscMenuAction: rec = {
@@ -54,13 +59,23 @@ typ[exp] OscMenuSession: rec = {
     blur_px: int,
     has_blur: bol,
     progress: int,
+    headers: str,
+    cwd: str,
+    show_hidden: bol,
     items: vec[OscMenuItem],
     actions: vec[OscMenuAction],
     filtered: vec[int],
     query: str,
+    cursor_pos: int,
     selected: int,
     scroll: int,
     preview_override: str,
+    preview_img_override: str,
+    preview_scroll: int,
+    error_msg: str,
+    date_y: int,
+    date_m: int,
+    date_d: int,
     visible: bol,
 };
 
@@ -103,9 +118,10 @@ fun[exp] new_osc_menu_state(): OscMenuState = {
 fun menu_color_item(hex: str, name: str): OscMenuItem = {
     return {
         val = hex, label = name, desc = hex, icon = "", key_hint = "", group = "",
-        preview_text = "", parent = "", depth = 0, expanded = true,
+        preview_text = "", preview_img = "", parent = "", depth = 0, expanded = true,
         disabled = false, is_sep = false, has_submenu = false, checked = false,
         ftype = osc::MENU_FTYPE_TEXT, options = "", field_val = "",
+        min_val = 0, max_val = 100, step_val = 1, required = false,
     };
 };
 
@@ -176,19 +192,26 @@ fun menu_session_from_cmd(cmd: osc::OscMenuCmd): OscMenuSession = {
         if (.len(xlbl) == 0) { xlbl = "Cancel"; } else {};
         init_items.push({
             val = "yes", label = clbl, desc = "", icon = "", key_hint = "y", group = "",
-            preview_text = "", parent = "", depth = 0, expanded = true,
+            preview_text = "", preview_img = "", parent = "", depth = 0, expanded = true,
             disabled = false, is_sep = false, has_submenu = false, checked = false,
             ftype = osc::MENU_FTYPE_TEXT, options = "", field_val = "",
+            min_val = 0, max_val = 100, step_val = 1, required = false,
         });
         init_items.push({
             val = "no", label = xlbl, desc = "", icon = "", key_hint = "n", group = "",
-            preview_text = "", parent = "", depth = 0, expanded = true,
+            preview_text = "", preview_img = "", parent = "", depth = 0, expanded = true,
             disabled = false, is_sep = false, has_submenu = false, checked = false,
             ftype = osc::MENU_FTYPE_TEXT, options = "", field_val = "",
+            min_val = 0, max_val = 100, step_val = 1, required = false,
         });
     } else {};
     var[mut] gc_init: int = .max(1, .min(8, cmd.grid_cols));
     if (cmd.kind == osc::MENU_KIND_COLOR and cmd.grid_cols == 3) { gc_init = 4; } else {};
+    var[mut] ppos: int = cmd.preview_pos;
+    if ((cmd.kind == osc::MENU_KIND_FILE or cmd.kind == osc::MENU_KIND_DIR) and ppos == osc::MENU_PREVIEW_NONE) {
+        ppos = osc::MENU_PREVIEW_RIGHT;
+    } else {};
+    var dymd: vec[int] = menu_parse_ymd(cmd.text);
     return {
         id = sid, kind = cmd.kind, kind_name = cmd.kind_name,
         title = cmd.title, subtitle = cmd.subtitle,
@@ -196,11 +219,13 @@ fun menu_session_from_cmd(cmd: osc::OscMenuCmd): OscMenuSession = {
         anchor = cmd.anchor, x = cmd.x, y = cmd.y, w = cmd.w, h = cmd.h,
         grid_cols = gc_init,
         multi = cmd.multi, live = cmd.live, secret = cmd.secret, danger = cmd.danger,
-        preview_pos = cmd.preview_pos, preview_live = cmd.preview_live,
+        preview_pos = ppos, preview_live = cmd.preview_live,
         accent_rgb = cmd.accent_rgb, blur_px = cmd.blur_px, has_blur = cmd.has_blur,
-        progress = cmd.progress,
+        progress = cmd.progress, headers = cmd.headers, cwd = cmd.cwd, show_hidden = cmd.show_hidden,
         items = init_items, actions = {}, filtered = {},
-        query = init_q, selected = 0, scroll = 0, preview_override = "", visible = false,
+        query = init_q, cursor_pos = .len(init_q), selected = 0, scroll = 0,
+        preview_override = "", preview_img_override = cmd.preview_img, preview_scroll = 0,
+        error_msg = "", date_y = dymd[0], date_m = dymd[1], date_d = dymd[2], visible = false,
     };
 };
 
@@ -219,12 +244,18 @@ fun menu_item_from_cmd(cmd: osc::OscMenuCmd): OscMenuItem = {
         var opts: vec[str] = osc::split_by(cmd.options, ",");
         if (.len(opts) > 0) { fval = std::strn::trim(opts[0]); } else {};
     } else {};
+    if (.len(fval) == 0 and cmd.ftype == osc::MENU_FTYPE_NUMBER) {
+        fval = std::fmt::int_to_str(cmd.min_val);
+    } else {};
     return {
         val = v, label = lbl, desc = cmd.desc, icon = cmd.icon,
         key_hint = cmd.key_hint, group = cmd.group, preview_text = cmd.preview_text,
+        preview_img = cmd.preview_img,
         parent = cmd.parent, depth = cmd.depth, expanded = cmd.expanded,
         disabled = cmd.disabled, is_sep = cmd.is_sep, has_submenu = cmd.has_submenu,
         checked = chk, ftype = cmd.ftype, options = cmd.options, field_val = fval,
+        min_val = cmd.min_val, max_val = cmd.max_val, step_val = .max(1, cmd.step_val),
+        required = cmd.required,
     };
 };
 
@@ -252,9 +283,10 @@ fun menu_append_tsv_items(s_in: OscMenuSession, data: str): OscMenuSession = {
             if (cn >= 7) { pv0 = cols[6]; } else {};
             s.items.push({
                 val = v0, label = l0, desc = d0, icon = ic0, key_hint = kh0, group = g0,
-                preview_text = pv0, parent = "", depth = 0, expanded = true,
+                preview_text = pv0, preview_img = "", parent = "", depth = 0, expanded = true,
                 disabled = false, is_sep = false, has_submenu = false, checked = false,
                 ftype = osc::MENU_FTYPE_TEXT, options = "", field_val = "",
+                min_val = 0, max_val = 100, step_val = 1, required = false,
             });
         } else {};
         li = li + 1;
@@ -308,7 +340,7 @@ fun menu_refilter_session(s_in: OscMenuSession): OscMenuSession = {
     var[mut] out: vec[int] = {};
     var q: str = std::strn::trim(s.query);
     var use_filter: bol = (.len(q) > 0) and (not s.live)
-        and (s.kind == osc::MENU_KIND_FUZZY or s.kind == osc::MENU_KIND_LIST or s.kind == osc::MENU_KIND_TREE or s.kind == osc::MENU_KIND_GRID or s.kind == osc::MENU_KIND_KEYBIND);
+        and (s.kind == osc::MENU_KIND_FUZZY or s.kind == osc::MENU_KIND_LIST or s.kind == osc::MENU_KIND_TREE or s.kind == osc::MENU_KIND_GRID or s.kind == osc::MENU_KIND_KEYBIND or s.kind == osc::MENU_KIND_COLOR or s.kind == osc::MENU_KIND_TABLE or s.kind == osc::MENU_KIND_FILE or s.kind == osc::MENU_KIND_DIR);
 
     if (not use_filter) {
         var[mut] i: int = 0;
@@ -522,8 +554,31 @@ pro (Screen[mut, bor])apply_osc44500(body: str): non = {
         if (s.visible) { s = menu_refilter_session(s); } else {};
     } else if (cmd.cmd == osc::MENU_CMD_PREVIEW) {
         if (.len(cmd.text) > 0) { s.preview_override = cmd.text; }
-        else { s.preview_override = cmd.preview_text; };
+        else if (.len(cmd.preview_text) > 0) { s.preview_override = cmd.preview_text; } else {};
+        if (.len(cmd.preview_img) > 0) { s.preview_img_override = cmd.preview_img; } else {};
+        s.preview_scroll = 0;
         if (s.preview_pos == osc::MENU_PREVIEW_NONE) { s.preview_pos = osc::MENU_PREVIEW_RIGHT; } else {};
+    } else if (cmd.cmd == osc::MENU_CMD_PATCH) {
+        if (.len(cmd.val) > 0) {
+            var[mut] pi: int = 0;
+            loop (pi < .len(s.items)) {
+                if (s.items[pi].val == cmd.val) {
+                    var[mut] pit: OscMenuItem = s.items[pi];
+                    if (.len(cmd.label) > 0) { pit.label = cmd.label; } else {};
+                    if (.len(cmd.desc) > 0) { pit.desc = cmd.desc; } else {};
+                    if (.len(cmd.icon) > 0) { pit.icon = cmd.icon; } else {};
+                    if (.len(cmd.key_hint) > 0) { pit.key_hint = cmd.key_hint; } else {};
+                    if (.len(cmd.group) > 0) { pit.group = cmd.group; } else {};
+                    if (.len(cmd.preview_text) > 0) { pit.preview_text = cmd.preview_text; } else {};
+                    if (.len(cmd.preview_img) > 0) { pit.preview_img = cmd.preview_img; } else {};
+                    if (cmd.has_checked) { pit.checked = cmd.checked; } else {};
+                    if (cmd.has_disabled) { pit.disabled = cmd.disabled; } else {};
+                    s.items[pi] = pit;
+                    break;
+                } else {};
+                pi = pi + 1;
+            };
+        } else {};
     } else if (cmd.cmd == osc::MENU_CMD_UPDATE) {
         if (.len(cmd.title) > 0) { s.title = cmd.title; } else {};
         if (.len(cmd.subtitle) > 0) { s.subtitle = cmd.subtitle; } else {};
@@ -532,32 +587,53 @@ pro (Screen[mut, bor])apply_osc44500(body: str): non = {
         if (cmd.has_progress) { s.progress = cmd.progress; } else {};
         if (cmd.has_query) {
             s.query = cmd.query;
+            s.cursor_pos = .len(s.query);
             if (s.visible) { s = menu_refilter_session(s); } else {};
         } else {};
         if (cmd.has_sel) {
             var fn_u: int = .len(s.filtered);
-            if (fn_u > 0) { s.selected = .max(0, .min(fn_u - 1, cmd.sel_idx)); } else {};
+            if (fn_u > 0) {
+                s.selected = .max(0, .min(fn_u - 1, cmd.sel_idx));
+                s.preview_scroll = 0;
+                if (s.kind == osc::MENU_KIND_FILE or s.kind == osc::MENU_KIND_DIR) {
+                    s.preview_override = menu_read_file_preview(s.items[s.filtered[s.selected]].val);
+                } else {};
+            } else {};
         } else {};
     } else if (cmd.cmd == osc::MENU_CMD_SHOW) {
+        if (s.kind == osc::MENU_KIND_FILE or s.kind == osc::MENU_KIND_DIR) {
+            if (.len(s.cwd) == 0) { s.cwd = std::os::env("PWD"); } else {};
+            if (.len(s.cwd) == 0) { s.cwd = "."; } else {};
+            var rdir: str = std::fs::resolve(s.cwd);
+            if (.len(rdir) > 0) { s.cwd = rdir; } else {};
+            if (.len(s.title) == 0) { s.title = s.cwd; } else {};
+            s.items = menu_load_dir_items(s.cwd, s.kind == osc::MENU_KIND_DIR, s.show_hidden);
+        } else {};
         if (s.kind == osc::MENU_KIND_COLOR and .len(s.items) == 0) {
             s.items = menu_default_color_swatches();
         } else {};
         if (s.kind == osc::MENU_KIND_CONFIRM and .len(s.items) == 0) {
             s.items.push({
                 val = "yes", label = "Confirm", desc = "", icon = "", key_hint = "y", group = "",
-                preview_text = "", parent = "", depth = 0, expanded = true,
+                preview_text = "", preview_img = "", parent = "", depth = 0, expanded = true,
                 disabled = false, is_sep = false, has_submenu = false, checked = false,
                 ftype = osc::MENU_FTYPE_TEXT, options = "", field_val = "",
+                min_val = 0, max_val = 100, step_val = 1, required = false,
             });
             s.items.push({
                 val = "no", label = "Cancel", desc = "", icon = "", key_hint = "n", group = "",
-                preview_text = "", parent = "", depth = 0, expanded = true,
+                preview_text = "", preview_img = "", parent = "", depth = 0, expanded = true,
                 disabled = false, is_sep = false, has_submenu = false, checked = false,
                 ftype = osc::MENU_FTYPE_TEXT, options = "", field_val = "",
+                min_val = 0, max_val = 100, step_val = 1, required = false,
             });
         } else {};
         s.visible = true;
         s = menu_refilter_session(s);
+        if ((s.kind == osc::MENU_KIND_FILE or s.kind == osc::MENU_KIND_DIR) and .len(s.filtered) > 0) {
+            var fp0: str = s.items[s.filtered[s.selected]].val;
+            s.preview_override = menu_read_file_preview(fp0);
+        } else {};
         self.palette.menu.stack[idx] = s;
         self.osc_menu_emit_focus(idx);
         self.mark_gfx_dirty();
@@ -763,7 +839,7 @@ pro[exp] (Screen[mut, bor])osc_menu_handle_key(evdev: int, mods: int, cp_u: int,
         return true;
     } else {};
 
-    // Input prompt handling.
+    // Input prompt handling with cursor movement, Delete, Ctrl+W, Ctrl+U, Ctrl+K.
     if (s.kind == osc::MENU_KIND_INPUT) {
         if (evdev == 28 or evdev == 96) {
             var mid: str = s.id;
@@ -772,58 +848,163 @@ pro[exp] (Screen[mut, bor])osc_menu_handle_key(evdev: int, mods: int, cp_u: int,
             self.push_reply(osc::format_osc44500_submit(mid, txt, self.osc_term_bel));
             self.mark_gfx_dirty();
             return true;
+        } else if (evdev == 105) {
+            s.cursor_pos = menu_edit_left(s.query, s.cursor_pos);
+        } else if (evdev == 106) {
+            s.cursor_pos = menu_edit_right(s.query, s.cursor_pos);
+        } else if (evdev == 102 or (has_ctrl and evdev == 30)) {
+            s.cursor_pos = 0;
+        } else if (evdev == 107 or (has_ctrl and evdev == 18)) {
+            s.cursor_pos = .len(s.query);
         } else if (evdev == 14) {
-            s.query = menu_utf8_pop_char(s.query);
+            var er: TextEditRes = menu_edit_backspace(s.query, s.cursor_pos);
+            s.query = er.text;
+            s.cursor_pos = er.cursor;
+        } else if (evdev == 111) {
+            var erd: TextEditRes = menu_edit_delete(s.query, s.cursor_pos);
+            s.query = erd.text;
+            s.cursor_pos = erd.cursor;
+        } else if (has_ctrl and evdev == 17) {
+            var erw: TextEditRes = menu_edit_del_word(s.query, s.cursor_pos);
+            s.query = erw.text;
+            s.cursor_pos = erw.cursor;
         } else if (has_ctrl and evdev == 22) {
-            s.query = "";
+            var cp0: int = menu_clamp_cur(s.query, s.cursor_pos);
+            s.query = std::strn::sub(s.query, cp0, .len(s.query) - cp0);
+            s.cursor_pos = 0;
+        } else if (has_ctrl and evdev == 37) {
+            var cp1: int = menu_clamp_cur(s.query, s.cursor_pos);
+            s.query = std::strn::sub(s.query, 0, cp1);
+            s.cursor_pos = .len(s.query);
         } else if (not has_ctrl and cp_u >= 32) {
-            s.query = s.query + menu_utf8_from_cp(cp_u);
+            var eri: TextEditRes = menu_edit_insert(s.query, s.cursor_pos, menu_utf8_from_cp(cp_u));
+            s.query = eri.text;
+            s.cursor_pos = eri.cursor;
         } else {};
         self.palette.menu.stack[top_i] = s;
         self.mark_gfx_dirty();
         return true;
     } else {};
 
-    // Multi-field form handling.
+    // Multi-field form handling (text, password, toggle, select, number, textarea + required validation).
     if (s.kind == osc::MENU_KIND_FORM) {
         var fn: int = .len(s.items);
         if (fn == 0) { return true; } else {};
         var cur: int = .max(0, .min(fn - 1, s.selected));
+        var is_ta: bol = s.items[cur].ftype == osc::MENU_FTYPE_TEXTAREA;
         if (evdev == 103 or (evdev == 15 and has_shift)) {
             s.selected = (cur + fn - 1) % fn;
+            s.error_msg = "";
             self.palette.menu.stack[top_i] = s;
             self.mark_gfx_dirty();
             return true;
         } else if (evdev == 108 or evdev == 15) {
             s.selected = (cur + 1) % fn;
+            s.error_msg = "";
             self.palette.menu.stack[top_i] = s;
             self.mark_gfx_dirty();
             return true;
-        } else if ((evdev == 28 or evdev == 96) and (has_ctrl or cur == fn - 1)) {
+        } else if ((evdev == 28 or evdev == 96) and (has_ctrl or (cur == fn - 1 and not is_ta))) {
+            var[mut] bad_req: int = 0 - 1;
+            var[mut] ri: int = 0;
+            loop (ri < fn) {
+                var rf: OscMenuItem = s.items[ri];
+                if (rf.required and rf.ftype != osc::MENU_FTYPE_TOGGLE and .len(std::strn::trim(rf.field_val)) == 0) {
+                    bad_req = ri;
+                    break;
+                } else {};
+                ri = ri + 1;
+            };
+            if (bad_req >= 0) {
+                s.selected = bad_req;
+                s.error_msg = s.items[bad_req].label + " is required";
+                self.palette.menu.stack[top_i] = s;
+                self.mark_gfx_dirty();
+                return true;
+            } else {};
             var mid: str = s.id;
             var sub: str = menu_format_form_submit([bor]s);
             self.palette.menu.stack = {};
             self.push_reply(osc::format_osc44500_submit(mid, sub, self.osc_term_bel));
             self.mark_gfx_dirty();
             return true;
+        } else if ((evdev == 28 or evdev == 96) and is_ta) {
+            var[mut] taf: OscMenuItem = s.items[cur];
+            taf.field_val = taf.field_val + "\n";
+            s.items[cur] = taf;
+            s.error_msg = "";
+            self.palette.menu.stack[top_i] = s;
+            self.mark_gfx_dirty();
+            return true;
         } else if (evdev == 28 or evdev == 96) {
             s.selected = .min(fn - 1, cur + 1);
+            s.error_msg = "";
             self.palette.menu.stack[top_i] = s;
             self.mark_gfx_dirty();
             return true;
         } else {};
         var[mut] fld: OscMenuItem = s.items[cur];
+        s.error_msg = "";
         if (fld.ftype == osc::MENU_FTYPE_TOGGLE) {
             if (evdev == 57 or evdev == 105 or evdev == 106) { fld.checked = not fld.checked; } else {};
         } else if (fld.ftype == osc::MENU_FTYPE_SELECT) {
             if (evdev == 105) { fld.field_val = menu_cycle_select_opt(fld.options, fld.field_val, 0 - 1); }
             else if (evdev == 106 or evdev == 57) { fld.field_val = menu_cycle_select_opt(fld.options, fld.field_val, 1); } else {};
+        } else if (fld.ftype == osc::MENU_FTYPE_NUMBER) {
+            var cur_n: int = std::strn::to_int(fld.field_val, fld.min_val);
+            if (evdev == 105) {
+                var nv: int = .max(fld.min_val, cur_n - .max(1, fld.step_val));
+                fld.field_val = std::fmt::int_to_str(nv);
+            } else if (evdev == 106) {
+                var nv2: int = .min(fld.max_val, cur_n + .max(1, fld.step_val));
+                fld.field_val = std::fmt::int_to_str(nv2);
+            } else if (evdev == 14) {
+                fld.field_val = menu_utf8_pop_char(fld.field_val);
+            } else if (not has_ctrl and ((cp_u >= 48 and cp_u <= 57) or cp_u == 45)) {
+                fld.field_val = fld.field_val + menu_utf8_from_cp(cp_u);
+            } else {};
         } else {
             if (evdev == 14) { fld.field_val = menu_utf8_pop_char(fld.field_val); }
-            else if (has_ctrl and evdev == 22) { fld.field_val = ""; }
+            else if (has_ctrl and evdev == 17) {
+                var erw_f: TextEditRes = menu_edit_del_word(fld.field_val, .len(fld.field_val));
+                fld.field_val = erw_f.text;
+            } else if (has_ctrl and evdev == 22) { fld.field_val = ""; }
             else if (not has_ctrl and cp_u >= 32) { fld.field_val = fld.field_val + menu_utf8_from_cp(cp_u); } else {};
         };
         s.items[cur] = fld;
+        self.palette.menu.stack[top_i] = s;
+        self.mark_gfx_dirty();
+        return true;
+    } else {};
+
+    // Calendar date picker handling.
+    if (s.kind == osc::MENU_KIND_DATE) {
+        if (evdev == 28 or evdev == 96) {
+            var mid_d: str = s.id;
+            var ymd: str = menu_format_ymd(s.date_y, s.date_m, s.date_d);
+            self.palette.menu.stack = {};
+            self.push_reply(osc::format_osc44500_select(mid_d, ymd, 0, self.osc_term_bel));
+            self.mark_gfx_dirty();
+            return true;
+        } else if (evdev == 105) {
+            var nd: vec[int] = menu_date_shift_days(s.date_y, s.date_m, s.date_d, 0 - 1);
+            s.date_y = nd[0]; s.date_m = nd[1]; s.date_d = nd[2];
+        } else if (evdev == 106) {
+            var nd2: vec[int] = menu_date_shift_days(s.date_y, s.date_m, s.date_d, 1);
+            s.date_y = nd2[0]; s.date_m = nd2[1]; s.date_d = nd2[2];
+        } else if (evdev == 103) {
+            var nd3: vec[int] = menu_date_shift_days(s.date_y, s.date_m, s.date_d, 0 - 7);
+            s.date_y = nd3[0]; s.date_m = nd3[1]; s.date_d = nd3[2];
+        } else if (evdev == 108) {
+            var nd4: vec[int] = menu_date_shift_days(s.date_y, s.date_m, s.date_d, 7);
+            s.date_y = nd4[0]; s.date_m = nd4[1]; s.date_d = nd4[2];
+        } else if (evdev == 104 or evdev == 26) {
+            var nm: vec[int] = menu_date_shift_month(s.date_y, s.date_m, s.date_d, 0 - 1);
+            s.date_y = nm[0]; s.date_m = nm[1]; s.date_d = nm[2];
+        } else if (evdev == 109 or evdev == 27) {
+            var nm2: vec[int] = menu_date_shift_month(s.date_y, s.date_m, s.date_d, 1);
+            s.date_y = nm2[0]; s.date_m = nm2[1]; s.date_d = nm2[2];
+        } else {};
         self.palette.menu.stack[top_i] = s;
         self.mark_gfx_dirty();
         return true;
@@ -834,9 +1015,58 @@ pro[exp] (Screen[mut, bor])osc_menu_handle_key(evdev: int, mods: int, cp_u: int,
         return true;
     } else {};
 
-    // List / Fuzzy / Context / Tree / Grid / Keybind / Color navigation & selection.
+    // Preview scrolling (Shift+Up/Down or Ctrl+D/Ctrl+U when preview is visible).
+    if (s.preview_pos != osc::MENU_PREVIEW_NONE) {
+        if ((has_shift and evdev == 103) or (has_ctrl and evdev == 22 and .len(s.query) == 0)) {
+            s.preview_scroll = .max(0, s.preview_scroll - 3);
+            self.palette.menu.stack[top_i] = s;
+            self.mark_gfx_dirty();
+            return true;
+        } else if ((has_shift and evdev == 108) or (has_ctrl and evdev == 32)) {
+            s.preview_scroll = s.preview_scroll + 3;
+            self.palette.menu.stack[top_i] = s;
+            self.mark_gfx_dirty();
+            return true;
+        } else {};
+    } else {};
+
+    // Toggle dotfiles in native file/dir browser (Ctrl+H).
+    if ((s.kind == osc::MENU_KIND_FILE or s.kind == osc::MENU_KIND_DIR) and has_ctrl and evdev == 35) {
+        s.show_hidden = not s.show_hidden;
+        s.items = menu_load_dir_items(s.cwd, s.kind == osc::MENU_KIND_DIR, s.show_hidden);
+        s.selected = 0;
+        s.scroll = 0;
+        s = menu_refilter_session(s);
+        self.palette.menu.stack[top_i] = s;
+        self.mark_gfx_dirty();
+        return true;
+    } else {};
+
+    // Multi-select toggle all (Ctrl+A).
+    if (s.multi and has_ctrl and evdev == 30) {
+        var[mut] any_un: bol = false;
+        var[mut] ci0: int = 0;
+        loop (ci0 < .len(s.filtered)) {
+            if (not s.items[s.filtered[ci0]].checked) { any_un = true; break; } else {};
+            ci0 = ci0 + 1;
+        };
+        var[mut] ci1: int = 0;
+        loop (ci1 < .len(s.filtered)) {
+            var ii: int = s.filtered[ci1];
+            var[mut] mit: OscMenuItem = s.items[ii];
+            mit.checked = any_un;
+            s.items[ii] = mit;
+            ci1 = ci1 + 1;
+        };
+        self.palette.menu.stack[top_i] = s;
+        self.mark_gfx_dirty();
+        return true;
+    } else {};
+
+    // List / Fuzzy / Context / Tree / Grid / Keybind / Color / Table / File / Dir navigation & selection.
     var prev_sel: int = s.selected;
     var is_grid_like: bol = s.kind == osc::MENU_KIND_GRID or s.kind == osc::MENU_KIND_COLOR;
+    var is_fs: bol = s.kind == osc::MENU_KIND_FILE or s.kind == osc::MENU_KIND_DIR;
     if (evdev == 103 or (has_ctrl and (evdev == 25 or evdev == 37))) {
         var step_u: int = 0 - 1;
         if (is_grid_like) { s = menu_move_sel(s, 0 - .max(1, s.grid_cols), vis_r); }
@@ -852,6 +1082,27 @@ pro[exp] (Screen[mut, bor])osc_menu_handle_key(evdev: int, mods: int, cp_u: int,
         s = menu_move_sel(s, 0 - 1, vis_r);
     } else if (evdev == 106 and is_grid_like) {
         s = menu_move_sel(s, 1, vis_r);
+    } else if (evdev == 105 and is_fs and .len(s.query) == 0) {
+        s.cwd = menu_parent_dir(s.cwd);
+        s.title = s.cwd;
+        s.items = menu_load_dir_items(s.cwd, s.kind == osc::MENU_KIND_DIR, s.show_hidden);
+        s.selected = 0;
+        s.scroll = 0;
+        s.preview_scroll = 0;
+        s = menu_refilter_session(s);
+    } else if (evdev == 106 and is_fs and .len(s.filtered) > 0 and s.selected >= 0 and s.selected < .len(s.filtered)) {
+        var fsi: int = s.filtered[s.selected];
+        if (s.items[fsi].has_submenu) {
+            s.cwd = s.items[fsi].val;
+            s.title = s.cwd;
+            s.query = "";
+            s.cursor_pos = 0;
+            s.items = menu_load_dir_items(s.cwd, s.kind == osc::MENU_KIND_DIR, s.show_hidden);
+            s.selected = 0;
+            s.scroll = 0;
+            s.preview_scroll = 0;
+            s = menu_refilter_session(s);
+        } else {};
     } else if ((evdev == 105 or evdev == 106) and s.kind == osc::MENU_KIND_TREE) {
         if (.len(s.filtered) > 0 and s.selected >= 0 and s.selected < .len(s.filtered)) {
             var ti: int = s.filtered[s.selected];
@@ -866,6 +1117,21 @@ pro[exp] (Screen[mut, bor])osc_menu_handle_key(evdev: int, mods: int, cp_u: int,
                 s = menu_refilter_session(s);
             } else {};
         } else {};
+    } else if (evdev == 106 and not is_grid_like and not is_fs and s.kind != osc::MENU_KIND_TREE
+               and .len(s.filtered) > 0 and s.selected >= 0 and s.selected < .len(s.filtered)
+               and s.items[s.filtered[s.selected]].has_submenu) {
+        var sm_idx: int = s.filtered[s.selected];
+        self.push_reply(osc::format_osc44500_submenu(s.id, s.items[sm_idx].val, sm_idx, self.osc_term_bel));
+        self.mark_gfx_dirty();
+        return true;
+    } else if (evdev == 105 and not is_grid_like and .len(s.query) > 0) {
+        s.cursor_pos = menu_edit_left(s.query, s.cursor_pos);
+    } else if (evdev == 106 and not is_grid_like and .len(s.query) > 0) {
+        s.cursor_pos = menu_edit_right(s.query, s.cursor_pos);
+    } else if (evdev == 102 and .len(s.query) > 0) {
+        s.cursor_pos = 0;
+    } else if (evdev == 107 and .len(s.query) > 0) {
+        s.cursor_pos = .len(s.query);
     } else if (evdev == 15 and s.multi) {
         if (.len(s.filtered) > 0 and s.selected >= 0 and s.selected < .len(s.filtered)) {
             var mi: int = s.filtered[s.selected];
@@ -887,6 +1153,27 @@ pro[exp] (Screen[mut, bor])osc_menu_handle_key(evdev: int, mods: int, cp_u: int,
         if (fn > 0 and s.selected >= 0 and s.selected < fn) {
             var mid: str = s.id;
             var sel_idx: int = s.filtered[s.selected];
+            if (s.kind == osc::MENU_KIND_FILE and s.items[sel_idx].has_submenu) {
+                s.cwd = s.items[sel_idx].val;
+                s.title = s.cwd;
+                s.query = "";
+                s.cursor_pos = 0;
+                s.items = menu_load_dir_items(s.cwd, false, s.show_hidden);
+                s.selected = 0;
+                s.scroll = 0;
+                s.preview_scroll = 0;
+                s = menu_refilter_session(s);
+                if (.len(s.filtered) > 0) {
+                    s.preview_override = menu_read_file_preview(s.items[s.filtered[0]].val);
+                } else {};
+                self.palette.menu.stack[top_i] = s;
+                self.mark_gfx_dirty();
+                return true;
+            } else if (not is_fs and s.items[sel_idx].has_submenu) {
+                self.push_reply(osc::format_osc44500_submenu(mid, s.items[sel_idx].val, sel_idx, self.osc_term_bel));
+                self.mark_gfx_dirty();
+                return true;
+            } else {};
             var[mut] out_val: str = s.items[sel_idx].val;
             if (s.multi) {
                 var[mut] joined: str = "";
@@ -907,7 +1194,15 @@ pro[exp] (Screen[mut, bor])osc_menu_handle_key(evdev: int, mods: int, cp_u: int,
         } else {};
         return true;
     } else if (evdev == 14) {
-        if (.len(s.query) == 0 and sn > 1) {
+        if (.len(s.query) == 0 and is_fs) {
+            s.cwd = menu_parent_dir(s.cwd);
+            s.title = s.cwd;
+            s.items = menu_load_dir_items(s.cwd, s.kind == osc::MENU_KIND_DIR, s.show_hidden);
+            s.selected = 0;
+            s.scroll = 0;
+            s.preview_scroll = 0;
+            s = menu_refilter_session(s);
+        } else if (.len(s.query) == 0 and sn > 1) {
             var pop_id: str = s.id;
             var[mut] next: vec[OscMenuSession] = {};
             var[mut] pi: int = 0;
@@ -917,15 +1212,34 @@ pro[exp] (Screen[mut, bor])osc_menu_handle_key(evdev: int, mods: int, cp_u: int,
             self.mark_gfx_dirty();
             return true;
         } else if (.len(s.query) > 0) {
-            s.query = menu_utf8_pop_char(s.query);
+            var erb: TextEditRes = menu_edit_backspace(s.query, s.cursor_pos);
+            s.query = erb.text;
+            s.cursor_pos = erb.cursor;
             s.selected = 0;
             s.scroll = 0;
             s = menu_refilter_session(s);
             if (s.live) { self.push_reply(osc::format_osc44500_query(s.id, s.query, self.osc_term_bel)); } else {};
         } else {};
+    } else if (evdev == 111 and .len(s.query) > 0) {
+        var erdl: TextEditRes = menu_edit_delete(s.query, s.cursor_pos);
+        s.query = erdl.text;
+        s.cursor_pos = erdl.cursor;
+        s.selected = 0;
+        s.scroll = 0;
+        s = menu_refilter_session(s);
+        if (s.live) { self.push_reply(osc::format_osc44500_query(s.id, s.query, self.osc_term_bel)); } else {};
+    } else if (has_ctrl and evdev == 17 and .len(s.query) > 0) {
+        var erwq: TextEditRes = menu_edit_del_word(s.query, s.cursor_pos);
+        s.query = erwq.text;
+        s.cursor_pos = erwq.cursor;
+        s.selected = 0;
+        s.scroll = 0;
+        s = menu_refilter_session(s);
+        if (s.live) { self.push_reply(osc::format_osc44500_query(s.id, s.query, self.osc_term_bel)); } else {};
     } else if (has_ctrl and evdev == 22) {
         if (.len(s.query) > 0) {
             s.query = "";
+            s.cursor_pos = 0;
             s.selected = 0;
             s.scroll = 0;
             s = menu_refilter_session(s);
@@ -951,7 +1265,9 @@ pro[exp] (Screen[mut, bor])osc_menu_handle_key(evdev: int, mods: int, cp_u: int,
             };
         } else {};
         if (s.kind != osc::MENU_KIND_CONTEXT) {
-            s.query = s.query + menu_utf8_from_cp(cp_u);
+            var erq: TextEditRes = menu_edit_insert(s.query, s.cursor_pos, menu_utf8_from_cp(cp_u));
+            s.query = erq.text;
+            s.cursor_pos = erq.cursor;
             s.selected = 0;
             s.scroll = 0;
             s = menu_refilter_session(s);
@@ -960,6 +1276,12 @@ pro[exp] (Screen[mut, bor])osc_menu_handle_key(evdev: int, mods: int, cp_u: int,
     } else {};
 
     var sel_changed: bol = s.selected != prev_sel;
+    if (sel_changed) {
+        s.preview_scroll = 0;
+        if (is_fs and .len(s.filtered) > 0 and s.selected >= 0 and s.selected < .len(s.filtered)) {
+            s.preview_override = menu_read_file_preview(s.items[s.filtered[s.selected]].val);
+        } else {};
+    } else {};
     self.palette.menu.stack[top_i] = s;
     if (sel_changed) { self.osc_menu_emit_focus(top_i); } else {};
     self.mark_gfx_dirty();
@@ -982,19 +1304,21 @@ fun[exp] compute_osc_menu_geom(
     cfg_max_w: int,
     cfg_max_rows: int,
 ): OscMenuGeom = {
-    var pad: int = .max(10, cw + 2);
     var cellw: int = .max(6, cw);
     var cellh: int = .max(12, ch);
+    var pad: int = .max(24, (cellh * 9) / 10);
     var has_prev: bol = s.preview_pos != osc::MENU_PREVIEW_NONE;
     var[mut] cols_w: int = .max(28, cfg_max_w);
     if (s.w >= 10) { cols_w = s.w; }
-    else if (s.kind == osc::MENU_KIND_CONFIRM or s.kind == osc::MENU_KIND_INPUT or s.kind == osc::MENU_KIND_PROGRESS) { cols_w = 50; }
-    else if (s.kind == osc::MENU_KIND_COLOR) { cols_w = 52; }
-    else if (s.kind == osc::MENU_KIND_CONTEXT) { cols_w = 34; }
-    else if (s.kind == osc::MENU_KIND_KEYBIND) { cols_w = .max(60, (fb_w / cellw) - 6); }
-    else if (has_prev and s.preview_pos == osc::MENU_PREVIEW_RIGHT) { cols_w = .max(cols_w, 94); }
+    else if (s.kind == osc::MENU_KIND_CONFIRM or s.kind == osc::MENU_KIND_INPUT or s.kind == osc::MENU_KIND_PROGRESS) { cols_w = 56; }
+    else if (s.kind == osc::MENU_KIND_COLOR) { cols_w = 58; }
+    else if (s.kind == osc::MENU_KIND_DATE) { cols_w = 46; }
+    else if (s.kind == osc::MENU_KIND_TABLE) { cols_w = .max(cols_w, 90); }
+    else if (s.kind == osc::MENU_KIND_CONTEXT) { cols_w = 40; }
+    else if (s.kind == osc::MENU_KIND_KEYBIND) { cols_w = .max(64, (fb_w / cellw) - 6); }
+    else if (has_prev and s.preview_pos == osc::MENU_PREVIEW_RIGHT) { cols_w = .max(cols_w, 102); }
     else {};
-    var pw: int = .min(.max(220, fb_w - 32), cols_w * cellw + (pad * 2));
+    var pw: int = .min(.max(260, fb_w - (pad * 2)), cols_w * cellw + (pad * 2));
 
     var[mut] vis_r: int = .max(3, cfg_max_rows);
     if (s.h >= 3) { vis_r = s.h; } else {};
@@ -1008,33 +1332,38 @@ fun[exp] compute_osc_menu_geom(
         vis_r = .min(4, .max(1, gr0));
     } else if (s.kind == osc::MENU_KIND_CONFIRM or s.kind == osc::MENU_KIND_INPUT or s.kind == osc::MENU_KIND_PROGRESS) {
         vis_r = 0;
+    } else if (s.kind == osc::MENU_KIND_DATE) {
+        vis_r = 7;
     } else {
         vis_r = .min(vis_r, .max(4, fn));
     };
 
-    var[mut] row_h: int = cellh + 8;
-    if (s.kind == osc::MENU_KIND_CONTEXT) { row_h = cellh + 6; } else {};
-    if (s.kind == osc::MENU_KIND_FORM) { row_h = cellh + 16; } else {};
-    if (s.kind == osc::MENU_KIND_GRID) { row_h = (cellh * 3) + 14; } else {};
-    if (s.kind == osc::MENU_KIND_COLOR) { row_h = (cellh * 2) + 14; } else {};
+    var[mut] row_h: int = cellh + .max(14, (cellh * 6) / 10);
+    if (s.kind == osc::MENU_KIND_CONTEXT) { row_h = cellh + .max(12, cellh / 2); } else {};
+    if (s.kind == osc::MENU_KIND_FORM) { row_h = cellh + .max(24, cellh); } else {};
+    if (s.kind == osc::MENU_KIND_GRID) { row_h = (cellh * 3) + .max(24, cellh); } else {};
+    if (s.kind == osc::MENU_KIND_COLOR) { row_h = (cellh * 2) + .max(24, cellh); } else {};
+    if (s.kind == osc::MENU_KIND_DATE) { row_h = cellh + .max(18, (cellh * 7) / 10); } else {};
 
-    var has_hdr: bol = .len(s.title) > 0 or .len(s.subtitle) > 0;
+    var has_hdr: bol = .len(s.title) > 0 or .len(s.subtitle) > 0 or s.kind == osc::MENU_KIND_DATE;
     var[mut] header_h: int = 0;
-    if (has_hdr) { header_h = cellh + 10; } else {};
-    var has_search: bol = s.kind == osc::MENU_KIND_FUZZY or s.kind == osc::MENU_KIND_INPUT or s.kind == osc::MENU_KIND_TREE or s.kind == osc::MENU_KIND_GRID or s.kind == osc::MENU_KIND_COLOR or (s.kind == osc::MENU_KIND_LIST and (s.live or .len(s.placeholder) > 0 or .len(s.query) > 0));
+    if (has_hdr) { header_h = cellh + .max(20, (cellh * 8) / 10); } else {};
+    var has_search: bol = s.kind == osc::MENU_KIND_FUZZY or s.kind == osc::MENU_KIND_INPUT or s.kind == osc::MENU_KIND_TREE or s.kind == osc::MENU_KIND_GRID or s.kind == osc::MENU_KIND_COLOR or s.kind == osc::MENU_KIND_TABLE or s.kind == osc::MENU_KIND_FILE or s.kind == osc::MENU_KIND_DIR or (s.kind == osc::MENU_KIND_LIST and (s.live or .len(s.placeholder) > 0 or .len(s.query) > 0));
     var[mut] search_h: int = 0;
-    if (has_search) { search_h = cellh + 16; } else {};
+    if (has_search) { search_h = cellh + .max(28, (cellh * 12) / 10); } else {};
     var[mut] msg_h: int = 0;
-    if (s.kind == osc::MENU_KIND_CONFIRM or s.kind == osc::MENU_KIND_PROGRESS) { msg_h = (cellh * 2) + 16; } else {};
-    var foot_h: int = cellh + 10;
+    if (s.kind == osc::MENU_KIND_CONFIRM or s.kind == osc::MENU_KIND_PROGRESS) { msg_h = (cellh * 2) + .max(28, cellh); } else {};
+    if (s.kind == osc::MENU_KIND_TABLE and .len(s.headers) > 0) { msg_h = cellh + .max(18, (cellh * 7) / 10); } else {};
+    if (s.kind == osc::MENU_KIND_FORM and .len(s.error_msg) > 0) { msg_h = cellh + .max(18, (cellh * 7) / 10); } else {};
+    var foot_h: int = cellh + .max(24, (cellh * 11) / 10);
 
     var[mut] list_h: int = vis_r * row_h;
-    if (s.kind == osc::MENU_KIND_CONFIRM) { list_h = cellh + 20; } else {};
-    if (s.kind == osc::MENU_KIND_PROGRESS) { list_h = 26; } else {};
+    if (s.kind == osc::MENU_KIND_CONFIRM) { list_h = cellh + .max(32, (cellh * 12) / 10); } else {};
+    if (s.kind == osc::MENU_KIND_PROGRESS) { list_h = .max(36, (cellh * 14) / 10); } else {};
     var[mut] prev_extra_h: int = 0;
-    if (has_prev and s.preview_pos == osc::MENU_PREVIEW_BOTTOM) { prev_extra_h = (cellh * 6) + 16; } else {};
+    if (has_prev and s.preview_pos == osc::MENU_PREVIEW_BOTTOM) { prev_extra_h = (cellh * 7) + .max(28, cellh); } else {};
 
-    var ph: int = .min(.max(100, fb_h - 32), pad + header_h + search_h + msg_h + list_h + prev_extra_h + foot_h + pad);
+    var ph: int = .min(.max(140, fb_h - (pad * 2)), pad + header_h + search_h + msg_h + list_h + prev_extra_h + foot_h + pad + .max(10, cellh / 3));
 
     var[mut] px: int = (fb_w - pw) / 2;
     var[mut] py: int = (fb_h - ph) / 4;
@@ -1067,19 +1396,20 @@ fun[exp] compute_osc_menu_geom(
     var[mut] prev_h: int = 0;
     var avail_body_h: int = .max(row_h, (py + ph - pad - foot_h) - list_y);
 
+    var pv_gap: int = .max(20, (cellh * 7) / 10);
     if (has_prev and s.preview_pos == osc::MENU_PREVIEW_RIGHT and inner_w >= 320) {
-        list_w = (inner_w * 52) / 100;
-        prev_x = list_x + list_w + 12;
+        list_w = (inner_w * 50) / 100;
+        prev_x = list_x + list_w + pv_gap;
         prev_y = list_y;
-        prev_w = inner_w - list_w - 12;
+        prev_w = inner_w - list_w - pv_gap;
         prev_h = avail_body_h;
         list_h = avail_body_h;
     } else if (has_prev and s.preview_pos == osc::MENU_PREVIEW_BOTTOM) {
         list_h = .max(row_h, avail_body_h - prev_extra_h);
         prev_x = list_x;
-        prev_y = list_y + list_h + 8;
+        prev_y = list_y + list_h + pv_gap;
         prev_w = inner_w;
-        prev_h = .max(cellh * 2, prev_extra_h - 8);
+        prev_h = .max(cellh * 2, prev_extra_h - pv_gap);
     } else {
         list_h = avail_body_h;
     };
@@ -1089,10 +1419,11 @@ fun[exp] compute_osc_menu_geom(
     else if (s.kind == osc::MENU_KIND_COLOR) { gc = .max(2, .min(s.grid_cols, list_w / 96)); }
     else if (s.kind == osc::MENU_KIND_KEYBIND) { gc = .max(1, .min(4, list_w / 220)); }
     else {};
-    var card_w: int = .max(60, (list_w - ((gc - 1) * 8)) / gc);
-    var card_h: int = .max(cellh + 6, row_h - 6);
+    var card_gap: int = .max(14, cellh / 2);
+    var card_w: int = .max(60, (list_w - ((gc - 1) * card_gap)) / gc);
+    var card_h: int = .max(cellh + 12, row_h - card_gap);
     var eff_vis_rows: int = .max(1, list_h / .max(1, row_h));
-    var foot_y: int = (py + ph) - pad - foot_h + 4;
+    var foot_y: int = (py + ph) - pad - foot_h + .max(12, (cellh * 4) / 10);
 
     return {
         px = px, py = py, pw = pw, ph = ph, pad = pad,
@@ -1148,6 +1479,27 @@ pro[exp] (Screen[mut, bor])osc_menu_handle_mouse_move(
     var top_i: int = sn - 1;
     var[mut] s: OscMenuSession = self.palette.menu.stack[top_i];
     var g: OscMenuGeom = compute_osc_menu_geom([bor]s, fb_w, fb_h, pad_l, pad_t, cw, ch, self.cur_col, self.cur_row, mx, my, cfg_max_w, cfg_max_rows);
+    if (s.kind == osc::MENU_KIND_DATE) {
+        var col_w: int = .max(16, g.list_w / 7);
+        var rel_r: int = (my - g.list_y) / .max(1, g.row_h);
+        var rel_c: int = (mx - g.list_x) / col_w;
+        if (rel_r >= 1 and rel_r < 7 and rel_c >= 0 and rel_c < 7) {
+            var first_wd: int = menu_weekday_mon0(s.date_y, s.date_m, 1);
+            var cell_idx: int = ((rel_r - 1) * 7) + rel_c;
+            var day_num: int = cell_idx - first_wd + 1;
+            var dim: int = menu_days_in_month(s.date_y, s.date_m);
+            if (day_num >= 1 and day_num <= dim) {
+                s.date_d = day_num;
+                var mid: str = s.id;
+                var ymd: str = menu_format_ymd(s.date_y, s.date_m, s.date_d);
+                self.palette.menu.stack = {};
+                self.push_reply(osc::format_osc44500_select(mid, ymd, day_num, self.osc_term_bel));
+                self.mark_gfx_dirty();
+                return true;
+            } else {};
+        } else {};
+        return true;
+    } else {};
     var hi: int = menu_hit_index([bor]s, g, mx, my);
     if (hi >= 0 and hi != s.selected) {
         if (s.kind == osc::MENU_KIND_CONFIRM or s.kind == osc::MENU_KIND_FORM or menu_item_selectable([bor]s.items[s.filtered[hi]])) {
@@ -1178,6 +1530,27 @@ pro[exp] (Screen[mut, bor])osc_menu_handle_mouse_click(
         return true;
     } else {};
     if (button != 272) { return true; } else {};
+    if (s.kind == osc::MENU_KIND_DATE) {
+        var col_w: int = .max(16, g.list_w / 7);
+        var rel_r: int = (my - g.list_y) / .max(1, g.row_h);
+        var rel_c: int = (mx - g.list_x) / col_w;
+        if (rel_r >= 1 and rel_r < 7 and rel_c >= 0 and rel_c < 7) {
+            var first_wd: int = menu_weekday_mon0(s.date_y, s.date_m, 1);
+            var cell_idx: int = ((rel_r - 1) * 7) + rel_c;
+            var day_num: int = cell_idx - first_wd + 1;
+            var dim: int = menu_days_in_month(s.date_y, s.date_m);
+            if (day_num >= 1 and day_num <= dim) {
+                s.date_d = day_num;
+                var mid: str = s.id;
+                var ymd: str = menu_format_ymd(s.date_y, s.date_m, s.date_d);
+                self.palette.menu.stack = {};
+                self.push_reply(osc::format_osc44500_select(mid, ymd, day_num, self.osc_term_bel));
+                self.mark_gfx_dirty();
+                return true;
+            } else {};
+        } else {};
+        return true;
+    } else {};
     var hi: int = menu_hit_index([bor]s, g, mx, my);
     if (hi < 0) { return true; } else {};
     s.selected = hi;
@@ -1229,4 +1602,23 @@ pro[exp] (Screen[mut, bor])osc_menu_handle_wheel(delta_steps: int, max_rows_cfg:
     if (s.selected != prev_sel) { self.osc_menu_emit_focus(top_i); } else {};
     self.mark_gfx_dirty();
     return true;
+};
+
+pro[exp] (Screen[mut, bor])osc_menu_handle_wheel_at(
+    mx: int, my: int, delta_steps: int,
+    fb_w: int, fb_h: int, pad_l: int, pad_t: int, cw: int, ch: int,
+    cfg_max_w: int, cfg_max_rows: int,
+): bol = {
+    var sn: int = .len(self.palette.menu.stack);
+    if (sn == 0 or not self.palette.menu.stack[sn - 1].visible) { return false; } else {};
+    var top_i: int = sn - 1;
+    var[mut] s: OscMenuSession = self.palette.menu.stack[top_i];
+    var g: OscMenuGeom = compute_osc_menu_geom([bor]s, fb_w, fb_h, pad_l, pad_t, cw, ch, self.cur_col, self.cur_row, mx, my, cfg_max_w, cfg_max_rows);
+    if (g.has_preview and mx >= g.prev_x and mx < g.prev_x + g.prev_w and my >= g.prev_y and my < g.prev_y + g.prev_h) {
+        s.preview_scroll = .max(0, s.preview_scroll + (delta_steps * 2));
+        self.palette.menu.stack[top_i] = s;
+        self.mark_gfx_dirty();
+        return true;
+    } else {};
+    return self.osc_menu_handle_wheel(delta_steps, cfg_max_rows);
 };

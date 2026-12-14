@@ -1,0 +1,191 @@
+// OSC 44502 non-blocking floating Markdown popover / hover tooltip parser and reply formatter.
+
+con[exp] POPOVER_CMD_NONE: int = 0;
+con[exp] POPOVER_CMD_ASK: int = 1;
+con[exp] POPOVER_CMD_SHOW: int = 2;
+con[exp] POPOVER_CMD_SCROLL: int = 3;
+con[exp] POPOVER_CMD_CLOSE: int = 4;
+
+con[exp] POPOVER_ANCHOR_CURSOR: int = 0;
+con[exp] POPOVER_ANCHOR_POINTER: int = 1;
+con[exp] POPOVER_ANCHOR_CELL: int = 2;
+con[exp] POPOVER_ANCHOR_TOP_RIGHT: int = 3;
+con[exp] POPOVER_ANCHOR_BOTTOM_RIGHT: int = 4;
+con[exp] POPOVER_ANCHOR_CENTER: int = 5;
+
+typ[exp] OscPopoverCmd: rec = {
+    cmd: int,
+    id: str,
+    title: str,
+    subtitle: str,
+    body: str,
+    anchor: int,
+    has_anchor: bol,
+    cell_x: int,
+    cell_y: int,
+    has_pos: bol,
+    pref_cols: int,
+    max_rows: int,
+    delta: int,
+    accent_rgb: int,
+    blur_px: int,
+    has_blur: bol,
+    b64: bol,
+};
+
+fun empty_osc44502(): OscPopoverCmd = {
+    return {
+        cmd = POPOVER_CMD_NONE, id = "", title = "", subtitle = "", body = "",
+        anchor = POPOVER_ANCHOR_CURSOR, has_anchor = false,
+        cell_x = 0, cell_y = 0, has_pos = false,
+        pref_cols = 58, max_rows = 16, delta = 0,
+        accent_rgb = 0 - 1, blur_px = 14, has_blur = false, b64 = false,
+    };
+};
+
+fun[exp] parse_popover_anchor(s: str): int = {
+    var a: str = ascii_lower(std::strn::trim(s));
+    if (a == "pointer" or a == "mouse") { return POPOVER_ANCHOR_POINTER; } else {};
+    if (a == "cell" or a == "at" or a == "pos") { return POPOVER_ANCHOR_CELL; } else {};
+    if (a == "top-right" or a == "tr" or a == "top_right") { return POPOVER_ANCHOR_TOP_RIGHT; } else {};
+    if (a == "bottom-right" or a == "br" or a == "bottom_right") { return POPOVER_ANCHOR_BOTTOM_RIGHT; } else {};
+    if (a == "center" or a == "mid") { return POPOVER_ANCHOR_CENTER; } else {};
+    return POPOVER_ANCHOR_CURSOR;
+};
+
+fun popover_unescape(s: str): str = {
+    var bs: vec[u8] = .str_bytes(s);
+    var n: int = .len(bs);
+    var[mut] out: vec[u8] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var b: int = .widen(bs[i]);
+        if (b == 92 and i + 1 < n) {
+            var nb: int = .widen(bs[i + 1]);
+            if (nb == 110) {
+                out.push(10);
+                i = i + 2;
+            } else if (nb == 116) {
+                out.push(32);
+                out.push(32);
+                i = i + 2;
+            } else if (nb == 92) {
+                out.push(92);
+                i = i + 2;
+            } else {
+                out.push(bs[i]);
+                i = i + 1;
+            };
+        } else {
+            out.push(bs[i]);
+            i = i + 1;
+        };
+    };
+    return .str_from_bytes(out);
+};
+
+fun popover_maybe_b64(s: str, use_b64: bol): str = {
+    if (use_b64 and .len(s) > 0 and std::strn::find(s, " ") < 0 and is_valid_base64(s)) {
+        return std::codec::base64_decode(s);
+    } else {};
+    return s;
+};
+
+fun[exp] parse_osc44502(body: str): OscPopoverCmd = {
+    var trimmed: str = std::strn::trim(body);
+    if (.len(trimmed) == 0 or trimmed == "?" or ascii_lower(trimmed) == "ask") {
+        var[mut] q: OscPopoverCmd = empty_osc44502();
+        q.cmd = POPOVER_CMD_ASK;
+        return q;
+    } else {};
+    var parts: vec[str] = split_by(body, ";");
+    var n: int = .len(parts);
+    if (n == 0) { return empty_osc44502(); } else {};
+    var[mut] out: OscPopoverCmd = empty_osc44502();
+    var p0: str = std::strn::trim(parts[0]);
+    var v0: str = ascii_lower(p0);
+    var[mut] start_i: int = 1;
+    if (v0 == "ask" or v0 == "?") {
+        out.cmd = POPOVER_CMD_ASK;
+        return out;
+    } else if (v0 == "show" or v0 == "open" or v0 == "update") {
+        out.cmd = POPOVER_CMD_SHOW;
+    } else if (v0 == "scroll") {
+        out.cmd = POPOVER_CMD_SCROLL;
+    } else if (v0 == "close" or v0 == "hide" or v0 == "clear") {
+        out.cmd = POPOVER_CMD_CLOSE;
+    } else if (std::strn::find(p0, "=") > 0) {
+        out.cmd = POPOVER_CMD_SHOW;
+        start_i = 0;
+    } else {
+        out.cmd = POPOVER_CMD_SHOW;
+        out.body = p0;
+    };
+
+    var[mut] i: int = start_i;
+    loop (i < n) {
+        var kv: str = parts[i];
+        var eq: int = std::strn::find(kv, "=");
+        if (eq > 0) {
+            var k: str = ascii_lower(std::strn::trim(std::strn::sub(kv, 0, eq)));
+            var v: str = std::strn::sub(kv, eq + 1, .len(kv) - eq - 1);
+            var vt: str = std::strn::trim(v);
+            var vl: str = ascii_lower(vt);
+            if (k == "id") { out.id = vt; }
+            else if (k == "title" or k == "t") { out.title = v; }
+            else if (k == "subtitle" or k == "sub" or k == "tag") { out.subtitle = v; }
+            else if (k == "body" or k == "text" or k == "md" or k == "markdown") { out.body = v; }
+            else if (k == "anchor" or k == "pos") { out.anchor = parse_popover_anchor(vl); out.has_anchor = true; }
+            else if (k == "x" or k == "col") {
+                var iv: int = parse_int_strict(vt);
+                if (iv >= 0) { out.cell_x = iv; out.has_pos = true; } else {};
+            } else if (k == "y" or k == "row") {
+                var iv: int = parse_int_strict(vt);
+                if (iv >= 0) { out.cell_y = iv; out.has_pos = true; } else {};
+            } else if (k == "w" or k == "width" or k == "cols") {
+                var iv: int = parse_int_strict(vt);
+                if (iv >= 20 and iv <= 120) { out.pref_cols = iv; } else {};
+            } else if (k == "max_h" or k == "max_rows" or k == "rows") {
+                var iv: int = parse_int_strict(vt);
+                if (iv >= 3 and iv <= 40) { out.max_rows = iv; } else {};
+            } else if (k == "delta" or k == "d") {
+                var iv: int = parse_int_strict(vt);
+                if (iv != 0) { out.delta = iv; } else {};
+            } else if (k == "accent" or k == "color") {
+                var col: int = parse_ext_color(vt);
+                if (col >= 0) { out.accent_rgb = col; } else {};
+            } else if (k == "blur") {
+                var iv: int = parse_int_strict(vt);
+                if (iv >= 0 and iv <= 32) { out.blur_px = iv; out.has_blur = true; } else {};
+            } else if (k == "b64") {
+                out.b64 = vl == "1" or vl == "true" or vl == "yes";
+            } else {};
+        } else if (out.cmd == POPOVER_CMD_CLOSE and .len(out.id) == 0) {
+            out.id = std::strn::trim(kv);
+        } else {};
+        i = i + 1;
+    };
+
+    if (out.b64) {
+        out.title = popover_maybe_b64(out.title, true);
+        out.subtitle = popover_maybe_b64(out.subtitle, true);
+        out.body = popover_maybe_b64(out.body, true);
+    } else {
+        out.body = popover_unescape(out.body);
+    };
+    return out;
+};
+
+fun[exp] format_osc44502_have(use_bel: bol): str = {
+    return .byte_to_str(27)
+        + "]44502;have;1;anchors=cursor,pointer,cell,top-right,bottom-right,center;traits=markdown,scroll,blur,mouse,auto-flip"
+        + osc_term(use_bel);
+};
+
+fun[exp] format_osc44502_click(id: str, use_bel: bol): str = {
+    return .byte_to_str(27) + "]44502;click;id=" + id + osc_term(use_bel);
+};
+
+fun[exp] format_osc44502_close(id: str, reason: str, use_bel: bol): str = {
+    return .byte_to_str(27) + "]44502;close;id=" + id + ";reason=" + reason + osc_term(use_bel);
+};

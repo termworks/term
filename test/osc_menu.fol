@@ -5,20 +5,23 @@ pro[] run_osc_menu_tests(): int = {
     var esc: str = .byte_to_str(27);
     var st: str = esc + "\\";
 
-    // 1. Discovery: OSC 44000;ask, TERM_EXT_OSC, and OSC 44500;ask advertise 44500:1 and all 9 kinds.
+    // 1. Discovery: OSC 44000;ask, TERM_EXT_OSC, and OSC 44500;ask advertise 44500:1..44503:1 and all 15 kinds.
     var[mut] s0: grid::Screen = grid::new_screen(80, 24, 0xd8dee9, 0x0e1015);
     var q0: vec[int] = sbytes(esc + "]44000;ask" + st + esc + "]44500;ask" + st);
     s0.feed([bor]q0);
     var r0: str = bstr(s0.take_replies());
     bad = bad + expect_true(
-        "OSC 44000;ask and OSC 44500;ask advertise 44500:1, all 11 kinds, and traits",
+        "OSC 44000;ask and OSC 44500;ask advertise 44500:1..44503:1, all 15 kinds, and traits",
         std::strn::contains(r0, "44500:1")
         and std::strn::contains(r0, "44501:1")
+        and std::strn::contains(r0, "44502:1")
+        and std::strn::contains(r0, "44503:1")
         and std::strn::contains(osc::TERM_EXT_OSC_SPEC, "44500:1")
-        and std::strn::contains(osc::TERM_EXT_OSC_SPEC, "44501:1")
+        and std::strn::contains(osc::TERM_EXT_OSC_SPEC, "44503:1")
         and std::strn::contains(r0, "]44500;have;1;")
-        and std::strn::contains(r0, "kinds=fuzzy,list,confirm,input,context,tree,grid,form,keybind,progress,color")
-        and std::strn::contains(r0, "traits=live,preview,multi,actions,nested,blur,mouse,pointer,cursor")
+        and std::strn::contains(r0, "kinds=fuzzy,list,confirm,input,context,tree,grid,form,keybind,progress,color,table,file,dir,date")
+        and std::strn::contains(r0, "patch")
+        and std::strn::contains(r0, "submenu")
     );
 
     // 2. Fuzzy spotlight: bulk base64 items, query filtering, Enter select, Esc cancel.
@@ -340,6 +343,185 @@ pro[] run_osc_menu_tests(): int = {
         "term.toast.* Lua configuration extracts enabled, in_terminal, anchor, ttl, max_visible, blur",
         (not tl_res.had_errors) and ti.toast_enabled and ti.toast_bridge == app::TOAST_BRIDGE_ALWAYS
         and ti.toast_anchor == 1 and ti.toast_ttl_ms == 5500 and ti.toast_max_visible == 4 and ti.toast_blur == 12
+    );
+
+    // 19. OSC 44500 table kind (headers + multi-column filter + select).
+    var seq_tbl: vec[int] = sbytes(
+        esc + "]44500;open;id=tbl1;kind=table;title=Processes;headers=PID|Name|CPU|Mem" + st
+        + esc + "]44500;item;id=tbl1;val=101;label=101|sshd|0.2%|4MB" + st
+        + esc + "]44500;item;id=tbl1;val=204;label=204|term|3.1%|48MB" + st
+        + esc + "]44500;show;id=tbl1" + st
+    );
+    sf.feed([bor]seq_tbl);
+    var tbl_hdr_ok: bol = sf.osc_menu_active() and sf.palette.menu.stack[0].headers == "PID|Name|CPU|Mem";
+    var _tk1: bol = sf.osc_menu_handle_key(20, 0, 116, 10); // 't'
+    var _tk2: bol = sf.osc_menu_handle_key(18, 0, 101, 10); // 'e'
+    var _tk3: bol = sf.osc_menu_handle_key(28, 0, 13, 10);  // Enter
+    var rtbl: str = bstr(sf.take_replies());
+    bad = bad + expect_true(
+        "OSC 44500 table kind stores headers, filters multi-column rows, and selects val",
+        tbl_hdr_ok and (not sf.osc_menu_active()) and std::strn::contains(rtbl, "]44500;select;id=tbl1;val=204;")
+    );
+
+    // 20. OSC 44500 date calendar picker (YYYY-MM-DD default, navigation, Enter select).
+    var seq_dt: vec[int] = sbytes(
+        esc + "]44500;open;id=dt1;kind=date;title=Deadline;default=2026-03-15" + st
+        + esc + "]44500;show;id=dt1" + st
+    );
+    sf.feed([bor]seq_dt);
+    var _dt1: bol = sf.osc_menu_handle_key(106, 0, 0, 10); // Right -> 16
+    var _dt2: bol = sf.osc_menu_handle_key(109, 0, 0, 10); // PgDn -> next month (2026-04-16)
+    var _dt3: bol = sf.osc_menu_handle_key(28, 0, 13, 10); // Enter
+    var rdt: str = bstr(sf.take_replies());
+    bad = bad + expect_true(
+        "OSC 44500 date picker navigates days/months and emits YYYY-MM-DD",
+        (not sf.osc_menu_active()) and std::strn::contains(rdt, "]44500;select;id=dt1;val=2026-04-16;")
+    );
+
+    // 21. OSC 44500 file browser kind (loads directory entries & toggles dotfiles with Ctrl+H).
+    var seq_fs: vec[int] = sbytes(
+        esc + "]44500;open;id=fs1;kind=file;cwd=." + st
+        + esc + "]44500;show;id=fs1" + st
+    );
+    sf.feed([bor]seq_fs);
+    var fs_cnt0: int = .len(sf.palette.menu.stack[0].items);
+    var _fsh: bol = sf.osc_menu_handle_key(35, 2, 8, 10); // Ctrl+H toggles hidden
+    var fs_hid_on: bol = sf.palette.menu.stack[0].show_hidden;
+    var _fse: bol = sf.osc_menu_handle_key(1, 0, 27, 10);
+    var _rfs: vec[int] = sf.take_replies();
+    bad = bad + expect_true(
+        "OSC 44500 native file browser populates cwd items and toggles hidden files",
+        fs_cnt0 > 0 and fs_hid_on and (not sf.osc_menu_active())
+    );
+
+    // 22. OSC 44500 form number stepper, textarea, and required=1 validation.
+    var seq_fv2: vec[int] = sbytes(
+        esc + "]44500;open;id=fv2;kind=form;title=Config" + st
+        + esc + "]44500;field;id=fv2;key=name;type=text;label=Name;required=1" + st
+        + esc + "]44500;field;id=fv2;key=workers;type=number;label=Workers;default=4;min=1;max=16;step=2" + st
+        + esc + "]44500;field;id=fv2;key=notes;type=textarea;label=Notes;default=ok" + st
+        + esc + "]44500;show;id=fv2" + st
+    );
+    sf.feed([bor]seq_fv2);
+    // Try submitting while required 'name' is empty -> blocked with error_msg.
+    var _fv_blk: bol = sf.osc_menu_handle_key(28, 2, 13, 10);
+    var blk_ok: bol = sf.osc_menu_active() and .len(sf.palette.menu.stack[0].error_msg) > 0;
+    // Type "hi" into name, Tab to workers, Right (+2 -> 6), Ctrl+Enter submit.
+    var _fv1: bol = sf.osc_menu_handle_key(35, 0, 104, 10);
+    var _fv2: bol = sf.osc_menu_handle_key(23, 0, 105, 10);
+    var _fv3: bol = sf.osc_menu_handle_key(15, 0, 9, 10);
+    var _fv4: bol = sf.osc_menu_handle_key(106, 0, 0, 10);
+    var _fv5: bol = sf.osc_menu_handle_key(28, 2, 13, 10);
+    var rfv2: str = bstr(sf.take_replies());
+    bad = bad + expect_true(
+        "OSC 44500 form validates required fields, steps number fields, and submits textarea",
+        blk_ok and (not sf.osc_menu_active())
+        and std::strn::contains(rfv2, "]44500;submit;id=fv2;val=name=hi&workers=6&notes=ok")
+    );
+
+    // 23. OSC 44500 patch verb, submenu drill-down, cursor editing, Ctrl+A select-all, preview_scroll.
+    var seq_v2: vec[int] = sbytes(
+        esc + "]44500;open;id=v2;kind=fuzzy;multi=1;preview=right;title=V2" + st
+        + esc + "]44500;item;id=v2;val=sub1;label=Sub;submenu=1" + st
+        + esc + "]44500;item;id=v2;val=it2;label=Item2" + st
+        + esc + "]44500;patch;id=v2;val=it2;label=Patched2;desc=Updated" + st
+        + esc + "]44500;show;id=v2" + st
+    );
+    sf.feed([bor]seq_v2);
+    var patched_ok: bol = sf.palette.menu.stack[0].items[1].label == "Patched2";
+    // Enter on submenu=1 item emits submenu event without closing menu!
+    var _vs1: bol = sf.osc_menu_handle_key(28, 0, 13, 10);
+    var rsub: str = bstr(sf.take_replies());
+    var sub_open: bol = sf.osc_menu_active();
+    // Shift+Down scrolls preview pane.
+    var _vps: bol = sf.osc_menu_handle_key(108, 1, 0, 10);
+    var psc_ok: bol = sf.palette.menu.stack[0].preview_scroll > 0;
+    // Ctrl+A selects all in multi=1.
+    var _vca: bol = sf.osc_menu_handle_key(30, 2, 1, 10);
+    var all_chk: bol = sf.palette.menu.stack[0].items[0].checked and sf.palette.menu.stack[0].items[1].checked;
+    // Cursor editing: type "ac", Left, insert 'b' -> "abc".
+    var _vc1: bol = sf.osc_menu_handle_key(30, 0, 97, 10);
+    var _vc2: bol = sf.osc_menu_handle_key(46, 0, 99, 10);
+    var _vc3: bol = sf.osc_menu_handle_key(105, 0, 0, 10);
+    var _vc4: bol = sf.osc_menu_handle_key(48, 0, 98, 10);
+    var cur_ed_ok: bol = sf.palette.menu.stack[0].query == "abc";
+    var _vce: bol = sf.osc_menu_handle_key(1, 0, 27, 10);
+    var _rv2: vec[int] = sf.take_replies();
+    bad = bad + expect_true(
+        "OSC 44500 patch, submenu drill-down, preview scroll, Ctrl+A, and mid-string cursor edit work",
+        patched_ok and sub_open and std::strn::contains(rsub, "]44500;submenu;id=v2;val=sub1;")
+        and psc_ok and all_chk and cur_ed_ok
+    );
+
+    // 24. OSC 44501 hover-to-pause TTL, bell=1, and notification history menu.
+    var[mut] sh: grid::Screen = grid::new_screen(100, 30, 0xd8dee9, 0x0e1015);
+    var seq_h1: vec[int] = sbytes(
+        esc + "]44501;show;id=h1;title=Deploy;msg=Live on prod;level=ok;ttl=1000;bell=1" + st
+    );
+    sh.feed([bor]seq_h1);
+    var bell_ok: bol = sh.bell_pending;
+    var hrects: vec[grid::OscToastRect] = grid::compute_osc_toast_rects([bor]sh.palette.toasts.items, 1280, 720, 10, 20, 0, 5);
+    var hov_chg: bol = sh.osc_toast_handle_mouse_move(hrects[0].x + 10, hrects[0].y + 10, 1280, 720, 10, 20, 0, 5);
+    var t0_h: int = sh.palette.toasts.last_tick_ms;
+    var _th1: bol = sh.tick_osc_toasts(t0_h + 2500, 4000);
+    var paused_ok: bol = sh.osc_toasts_active();
+    // Move pointer away -> now TTL runs and expires into history ring.
+    var _unh: bol = sh.osc_toast_handle_mouse_move(2, 2, 1280, 720, 10, 20, 0, 5);
+    var _th2: bol = sh.tick_osc_toasts(t0_h + 4000, 4000);
+    var hist_cnt: int = .len(sh.palette.toasts.history);
+    var seq_h2: vec[int] = sbytes(esc + "]44501;history" + st);
+    sh.feed([bor]seq_h2);
+    var hist_menu_ok: bol = sh.osc_menu_active() and .len(sh.palette.menu.stack[0].items) >= 1;
+    bad = bad + expect_true(
+        "OSC 44501 supports bell=1, hover-to-pause TTL, and searchable history ring menu",
+        bell_ok and hov_chg and paused_ok and (not sh.osc_toasts_active()) and hist_cnt == 1 and hist_menu_ok
+    );
+
+    // 25. OSC 44502 floating Markdown popover: ask, show, auto-flip, scroll, non-blocking close click.
+    var[mut] sp: grid::Screen = grid::new_screen(100, 30, 0xd8dee9, 0x0e1015);
+    var md_body: str = "# fn draw_gpu\n```fol\npro draw_gpu(): non\n```\n- Fast GLES3\n- Pure CPU fallback\nLine 7\nLine 8\nLine 9";
+    var seq_p: vec[int] = sbytes(
+        esc + "]44502;ask" + st
+        + esc + "]44502;show;id=lsp1;title=Hover;subtitle=fol;anchor=cell;x=10;y=28;max_h=4;b64=1;body=" + osc::base64_encode(md_body) + st
+        + esc + "]44502;scroll;delta=2" + st
+    );
+    sp.feed([bor]seq_p);
+    var rp_ask: str = bstr(sp.take_replies());
+    var pr_rect: grid::OscPopoverRect = grid::compute_osc_popover_rect([bor]sp.palette.popover, 1280, 720, 12, 12, 10, 20, 10, 28);
+    var flipped_above: bol = pr_rect.y + pr_rect.h <= (12 + 28 * 20);
+    var p_miss: bol = sp.osc_popover_handle_click(2, 2, 1280, 720, 12, 12, 10, 20);
+    var p_close: bol = sp.osc_popover_handle_click(pr_rect.close_x + 3, pr_rect.close_y + 3, 1280, 720, 12, 12, 10, 20);
+    var rp_cls: str = bstr(sp.take_replies());
+    bad = bad + expect_true(
+        "OSC 44502 popover advertises have, auto-flips above bottom edge, scrolls, and closes on X click",
+        std::strn::contains(rp_ask, "]44502;have;1;")
+        and flipped_above and (not p_miss) and p_close and (not sp.osc_popover_active())
+        and std::strn::contains(rp_cls, "]44502;close;id=lsp1;reason=click")
+    );
+
+    // 26. OSC 44503 floating HUD pills: ask, set, upsert, multi-anchor layout, click, remove.
+    var[mut] spl: grid::Screen = grid::new_screen(100, 30, 0xd8dee9, 0x0e1015);
+    var seq_pl: vec[int] = sbytes(
+        esc + "]44503;ask" + st
+        + esc + "]44503;set;id=git;icon=*;label=branch;value=main;anchor=bottom-right;accent=#9ece6a" + st
+        + esc + "]44503;set;id=git;value=feat/445xx" + st
+        + esc + "]44503;set;id=rec;label=REC;value=00:12;anchor=top-right;accent=#f7768e" + st
+    );
+    spl.feed([bor]seq_pl);
+    var rpl_ask: str = bstr(spl.take_replies());
+    var pl_up_ok: bol = .len(spl.palette.pills.items) == 2 and spl.palette.pills.items[0].value == "feat/445xx";
+    var pl_rects: vec[grid::OscPillRect] = grid::compute_osc_pill_rects([bor]spl.palette.pills.items, 1280, 720, 10, 20);
+    var pl_miss: bol = spl.osc_pill_handle_click(2, 2, 1280, 720, 10, 20);
+    var pl_hit: bol = spl.osc_pill_handle_click(pl_rects[0].x + 6, pl_rects[0].y + 6, 1280, 720, 10, 20);
+    var rpl_clk: str = bstr(spl.take_replies());
+    var seq_pl_rm: vec[int] = sbytes(esc + "]44503;remove;id=rec" + st);
+    spl.feed([bor]seq_pl_rm);
+    bad = bad + expect_true(
+        "OSC 44503 HUD pills advertise have, upsert by id, emit click reply, and remove cleanly",
+        std::strn::contains(rpl_ask, "]44503;have;1;")
+        and pl_up_ok and (not pl_miss) and pl_hit
+        and std::strn::contains(rpl_clk, "]44503;click;id=")
+        and .len(spl.palette.pills.items) == 1
     );
 
     return bad;

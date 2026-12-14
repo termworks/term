@@ -192,11 +192,52 @@ pro cpu_menu_keycap(
     fg_rgb: int,
 ): int = {
     if (.len(text) == 0) { return 0; } else {};
-    var kw: int = (osc_menu_utf8_cells(text) * cw) + 12;
-    var kh: int = ch + 2;
-    cpu_menu_rounded_rect(buf, bw, bh, x, y, kw, kh, 4, bg_rgb, bg_rgb, 230, 0, 0, 0);
-    cpu_menu_draw_text(buf, bw, bh, face, has_face, bm, x + 6, y + 1, kw - 8, cw, ch, fg_rgb, true, text);
+    var pad_h: int = .max(16, (ch * 7) / 10);
+    var pad_v: int = .max(6, (ch * 3) / 10);
+    var kw: int = (osc_menu_utf8_cells(text) * cw) + pad_h;
+    var kh: int = ch + pad_v;
+    cpu_menu_rounded_rect(buf, bw, bh, x, y, kw, kh, .max(6, ch / 4), bg_rgb, bg_rgb, 230, 0, 0, 0);
+    cpu_menu_draw_text(buf, bw, bh, face, has_face, bm, x + (pad_h / 2), y + (pad_v / 2), kw - (pad_h / 2), cw, ch, fg_rgb, true, text);
     return kw;
+};
+
+// Aspect-preserving RGBA8 scale-blit into the CPU menu/popover buffer.
+pro cpu_blit_rgba_scaled(
+    buf[mut, bor]: vec[u8],
+    bw: int,
+    bh: int,
+    src_w: int,
+    src_h: int,
+    src[bor]: vec[u8],
+    dx: int,
+    dy: int,
+    dw: int,
+    dh: int,
+): non = {
+    if (src_w <= 0 or src_h <= 0 or dw <= 0 or dh <= 0 or .len(src) < src_w * src_h * 4) { return; } else {};
+    var[mut] y: int = 0;
+    loop (y < dh) {
+        var ty: int = dy + y;
+        if (ty >= 0 and ty < bh) {
+            var sy: int = .min(src_h - 1, (y * src_h) / dh);
+            var[mut] x: int = 0;
+            loop (x < dw) {
+                var tx: int = dx + x;
+                if (tx >= 0 and tx < bw) {
+                    var sx: int = .min(src_w - 1, (x * src_w) / dw);
+                    var so: int = ((sy * src_w) + sx) * 4;
+                    var a: int = sc_u8_i(src[so + 3]);
+                    if (a > 0) {
+                        var rgb: int = .shl(sc_u8_i(src[so]), 16) + .shl(sc_u8_i(src[so + 1]), 8) + sc_u8_i(src[so + 2]);
+                        cpu_menu_blend_px(buf, bw, bh, tx, ty, rgb, a);
+                    } else {};
+                } else {};
+                x = x + 1;
+            };
+        } else {};
+        y = y + 1;
+    };
+    return;
 };
 
 // Render the active OSC 44500 menu panel into an RGBA8 buffer whose top-left sits at screen (ox, oy).
@@ -235,7 +276,7 @@ pro draw_osc_menu_rgba_core(
     var[mut] accent: int = cfg.instance.menu_accent_rgb;
     if (s.accent_rgb >= 0) { accent = s.accent_rgb; } else {};
     if (s.danger) { accent = 0xf7768e; } else {};
-    var rad: int = .max(0, .min(24, cfg.instance.menu_radius));
+    var rad: int = .max(0, .min(28, .max(cfg.instance.menu_radius, (ch * 45) / 100)));
 
     if (draw_scrim and s.kind != osc::MENU_KIND_CONTEXT and cfg.instance.menu_scrim > 0) {
         var sa: int = .min(220, (cfg.instance.menu_scrim * 255) / 100);
@@ -261,12 +302,19 @@ pro draw_osc_menu_rgba_core(
         var bc: str = screen.osc_menu_breadcrumb();
         var[mut] hdr_txt: str = s.title;
         if (.len(bc) > 0) { hdr_txt = bc; } else {};
+        if (s.kind == osc::MENU_KIND_DATE and .len(hdr_txt) == 0) {
+            hdr_txt = "Pick Date";
+        } else if ((s.kind == osc::MENU_KIND_FILE or s.kind == osc::MENU_KIND_DIR) and .len(s.cwd) > 0) {
+            if (.len(hdr_txt) > 0) { hdr_txt = hdr_txt + " · " + s.cwd; } else { hdr_txt = s.cwd; };
+        } else {};
         cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, inner_x, hdr_y + 2, inner_w - (cw * 12), cw, ch, accent, true, osc_menu_trunc(hdr_txt, max_ch_full - 12));
         var[mut] badge: str = "";
         if (s.kind == osc::MENU_KIND_PROGRESS) {
             if (s.progress >= 0) { badge = std::fmt::int_to_str(s.progress) + "%"; }
             else if (.len(s.subtitle) > 0) { badge = osc_menu_trunc(s.subtitle, 20); }
             else { badge = "Working…"; };
+        } else if (s.kind == osc::MENU_KIND_DATE) {
+            badge = grid::menu_format_ymd(s.date_y, s.date_m, s.date_d);
         } else if (s.kind != osc::MENU_KIND_CONFIRM and s.kind != osc::MENU_KIND_INPUT and s.kind != osc::MENU_KIND_FORM) {
             var cc: int = osc_menu_checked_count([bor]s);
             if (s.multi and cc > 0) {
@@ -279,15 +327,17 @@ pro draw_osc_menu_rgba_core(
             badge = osc_menu_trunc(s.subtitle, sub_max);
         } else {};
         if (.len(badge) > 0) {
-            var bw_b: int = (.len(badge) * cw) + 12;
-            var _kb: int = cpu_menu_keycap(buf, bw, bh, face, has_face, [bor]bm, (inner_x + inner_w) - bw_b, hdr_y + 1, cw, ch, badge, 0x262c42, 0x9aa5ce);
+            var bw_b: int = (osc_menu_utf8_cells(badge) * cw) + .max(16, (ch * 7) / 10);
+            var _kb: int = cpu_menu_keycap(buf, bw, bh, face, has_face, [bor]bm, (inner_x + inner_w) - bw_b, hdr_y - 2, cw, ch, badge, 0x262c42, 0x9aa5ce);
         } else {};
     } else {};
 
     // Spotlight search / text input bar.
     if (g.search_h > 0) {
-        var box_h: int = ch + 10;
-        cpu_menu_rounded_rect(buf, bw, bh, inner_x, srch_y, inner_w, box_h, 7, 0x23283d, 0x1e2234, 245, accent, 180, 1);
+        var box_h: int = ch + .max(16, (ch * 7) / 10);
+        var box_pad: int = .max(14, (ch * 6) / 10);
+        var box_ty: int = srch_y + ((box_h - ch) / 2);
+        cpu_menu_rounded_rect(buf, bw, bh, inner_x, srch_y, inner_w, box_h, .max(9, ch / 3), 0x23283d, 0x1e2234, 245, accent, 180, 1);
         var[mut] pfx: str = "> ";
         if (.len(s.prompt) > 0) { pfx = s.prompt + " "; } else {};
         var[mut] shown: str = s.query;
@@ -301,14 +351,14 @@ pro draw_osc_menu_rgba_core(
             else { shown = "Type to filter..."; };
             q_fg = 0x565f89;
         } else {};
-        cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, inner_x + 10, srch_y + 5, cw * (.len(pfx) + 1), cw, ch, accent, true, pfx);
-        var qx: int = inner_x + 10 + (.len(pfx) * cw);
-        var q_max: int = .max(6, (inner_w - 20 - (.len(pfx) * cw)) / .max(1, cw));
-        cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, qx, srch_y + 5, inner_w - 24, cw, ch, q_fg, false, osc_menu_trunc(shown, q_max));
+        cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, inner_x + box_pad, box_ty, cw * (.len(pfx) + 1), cw, ch, accent, true, pfx);
+        var qx: int = inner_x + box_pad + (.len(pfx) * cw);
+        var q_max: int = .max(6, (inner_w - (box_pad * 2) - (.len(pfx) * cw)) / .max(1, cw));
+        cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, qx, box_ty, inner_w - (box_pad * 2), cw, ch, q_fg, false, osc_menu_trunc(shown, q_max));
         if (blink_on) {
             var[mut] cur_x: int = qx - 3;
-            if (not is_ph) { cur_x = qx + (.min(q_max, .len(shown)) * cw); } else {};
-            rgba_fill_rect(buf, bw, bh, cur_x, srch_y + 4, 2, ch + 2, accent, 255);
+            if (not is_ph) { cur_x = qx + (.min(q_max, osc_menu_caret_cells([bor]s)) * cw); } else {};
+            rgba_fill_rect(buf, bw, bh, cur_x, box_ty - 1, 2, ch + 2, accent, 255);
         } else {};
     } else {};
 
@@ -365,40 +415,148 @@ pro draw_osc_menu_rgba_core(
             };
         } else {};
     } else if (s.kind == osc::MENU_KIND_FORM) {
+        if (.len(s.error_msg) > 0) {
+            var err_y: int = srch_y + g.search_h + 1;
+            cpu_menu_rounded_rect(buf, bw, bh, inner_x, err_y, inner_w, ch + 5, 5, 0x3b1b28, 0x3b1b28, 240, 0, 0, 0);
+            cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, inner_x + 8, err_y + 2, inner_w - 16, cw, ch, 0xf7768e, true, osc_menu_trunc("! " + s.error_msg, max_ch_full - 2));
+        } else {};
         var fn: int = .len(s.items);
         var[mut] r: int = 0;
         loop (r < g.vis_rows and (s.scroll + r) < fn) {
             var fi: int = s.scroll + r;
             var fld: grid::OscMenuItem = s.items[fi];
             var ry: int = ly0 + (r * g.row_h);
+            var ty_f: int = ry + ((g.row_h - ch) / 2);
             var is_sel: bol = fi == s.selected;
             if (is_sel) {
-                cpu_menu_rounded_rect(buf, bw, bh, lx0 - 4, ry, g.list_w + 8, g.row_h - 4, 6, 0x293352, 0x293352, 220, 0, 0, 0);
-                rgba_fill_rect(buf, bw, bh, lx0 - 4, ry + 3, 3, g.row_h - 10, accent, 255);
+                cpu_menu_rounded_rect(buf, bw, bh, lx0 - 6, ry + 2, g.list_w + 12, g.row_h - 4, 8, 0x293352, 0x293352, 220, 0, 0, 0);
+                rgba_fill_rect(buf, bw, bh, lx0 - 6, ry + 6, 3, g.row_h - 12, accent, 255);
             } else {};
             var lbl_w: int = .min(g.list_w / 3, .max(cw * 12, g.list_w * 35 / 100));
-            cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, lx0 + 6, ry + 6, lbl_w - 8, cw, ch, 0xa9b1d6, true, osc_menu_trunc(fld.label, lbl_w / .max(1, cw)));
-            var vx: int = lx0 + lbl_w + 8;
-            var vw: int = .max(60, g.list_w - lbl_w - 14);
+            var[mut] flbl: str = fld.label;
+            if (fld.required) { flbl = flbl + " *"; } else {};
+            cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, lx0 + 8, ty_f, lbl_w - 8, cw, ch, 0xa9b1d6, true, osc_menu_trunc(flbl, lbl_w / .max(1, cw)));
+            var vx: int = lx0 + lbl_w + 12;
+            var vw: int = .max(60, g.list_w - lbl_w - 18);
             if (fld.ftype == osc::MENU_FTYPE_TOGGLE) {
                 var[mut] tbg: int = 0x3b4261;
                 var[mut] tfg: int = 0xa9b1d6;
                 var[mut] tlbl: str = "OFF";
                 if (fld.checked) { tbg = 0x9ece6a; tfg = 0x11131d; tlbl = "ON"; } else {};
-                var _tw: int = cpu_menu_keycap(buf, bw, bh, face, has_face, [bor]bm, vx, ry + 5, cw, ch, tlbl, tbg, tfg);
+                var _tw: int = cpu_menu_keycap(buf, bw, bh, face, has_face, [bor]bm, vx, ty_f - 3, cw, ch, tlbl, tbg, tfg);
             } else if (fld.ftype == osc::MENU_FTYPE_SELECT) {
                 var slbl: str = "< " + fld.field_val + " >";
-                var _sw: int = cpu_menu_keycap(buf, bw, bh, face, has_face, [bor]bm, vx, ry + 5, cw, ch, slbl, 0x24283b, accent);
+                var _sw: int = cpu_menu_keycap(buf, bw, bh, face, has_face, [bor]bm, vx, ty_f - 3, cw, ch, slbl, 0x24283b, accent);
+            } else if (fld.ftype == osc::MENU_FTYPE_NUMBER) {
+                var nval: int = std::strn::to_int(fld.field_val, fld.min_val);
+                var span: int = .max(1, fld.max_val - fld.min_val);
+                var pct: int = .max(0, .min(100, ((nval - fld.min_val) * 100) / span));
+                var nlbl: str = "- " + std::fmt::int_to_str(nval) + " +";
+                var nw: int = cpu_menu_keycap(buf, bw, bh, face, has_face, [bor]bm, vx, ty_f - 3, cw, ch, nlbl, 0x24283b, accent);
+                var track_x: int = vx + nw + 14;
+                var track_w: int = .max(36, vw - nw - 18);
+                var track_y: int = ry + (g.row_h / 2) - 3;
+                cpu_menu_rounded_rect(buf, bw, bh, track_x, track_y, track_w, 6, 3, 0x242a40, 0x242a40, 240, 0, 0, 0);
+                var fw_n: int = (track_w * pct) / 100;
+                if (fw_n > 0) {
+                    cpu_menu_rounded_rect(buf, bw, bh, track_x, track_y, .max(6, fw_n), 6, 3, accent, accent, 255, 0, 0, 0);
+                } else {};
             } else {
-                cpu_menu_rounded_rect(buf, bw, bh, vx, ry + 3, vw, ch + 6, 5, 0x1a1e2e, 0x1a1e2e, 240, 0, 0, 0);
+                cpu_menu_rounded_rect(buf, bw, bh, vx, ty_f - 5, vw, ch + 10, 7, 0x1a1e2e, 0x1a1e2e, 240, 0, 0, 0);
                 var[mut] fv: str = fld.field_val;
                 if (fld.ftype == osc::MENU_FTYPE_PASSWORD) { fv = osc_menu_mask_str(.len(fv)); } else {};
-                cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, vx + 6, ry + 6, vw - 12, cw, ch, 0xf4f6fc, false, osc_menu_trunc(fv, (vw - 12) / .max(1, cw)));
+                if (fld.ftype == osc::MENU_FTYPE_TEXTAREA) { fv = "¶ " + fv; } else {};
+                cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, vx + 10, ty_f, vw - 20, cw, ch, 0xf4f6fc, false, osc_menu_trunc(fv, (vw - 20) / .max(1, cw)));
                 if (is_sel and blink_on) {
-                    rgba_fill_rect(buf, bw, bh, vx + 6 + (.len(fv) * cw), ry + 5, 2, ch + 2, accent, 255);
+                    rgba_fill_rect(buf, bw, bh, vx + 10 + (osc_menu_utf8_cells(fv) * cw), ty_f - 1, 2, ch + 2, accent, 255);
                 } else {};
             };
             r = r + 1;
+        };
+    } else if (s.kind == osc::MENU_KIND_DATE) {
+        var col_w: int = .max(24, g.list_w / 7);
+        var m_title: str = "<  " + grid::menu_month_name(s.date_m) + " " + std::fmt::int_to_str(s.date_y) + "  >";
+        var mt_x: int = lx0 + .max(4, (g.list_w - (osc_menu_utf8_cells(m_title) * cw)) / 2);
+        cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, mt_x, ly0 + 2, g.list_w - 8, cw, ch, 0xf4f6fc, true, m_title);
+        var wdays: vec[str] = { "Mo", "Tu", "We", "Th", "Fr", "Sa", "Su" };
+        var[mut] wi: int = 0;
+        loop (wi < 7) {
+            var wx: int = lx0 + (wi * col_w) + .max(2, (col_w - (cw * 2)) / 2);
+            cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, wx, ly0 + g.row_h + 2, col_w, cw, ch, 0x7aa2f7, true, wdays[wi]);
+            wi = wi + 1;
+        };
+        var first_wd: int = grid::menu_weekday_mon0(s.date_y, s.date_m, 1);
+        var dim: int = grid::menu_days_in_month(s.date_y, s.date_m);
+        var[mut] d: int = 1;
+        loop (d <= dim) {
+            var idx: int = first_wd + d - 1;
+            var dr: int = (idx / 7) + 2;
+            var dc: int = idx % 7;
+            if (dr < 8) {
+                var dx: int = lx0 + (dc * col_w);
+                var dy: int = ly0 + (dr * g.row_h);
+                var dty: int = dy + ((g.row_h - ch) / 2);
+                var dstr: str = std::fmt::int_to_str(d);
+                if (d == s.date_d) {
+                    cpu_menu_rounded_rect(buf, bw, bh, dx + 4, dy + 2, col_w - 8, g.row_h - 4, 8, accent, accent, 255, 0, 0, 0);
+                    cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, dx + .max(4, (col_w - (.len(dstr) * cw)) / 2), dty, col_w - 8, cw, ch, 0x11131d, true, dstr);
+                } else {
+                    var[mut] dfg: int = 0xdce2f8;
+                    if (dc >= 5) { dfg = 0x8992b8; } else {};
+                    cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, dx + .max(4, (col_w - (.len(dstr) * cw)) / 2), dty, col_w - 8, cw, ch, dfg, false, dstr);
+                };
+            } else {};
+            d = d + 1;
+        };
+    } else if (s.kind == osc::MENU_KIND_TABLE) {
+        var hdr_cols: vec[str] = osc_menu_split_cols(s.headers);
+        var[mut] ncols: int = .len(hdr_cols);
+        if (ncols <= 1 and .len(s.items) > 0) {
+            ncols = .max(1, .len(osc_menu_split_cols(s.items[0].label)));
+        } else {};
+        var col_w: int = .max(cw * 6, (g.list_w - 16) / .max(1, ncols));
+        if (.len(s.headers) > 0) {
+            var hy: int = srch_y + g.search_h + 2;
+            cpu_menu_rounded_rect(buf, bw, bh, lx0, hy, g.list_w, ch + 10, 7, 0x20263b, 0x20263b, 235, 0, 0, 0);
+            var[mut] ci: int = 0;
+            loop (ci < .len(hdr_cols) and ci < ncols) {
+                var hx: int = lx0 + 12 + (ci * col_w);
+                cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, hx, hy + 5, col_w - 12, cw, ch, accent, true, osc_menu_trunc(std::strn::trim(hdr_cols[ci]), .max(4, (col_w - 12) / .max(1, cw))));
+                ci = ci + 1;
+            };
+        } else {};
+        var fn: int = .len(s.filtered);
+        if (fn == 0) {
+            cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, lx0 + 12, ly0 + 8, g.list_w - 24, cw, ch, 0x565f89, false, "No matches");
+        } else {
+            var[mut] r: int = 0;
+            loop (r < g.vis_rows and (s.scroll + r) < fn) {
+                var fi: int = s.scroll + r;
+                var it: grid::OscMenuItem = s.items[s.filtered[fi]];
+                var ry: int = ly0 + (r * g.row_h);
+                var rty: int = ry + ((g.row_h - ch) / 2);
+                var is_sel: bol = fi == s.selected;
+                if (is_sel) {
+                    cpu_menu_rounded_rect(buf, bw, bh, lx0, ry + 2, g.list_w, g.row_h - 4, 7, 0x2d3b66, 0x2d3b66, 235, 0, 0, 0);
+                    rgba_fill_rect(buf, bw, bh, lx0, ry + 6, 3, g.row_h - 12, accent, 255);
+                } else if ((r % 2) == 1) {
+                    cpu_menu_rounded_rect(buf, bw, bh, lx0, ry + 2, g.list_w, g.row_h - 4, 5, 0x181c2b, 0x181c2b, 140, 0, 0, 0);
+                } else {};
+                var cells: vec[str] = osc_menu_split_cols(it.label);
+                var[mut] ci: int = 0;
+                loop (ci < .len(cells) and ci < ncols) {
+                    var cx: int = lx0 + 12 + (ci * col_w);
+                    var[mut] cfg_rgb: int = 0xdce2f8;
+                    if (is_sel) { cfg_rgb = 0xffffff; } else if (ci > 0) { cfg_rgb = 0xa9b1d6; } else {};
+                    var[mut] ctxt: str = std::strn::trim(cells[ci]);
+                    if (ci == 0 and s.multi) {
+                        if (it.checked) { ctxt = "[x] " + ctxt; } else { ctxt = "[ ] " + ctxt; };
+                    } else {};
+                    cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, cx, rty, col_w - 12, cw, ch, cfg_rgb, is_sel or ci == 0, osc_menu_trunc(ctxt, .max(4, (col_w - 12) / .max(1, cw))));
+                    ci = ci + 1;
+                };
+                r = r + 1;
+            };
         };
     } else if (s.kind == osc::MENU_KIND_GRID or s.kind == osc::MENU_KIND_KEYBIND or s.kind == osc::MENU_KIND_COLOR) {
         var fn: int = .len(s.filtered);
@@ -410,7 +568,7 @@ pro draw_osc_menu_rgba_core(
                 var fi: int = ((s.scroll + gr) * gc) + gci;
                 if (fi >= fn) { break; } else {};
                 var it: grid::OscMenuItem = s.items[s.filtered[fi]];
-                var cx: int = lx0 + (gci * (g.card_w + 8));
+                var cx: int = lx0 + (gci * (g.card_w + .max(14, ch / 2)));
                 var cy: int = ly0 + (gr * g.row_h);
                 var is_sel: bol = fi == s.selected;
                 var[mut] c_bg: int = 0x22273a;
@@ -539,22 +697,49 @@ pro draw_osc_menu_rgba_core(
         if (.len(pv_txt) == 0 and .len(s.filtered) > 0 and s.selected >= 0 and s.selected < .len(s.filtered)) {
             pv_txt = s.items[s.filtered[s.selected]].preview_text;
         } else {};
-        cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, pv_x + 10, pv_y + 6, g.prev_w - 20, cw, ch, accent, true, "PREVIEW");
+        var pimg: str = osc_menu_active_preview_img([bor]s);
+        var[mut] pv_hdr: str = "PREVIEW";
+        if (s.preview_scroll > 0) { pv_hdr = "PREVIEW  L" + std::fmt::int_to_str(s.preview_scroll + 1); } else {};
+        cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, pv_x + 10, pv_y + 6, g.prev_w - 20, cw, ch, accent, true, pv_hdr);
         rgba_fill_rect(buf, bw, bh, pv_x + 8, pv_y + ch + 10, g.prev_w - 16, 1, 0x2e354f, 180);
+        var[mut] body_top: int = pv_y + ch + 16;
+        if (.len(pimg) > 0) {
+            var dec: media::DecodedImage = decode_image_file(pimg);
+            if (dec.ok and dec.width > 0 and dec.height > 0) {
+                var box_w: int = .max(32, g.prev_w - 20);
+                var[mut] box_h: int = .max(32, g.prev_h - ch - 24);
+                if (.len(pv_txt) > 0) { box_h = .max(48, (box_h * 55) / 100); } else {};
+                var[mut] dw: int = box_w;
+                var[mut] dh: int = (box_w * dec.height) / .max(1, dec.width);
+                if (dh > box_h) {
+                    dh = box_h;
+                    dw = (box_h * dec.width) / .max(1, dec.height);
+                } else {};
+                var dx: int = pv_x + 10 + ((box_w - dw) / 2);
+                var dec_w: int = dec.width;
+                var dec_h: int = dec.height;
+                cpu_blit_rgba_scaled(buf, bw, bh, dec_w, dec_h, [bor]dec.rgba, dx, body_top, dw, dh);
+                body_top = body_top + dh + 8;
+            } else {};
+        } else {};
         if (.len(pv_txt) > 0) {
             var plines: vec[str] = std::strn::lines(pv_txt);
-            var max_pl: int = .max(1, (g.prev_h - ch - 20) / .max(1, ch + 3));
-            var max_pc: int = .max(6, (g.prev_w - 20) / .max(1, cw));
-            var[mut] pi: int = 0;
-            loop (pi < .min(max_pl, .len(plines))) {
-                cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, pv_x + 10, pv_y + ch + 16 + (pi * (ch + 3)), g.prev_w - 20, cw, ch, 0xc0caf5, false, osc_menu_trunc(plines[pi], max_pc));
-                pi = pi + 1;
-            };
+            var avail_ph: int = (pv_y + g.prev_h - 8) - body_top;
+            if (avail_ph > ch) {
+                var max_pl: int = .max(1, avail_ph / .max(1, ch + 3));
+                var max_pc: int = .max(6, (g.prev_w - 20) / .max(1, cw));
+                var sc_off: int = .max(0, .min(.max(0, .len(plines) - 1), s.preview_scroll));
+                var[mut] pi: int = 0;
+                loop (pi < max_pl and (sc_off + pi) < .len(plines)) {
+                    cpu_menu_draw_text(buf, bw, bh, face, has_face, [bor]bm, pv_x + 10, body_top + (pi * (ch + 3)), g.prev_w - 20, cw, ch, 0xc0caf5, false, osc_menu_trunc(plines[sc_off + pi], max_pc));
+                    pi = pi + 1;
+                };
+            } else {};
         } else {};
     } else {};
 
     // Footer action keycap pills.
-    rgba_fill_rect(buf, bw, bh, inner_x, foot_y - 4, inner_w, 1, 0x2e354f, 180);
+    rgba_fill_rect(buf, bw, bh, inner_x, foot_y - .max(12, (ch * 45) / 100), inner_w, 1, 0x2e354f, 180);
     var[mut] fx: int = inner_x;
     var[mut] hints: vec[str] = {};
     if (s.kind == osc::MENU_KIND_PROGRESS) {
@@ -570,9 +755,19 @@ pro draw_osc_menu_rgba_core(
         hints.push("Space: Toggle");
         hints.push("Ctrl+Enter: Submit");
         hints.push("Esc: Cancel");
+    } else if (s.kind == osc::MENU_KIND_DATE) {
+        hints.push("Arrows: Day");
+        hints.push("PgUp/Dn: Month");
+        hints.push("Enter: Pick");
+        hints.push("Esc: Cancel");
+    } else if (s.kind == osc::MENU_KIND_FILE or s.kind == osc::MENU_KIND_DIR) {
+        hints.push("Enter: Open");
+        hints.push("Bksp: Up");
+        hints.push("Ctrl+H: Hidden");
+        hints.push("Esc: Close");
     } else {
         hints.push("Enter: Select");
-        if (s.multi) { hints.push("Tab: Mark"); } else {};
+        if (s.multi) { hints.push("Tab: Mark"); hints.push("Ctrl+A: All"); } else {};
         if (s.kind == osc::MENU_KIND_TREE) { hints.push("Left/Right: Fold"); } else {};
         var[mut] ai: int = 0;
         loop (ai < .len(s.actions)) {
@@ -583,9 +778,12 @@ pro draw_osc_menu_rgba_core(
         if (sn > 1) { hints.push("Esc: Back"); } else { hints.push("Esc: Close"); };
     };
     var[mut] hi: int = 0;
-    loop (hi < .len(hints) and fx < inner_x + inner_w - 40) {
+    var kpad_h: int = .max(16, (ch * 7) / 10);
+    loop (hi < .len(hints)) {
+        var next_kw: int = (osc_menu_utf8_cells(hints[hi]) * cw) + kpad_h;
+        if (hi > 0 and fx + next_kw > inner_x + inner_w) { break; } else {};
         var hw: int = cpu_menu_keycap(buf, bw, bh, face, has_face, [bor]bm, fx, foot_y, cw, ch, hints[hi], 0x20253a, 0x9aa5ce);
-        fx = fx + hw + 8;
+        fx = fx + hw + .max(12, ch / 2);
         hi = hi + 1;
     };
     return;
