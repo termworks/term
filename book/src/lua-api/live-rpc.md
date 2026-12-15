@@ -71,3 +71,5 @@ Inside `term`'s own Lua VM:
 - `term.live.serve()`, `term.live.stop()`, `term.live.serving()`, `term.live.path()`, `term.live.verbs()`, `term.live.client()`
 - `term.live.auto_serve` (default `true`), `term.live.allow_input` (default `false`)
 - `term.stream.connect(path, timeout_ms)` / `term.stream.path(tool, session)` (also mounted on `_G.__stream`)
+
+For the full multi-tool wire specification, security contract, `magi` transport adapter, per-tool verb references (`oslo`, `hexe`, `term`, `magi`, `trek`, `knot`), and cross-tool Lua recipes, see [Cross-Tool Lua Socket & IPC Guide](cross-tool-ipc.md).

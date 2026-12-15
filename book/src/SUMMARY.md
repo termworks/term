@@ -37,6 +37,7 @@
 - [Overlays, Toasts, Modals & Choosers](lua-api/ui-overlays.md)
 - [Screen, Process, Window, GPU & Utilities](lua-api/screen-proc-window.md)
 - [Cross-Process Live RPC (`term api`)](lua-api/live-rpc.md)
+  - [Cross-Tool Lua Socket & IPC Guide](lua-api/cross-tool-ipc.md)
 
 # Remote Control
 
