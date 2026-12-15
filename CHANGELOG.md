@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.8.5] - 2026-12-16
+
+### <!-- 4 -->⚡ Performance
+
+- Replace synchronous `glFinish()` explicit sync with async `EGL_ANDROID_native_fence_sync` + DRM syncobj transfer
+- Cull blank cells in vertex shader, flatten constant varyings, and remove dead shader math
+- Gate cursor-trail two-pass mode behind active/threshold jumps, skip blank rows in `ED 0/1`, and preserve per-row dirty tracking across DEC 2026 and typing
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Wire SHM/KMS Lua UI text and modals, `send_key`, `text("all")`, plain `user_var`, `OP_WIN_CMD("title")` sync, and `STREAM_RECV` retry
+
 ## [0.8.4] - 2026-12-15
 
 ### <!-- 6 -->🧪 Testing
