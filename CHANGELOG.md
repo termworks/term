@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.8.3] - 2026-12-15
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Route `term.stream` and `term.live.{client,verbs}` natives inside live callbacks
+
 ## [0.8.2] - 2026-12-15
 
 ### <!-- 3 -->📚 Documentation
