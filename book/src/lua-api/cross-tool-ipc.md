@@ -309,6 +309,7 @@ print(t.cwd(), t.selection())
   - `sh.cwd()` — current working directory
   - `sh.session()` — session id string
   - `sh.verbs()` — list of `{ name, about }` records
+  - `sh.client()` — plain-Lua client library source
   - `sh.env.get(name)` — variable value or `nil` (falls back to last-prompt snapshot while a foreground command is running)
   - `sh.env.all()` — table of all exported variables
   - `sh.env.set(name, value)` — exports variable in the live shell
@@ -376,7 +377,7 @@ print(t.cwd(), t.selection())
 - **Start serving:** `knot daemon` (`$XDG_RUNTIME_DIR/knot/knot.sock`).
 - **CLI:** `knot lua-api`
 - **Verbs:**
-  - `k.verbs()`, `k.client()`, `k.status()`, `k.id()`
+  - `k.verbs()`, `k.client()`, `k.session()`, `k.status()`, `k.id()`
   - `k.peers()`, `k.peer(name)`
   - `k.routes()`, `k.tunnels()`, `k.tools()`
   - `k:call("admin.punch", ...)`, `k:call("fleet.exec", ...)`

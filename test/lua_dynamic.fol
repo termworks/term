@@ -637,5 +637,134 @@ pro[] run_lua_dynamic_tests(): int = {
         (not sr17.load.had_errors) and pok17 == "true"
     );
 
+    // 18. Live cross-process RPC: oslo dials term's LiveRpcServer using term's plain-Lua client stub.
+    var sock18: str = "/tmp/term-test-oslo-xproc.sock";
+    var script18: str = "/tmp/term-test-oslo-xproc.lua";
+    var stub18: str = "/tmp/term-test-oslo-stub.lua";
+    var res18: str = "/tmp/term-test-oslo-xproc.out";
+    var _rm18a: int = test_rm_rf(sock18);
+    var _rm18b: int = test_rm_rf(script18);
+    var _rm18c: int = test_rm_rf(stub18);
+    var _rm18d: int = test_rm_rf(res18);
+    var has_oslo: bol = std::os::shell("command -v oslo >/dev/null 2>&1") == 0;
+    var[mut] xproc_ok: bol = not has_oslo;
+    if (has_oslo) {
+        var _ws18a: int = std::fs::write_atomic(stub18, lrpc::term_client_stub_lua());
+        var client_lua18: str =
+        "local src = assert(oslo.fs.read('" + stub18 + "'))\n" +
+        "local term_c = assert(load(src))(oslo.stream)\n" +
+        "local t = assert(term_c.connect({ path = '" + sock18 + "', timeout_ms = 3000 }))\n" +
+        "local vs = assert(t.verbs())\n" +
+        "assert(type(vs) == 'table' and #vs >= 15, 'verbs count')\n" +
+        "local ver = assert(t.version())\n" +
+        "assert(ver == '" + app::VERSION + "', 'version mismatch: ' .. tostring(ver))\n" +
+        "local sess = assert(t.session())\n" +
+        "assert(sess.pid == 9876 and sess.socket == '" + sock18 + "', 'session mismatch')\n" +
+        "local info = assert(t.info())\n" +
+        "assert(info.cols == 132 and info.rows == 43, 'info mismatch')\n" +
+        "local nt = assert(t.title('from-oslo'))\n" +
+        "assert(nt == 'from-oslo', 'title mismatch')\n" +
+        "local boot = assert(t.client())\n" +
+        "assert(type(boot) == 'string' and #boot > 8000 and boot:find('function M.connect'), 'client bootstrap')\n" +
+        "local denied, derr = t.send_text('nope')\n" +
+        "assert(denied == nil and tostring(derr):find('disabled'), 'allow_input gate')\n" +
+        "local badv, berr = t:call('nonexistent_verb')\n" +
+        "assert(badv == nil and tostring(berr):find('no such call'), 'unknown verb')\n" +
+        "local ver2 = assert(t.version())\n" +
+        "assert(ver2 == '" + app::VERSION + "', 'persistent conn after error')\n" +
+        "t:close()\n" +
+        "oslo.fs.write('" + res18 + "', 'XPROC_PASS')\n";
+        var _ws18b: int = std::fs::write_atomic(script18, client_lua18);
+        var[mut] srv18: lrpc::LiveRpcServer = lrpc::open_live_rpc_server(sock18);
+        var snap18: ltx::HostSnapshot = {
+            pid = 9876, now_ms = 1000, listen_on = "", cols = 132, rows = 43, fb_w = 1320, fb_h = 860,
+            cell_w = 10, cell_h = 20, scale_120 = 120, dpi = 96, focused = true, fullscreen = false,
+            maximized = false, opacity = 100, in_alt_screen = false, at_prompt = true, color_scheme = 1,
+            title = "xproc-win", cwd = "/tmp", cursor_col = 0, cursor_row = 0, cursor_abs_row = 0,
+            cursor_visible = true, cursor_shape = 0, sb_rows = 0, sb_cap = 1000, view_offset = 0,
+            extra_cursors = 0, clipboard_text = "", primary_text = "", selection_active = false,
+            selection_text = "", mode_bracketed_paste = false, mode_focus_events = false, mode_mouse = 0,
+            mode_kitty_kbd = 0, mode_sync_output = false, mode_paste_5522 = false,
+            proc = proc::empty_proc_snapshot(), layout = layout::default_layout_adjust(),
+        };
+        var child18: int = std::os::spawn("oslo", { script18 });
+        if (srv18.listen_fd >= 0 and child18 >= 0) {
+            var start18: int = std::time::now_ms();
+            var[mut] done18: bol = false;
+            loop ((not done18) and (std::time::now_ms() - start18) < 5000) {
+                var[mut] fds18: vec[int] = { srv18.listen_fd };
+                var[mut] evs18: vec[int] = { std::unix::POLL_IN };
+                var[mut] ci18: int = 0;
+                loop (ci18 < .len(srv18.clients)) {
+                    var cl18: lrpc::LiveRpcClient = srv18.clients[ci18];
+                    if (cl18.fd >= 0) {
+                        fds18.push(cl18.fd);
+                        var[mut] evm18: int = std::unix::POLL_IN;
+                        if (cl18.out_sent < .len(cl18.out_buf)) { evm18 = .bit_or(evm18, std::unix::POLL_OUT); } else {};
+                        evs18.push(evm18);
+                    } else {};
+                    ci18 = ci18 + 1;
+                };
+                var ready18: vec[int] = std::unix::poll(fds18, evs18, 25);
+                var now18: int = std::time::now_ms();
+                srv18.accept_pending(now18);
+                var[mut] cls18: vec[lrpc::LiveRpcClient] = srv18.clients;
+                var[mut] kept18: vec[lrpc::LiveRpcClient] = {};
+                var[mut] k18: int = 0;
+                loop (k18 < .len(cls18)) {
+                    var[mut] c18: lrpc::LiveRpcClient = cls18[k18];
+                    var[mut] alive18: bol = true;
+                    if (c18.out_sent < .len(c18.out_buf)) {
+                        if (not lrpc::flush_client_out([mut, bor]c18)) { alive18 = false; } else {};
+                    } else {};
+                    if (alive18) {
+                        var ch18: vec[u8] = std::unix::read(c18.fd, 16384);
+                        if (.len(ch18) == 0 and std::os::error_kind() != std::os::ERR_WOULD_BLOCK) {
+                            alive18 = false;
+                        } else {
+                            var[mut] bi18: int = 0;
+                            loop (bi18 < .len(ch18)) { c18.buf.push(ch18[bi18]); bi18 = bi18 + 1; };
+                        };
+                    } else {};
+                    loop (alive18 and .len(c18.buf) >= 4) {
+                        var fl18: int = lrpc::decode_frame_len([bor]c18.buf);
+                        if (fl18 < 0 or fl18 > lrpc::RPC_MAX_REQUEST_BYTES) { alive18 = false; break; } else {};
+                        if (.len(c18.buf) < 4 + fl18) { break; } else {};
+                        var[mut] bb18: vec[u8] = {};
+                        var[mut] j18: int = 0;
+                        loop (j18 < fl18) { bb18.push(c18.buf[4 + j18]); j18 = j18 + 1; };
+                        var[mut] rb18: vec[u8] = {};
+                        var[mut] rj18: int = 4 + fl18;
+                        loop (rj18 < .len(c18.buf)) { rb18.push(c18.buf[rj18]); rj18 = rj18 + 1; };
+                        c18.buf = rb18;
+                        var rq18: lrpc::RpcRequest = lrpc::parse_rpc_request(.str_from_bytes(bb18));
+                        var dp18: lrpc::LiveRpcDispatchOut = lrpc::dispatch_live_verb_ex(rq18, snap18, app::VERSION, sock18, false);
+                        if (not lrpc::queue_client_reply([mut, bor]c18, dp18.reply_json)) { alive18 = false; break; } else {};
+                        if (not lrpc::flush_client_out([mut, bor]c18)) { alive18 = false; break; } else {};
+                    };
+                    if (alive18) { kept18.push(c18); } else { var _cl18: int = std::unix::close(c18.fd); };
+                    k18 = k18 + 1;
+                };
+                srv18.clients = kept18;
+                if (.file_exists(res18) and .len(srv18.clients) == 0) { done18 = true; } else {};
+            };
+            var rc18: int = std::os::await_child(child18);
+            var out18: str = "";
+            if (.file_exists(res18)) { out18 = std::strn::trim(std::fs::read_file(res18)); } else {};
+            xproc_ok = rc18 == 0 and out18 == "XPROC_PASS";
+        } else {
+            if (child18 >= 0) { var _rc18x: int = std::os::await_child(child18); } else {};
+        };
+        srv18.close();
+    } else {};
+    var _rm18e: int = test_rm_rf(sock18);
+    var _rm18f: int = test_rm_rf(script18);
+    var _rm18g: int = test_rm_rf(stub18);
+    var _rm18h: int = test_rm_rf(res18);
+    bad = bad + expect_true(
+        "Dynamic Lua 18: live cross-process oslo -> term LiveRpcServer (SO_PEERCRED, verbs, version, session, info, title, 12KiB client, allow_input gate)",
+        xproc_ok
+    );
+
     return bad;
 };
