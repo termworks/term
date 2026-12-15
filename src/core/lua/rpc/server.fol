@@ -1,10 +1,12 @@
-// term.live 14-verb cross-process server with SO_PEERCRED UID verification and descriptor publishing.
+// term.live cross-process Unix socket server with fail-closed SO_PEERCRED and buffered non-blocking I/O.
 
-con[exp] MAX_LIVE_CLIENTS: int = 16;
+con[exp] MAX_LIVE_CLIENTS: int = 8;
 
 typ[exp] LiveRpcClient: rec = {
     fd: int,
     buf: vec[u8],
+    out_buf: vec[u8],
+    out_sent: int,
     last_active_ms: int,
 };
 
@@ -12,6 +14,7 @@ typ[exp] LiveRpcServer: rec = {
     listen_fd: int,
     sock_path: str,
     self_uid: int,
+    allow_input: bol,
     clients: vec[LiveRpcClient],
 };
 
@@ -21,55 +24,10 @@ typ[exp] LiveRpcDispatchOut: rec = {
 };
 
 fun[exp] empty_live_rpc_server(): LiveRpcServer = {
-    return { listen_fd = -1, sock_path = "", self_uid = -1, clients = {} };
+    return { listen_fd = -1, sock_path = "", self_uid = -1, allow_input = false, clients = {} };
 };
 
-pro[exp] default_live_sock_path(pid: int): str = {
-    var xdg: str = std::os::env("XDG_RUNTIME_DIR");
-    var[mut] base: str = "/tmp";
-    if (.len(xdg) > 0) { base = xdg; } else {};
-    return std::path::join(std::path::join(base, "term"), std::fmt::int_to_str(pid) + ".sock");
-};
-
-// Write $XDG_RUNTIME_DIR/term/term.tool descriptor with absolute executable path.
-pro[exp] write_tool_descriptor(exec_path: str): non = {
-    var xdg: str = std::os::env("XDG_RUNTIME_DIR");
-    if (.len(xdg) == 0 or .len(exec_path) == 0) { return; } else {};
-    var dir: str = std::path::join(xdg, "term");
-    if (not .is_dir(dir)) {
-        var _mk: int = std::os::shell("mkdir -m 0700 -p '" + dir + "'");
-    } else {};
-    var desc_path: str = std::path::join(dir, "term.tool");
-    var body: str = "{\"exec\":\"" + std::json::escape(exec_path) + "\",\"args\":[\"api\"],\"stateless\":false}\n";
-    var _w: int = std::fs::write_atomic(desc_path, body);
-    return;
-};
-
-pro[exp] open_live_rpc_server(sock_path: str): LiveRpcServer = {
-    if (.len(sock_path) == 0) { return empty_live_rpc_server(); } else {};
-    var dir: str = std::path::parent(sock_path);
-    if (.len(dir) > 0 and not .is_dir(dir)) {
-        var _mk: int = std::os::shell("mkdir -m 0700 -p '" + dir + "'");
-    } else {};
-    if (.file_exists(sock_path)) {
-        var probe: int = std::unix::connect(sock_path, std::unix::SOCK_STREAM);
-        if (probe >= 0) {
-            var _cl: int = std::unix::close(probe);
-            return empty_live_rpc_server();
-        } else {
-            var _rm: int = std::os::shell("rm -f '" + sock_path + "'");
-        };
-    } else {};
-    var fd: int = std::unix::listen(sock_path, std::unix::SOCK_STREAM, 16);
-    if (fd < 0) { return empty_live_rpc_server(); } else {};
-    var _nb: int = std::unix::set_nonblock(fd, true);
-    var _ch: int = std::fs::chmod(sock_path, 384);
-    var uid_s: str = std::strn::trim(std::fs::read_file("/proc/self/loginuid"));
-    var self_uid: int = read_self_uid();
-    return { listen_fd = fd, sock_path = sock_path, self_uid = self_uid, clients = {} };
-};
-
-pro read_self_uid(): int = {
+pro[exp] read_self_uid(): int = {
     if (not .file_exists("/proc/self/status")) { return -1; } else {};
     var lines: vec[str] = std::strn::lines(std::fs::read_file("/proc/self/status"));
     var[mut] i: int = 0;
@@ -84,6 +42,110 @@ pro read_self_uid(): int = {
     return -1;
 };
 
+pro[exp] tool_runtime_dir(tool: str): str = {
+    var xdg: str = std::os::env("XDG_RUNTIME_DIR");
+    if (.len(xdg) > 0) {
+        return std::path::join(xdg, tool);
+    } else {};
+    var[mut] uid: int = read_self_uid();
+    if (uid < 0) { uid = 0; } else {};
+    return "/tmp/" + tool + "-" + std::fmt::int_to_str(uid);
+};
+
+pro[exp] default_live_sock_dir(): str = {
+    return tool_runtime_dir("term");
+};
+
+pro[exp] default_live_sock_path(pid: int): str = {
+    return std::path::join(default_live_sock_dir(), std::fmt::int_to_str(pid) + ".sock");
+};
+
+fun[exp] live_verbs_list(allow_input: bol): vec[str] = {
+    var[mut] out: vec[str] = {
+        "verbs", "client", "version", "session", "info", "colors", "layout",
+        "title", "text", "user_var", "notify", "state", "reload", "keys", "layer",
+    };
+    if (allow_input) {
+        out.push("send_text");
+        out.push("send_key");
+        out.push("action");
+    } else {};
+    return out;
+};
+
+fun verbs_json(allow_input: bol): str = {
+    var vs: vec[str] = live_verbs_list(allow_input);
+    var[mut] out: str = "[";
+    var[mut] i: int = 0;
+    loop (i < .len(vs)) {
+        if (i > 0) { out = out + ","; } else {};
+        out = out + "\"" + vs[i] + "\"";
+        i = i + 1;
+    };
+    return out + "]";
+};
+
+pro ensure_private_dir(dir: str): bol = {
+    if (.len(dir) == 0) { return false; } else {};
+    if (not .is_dir(dir)) {
+        var mh: int = std::os::spawn("mkdir", { "-p", "-m", "0700", dir });
+        if (mh >= 0) {
+            var _rc: int = std::os::await_child(mh);
+        } else {};
+    } else {};
+    if (not .is_dir(dir)) { return false; } else {};
+    var _ch: int = std::fs::chmod(dir, 448);
+    return true;
+};
+
+pro sweep_stale_sockets(dir: str, skip_path: str): non = {
+    if (not .is_dir(dir)) { return; } else {};
+    var entries: vec[str] = std::strn::lines(std::fs::dir_list(dir));
+    var[mut] i: int = 0;
+    loop (i < .len(entries)) {
+        var name: str = std::strn::trim(entries[i]);
+        if (std::strn::ends_with(name, ".sock")) {
+            var full: str = std::path::join(dir, name);
+            if (full != skip_path) {
+                var probe: int = std::unix::connect(full, std::unix::SOCK_STREAM);
+                if (probe >= 0) {
+                    var _cl: int = std::unix::close(probe);
+                } else {
+                    var _rm: int = .remove_file(full);
+                };
+            } else {};
+        } else {};
+        i = i + 1;
+    };
+    return;
+};
+
+pro[exp] open_live_rpc_server(sock_path: str): LiveRpcServer = {
+    if (.len(sock_path) == 0 or socket_path_too_long(sock_path)) { return empty_live_rpc_server(); } else {};
+    var dir: str = std::path::parent(sock_path);
+    if (.len(dir) > 0 and not ensure_private_dir(dir)) {
+        return empty_live_rpc_server();
+    } else {};
+    if (.len(dir) > 0) {
+        sweep_stale_sockets(dir, sock_path);
+    } else {};
+    if (.file_exists(sock_path)) {
+        var probe: int = std::unix::connect(sock_path, std::unix::SOCK_STREAM);
+        if (probe >= 0) {
+            var _cl: int = std::unix::close(probe);
+            return empty_live_rpc_server();
+        } else {
+            var _rm: int = .remove_file(sock_path);
+        };
+    } else {};
+    var fd: int = std::unix::listen(sock_path, std::unix::SOCK_STREAM, MAX_LIVE_CLIENTS);
+    if (fd < 0) { return empty_live_rpc_server(); } else {};
+    var _nb: int = std::unix::set_nonblock(fd, true);
+    var _ch: int = std::fs::chmod(sock_path, 384);
+    var self_uid: int = read_self_uid();
+    return { listen_fd = fd, sock_path = sock_path, self_uid = self_uid, allow_input = false, clients = {} };
+};
+
 pro[exp] (LiveRpcServer[mut, bor])close(): non = {
     var[mut] i: int = 0;
     loop (i < .len(self.clients)) {
@@ -96,25 +158,90 @@ pro[exp] (LiveRpcServer[mut, bor])close(): non = {
         self.listen_fd = -1;
     } else {};
     if (.len(self.sock_path) > 0) {
-        var _rm: int = std::os::shell("rm -f '" + self.sock_path + "'");
+        var _rm: int = .remove_file(self.sock_path);
+        self.sock_path = "";
     } else {};
     return;
 };
 
 pro[exp] (LiveRpcServer[mut, bor])accept_pending(now_ms: int): non = {
-    if (self.listen_fd < 0 or .len(self.clients) >= MAX_LIVE_CLIENTS) { return; } else {};
-    var cfd: int = std::unix::accept(self.listen_fd);
-    if (cfd < 0) { return; } else {};
-    var cred: vec[int] = std::unix::peer_cred(cfd);
-    if (self.self_uid >= 0 and .len(cred) >= 2 and cred[1] != self.self_uid) {
-        var _cl: int = std::unix::close(cfd);
-        return;
-    } else {};
-    var _nb: int = std::unix::set_nonblock(cfd, true);
-    var[mut] cls: vec[LiveRpcClient] = self.clients;
-    cls.push({ fd = cfd, buf = {}, last_active_ms = now_ms });
-    self.clients = cls;
+    if (self.listen_fd < 0) { return; } else {};
+    var[mut] taken: int = 0;
+    loop (taken < 4) {
+        var cfd: int = std::unix::accept(self.listen_fd);
+        if (cfd < 0) { break; } else {};
+        taken = taken + 1;
+        var cred: vec[int] = std::unix::peer_cred(cfd);
+        if (self.self_uid < 0 or .len(cred) < 2 or cred[1] != self.self_uid) {
+            var _cl: int = std::unix::close(cfd);
+        } else {
+            if (.len(self.clients) >= MAX_LIVE_CLIENTS) {
+                var _cl2: int = std::unix::close(cfd);
+            } else {
+                var _nb: int = std::unix::set_nonblock(cfd, true);
+                var[mut] cls: vec[LiveRpcClient] = self.clients;
+                cls.push({ fd = cfd, buf = {}, out_buf = {}, out_sent = 0, last_active_ms = now_ms });
+                self.clients = cls;
+            };
+        };
+    };
     return;
+};
+
+pro[exp] (LiveRpcServer[mut, bor])reap_idle(now_ms: int): non = {
+    if (.len(self.clients) == 0) { return; } else {};
+    var[mut] kept: vec[LiveRpcClient] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(self.clients)) {
+        var cl: LiveRpcClient = self.clients[i];
+        if (cl.fd < 0 or (now_ms - cl.last_active_ms) > RPC_IDLE_TIMEOUT_MS) {
+            if (cl.fd >= 0) { var _c: int = std::unix::close(cl.fd); } else {};
+        } else {
+            kept.push(cl);
+        };
+        i = i + 1;
+    };
+    self.clients = kept;
+    return;
+};
+
+pro[exp] queue_client_reply(cl[mut, bor]: LiveRpcClient, reply_json: str): bol = {
+    var frame: vec[u8] = encode_frame(reply_json);
+    var rem: int = .len(cl.out_buf) - cl.out_sent;
+    if (rem + .len(frame) > RPC_MAX_RESPONSE_BYTES + 4) { return false; } else {};
+    var[mut] i: int = 0;
+    loop (i < .len(frame)) {
+        cl.out_buf.push(frame[i]);
+        i = i + 1;
+    };
+    return true;
+};
+
+pro[exp] flush_client_out(cl[mut, bor]: LiveRpcClient): bol = {
+    var[mut] failed: bol = false;
+    loop (cl.out_sent < .len(cl.out_buf)) {
+        var[mut] sl: vec[u8] = {};
+        var[mut] i: int = cl.out_sent;
+        loop (i < .len(cl.out_buf)) {
+            sl.push(cl.out_buf[i]);
+            i = i + 1;
+        };
+        var n: int = std::unix::write(cl.fd, sl);
+        if (n > 0) {
+            cl.out_sent = cl.out_sent + n;
+        } else {
+            if (std::os::error_kind() != std::os::ERR_WOULD_BLOCK) {
+                failed = true;
+            } else {};
+            break;
+        };
+    };
+    if (failed) { return false; } else {};
+    if (cl.out_sent >= .len(cl.out_buf)) {
+        cl.out_buf = {};
+        cl.out_sent = 0;
+    } else {};
+    return true;
 };
 
 fun json_bol(b: bol): str = {
@@ -130,8 +257,17 @@ fun unquote_json_scalar(raw: str): str = {
     return s;
 };
 
-// Dispatch one of the 14 safe term.live verbs against the live HostSnapshot & HostTx.
 pro[exp] dispatch_live_verb(req: RpcRequest, snap: tx::HostSnapshot, version_str: str): LiveRpcDispatchOut = {
+    return dispatch_live_verb_ex(req, snap, version_str, "", false);
+};
+
+pro[exp] dispatch_live_verb_ex(
+    req: RpcRequest,
+    snap: tx::HostSnapshot,
+    version_str: str,
+    sock_path: str,
+    allow_input: bol,
+): LiveRpcDispatchOut = {
     var[mut] out_tx: tx::HostTx = tx::new_host_tx();
     if (not req.ok) {
         return { reply_json = wire_err(req.err), tx_out = out_tx };
@@ -139,14 +275,23 @@ pro[exp] dispatch_live_verb(req: RpcRequest, snap: tx::HostSnapshot, version_str
     var c: str = req.call;
 
     if (c == "verbs") {
-        var vs: str = "[\"verbs\",\"client\",\"version\",\"info\",\"colors\",\"layout\",\"title\",\"text\",\"send_text\",\"user_var\",\"notify\",\"state\",\"action\",\"reload\",\"keys\",\"layer\",\"send_key\"]";
-        return { reply_json = wire_ok_single(vs), tx_out = out_tx };
+        return { reply_json = wire_ok_single(verbs_json(allow_input)), tx_out = out_tx };
     } else {};
     if (c == "client") {
         return { reply_json = wire_ok_single("\"" + std::json::escape(term_client_stub_lua()) + "\""), tx_out = out_tx };
     } else {};
     if (c == "version") {
         return { reply_json = wire_ok_single("\"" + std::json::escape(version_str) + "\""), tx_out = out_tx };
+    } else {};
+    if (c == "session") {
+        var sj: str = "{"
+        + "\"id\":" + std::fmt::int_to_str(snap.pid)
+        + ",\"pid\":" + std::fmt::int_to_str(snap.pid)
+        + ",\"title\":\"" + std::json::escape(snap.title) + "\""
+        + ",\"cwd\":\"" + std::json::escape(snap.cwd) + "\""
+        + ",\"socket\":\"" + std::json::escape(sock_path) + "\""
+        + "}";
+        return { reply_json = wire_ok_single(sj), tx_out = out_tx };
     } else {};
     if (c == "info") {
         var j: str = "{"
@@ -176,6 +321,7 @@ pro[exp] dispatch_live_verb(req: RpcRequest, snap: tx::HostSnapshot, version_str
         return { reply_json = wire_ok_single("\"" + std::json::escape(snap.title) + "\""), tx_out = out_tx };
     } else {};
     if (c == "send_text") {
+        if (not allow_input) { return { reply_json = wire_err("send_text is disabled (set term.live.allow_input = true)"), tx_out = out_tx }; } else {};
         if (.len(req.args_json) < 1) { return { reply_json = wire_err("send_text requires text argument"), tx_out = out_tx }; } else {};
         var txt: str = unquote_json_scalar(req.args_json[0]);
         out_tx.push_pty(txt);
@@ -259,7 +405,6 @@ pro[exp] dispatch_live_verb(req: RpcRequest, snap: tx::HostSnapshot, version_str
         if (.len(req.args_json) >= 2) {
             var k: str = unquote_json_scalar(req.args_json[0]);
             var v_s: str = unquote_json_scalar(req.args_json[1]);
-            out_tx.push_screen_cmd("user_var", k, 0, 0, 0, false);
             var[mut] op_u: tx::HostOp = tx::empty_host_op(tx::OP_SCREEN_CMD);
             op_u.key = "user_var";
             op_u.val = k;
@@ -281,6 +426,7 @@ pro[exp] dispatch_live_verb(req: RpcRequest, snap: tx::HostSnapshot, version_str
         return { reply_json = wire_ok_single("true"), tx_out = out_tx };
     } else {};
     if (c == "action") {
+        if (not allow_input) { return { reply_json = wire_err("action is disabled (set term.live.allow_input = true)"), tx_out = out_tx }; } else {};
         if (.len(req.args_json) < 1) { return { reply_json = wire_err("action expects name"), tx_out = out_tx }; } else {};
         var aname: str = unquote_json_scalar(req.args_json[0]);
         var[mut] aarg: str = "";
@@ -296,7 +442,11 @@ pro[exp] dispatch_live_verb(req: RpcRequest, snap: tx::HostSnapshot, version_str
         out_tx.push(rop, tx::DIRTY_NONE);
         return { reply_json = wire_ok_single("true"), tx_out = out_tx };
     } else {};
-    if (c == "keys" or c == "layer" or c == "send_key") {
+    if (c == "send_key") {
+        if (not allow_input) { return { reply_json = wire_err("send_key is disabled (set term.live.allow_input = true)"), tx_out = out_tx }; } else {};
+        return { reply_json = wire_ok_single("true"), tx_out = out_tx };
+    } else {};
+    if (c == "keys" or c == "layer") {
         return { reply_json = wire_ok_single("true"), tx_out = out_tx };
     } else {};
 

@@ -209,6 +209,46 @@ pro[exp] (BridgeEffects[mut, bor])merge(other: BridgeEffects): non = {
     return;
 };
 
+pro sync_rpc_state_to_vm(rt[mut, bor]: config::LuaRuntime, sock_path: str): non = {
+    if (not rt.active) { return; } else {};
+    var reg: int = rt.vm.registry_table;
+    var mod_v: lval::Value = lheap::table_raw_get_cstr([bor]rt.vm, reg, "_TERM_MOD");
+    var[mut] mtid: int = -1;
+    when ([bor]mod_v) { is (lval::Value::Table(t)) { mtid = t; } * {} };
+    if (mtid < 0) { return; } else {};
+    var ssid: int = lheap::intern_str([mut, bor]rt.vm, sock_path);
+    lheap::set_field_str([mut, bor]rt.vm, mtid, "__self_socket", lval::Value::Str(ssid));
+    var lv: lval::Value = lheap::table_raw_get_cstr([bor]rt.vm, mtid, "live");
+    var[mut] ltid: int = -1;
+    when ([bor]lv) { is (lval::Value::Table(t)) { ltid = t; } * {} };
+    if (ltid >= 0) {
+        var lsid: int = lheap::intern_str([mut, bor]rt.vm, sock_path);
+        lheap::set_field_str([mut, bor]rt.vm, ltid, "sock_path", lval::Value::Str(lsid));
+    } else {};
+    return;
+};
+
+fun read_live_bool_opt(rt[bor]: config::LuaRuntime, field: str, fallback: bol): bol = {
+    var[mut] out: bol = fallback;
+    if (not rt.active) { return out; } else {};
+    var reg: int = rt.vm.registry_table;
+    var mod_v: lval::Value = lheap::table_raw_get_cstr([bor]rt.vm, reg, "_TERM_MOD");
+    var[mut] mtid: int = -1;
+    when ([bor]mod_v) { is (lval::Value::Table(t)) { mtid = t; } * {} };
+    if (mtid < 0) { return out; } else {};
+    var lv: lval::Value = lheap::table_raw_get_cstr([bor]rt.vm, mtid, "live");
+    var[mut] ltid: int = -1;
+    when ([bor]lv) { is (lval::Value::Table(t)) { ltid = t; } * {} };
+    if (ltid < 0) { return out; } else {};
+    var fv: lval::Value = lheap::table_raw_get_cstr([bor]rt.vm, ltid, field);
+    when ([bor]fv) { is (lval::Value::Bool(b)) { out = b; } * {} };
+    return out;
+};
+
+pro[exp] default_live_sock_path(pid: int): str = {
+    return lrpc::default_live_sock_path(pid);
+};
+
 pro[exp] init_live_engine(
     rt[mut, bor]: config::LuaRuntime,
     base_cfg: app::Config,
@@ -224,12 +264,14 @@ pro[exp] init_live_engine(
     var[mut] ladj: layout::LayoutAdjust = layout::default_layout_adjust();
     var[mut] rpc_srv: lrpc::LiveRpcServer = lrpc::empty_live_rpc_server();
 
-    if (open_rpc and pid > 0) {
+    var auto_serve: bol = read_live_bool_opt([bor]rt, "auto_serve", true);
+    var allow_input: bol = read_live_bool_opt([bor]rt, "allow_input", false);
+    if (open_rpc and auto_serve and pid > 0) {
         var spath: str = lrpc::default_live_sock_path(pid);
         rpc_srv = lrpc::open_live_rpc_server(spath);
-        var exe_p: str = std::fs::resolve("/proc/self/exe");
-        if (.len(exe_p) > 0) { lrpc::write_tool_descriptor(exe_p); } else {};
     } else {};
+    rpc_srv.allow_input = allow_input;
+    sync_rpc_state_to_vm(rt, rpc_srv.sock_path);
 
     if (rt.active) {
         ladj = lapi::extract_layout_from_vm([bor]rt.vm);
@@ -319,6 +361,8 @@ pro[exp] (LuaLiveEngine[mut, bor])reload_from_vm(
     self.ui_st = lui::new_lua_ui_state();
     self.base_cfg = new_base;
     self.active = rt.active;
+    self.rpc_srv.allow_input = read_live_bool_opt([bor]rt, "allow_input", false);
+    sync_rpc_state_to_vm(rt, self.rpc_srv.sock_path);
     if (rt.active) {
         self.layout_adj = lapi::extract_layout_from_vm([bor]rt.vm);
         lapi::sync_gestures_from_vm([mut, bor]rt.vm, [mut, bor]self.gestures);

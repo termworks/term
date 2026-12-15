@@ -1,82 +1,381 @@
-// Plain-Lua client stub shipped by `term lua-api` and `term.live.client()` (lua-config-api Part 2).
+// Plain-Lua client stub shipped by `term lua-api` and `term.live.client()`.
 
 fun[exp] term_client_stub_lua(): str = {
     return
-    "-- term cross-process Lua client stub (4-byte BE framed JSON over Unix socket or one-shot API)\n" +
-    "local M = {}\n" +
-    "local function pack_u32_be(n)\n" +
-    "  return string.char(math.floor(n/16777216)%256, math.floor(n/65536)%256, math.floor(n/256)%256, n%256)\n" +
-    "end\n" +
-    "local function unpack_u32_be(s)\n" +
-    "  local b1,b2,b3,b4 = s:byte(1,4)\n" +
-    "  return ((b1*256 + b2)*256 + b3)*256 + b4\n" +
-    "end\n" +
-    "local function jesc(s)\n" +
-    "  return s:gsub('\\\\','\\\\\\\\'):gsub('\"','\\\\\"'):gsub('\\n','\\\\n'):gsub('\\r','\\\\r'):gsub('\\t','\\\\t')\n" +
-    "end\n" +
-    "local function jenc(v)\n" +
-    "  local t = type(v)\n" +
-    "  if v == nil then return 'null'\n" +
-    "  elseif t == 'boolean' then return v and 'true' or 'false'\n" +
-    "  elseif t == 'number' then return tostring(v)\n" +
-    "  elseif t == 'string' then return '\"' .. jesc(v) .. '\"'\n" +
-    "  elseif t == 'table' then\n" +
-    "    local is_arr = (#v > 0)\n" +
-    "    local out = {}\n" +
-    "    if is_arr then\n" +
-    "      for i = 1, #v do out[#out+1] = jenc(v[i]) end\n" +
-    "      return '[' .. table.concat(out, ',') .. ']'\n" +
-    "    else\n" +
-    "      for k, val in pairs(v) do out[#out+1] = '\"' .. jesc(tostring(k)) .. '\":' .. jenc(val) end\n" +
-    "      return '{' .. table.concat(out, ',') .. '}'\n" +
+    "-- term's client library: plain-Lua cross-process client for a running term.\n" +
+    "-- Usage:\n" +
+    "--   local src  = io.popen('term lua-api'):read('a')\n" +
+    "--   local term = load(src)(my_transport)\n" +
+    "--   local t    = term.connect()\n" +
+    "--   print(t.info().title)\n" +
+    "\n" +
+    "local transport = ...\n" +
+    "\n" +
+    "local HOSTS = { 'term', 'oslo', 'hexe', 'magi', 'trek', 'knot' }\n" +
+    "local MAX_FRAME = 4 * 1024 * 1024\n" +
+    "\n" +
+    "local function host_uid()\n" +
+    "  for _, name in ipairs(HOSTS) do\n" +
+    "    local h = _G[name]\n" +
+    "    if type(h) == 'table' and h.uid ~= nil then\n" +
+    "      local u = type(h.uid) == 'function' and h.uid() or h.uid\n" +
+    "      if u ~= nil then return tostring(u) end\n" +
     "    end\n" +
     "  end\n" +
-    "  return 'null'\n" +
+    "  return os.getenv('UID') or '0'\n" +
     "end\n" +
-    "local function recv_exact(h, n)\n" +
-    "  local buf = ''\n" +
-    "  while #buf < n do\n" +
-    "    local c, err = h:recv(n - #buf)\n" +
-    "    if not c then return nil, err end\n" +
-    "    buf = buf .. c\n" +
+    "\n" +
+    "if not transport then\n" +
+    "  for _, name in ipairs(HOSTS) do\n" +
+    "    local h = _G[name]\n" +
+    "    if type(h) == 'table' and h.stream then transport = h.stream; break end\n" +
     "  end\n" +
-    "  return buf\n" +
+    "  transport = transport or _G.__stream\n" +
     "end\n" +
-    "local function resolve_sock(where)\n" +
-    "  if type(where) == 'table' and where.path then return where.path end\n" +
-    "  if type(where) == 'string' and where:sub(1,1) == '/' then return where end\n" +
-    "  local xdg = os.getenv('XDG_RUNTIME_DIR') or '/tmp'\n" +
-    "  if type(where) == 'string' and #where > 0 then return xdg .. '/term/' .. where .. '.sock' end\n" +
-    "  local env = os.getenv('TERM_LIVE_SOCK') or os.getenv('TERM_LISTEN_ON')\n" +
-    "  if env and #env > 0 then return (env:gsub('^unix:', '')) end\n" +
-    "  return xdg .. '/term/default.sock'\n" +
+    "\n" +
+    "local M = { _NAME = 'term', _VERSION = 1 }\n" +
+    "\n" +
+    "local ESCAPES = {\n" +
+    "  ['\"'] = '\\\\\"', ['\\\\'] = '\\\\\\\\', ['\\b'] = '\\\\b',\n" +
+    "  ['\\f'] = '\\\\f', ['\\n'] = '\\\\n', ['\\r'] = '\\\\r', ['\\t'] = '\\\\t',\n" +
+    "}\n" +
+    "\n" +
+    "local function quote(s)\n" +
+    "  return '\"' .. s:gsub('[%c\"\\\\]', function(c)\n" +
+    "    return ESCAPES[c] or string.format('\\\\u%04x', c:byte())\n" +
+    "  end) .. '\"'\n" +
     "end\n" +
-    "local VERBS = { 'verbs','client','version','info','colors','layout','title','text','send_text','user_var','notify','state','action','reload' }\n" +
+    "\n" +
+    "local function is_list(t)\n" +
+    "  local n = 0\n" +
+    "  for _ in pairs(t) do n = n + 1 end\n" +
+    "  return n == #t\n" +
+    "end\n" +
+    "\n" +
+    "local encode\n" +
+    "function encode(v, depth)\n" +
+    "  depth = (depth or 0) + 1\n" +
+    "  if depth > 24 then error('term: value nested too deeply to send', 0) end\n" +
+    "  local kind = type(v)\n" +
+    "  if v == nil then return 'null' end\n" +
+    "  if kind == 'boolean' then return tostring(v) end\n" +
+    "  if kind == 'string' then return quote(v) end\n" +
+    "  if kind == 'number' then\n" +
+    "    if v ~= v or v == math.huge or v == -math.huge then\n" +
+    "      error('term: ' .. tostring(v) .. ' cannot be sent', 0)\n" +
+    "    end\n" +
+    "    return (math.type and math.type(v) == 'integer') and string.format('%d', v) or tostring(v)\n" +
+    "  end\n" +
+    "  if kind ~= 'table' then error('term: cannot send a ' .. kind, 0) end\n" +
+    "  local out = {}\n" +
+    "  if is_list(v) then\n" +
+    "    for i = 1, #v do out[#out + 1] = encode(v[i], depth) end\n" +
+    "    return '[' .. table.concat(out, ',') .. ']'\n" +
+    "  end\n" +
+    "  for k, val in pairs(v) do\n" +
+    "    out[#out + 1] = quote(tostring(k)) .. ':' .. encode(val, depth)\n" +
+    "  end\n" +
+    "  return '{' .. table.concat(out, ',') .. '}'\n" +
+    "end\n" +
+    "\n" +
+    "local function decode(s)\n" +
+    "  local at = 1\n" +
+    "  local function fail(why) error('term: bad reply at ' .. at .. ': ' .. why, 0) end\n" +
+    "  local function skip() at = s:find('[^ \\t\\r\\n]', at) or (#s + 1) end\n" +
+    "  local function literal(word, val)\n" +
+    "    if s:sub(at, at + #word - 1) ~= word then return nil, false end\n" +
+    "    at = at + #word\n" +
+    "    return val, true\n" +
+    "  end\n" +
+    "  local value\n" +
+    "  local function str()\n" +
+    "    at = at + 1\n" +
+    "    local out = {}\n" +
+    "    while true do\n" +
+    "      local c = s:sub(at, at)\n" +
+    "      if c == '' then fail('unterminated string') end\n" +
+    "      if c == '\"' then at = at + 1; return table.concat(out) end\n" +
+    "      if c == '\\\\' then\n" +
+    "        local e = s:sub(at + 1, at + 1)\n" +
+    "        at = at + 2\n" +
+    "        if e == 'n' then out[#out + 1] = '\\n'\n" +
+    "        elseif e == 't' then out[#out + 1] = '\\t'\n" +
+    "        elseif e == 'r' then out[#out + 1] = '\\r'\n" +
+    "        elseif e == 'b' then out[#out + 1] = '\\b'\n" +
+    "        elseif e == 'f' then out[#out + 1] = '\\f'\n" +
+    "        elseif e == 'u' then\n" +
+    "          local hex = s:sub(at, at + 3)\n" +
+    "          at = at + 4\n" +
+    "          local code = tonumber(hex, 16) or fail('bad \\\\u')\n" +
+    "          out[#out + 1] = (code < 256) and string.char(code) or (utf8 and utf8.char(code) or '?')\n" +
+    "        else out[#out + 1] = e end\n" +
+    "      else\n" +
+    "        out[#out + 1] = c\n" +
+    "        at = at + 1\n" +
+    "      end\n" +
+    "    end\n" +
+    "  end\n" +
+    "  function value()\n" +
+    "    skip()\n" +
+    "    local c = s:sub(at, at)\n" +
+    "    if c == '\"' then return str() end\n" +
+    "    if c == '{' then\n" +
+    "      at = at + 1\n" +
+    "      local out = {}\n" +
+    "      skip()\n" +
+    "      if s:sub(at, at) == '}' then at = at + 1; return out end\n" +
+    "      while true do\n" +
+    "        skip()\n" +
+    "        if s:sub(at, at) ~= '\"' then fail('wanted a key') end\n" +
+    "        local k = str()\n" +
+    "        skip()\n" +
+    "        if s:sub(at, at) ~= ':' then fail('wanted :') end\n" +
+    "        at = at + 1\n" +
+    "        out[k] = value()\n" +
+    "        skip()\n" +
+    "        local sep = s:sub(at, at)\n" +
+    "        at = at + 1\n" +
+    "        if sep == '}' then return out end\n" +
+    "        if sep ~= ',' then fail('wanted , or }') end\n" +
+    "      end\n" +
+    "    end\n" +
+    "    if c == '[' then\n" +
+    "      at = at + 1\n" +
+    "      local out = {}\n" +
+    "      skip()\n" +
+    "      if s:sub(at, at) == ']' then at = at + 1; return out end\n" +
+    "      while true do\n" +
+    "        out[#out + 1] = value()\n" +
+    "        skip()\n" +
+    "        local sep = s:sub(at, at)\n" +
+    "        at = at + 1\n" +
+    "        if sep == ']' then return out end\n" +
+    "        if sep ~= ',' then fail('wanted , or ]') end\n" +
+    "      end\n" +
+    "    end\n" +
+    "    local got, found = literal('true', true)\n" +
+    "    if found then return got end\n" +
+    "    got, found = literal('false', false)\n" +
+    "    if found then return got end\n" +
+    "    got, found = literal('null', nil)\n" +
+    "    if found then return got end\n" +
+    "    local number = s:match('^-?%d+%.?%d*[eE]?[-+]?%d*', at)\n" +
+    "    if number and #number > 0 then\n" +
+    "      at = at + #number\n" +
+    "      return tonumber(number) or fail('bad number')\n" +
+    "    end\n" +
+    "    fail('unexpected ' .. (c == '' and 'end of reply' or c))\n" +
+    "  end\n" +
+    "  return value()\n" +
+    "end\n" +
+    "\n" +
+    "local function frame(body)\n" +
+    "  local n = #body\n" +
+    "  return string.char(\n" +
+    "    math.floor(n / 16777216) % 256,\n" +
+    "    math.floor(n / 65536) % 256,\n" +
+    "    math.floor(n / 256) % 256,\n" +
+    "    n % 256\n" +
+    "  ) .. body\n" +
+    "end\n" +
+    "\n" +
+    "local function be32(s)\n" +
+    "  return s:byte(1) * 16777216 + s:byte(2) * 65536 + s:byte(3) * 256 + s:byte(4)\n" +
+    "end\n" +
+    "\n" +
+    "local function exactly(handle, n)\n" +
+    "  local parts, have = {}, 0\n" +
+    "  while have < n do\n" +
+    "    local chunk, why = handle:recv(n - have)\n" +
+    "    if not chunk then return nil, why end\n" +
+    "    if #chunk == 0 then return nil, 'term closed the connection' end\n" +
+    "    parts[#parts + 1] = chunk\n" +
+    "    have = have + #chunk\n" +
+    "  end\n" +
+    "  return table.concat(parts)\n" +
+    "end\n" +
+    "\n" +
+    "local Session = {}\n" +
+    "Session.__index = Session\n" +
+    "\n" +
+    "function Session:call(name, ...)\n" +
+    "  if not self.handle then return nil, 'this connection is closed' end\n" +
+    "  local request = encode({ call = name, args = { ... } })\n" +
+    "  local sent, why = self.handle:send(frame(request))\n" +
+    "  if not sent then return nil, why end\n" +
+    "  local head, gone = exactly(self.handle, 4)\n" +
+    "  if not head then return nil, gone end\n" +
+    "  local len = be32(head)\n" +
+    "  if len > MAX_FRAME then return nil, 'reply frame exceeds 4 MiB' end\n" +
+    "  local body, cut = exactly(self.handle, len)\n" +
+    "  if not body then return nil, cut end\n" +
+    "  local ok_dec, reply = pcall(decode, body)\n" +
+    "  if not ok_dec or type(reply) ~= 'table' then return nil, tostring(reply) end\n" +
+    "  if not reply.ok then return nil, reply.error or 'term refused the call' end\n" +
+    "  local vals = reply.result or {}\n" +
+    "  return table.unpack(vals, 1, reply.n or #vals)\n" +
+    "end\n" +
+    "\n" +
+    "function Session:close()\n" +
+    "  if self.handle then\n" +
+    "    self.handle:close()\n" +
+    "    self.handle = nil\n" +
+    "  end\n" +
+    "  return true\n" +
+    "end\n" +
+    "\n" +
+    "local SURFACE = {\n" +
+    "  'verbs', 'client', 'version', 'session', 'info', 'colors', 'layout',\n" +
+    "  'title', 'text', 'user_var', 'notify', 'state', 'reload', 'keys', 'layer',\n" +
+    "  'send_text', 'send_key', 'action',\n" +
+    "}\n" +
+    "\n" +
+    "local function attach(session)\n" +
+    "  for _, path in ipairs(SURFACE) do\n" +
+    "    session[path] = function(...) return session:call(path, ...) end\n" +
+    "  end\n" +
+    "  return session\n" +
+    "end\n" +
+    "\n" +
+    "local function tool_dir(tool)\n" +
+    "  local runtime = os.getenv('XDG_RUNTIME_DIR')\n" +
+    "  if runtime and runtime ~= '' then return runtime .. '/' .. tool end\n" +
+    "  return '/tmp/' .. tool .. '-' .. host_uid()\n" +
+    "end\n" +
+    "\n" +
+    "local function find(where)\n" +
+    "  if type(where) == 'table' and where.path then return { { path = where.path } } end\n" +
+    "  local named = type(where) == 'string' and where or nil\n" +
+    "  if named and named:sub(1, 1) == '/' then return { { path = named } } end\n" +
+    "\n" +
+    "  local env = os.getenv('TERM_LIVE_SOCK')\n" +
+    "  if not named and env and env ~= '' then return { { path = env } } end\n" +
+    "\n" +
+    "  local dir = tool_dir('term')\n" +
+    "  if named and named ~= '' then return { { path = dir .. '/' .. named .. '.sock' } } end\n" +
+    "\n" +
+    "  local host\n" +
+    "  for _, name in ipairs(HOSTS) do\n" +
+    "    local candidate = _G[name]\n" +
+    "    if type(candidate) == 'table' and candidate.fs and candidate.fs.ls then host = candidate; break end\n" +
+    "  end\n" +
+    "  if host then\n" +
+    "    local found = {}\n" +
+    "    for _, entry in ipairs(host.fs.ls(dir) or {}) do\n" +
+    "      local ename = type(entry) == 'table' and entry.name or entry\n" +
+    "      local emtime = type(entry) == 'table' and (entry.mtime or 0) or 0\n" +
+    "      if type(ename) == 'string' and ename:sub(-5) == '.sock' then\n" +
+    "        found[#found + 1] = { path = dir .. '/' .. ename, when = emtime }\n" +
+    "      end\n" +
+    "    end\n" +
+    "    table.sort(found, function(a, b) return a.when > b.when end)\n" +
+    "    return found\n" +
+    "  end\n" +
+    "\n" +
+    "  local ok, found = pcall(function()\n" +
+    "    local ls = io.popen(\"ls -t '\" .. dir .. \"'/*.sock 2>/dev/null\")\n" +
+    "    if not ls then return nil end\n" +
+    "    local out = {}\n" +
+    "    for line in ls:lines() do out[#out + 1] = { path = line } end\n" +
+    "    ls:close()\n" +
+    "    return out\n" +
+    "  end)\n" +
+    "  return ok and found or {}\n" +
+    "end\n" +
+    "\n" +
     "function M.connect(where)\n" +
-    "  assert(__stream and __stream.connect, 'term client requires __stream.connect native')\n" +
-    "  local h, err = __stream.connect(resolve_sock(where))\n" +
-    "  if not h then return nil, err end\n" +
-    "  local S = { _h = h }\n" +
-    "  function S:close() if self._h then self._h:close(); self._h = nil end end\n" +
-    "  function S:call(verb, ...)\n" +
-    "    local body = '{\"call\":' .. jenc(verb) .. ',\"args\":' .. jenc({...}) .. '}'\n" +
-    "    local ok, werr = self._h:send(pack_u32_be(#body) .. body)\n" +
-    "    if not ok then return nil, werr end\n" +
-    "    local hdr, herr = recv_exact(self._h, 4)\n" +
-    "    if not hdr then return nil, herr end\n" +
-    "    local rbody, rerr = recv_exact(self._h, unpack_u32_be(hdr))\n" +
-    "    if not rbody then return nil, rerr end\n" +
-    "    return rbody\n" +
+    "  if not transport then\n" +
+    "    return nil, 'no transport: pass one to the chunk, as load(src)(term.stream)'\n" +
     "  end\n" +
-    "  for _, v in ipairs(VERBS) do S[v] = function(...) return S:call(v, ...) end end\n" +
-    "  return S\n" +
+    "  local candidates = find(where)\n" +
+    "  if not candidates or #candidates == 0 then\n" +
+    "    return nil, 'no term socket found'\n" +
+    "  end\n" +
+    "  local self_sock = _G.term and _G.term.__self_socket\n" +
+    "  local timeout = type(where) == 'table' and where.timeout_ms or nil\n" +
+    "  local last\n" +
+    "  for _, candidate in ipairs(candidates) do\n" +
+    "    if self_sock and self_sock ~= '' and candidate.path == self_sock then\n" +
+    "      last = 'refusing to connect to own socket'\n" +
+    "    else\n" +
+    "      local handle, why = transport.connect(candidate.path, timeout)\n" +
+    "      if handle then\n" +
+    "        return attach(setmetatable({ handle = handle, path = candidate.path }, Session))\n" +
+    "      end\n" +
+    "      last = why\n" +
+    "    end\n" +
+    "  end\n" +
+    "  return nil, last or 'nothing was listening'\n" +
     "end\n" +
+    "\n" +
+    "local function host_run()\n" +
+    "  for _, name in ipairs(HOSTS) do\n" +
+    "    local h = _G[name]\n" +
+    "    if type(h) == 'table' and type(h.run) == 'function' then return h.run end\n" +
+    "  end\n" +
+    "  return nil\n" +
+    "end\n" +
+    "\n" +
+    "local function descriptor(tool)\n" +
+    "  if type(tool) ~= 'string' or tool == '' or tool:find('[^%w._-]') then return nil end\n" +
+    "  local host, path = nil, tool_dir(tool) .. '/' .. tool .. '.tool'\n" +
+    "  for _, name in ipairs(HOSTS) do\n" +
+    "    local h = _G[name]\n" +
+    "    if type(h) == 'table' and h.fs and h.fs.read then host = h; break end\n" +
+    "  end\n" +
+    "  if not host then return nil end\n" +
+    "  local body = host.fs.read(path)\n" +
+    "  if not body then return nil end\n" +
+    "  local ok, d = pcall(decode, body)\n" +
+    "  if not ok or type(d) ~= 'table' or type(d.exec) ~= 'string' then return nil end\n" +
+    "  return d\n" +
+    "end\n" +
+    "\n" +
     "function M.fetch(where, verb, ...)\n" +
-    "  local s, err = M.connect(where)\n" +
-    "  if not s then return nil, err end\n" +
-    "  local r, rerr = s:call(verb, ...)\n" +
-    "  s:close()\n" +
-    "  return r, rerr\n" +
+    "  if type(verb) ~= 'string' then return nil, 'fetch needs a verb' end\n" +
+    "  local asked = type(where) == 'table' and where.tool or nil\n" +
+    "  local session = (asked == nil or asked == M._NAME) and M.connect(where) or nil\n" +
+    "  if session then\n" +
+    "    local out = table.pack(session:call(verb, ...))\n" +
+    "    session:close()\n" +
+    "    return table.unpack(out, 1, out.n)\n" +
+    "  end\n" +
+    "  local tool = asked or (type(where) == 'string' and where or M._NAME)\n" +
+    "  local d = descriptor(tool)\n" +
+    "  if not d then\n" +
+    "    return nil, \"nothing is listening for '\" .. tostring(tool) .. \"', and it left no .tool descriptor\"\n" +
+    "  end\n" +
+    "  local exec = host_run()\n" +
+    "  if not exec then\n" +
+    "    return nil, \"'\" .. tool .. \"' has no socket and this host lends no synchronous runner\"\n" +
+    "  end\n" +
+    "  local argv = { d.exec }\n" +
+    "  for _, a in ipairs(d.args or {}) do argv[#argv + 1] = a end\n" +
+    "  argv[#argv + 1] = verb\n" +
+    "  for i = 1, select('#', ...) do argv[#argv + 1] = encode((select(i, ...))) end\n" +
+    "  local quoted = {}\n" +
+    "  for i, a in ipairs(argv) do quoted[i] = \"'\" .. tostring(a):gsub(\"'\", \"'\\\\''\") .. \"'\" end\n" +
+    "  local r = exec(table.concat(quoted, ' '), { timeout_ms = (type(where) == 'table' and where.timeout_ms) or 5000 })\n" +
+    "  if not r or not r.ok then\n" +
+    "    return nil, \"'\" .. tool .. \"' failed\"\n" +
+    "  end\n" +
+    "  local ok_dec, reply = pcall(decode, r.stdout or '')\n" +
+    "  if not ok_dec or type(reply) ~= 'table' then return nil, tostring(reply) end\n" +
+    "  if not reply.ok then return nil, reply.error or 'the tool refused the call' end\n" +
+    "  local vals = reply.result or {}\n" +
+    "  return table.unpack(vals, 1, reply.n or #vals)\n" +
     "end\n" +
+    "\n" +
+    "function M.where(id)\n" +
+    "  local candidates = find(id)\n" +
+    "  return candidates and candidates[1] and candidates[1].path\n" +
+    "end\n" +
+    "\n" +
+    "function M.sockets(id)\n" +
+    "  local out = {}\n" +
+    "  for _, c in ipairs(find(id) or {}) do out[#out + 1] = c.path end\n" +
+    "  return out\n" +
+    "end\n" +
+    "\n" +
     "return M\n";
 };

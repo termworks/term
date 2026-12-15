@@ -203,11 +203,24 @@ pro call_term_native(
         return lstd::ret_one(v, tid, ret_dest, lval::Value::Str(sid));
     } else {};
     if (tag == TERM_LIVE_VERBS) {
-        var vt: int = lheap::table_new(v, 14, 0);
-        var vs: vec[str] = {
-            "verbs", "client", "version", "info", "colors", "layout", "title",
-            "text", "send_text", "user_var", "notify", "state", "action", "reload",
-        };
+        var[mut] allow_in: bol = false;
+        var reg: int = v.registry_table;
+        var mod_v: lval::Value = lheap::table_raw_get_cstr([bor]v, reg, "_TERM_MOD");
+        var[mut] mtid: int = -1;
+        when ([bor]mod_v) { is (lval::Value::Table(t)) { mtid = t; } * {} };
+        if (mtid >= 0) {
+            var lv: lval::Value = lheap::table_raw_get_cstr([bor]v, mtid, "live");
+            var[mut] ltid: int = -1;
+            when ([bor]lv) { is (lval::Value::Table(t)) { ltid = t; } * {} };
+            if (ltid >= 0) {
+                var av: lval::Value = lheap::table_raw_get_cstr([bor]v, ltid, "allow_input");
+                var[mut] b_tmp: bol = false;
+                when ([bor]av) { is (lval::Value::Bool(b)) { b_tmp = b; } * {} };
+                allow_in = b_tmp;
+            } else {};
+        } else {};
+        var vs: vec[str] = lrpc::live_verbs_list(allow_in);
+        var vt: int = lheap::table_new(v, .len(vs), 0);
         var[mut] vi: int = 0;
         loop (vi < .len(vs)) {
             var sid: int = lheap::intern_str(v, vs[vi]);
@@ -313,13 +326,20 @@ pro init_term_vm(config_dir: str, rtp[bor]: vec[str]): lheap::Vm = {
     var _r6: int = lheap::register_native([mut, bor]v, on_tid, "color_scheme", NK_TERM, TERM_ON_COLOR_SCHEME);
     var _r7: int = lheap::register_native([mut, bor]v, on_tid, "close", NK_TERM, TERM_ON_CLOSE);
 
-    // Host metadata for config probing.
+    // Host metadata for config probing and sibling discovery.
     set_str_field([mut, bor]v, mod_tid, "version", app::VERSION);
     set_str_field([mut, bor]v, mod_tid, "config_dir", config_dir);
-    var live_tid: int = set_sub_table([mut, bor]v, mod_tid, "live", 0, 4);
+    var self_uid: int = lrpc::read_self_uid();
+    if (self_uid >= 0) {
+        lheap::set_field_str([mut, bor]v, mod_tid, "uid", lval::Value::Int(self_uid));
+    } else {};
+    set_str_field([mut, bor]v, mod_tid, "__self_socket", "");
+    var live_tid: int = set_sub_table([mut, bor]v, mod_tid, "live", 0, 10);
     var _lc: int = lheap::register_native([mut, bor]v, live_tid, "client", NK_TERM, TERM_LIVE_CLIENT);
     var _lv: int = lheap::register_native([mut, bor]v, live_tid, "verbs", NK_TERM, TERM_LIVE_VERBS);
     set_str_field([mut, bor]v, live_tid, "sock_path", "");
+    lheap::set_field_str([mut, bor]v, live_tid, "auto_serve", lval::Value::Bool(true));
+    lheap::set_field_str([mut, bor]v, live_tid, "allow_input", lval::Value::Bool(false));
     var rtp_tid: int = set_sub_table([mut, bor]v, mod_tid, "runtimepath", .len(rtp), 0);
     var[mut] pkg_path: str = "";
     var[mut] ri: int = 0;
@@ -347,8 +367,9 @@ pro init_term_vm(config_dir: str, rtp[bor]: vec[str]): lheap::Vm = {
     var _rf: int = set_sub_table([mut, bor]v, reg, "_TERM_REQUIRED_FILES", 8, 0);
     lheap::set_field_str([mut, bor]v, reg, "_TERM_KEYS_CLEARED", lval::Value::Bool(false));
 
-    // Park `term` in package.loaded, set package.path from runtimepath, and install source-only searcher.
+    // Expose `term` as a global and in package.loaded, set package.path, and install source-only searcher.
     var g_id: int = v.globals_table;
+    lheap::set_field_str([mut, bor]v, g_id, "term", lval::Value::Table(mod_tid));
     var pkg_v: lval::Value = lheap::table_raw_get_cstr([bor]v, g_id, "package");
     when ([bor]pkg_v) {
         is (lval::Value::Table(pt)) {
@@ -372,8 +393,8 @@ pro init_term_vm(config_dir: str, rtp[bor]: vec[str]): lheap::Vm = {
         }
         * {}
     };
-    // Mount cross-process __stream socket native and dynamic reactive live APIs.
-    lrpc::mount_stream_native([mut, bor]v);
+    // Mount cross-process term.stream / __stream socket native and dynamic reactive live APIs.
+    lrpc::mount_stream_native([mut, bor]v, mod_tid);
     lapi::mount_live_api([mut, bor]v, mod_tid);
     return v;
 };

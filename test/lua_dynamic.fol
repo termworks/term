@@ -528,5 +528,114 @@ pro[] run_lua_dynamic_tests(): int = {
         w14 == "\"zen\"" and r14 == "\"zen\"" and obs14 == "\"zen\"" and std::strn::contains(txt14, "line_alpha") and std::strn::contains(txt14, "line_beta")
     );
 
+    // 15. Binary-clean term.stream send/recv (>128B frame header + high bytes + NUL) & stream.path.
+    var sock15: str = "/tmp/term-test-stream-bin.sock";
+    var _rm15a: int = test_rm_rf(sock15);
+    var lfd15: int = std::unix::listen(sock15, std::unix::SOCK_STREAM, 4);
+    var[mut] bin_ok: bol = false;
+    var[mut] path_ok: bol = false;
+    if (lfd15 >= 0) {
+        var _nb15: int = std::unix::set_nonblock(lfd15, true);
+        var bin_src: str =
+        "local h, err = term.stream.connect('" + sock15 + "', 2000)\n" +
+        "assert(h, tostring(err))\n" +
+        "local payload = string.char(0, 0, 1, 130, 0, 128, 255, 1) .. string.rep('A', 380)\n" +
+        "local n = assert(h:send(payload))\n" +
+        "term.state.sent_n = n\n" +
+        "term.state.stream_p = term.stream.path('oslo', 'sess1')\n" +
+        "h:close()\n";
+        var[mut] sr15: config::SessionLoadResult = config::apply_lua_session(app::default_config(), bin_src, "init.lua", "/home/u", true);
+        var afd15: int = std::unix::accept(lfd15);
+        if (afd15 >= 0) {
+            var got15: vec[u8] = std::unix::read(afd15, 1024);
+            if (.len(got15) == 388) {
+                var g2: int = .widen(got15[2]);
+                var g3: int = .widen(got15[3]);
+                var g4: int = .widen(got15[4]);
+                var g5: int = .widen(got15[5]);
+                var g6: int = .widen(got15[6]);
+                bin_ok = (not sr15.load.had_errors) and g2 == 1 and g3 == 130 and g4 == 0 and g5 == 128 and g6 == 255;
+            } else {};
+            var _cl15a: int = std::unix::close(afd15);
+        } else {};
+        var sp15: str = lapi::rpc_handle_state([mut, bor]sr15.rt.vm, "stream_p", false, "");
+        path_ok = std::strn::contains(sp15, "oslo/sess1.sock") and (not std::strn::contains(sp15, "/onix/"));
+        var _cl15l: int = std::unix::close(lfd15);
+    } else {};
+    var _rm15b: int = test_rm_rf(sock15);
+    bad = bad + expect_true(
+        "Dynamic Lua 15: term.stream preserves 8-bit binary bytes (>=0x80, NUL) and stream.path uses unified tool dir",
+        bin_ok and path_ok
+    );
+
+    // 16. Hardened LiveRpcServer: fail-closed limits, gated send_text, session verb, idle reaping, and path check.
+    var sock16: str = "/tmp/term-test-rpc-harden.sock";
+    var _rm16a: int = test_rm_rf(sock16);
+    var[mut] srv16: lrpc::LiveRpcServer = lrpc::open_live_rpc_server(sock16);
+    var snap16: ltx::HostSnapshot = {
+        pid = 4242, now_ms = 1000, listen_on = "", cols = 120, rows = 40, fb_w = 1200, fb_h = 800,
+        cell_w = 10, cell_h = 20, scale_120 = 120, dpi = 96, focused = true, fullscreen = false,
+        maximized = false, opacity = 100, in_alt_screen = false, at_prompt = true, color_scheme = 1,
+        title = "harden-win", cwd = "/tmp", cursor_col = 0, cursor_row = 0, cursor_abs_row = 0,
+        cursor_visible = true, cursor_shape = 0, sb_rows = 0, sb_cap = 1000, view_offset = 0,
+        extra_cursors = 0, clipboard_text = "", primary_text = "", selection_active = false,
+        selection_text = "", mode_bracketed_paste = false, mode_focus_events = false, mode_mouse = 0,
+        mode_kitty_kbd = 0, mode_sync_output = false, mode_paste_5522 = false,
+        proc = proc::empty_proc_snapshot(), layout = layout::default_layout_adjust(),
+    };
+    var rq_sess: lrpc::RpcRequest = lrpc::parse_rpc_request("{\"call\":\"session\",\"args\":[]}");
+    var dp_sess: lrpc::LiveRpcDispatchOut = lrpc::dispatch_live_verb_ex(rq_sess, snap16, app::VERSION, sock16, false);
+    var rq_stxt: lrpc::RpcRequest = lrpc::parse_rpc_request("{\"call\":\"send_text\",\"args\":[\"hi\"]}");
+    var dp_deny: lrpc::LiveRpcDispatchOut = lrpc::dispatch_live_verb_ex(rq_stxt, snap16, app::VERSION, sock16, false);
+    var dp_allow: lrpc::LiveRpcDispatchOut = lrpc::dispatch_live_verb_ex(rq_stxt, snap16, app::VERSION, sock16, true);
+    var cfd16: int = std::unix::connect(sock16, std::unix::SOCK_STREAM);
+    srv16.accept_pending(1000);
+    var accepted16: bol = .len(srv16.clients) == 1;
+    srv16.reap_idle(32000);
+    var reaped16: bol = .len(srv16.clients) == 0;
+    if (cfd16 >= 0) { var _cl16c: int = std::unix::close(cfd16); } else {};
+    srv16.close();
+    var _rm16b: int = test_rm_rf(sock16);
+    var long_p: str = "/tmp/" + "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+    var def_p16: str = lrpc::default_live_sock_path(4242);
+    bad = bad + expect_true(
+        "Dynamic Lua 16: session verb, allow_input gate, 30s idle reaper, <108 path check, and unified socket path",
+        std::strn::contains(dp_sess.reply_json, "\"id\":4242")
+        and std::strn::contains(dp_sess.reply_json, sock16)
+        and std::strn::contains(dp_deny.reply_json, "\"ok\":false")
+        and std::strn::contains(dp_allow.reply_json, "\"ok\":true")
+        and accepted16 and reaped16
+        and lrpc::socket_path_too_long(long_p)
+        and std::strn::contains(def_p16, "/term/4242.sock")
+        and (not std::strn::contains(def_p16, "/onix/"))
+    );
+
+    // 17. Host primitives (_G.term, term.uid, term.fs.ls records, binary term.fs.read, self-socket guard, stub load).
+    var dir17: str = "/tmp/term-test-fs17";
+    var _rm17a: int = test_rm_rf(dir17);
+    var _mk17: int = std::os::shell("mkdir -p " + dir17);
+    var _wf17: int = std::fs::write_atomic(dir17 + "/alpha.sock", "ok");
+    var prim_src: str =
+    "local req_t = require('term')\n" +
+    "assert(_G.term == req_t, '_G.term global mismatch')\n" +
+    "assert(type(term.uid) == 'number' and term.uid >= 0, 'term.uid missing')\n" +
+    "local entries = term.fs.ls('" + dir17 + "')\n" +
+    "assert(type(entries) == 'table' and #entries == 1, 'fs.ls count')\n" +
+    "assert(entries[1].name == 'alpha.sock' and type(entries[1].mtime) == 'number' and entries[1].is_dir == false, 'fs.ls record')\n" +
+    "local stub_src = term.live.client()\n" +
+    "local mod = assert(load(stub_src))(term.stream)\n" +
+    "assert(mod._NAME == 'term' and mod._VERSION == 1, 'stub metadata')\n" +
+    "term.__self_socket = '/tmp/self-guard.sock'\n" +
+    "local s, why = mod.connect({ path = '/tmp/self-guard.sock' })\n" +
+    "assert(s == nil and tostring(why):find('own socket'), 'self-socket guard failed: ' .. tostring(why))\n" +
+    "term.state.prim_ok = true\n";
+    var[mut] sr17: config::SessionLoadResult = config::apply_lua_session(app::default_config(), prim_src, "init.lua", "/home/u", true);
+    var pok17: str = lapi::rpc_handle_state([mut, bor]sr17.rt.vm, "prim_ok", false, "");
+    var _rm17b: int = test_rm_rf(dir17);
+    bad = bad + expect_true(
+        "Dynamic Lua 17: _G.term global, term.uid, term.fs.ls records, plain-Lua stub load(src)(term.stream), and self-socket guard",
+        (not sr17.load.had_errors) and pok17 == "true"
+    );
+
     return bad;
 };

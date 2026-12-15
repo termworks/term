@@ -13,6 +13,26 @@ fun[exp] (LuaLiveEngine[bor])poll_fds(): vec[int] = {
     return out;
 };
 
+fun[exp] (LuaLiveEngine[bor])poll_events(): vec[int] = {
+    var[mut] out: vec[int] = {};
+    if (self.wreg.ino_fd >= 0) { out.push(std::unix::POLL_IN); } else {};
+    if (self.timer_fd >= 0) { out.push(std::unix::POLL_IN); } else {};
+    if (self.rpc_srv.listen_fd >= 0) { out.push(std::unix::POLL_IN); } else {};
+    var[mut] i: int = 0;
+    loop (i < .len(self.rpc_srv.clients)) {
+        var cl: lrpc::LiveRpcClient = self.rpc_srv.clients[i];
+        if (cl.fd >= 0) {
+            if (cl.out_sent < .len(cl.out_buf)) {
+                out.push(.bit_or(std::unix::POLL_IN, std::unix::POLL_OUT));
+            } else {
+                out.push(std::unix::POLL_IN);
+            };
+        } else {};
+        i = i + 1;
+    };
+    return out;
+};
+
 pro[exp] (LuaLiveEngine[mut, bor])arm_next_timer(now_ms: int): non = {
     if (self.timer_fd < 0) { return; } else {};
     var[mut] next_ms: int = -1;
@@ -29,6 +49,12 @@ pro[exp] (LuaLiveEngine[mut, bor])arm_next_timer(now_ms: int): non = {
     } else {};
     var g_ms: int = self.gestures.nearest_deadline_ms(now_ms);
     if (g_ms >= 0 and (next_ms < 0 or g_ms < next_ms)) { next_ms = g_ms; } else {};
+    var[mut] ci: int = 0;
+    loop (ci < .len(self.rpc_srv.clients)) {
+        var rem_rpc: int = .max(1, (self.rpc_srv.clients[ci].last_active_ms + lrpc::RPC_IDLE_TIMEOUT_MS) - now_ms);
+        if (next_ms < 0 or rem_rpc < next_ms) { next_ms = rem_rpc; } else {};
+        ci = ci + 1;
+    };
     if (next_ms >= 0) {
         var arm_v: int = .max(1, next_ms);
         var _a: int = std::unix::timerfd_arm(self.timer_fd, arm_v, 0);
@@ -110,6 +136,7 @@ pro[exp] (LuaLiveEngine[mut, bor])handle_fd(
             ti = ti + 1;
         };
         if (self.ui_st.tick_toast(now_ms)) { eff.redraw = true; } else {};
+        self.rpc_srv.reap_idle(now_ms);
         var job_tx: tx::HostTx = self.poll_async_jobs_vm(rt, now_ms);
         if (.len(job_tx.ops) > 0) {
             eff.merge(self.apply_tx([bor]job_tx, cfg, screen, now_ms));
@@ -121,87 +148,16 @@ pro[exp] (LuaLiveEngine[mut, bor])handle_fd(
 
     if (self.rpc_srv.listen_fd >= 0 and fd == self.rpc_srv.listen_fd) {
         self.rpc_srv.accept_pending(now_ms);
+        self.arm_next_timer(now_ms);
         return eff;
     } else {};
 
-    // Check connected live RPC clients (handles multiple 4-byte BE framed calls per connection).
-    var[mut] cls: vec[lrpc::LiveRpcClient] = self.rpc_srv.clients;
-    var[mut] kept: vec[lrpc::LiveRpcClient] = {};
-    var[mut] ci: int = 0;
-    loop (ci < .len(cls)) {
-        var[mut] cl: lrpc::LiveRpcClient = cls[ci];
-        if (cl.fd == fd) {
-            var chunk: vec[u8] = std::unix::read(cl.fd, 16384);
-            if (.len(chunk) == 0 and std::os::error_kind() != std::os::ERR_WOULD_BLOCK) {
-                var _c: int = std::unix::close(cl.fd);
-            } else {
-                var[mut] bi: int = 0;
-                loop (bi < .len(chunk)) { cl.buf.push(chunk[bi]); bi = bi + 1; };
-                cl.last_active_ms = now_ms;
-                var[mut] alive: bol = true;
-                loop (alive and .len(cl.buf) >= 4) {
-                    var flen: int = lrpc::decode_frame_len([bor]cl.buf);
-                    if (flen < 0 or flen > lrpc::RPC_MAX_FRAME_BYTES) {
-                        alive = false;
-                        break;
-                    } else {};
-                    if (.len(cl.buf) < 4 + flen) { break; } else {};
-                    var[mut] body_b: vec[u8] = {};
-                    var[mut] k: int = 0;
-                    loop (k < flen) { body_b.push(cl.buf[4 + k]); k = k + 1; };
-                    var[mut] rest_b: vec[u8] = {};
-                    var[mut] rk: int = 4 + flen;
-                    loop (rk < .len(cl.buf)) { rest_b.push(cl.buf[rk]); rk = rk + 1; };
-                    cl.buf = rest_b;
-
-                    var req: lrpc::RpcRequest = lrpc::parse_rpc_request(.str_from_bytes(body_b));
-                    var[mut] disp: lrpc::LiveRpcDispatchOut = lrpc::dispatch_live_verb(req, snap, app::VERSION);
-                    if (req.ok and rt.active and req.call == "state") {
-                        var[mut] sk: str = "";
-                        if (.len(req.args_json) >= 1) {
-                            var sdoc: std::jsondoc::Doc = std::jsondoc::parse(req.args_json[0]);
-                            var sroot: int = sdoc.root;
-                            if (sroot >= 0) { sk = std::jsondoc::text_of([bor]sdoc, sroot); } else { sk = req.args_json[0]; };
-                        } else {};
-                        var has_v: bol = .len(req.args_json) >= 2;
-                        var[mut] vj: str = "null";
-                        if (has_v) { vj = req.args_json[1]; } else {};
-                        var res_j: str = lapi::rpc_handle_state([mut, bor]rt.vm, sk, has_v, vj);
-                        disp.reply_json = lrpc::wire_ok_single(res_j);
-                    } else {};
-                    if (req.ok and rt.active and req.call == "text") {
-                        var[mut] ext: str = "screen";
-                        if (.len(req.args_json) >= 1) {
-                            var tdoc: std::jsondoc::Doc = std::jsondoc::parse(req.args_json[0]);
-                            var troot: int = tdoc.root;
-                            if (troot >= 0 and std::jsondoc::kind_of([bor]tdoc, troot) == std::jsondoc::OBJ) {
-                                var ei: int = std::jsondoc::field([bor]tdoc, troot, "extent");
-                                if (ei >= 0) { ext = std::jsondoc::text_of([bor]tdoc, ei); } else {};
-                            } else {
-                                if (troot >= 0) { ext = std::jsondoc::text_of([bor]tdoc, troot); } else {};
-                            };
-                        } else {};
-                        var txt_r: str = lapi::rpc_read_screen_text([bor]rt.vm, ext, snap.selection_text);
-                        disp.reply_json = lrpc::wire_ok_single("\"" + std::json::escape(txt_r) + "\"");
-                    } else {};
-                    var frame: vec[u8] = lrpc::encode_frame(disp.reply_json);
-                    var _wn: int = std::unix::write(cl.fd, frame);
-                    if (.len(disp.tx_out.ops) > 0) {
-                        eff.merge(self.apply_tx([bor]disp.tx_out, cfg, screen, now_ms));
-                    } else {};
-                };
-                if (alive) {
-                    kept.push(cl);
-                } else {
-                    var _c2: int = std::unix::close(cl.fd);
-                };
-            };
-        } else {
-            kept.push(cl);
-        };
-        ci = ci + 1;
-    };
-    self.rpc_srv.clients = kept;
+    var rpc_tx: tx::HostTx = self.handle_rpc_client_vm(fd, rt, snap, now_ms);
+    if (.len(rpc_tx.ops) > 0) {
+        eff.merge(self.apply_tx([bor]rpc_tx, cfg, screen, now_ms));
+    } else {};
+    sync_rpc_state_to_vm(rt, self.rpc_srv.sock_path);
+    self.arm_next_timer(now_ms);
     return eff;
 };
 
