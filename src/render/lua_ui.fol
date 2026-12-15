@@ -122,24 +122,80 @@ pro[exp] draw_lua_ui_gpu(
     return;
 };
 
+pro draw_lua_box_mmap(
+    map: int,
+    stride: int,
+    fb_w: int,
+    fb_h: int,
+    face[mut, bor]: pfont::FontFace,
+    has_face: bol,
+    bm[bor]: font::BitmapFont,
+    cw: int,
+    ch: int,
+    r: lui::OverlayRect,
+    bg_rgb: int,
+    fg_rgb: int,
+    accent_rgb: int,
+    alpha: int,
+    rad: int,
+    left_bar: bol,
+    text: str,
+): non = {
+    if (map <= 0 or r.w <= 0 or r.h <= 0) { return; } else {};
+    var ox: int = .max(0, r.x - 2);
+    var oy: int = .max(0, r.y - 2);
+    var bw: int = .min(fb_w - ox, r.w + 4);
+    var bh: int = .min(fb_h - oy, r.h + 4);
+    if (bw <= 0 or bh <= 0) { return; } else {};
+    var[mut] pbuf: vec[u8] = {};
+    var total: int = bw * bh * 4;
+    pbuf.reserve(total);
+    var[mut] z: int = 0;
+    loop (z < total) { pbuf.push(0); z = z + 1; };
+    var rx: int = r.x - ox;
+    var ry: int = r.y - oy;
+    var[mut] bd_rgb: int = 0;
+    var[mut] bd_a: int = 0;
+    var[mut] bd_w: int = 0;
+    if (accent_rgb >= 0 and not left_bar) {
+        bd_rgb = accent_rgb;
+        bd_a = 200;
+        bd_w = 1;
+    } else {};
+    cpu_menu_rounded_rect([mut, bor]pbuf, bw, bh, rx, ry, r.w, r.h, rad, bg_rgb, bg_rgb, alpha, bd_rgb, bd_a, bd_w);
+    if (left_bar and accent_rgb >= 0) {
+        cpu_menu_rounded_rect([mut, bor]pbuf, bw, bh, rx, ry, 3, r.h, 1, accent_rgb, accent_rgb, 255, 0, 0, 0);
+    } else {};
+    var ty: int = ry + .max(0, (r.h - ch) / 2);
+    var tw: int = .max(cw, r.w - (cw * 2));
+    cpu_menu_draw_text([mut, bor]pbuf, bw, bh, face, has_face, bm, rx + cw, ty, tw, cw, ch, fg_rgb, false, text);
+    mmap_blit_rgba_over(map, stride, fb_w, fb_h, ox, oy, bw, bh, [bor]pbuf);
+    return;
+};
+
 pro[exp] draw_lua_ui_mmap(
     map: int,
     stride: int,
     fb_w: int,
     fb_h: int,
+    face[mut, bor]: pfont::FontFace,
+    has_face: bol,
     pad_left: int,
     pad_top: int,
     cw: int,
     ch: int,
     ui_st[bor]: lui::LuaUiState,
 ): non = {
+    if (map <= 0) { return; } else {};
+    var bm: font::BitmapFont = font::new_bitmap_font();
     var ovs: vec[lui::LuaOverlay] = ui_st.overlays;
     var[mut] oi: int = 0;
     loop (oi < .len(ovs)) {
         var ov: lui::LuaOverlay = ovs[oi];
         if (ov.visible and .len(ov.text) > 0) {
             var r: lui::OverlayRect = lui::compute_overlay_rect(ov, fb_w, fb_h, pad_left, pad_top, cw, ch);
-            mmap_fill_rect_clamped(map, stride, fb_w, fb_h, r.x, r.y, r.w, r.h, app::rgb_to_xrgb(ov.bg_rgb));
+            var alpha: int = .max(24, .min(255, (ov.opacity_pct * 255) / 100));
+            draw_lua_box_mmap(map, stride, fb_w, fb_h, face, has_face, [bor]bm, cw, ch, r, ov.bg_rgb, ov.fg_rgb, ov.border_rgb, alpha, .max(0, ov.radius_px), false, ov.text);
         } else {};
         oi = oi + 1;
     };
@@ -149,17 +205,82 @@ pro[exp] draw_lua_ui_mmap(
             id = "__toast", kind = lui::OVERLAY_ANCHORED, anchor = ui_st.toast.anchor,
             col = 0, row = 0, offset_x = 0, offset_y = 0, text = ui_st.toast.text,
             fg_rgb = 0xc0caf5, bg_rgb = 0x1a1b26, border_rgb = accent,
-            radius_px = 4, opacity_pct = 94, visible = true,
+            radius_px = 6, opacity_pct = 94, visible = true,
         };
         var tr: lui::OverlayRect = lui::compute_overlay_rect(tov, fb_w, fb_h, pad_left, pad_top, cw, ch);
-        mmap_fill_rect_clamped(map, stride, fb_w, fb_h, tr.x, tr.y, tr.w, tr.h, app::rgb_to_xrgb(0x1a1b26));
-        mmap_fill_rect_clamped(map, stride, fb_w, fb_h, tr.x, tr.y, 3, tr.h, app::rgb_to_xrgb(accent));
+        draw_lua_box_mmap(map, stride, fb_w, fb_h, face, has_face, [bor]bm, cw, ch, tr, 0x1a1b26, 0xc0caf5, accent, 240, 6, true, ui_st.toast.text);
     } else {};
+
+    var m: lui::LuaModal = ui_st.modal;
+    if (m.kind == lui::MODAL_NONE) { return; } else {};
+    var card_w: int = .max(cw * 24, .min(fb_w - 32, cw * 56));
+    var[mut] vis_items: int = 0;
+    if (m.kind == lui::MODAL_CHOOSE) { vis_items = .min(10, .len(m.filtered)); } else {};
+    var card_h: int = (ch * (4 + vis_items)) + 20;
+    var cx: int = .max(8, (fb_w - card_w) / 2);
+    var cy: int = .max(8, (fb_h - card_h) / 3);
+    var ox: int = .max(0, cx - 4);
+    var oy: int = .max(0, cy - 4);
+    var bw: int = .min(fb_w - ox, card_w + 12);
+    var bh: int = .min(fb_h - oy, card_h + 12);
+    if (bw <= 0 or bh <= 0) { return; } else {};
+    var[mut] pbuf: vec[u8] = {};
+    var total: int = bw * bh * 4;
+    pbuf.reserve(total);
+    var[mut] z: int = 0;
+    loop (z < total) { pbuf.push(0); z = z + 1; };
+    var rx: int = cx - ox;
+    var ry: int = cy - oy;
+    cpu_menu_rounded_rect([mut, bor]pbuf, bw, bh, rx + 2, ry + 4, card_w, card_h, 9, 0x000000, 0x000000, 120, 0, 0, 0);
+    cpu_menu_rounded_rect([mut, bor]pbuf, bw, bh, rx, ry, card_w, card_h, 8, 0x1a1b26, 0x1a1b26, 248, 0x7aa2f7, 170, 1);
+    cpu_menu_rounded_rect([mut, bor]pbuf, bw, bh, rx, ry, card_w, 2, 1, 0x7aa2f7, 0x7aa2f7, 255, 0, 0, 0);
+
+    var inner_x: int = rx + cw;
+    var inner_w: int = .max(cw, card_w - (cw * 2));
+    cpu_menu_draw_text([mut, bor]pbuf, bw, bh, face, has_face, [bor]bm, inner_x, ry + 8, inner_w, cw, ch, 0x7aa2f7, true, m.prompt);
+
+    if (m.kind == lui::MODAL_CONFIRM) {
+        cpu_menu_draw_text([mut, bor]pbuf, bw, bh, face, has_face, [bor]bm, inner_x, ry + 8 + (ch * 2), inner_w, cw, ch, 0xc0caf5, false, "[y/Enter] Confirm    [n/Esc] Cancel");
+        mmap_blit_rgba_over(map, stride, fb_w, fb_h, ox, oy, bw, bh, [bor]pbuf);
+        return;
+    } else {};
+
+    var[mut] shown_in: str = m.input_text;
+    if (m.password) { shown_in = mask_password_str(.len(m.input_text)); } else {};
+    var[mut] in_fg: int = 0xc0caf5;
+    if (.len(shown_in) == 0 and .len(m.placeholder) > 0) {
+        shown_in = m.placeholder;
+        in_fg = 0x565f89;
+    } else {};
+    var in_y: int = ry + 12 + ch;
+    cpu_menu_rounded_rect([mut, bor]pbuf, bw, bh, inner_x - 4, in_y, inner_w + 8, ch + 4, 4, 0x24283b, 0x24283b, 255, 0, 0, 0);
+    cpu_menu_draw_text([mut, bor]pbuf, bw, bh, face, has_face, [bor]bm, inner_x, in_y + 2, inner_w, cw, ch, in_fg, false, "> " + shown_in);
+
+    if (m.kind == lui::MODAL_CHOOSE) {
+        var[mut] ri: int = 0;
+        loop (ri < vis_items) {
+            var idx: int = m.filtered[ri];
+            var it: lui::ChooseItem = m.items[idx];
+            var iy: int = in_y + ch + 10 + (ri * ch);
+            var[mut] row_fg: int = 0xc0caf5;
+            if (ri == m.selected) {
+                cpu_menu_rounded_rect([mut, bor]pbuf, bw, bh, inner_x - 4, iy, inner_w + 8, ch, 3, 0x364a82, 0x364a82, 235, 0, 0, 0);
+                row_fg = 0xffffff;
+            } else {};
+            var[mut] line: str = it.label;
+            if (.len(it.desc) > 0) { line = line + "  - " + it.desc; } else {};
+            cpu_menu_draw_text([mut, bor]pbuf, bw, bh, face, has_face, [bor]bm, inner_x, iy, inner_w, cw, ch, row_fg, false, line);
+            ri = ri + 1;
+        };
+    } else {};
+    mmap_blit_rgba_over(map, stride, fb_w, fb_h, ox, oy, bw, bh, [bor]pbuf);
     return;
 };
 
 pro[exp] draw_lua_ui_kms(
     kms[mut, bor]: pkms::KmsSession,
+    face[mut, bor]: pfont::FontFace,
+    has_face: bol,
     fb_w: int,
     fb_h: int,
     pad_left: int,
@@ -168,28 +289,10 @@ pro[exp] draw_lua_ui_kms(
     ch: int,
     ui_st[bor]: lui::LuaUiState,
 ): non = {
-    var ovs: vec[lui::LuaOverlay] = ui_st.overlays;
-    var[mut] oi: int = 0;
-    loop (oi < .len(ovs)) {
-        var ov: lui::LuaOverlay = ovs[oi];
-        if (ov.visible and .len(ov.text) > 0) {
-            var r: lui::OverlayRect = lui::compute_overlay_rect(ov, fb_w, fb_h, pad_left, pad_top, cw, ch);
-            pkms::fill_rect(kms, r.x, r.y, r.w, r.h, ov.bg_rgb);
-        } else {};
-        oi = oi + 1;
-    };
-    if (ui_st.toast.active and .len(ui_st.toast.text) > 0) {
-        var accent: int = toast_accent_rgb(ui_st.toast.level);
-        var tov: lui::LuaOverlay = {
-            id = "__toast", kind = lui::OVERLAY_ANCHORED, anchor = ui_st.toast.anchor,
-            col = 0, row = 0, offset_x = 0, offset_y = 0, text = ui_st.toast.text,
-            fg_rgb = 0xc0caf5, bg_rgb = 0x1a1b26, border_rgb = accent,
-            radius_px = 4, opacity_pct = 94, visible = true,
-        };
-        var tr: lui::OverlayRect = lui::compute_overlay_rect(tov, fb_w, fb_h, pad_left, pad_top, cw, ch);
-        pkms::fill_rect(kms, tr.x, tr.y, tr.w, tr.h, 0x1a1b26);
-        pkms::fill_rect(kms, tr.x, tr.y, 3, tr.h, accent);
-    } else {};
+    var[mut] map: int = kms.fb0.map;
+    if (kms.front == 0) { map = kms.fb1.map; } else {};
+    if (map <= 0 or kms.stride_px <= 0) { return; } else {};
+    draw_lua_ui_mmap(map, kms.stride_px, fb_w, fb_h, face, has_face, pad_left, pad_top, cw, ch, ui_st);
     return;
 };
 

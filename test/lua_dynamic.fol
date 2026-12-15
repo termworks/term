@@ -769,5 +769,79 @@ pro[] run_lua_dynamic_tests(): int = {
         xproc_ok
     );
 
+    // 19. 8-client cap, >200 KiB POLL_OUT buffered reply, reload_vm_only socket preservation, and user_var/action/reload verbs.
+    var dir19: str = "/tmp/term-test-rpc19";
+    var sock19: str = dir19 + "/cap.sock";
+    var _rm19a: int = test_rm_rf(dir19);
+    var[mut] srv19: lrpc::LiveRpcServer = lrpc::open_live_rpc_server(sock19);
+    var[mut] cfds19: vec[int] = {};
+    var[mut] ci19: int = 0;
+    loop (ci19 < 9) {
+        var fd19: int = std::unix::connect(sock19, std::unix::SOCK_STREAM);
+        if (fd19 >= 0) { cfds19.push(fd19); } else {};
+        srv19.accept_pending(1000);
+        ci19 = ci19 + 1;
+    };
+    var cap_ok19: bol = .len(srv19.clients) == lrpc::MAX_LIVE_CLIENTS and .len(cfds19) == 9;
+
+    // Large >200 KiB response over non-blocking buffered flush_client_out.
+    var[mut] big_s19: str = "";
+    var[mut] bi19: int = 0;
+    loop (bi19 < 3200) {
+        big_s19 = big_s19 + "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        bi19 = bi19 + 1;
+    };
+    var big_reply19: str = lrpc::wire_ok_single("\"" + big_s19 + "\"");
+    var[mut] big_ok19: bol = false;
+    if (.len(srv19.clients) >= 1 and .len(cfds19) >= 1) {
+        var[mut] cl19: lrpc::LiveRpcClient = srv19.clients[0];
+        var rfd19: int = cfds19[0];
+        var _nb19: int = std::unix::set_nonblock(rfd19, true);
+        var q_ok19: bol = lrpc::queue_client_reply([mut, bor]cl19, big_reply19);
+        var want19: int = .len(cl19.out_buf);
+        var[mut] got_n19: int = 0;
+        var[mut] rounds19: int = 0;
+        var[mut] flush_ok19: bol = true;
+        loop (rounds19 < 200 and (cl19.out_sent < .len(cl19.out_buf) or got_n19 < want19)) {
+            if (cl19.out_sent < .len(cl19.out_buf)) {
+                if (not lrpc::flush_client_out([mut, bor]cl19)) { flush_ok19 = false; break; } else {};
+            } else {};
+            var chunk19: vec[u8] = std::unix::read(rfd19, 32768);
+            got_n19 = got_n19 + .len(chunk19);
+            rounds19 = rounds19 + 1;
+        };
+        big_ok19 = q_ok19 and flush_ok19 and want19 > 200000 and got_n19 == want19 and .len(cl19.out_buf) == 0;
+    } else {};
+    var[mut] x19: int = 0;
+    loop (x19 < .len(cfds19)) { var _cl19: int = std::unix::close(cfds19[x19]); x19 = x19 + 1; };
+    srv19.close();
+    var _rm19b: int = test_rm_rf(dir19);
+
+    // Reload preserves live RPC socket fd/path and toggles allow_input.
+    var[mut] sr19a: config::SessionLoadResult = config::apply_lua_session(app::default_config(), "term.live.auto_serve = true\nterm.live.allow_input = false\n", "init.lua", "/home/u", true);
+    var[mut] eng19: lrt::LuaLiveEngine = lrt::init_live_engine([mut, bor]sr19a.rt, app::default_config(), 99199, true);
+    var fd_before19: int = eng19.rpc_srv.listen_fd;
+    var sp_before19: str = eng19.rpc_srv.sock_path;
+    var in_before19: bol = eng19.rpc_srv.allow_input;
+    var[mut] sr19b: config::SessionLoadResult = config::apply_lua_session(app::default_config(), "term.live.auto_serve = true\nterm.live.allow_input = true\n", "init.lua", "/home/u", true);
+    var _rtx19: ltx::HostTx = eng19.reload_vm_only([mut, bor]sr19b.rt, app::default_config(), 2000);
+    var rel_ok19: bol = fd_before19 >= 0 and eng19.rpc_srv.listen_fd == fd_before19 and eng19.rpc_srv.sock_path == sp_before19 and (not in_before19) and eng19.rpc_srv.allow_input;
+    eng19.close();
+
+    // Verbs: user_var, action (denied vs allowed), reload.
+    var dp_uv19: lrpc::LiveRpcDispatchOut = lrpc::dispatch_live_verb_ex(lrpc::parse_rpc_request("{\"call\":\"user_var\",\"args\":[\"k1\",\"v1\"]}"), snap16, app::VERSION, "", false);
+    var dp_ad19: lrpc::LiveRpcDispatchOut = lrpc::dispatch_live_verb_ex(lrpc::parse_rpc_request("{\"call\":\"action\",\"args\":[\"clear_scrollback\"]}"), snap16, app::VERSION, "", false);
+    var dp_aa19: lrpc::LiveRpcDispatchOut = lrpc::dispatch_live_verb_ex(lrpc::parse_rpc_request("{\"call\":\"action\",\"args\":[\"clear_scrollback\"]}"), snap16, app::VERSION, "", true);
+    var dp_rl19: lrpc::LiveRpcDispatchOut = lrpc::dispatch_live_verb_ex(lrpc::parse_rpc_request("{\"call\":\"reload\",\"args\":[]}"), snap16, app::VERSION, "", false);
+    var verbs_ok19: bol = std::strn::contains(dp_uv19.reply_json, "\"ok\":true") and .len(dp_uv19.tx_out.ops) == 1
+        and std::strn::contains(dp_ad19.reply_json, "\"ok\":false")
+        and std::strn::contains(dp_aa19.reply_json, "\"ok\":true") and .len(dp_aa19.tx_out.ops) == 1
+        and std::strn::contains(dp_rl19.reply_json, "\"ok\":true") and .len(dp_rl19.tx_out.ops) == 1;
+
+    bad = bad + expect_true(
+        "Dynamic Lua 19: 8-client cap, >200KiB buffered POLL_OUT reply, reload socket survival + allow_input toggle, and user_var/action/reload verbs",
+        cap_ok19 and big_ok19 and rel_ok19 and verbs_ok19
+    );
+
     return bad;
 };
