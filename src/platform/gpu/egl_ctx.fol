@@ -42,6 +42,8 @@ con EGL_DMA_BUF_PLANE0_OFFSET_EXT: int = 0x3273;
 con EGL_DMA_BUF_PLANE0_PITCH_EXT: int = 0x3274;
 con EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT: int = 0x3443;
 con EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT: int = 0x3444;
+con EGL_SYNC_NATIVE_FENCE_ANDROID: u32 = 0x3144;
+con EGL_SYNC_NATIVE_FENCE_FD_ANDROID: int = 0x3145;
 
 con GL_COLOR_BUFFER_BIT: u32 = 0x4000;
 con GL_TRIANGLE_STRIP: u32 = 0x0005;
@@ -428,6 +430,8 @@ pro free_slot_syncobjs(g[mut, bor]: GpuRenderer): non = {
     if (g.slot1.sync_fd >= 0) { var _c1: i32 = drmcore::drmClose(to_i32(g.slot1.sync_fd)); g.slot1.sync_fd = 0 - 1; } else {};
     if (g.slot1.sync_h != 0 and fd >= 0) { var _d1: i32 = drmcore::drmSyncobjDestroy(to_i32(fd), to_u32(g.slot1.sync_h)); } else {};
     g.slot1.sync_h = 0; g.slot1.sync_pt = 0;
+    if (g.ext.sync_tmp_h != 0 and fd >= 0) { var _dt: i32 = drmcore::drmSyncobjDestroy(to_i32(fd), to_u32(g.ext.sync_tmp_h)); } else {};
+    g.ext.sync_tmp_h = 0;
     return;
 };
 
@@ -470,6 +474,10 @@ pro[exp] syncobj_init_pair(g[mut, bor]: GpuRenderer): vec[int] = {
     g.slot1.sync_h = s1[0];
     g.slot1.sync_fd = s1[1];
     g.slot1.sync_pt = 0;
+    var[mut] tmp_h: vec[u32] = { 0 };
+    if (drmcore::drmSyncobjCreate(to_i32(fd), 0, [mut, bor]tmp_h) == 0) {
+        g.ext.sync_tmp_h = .widen(tmp_h[0]);
+    } else {};
     return { rawfd::adopt_fd(s0[1]), rawfd::adopt_fd(s1[1]) };
 };
 
@@ -481,10 +489,36 @@ pro[exp] syncobj_wait_slot(g[bor]: GpuRenderer, slot: int): bol = {
     var[mut] pt: int = g.slot0.sync_pt;
     if (slot == 1) { h = g.slot1.sync_h; pt = g.slot1.sync_pt; } else {};
     if (h == 0 or pt <= 0) { return true; } else {};
-    var[mut] hs: vec[u32] = { to_u32(h) };
     var pt64: u64 = .narrow(pt) || 0;
+    if (g.ext.sync_tmp_h != 0) {
+        if (drmcore::drmSyncobjTransfer(to_i32(fd), to_u32(g.ext.sync_tmp_h), 0, to_u32(h), pt64, 0) == 0) {
+            var neg1: i32 = to_i32(0 - 1);
+            var[mut] out_fd: vec[i32] = { neg1 };
+            if (drmcore::drmSyncobjExportSyncFile(to_i32(fd), to_u32(g.ext.sync_tmp_h), [mut, bor]out_fd) == 0 and out_fd[0] >= 0) {
+                var rfd: int = .widen(out_fd[0]);
+                var[mut] adopted: bol = false;
+                when (g.egl_dpy) {
+                    on (dpy) {
+                        var attr: vec[int] = { EGL_SYNC_NATIVE_FENCE_FD_ANDROID, rfd, EGL_NONE };
+                        when (egl::eglCreateSync([bor]dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, [bor]attr)) {
+                            on (s) {
+                                adopted = true;
+                                var _w: u32 = egl::eglWaitSync([bor]dpy, [bor]s, 0);
+                                var _d: u32 = egl::eglDestroySync([bor]dpy, [bor]s);
+                            }
+                            * {}
+                        };
+                    }
+                    * {}
+                };
+                if (not adopted) { var _cf: i32 = drmcore::drmClose(to_i32(rfd)); } else {};
+                return true;
+            } else {};
+        } else {};
+    } else {};
+    var[mut] hs: vec[u32] = { to_u32(h) };
     var[mut] pts: vec[u64] = { pt64 };
-    var rc: i32 = drmcore::drmSyncobjTimelineWait(to_i32(fd), [mut, bor]hs, [mut, bor]pts, 1, 50000000, 1);
+    var rc: i32 = drmcore::drmSyncobjTimelineWait(to_i32(fd), [mut, bor]hs, [mut, bor]pts, 1, 0, 1);
     return rc == 0;
 };
 
@@ -496,14 +530,41 @@ pro[exp] syncobj_signal_acquire(g[mut, bor]: GpuRenderer, slot: int): vec[int] =
     var[mut] prev_pt: int = g.slot0.sync_pt;
     if (slot == 1) { h = g.slot1.sync_h; prev_pt = g.slot1.sync_pt; } else {};
     if (h == 0) { return { 0, 0 }; } else {};
-    gl::glFinish();
     var acq_pt: int = prev_pt + 1;
     var rel_pt: int = prev_pt + 2;
-    var hs: vec[u32] = { to_u32(h) };
     var pt64: u64 = .narrow(acq_pt) || 0;
-    var[mut] pts: vec[u64] = { pt64 };
-    var rc: i32 = drmcore::drmSyncobjTimelineSignal(to_i32(fd), [bor]hs, [mut, bor]pts, 1);
-    if (rc != 0) { return { 0, 0 }; } else {};
+    var[mut] signaled: bol = false;
+    if (g.ext.sync_tmp_h != 0) {
+        when (g.egl_dpy) {
+            on (dpy) {
+                var attr: vec[int] = { EGL_NONE };
+                when (egl::eglCreateSync([bor]dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, [bor]attr)) {
+                    on (s) {
+                        gl::glFlush();
+                        var ffd: int = .widen(egl::eglDupNativeFenceFDANDROID([bor]dpy, [bor]s));
+                        var _ds: u32 = egl::eglDestroySync([bor]dpy, [bor]s);
+                        if (ffd >= 0) {
+                            var irc: i32 = drmcore::drmSyncobjImportSyncFile(to_i32(fd), to_u32(g.ext.sync_tmp_h), to_i32(ffd));
+                            var _cf: i32 = drmcore::drmClose(to_i32(ffd));
+                            if (irc == 0) {
+                                var trc: i32 = drmcore::drmSyncobjTransfer(to_i32(fd), to_u32(h), pt64, to_u32(g.ext.sync_tmp_h), 0, 0);
+                                if (trc == 0) { signaled = true; } else {};
+                            } else {};
+                        } else {};
+                    }
+                    * {}
+                };
+            }
+            * {}
+        };
+    } else {};
+    if (not signaled) {
+        gl::glFinish();
+        var hs: vec[u32] = { to_u32(h) };
+        var[mut] pts: vec[u64] = { pt64 };
+        var rc: i32 = drmcore::drmSyncobjTimelineSignal(to_i32(fd), [bor]hs, [mut, bor]pts, 1);
+        if (rc != 0) { return { 0, 0 }; } else {};
+    } else {};
     if (slot == 1) { g.slot1.sync_pt = rel_pt; } else { g.slot0.sync_pt = rel_pt; };
     return { acq_pt, rel_pt };
 };
@@ -569,7 +630,7 @@ pro alloc_dmabuf_slot(g[mut, bor]: GpuRenderer, slot_idx: int, w: int, h: int, f
                 };
             } else {
                 var fmts: vec[int] = { GBM_FORMAT_ARGB8888, GBM_FORMAT_XRGB8888 };
-                var uses: vec[int] = { GBM_BO_USE_RENDERING + GBM_BO_USE_LINEAR, GBM_BO_USE_RENDERING };
+                var uses: vec[int] = { GBM_BO_USE_RENDERING, GBM_BO_USE_RENDERING + GBM_BO_USE_LINEAR };
                 var[mut] fi: int = 0;
                 loop (fi < 2 and not have_bo) {
                     var[mut] ui: int = 0;
@@ -633,7 +694,7 @@ pro alloc_standalone_dmabuf_slot(g[mut, bor]: GpuRenderer, w: int, h: int): GpuS
     when (g.gbm_dev) {
         on (dev) {
             var fmts: vec[int] = { GBM_FORMAT_ARGB8888, GBM_FORMAT_XRGB8888 };
-            var uses: vec[int] = { GBM_BO_USE_RENDERING + GBM_BO_USE_LINEAR, GBM_BO_USE_RENDERING };
+            var uses: vec[int] = { GBM_BO_USE_RENDERING, GBM_BO_USE_RENDERING + GBM_BO_USE_LINEAR };
             var[mut] fi: int = 0;
             loop (fi < 2 and not have_bo) {
                 var[mut] ui: int = 0;
