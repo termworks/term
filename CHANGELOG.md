@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.8.0] - 2026-12-15
+
+### <!-- 0 -->⛰️  Features
+
+- Add FOL 0.5.1 SIMD and 32B cells
+
 ## [0.7.9] - 2026-12-15
 
 ### <!-- 0 -->⛰️  Features
