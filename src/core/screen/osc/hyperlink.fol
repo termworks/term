@@ -42,58 +42,127 @@ fun is_url_trim_tail(b: int): bol = {
     return b == 46 or b == 44 or b == 59 or b == 58 or b == 41 or b == 93 or b == 125 or b == 33 or b == 63;
 };
 
-fun match_scheme_at(bytes[bor]: vec[u8], pos: int): bol = {
-    var n: int = .len(bytes);
-    if (pos + 8 <= n) {
-        var b0: int = .widen(bytes[pos]);
-        var b1: int = .widen(bytes[pos + 1]);
-        var b2: int = .widen(bytes[pos + 2]);
-        var b3: int = .widen(bytes[pos + 3]);
-        if (b0 == 104 and b1 == 116 and b2 == 116 and b3 == 112) {
-            var b4: int = .widen(bytes[pos + 4]);
-            var b5: int = .widen(bytes[pos + 5]);
-            var b6: int = .widen(bytes[pos + 6]);
-            var b7: int = .widen(bytes[pos + 7]);
-            if (b4 == 115 and b5 == 58 and b6 == 47 and b7 == 47) {
-                return true;
-            } else {};
-            if (b4 == 58 and b5 == 47 and b6 == 47) {
-                return true;
-            } else {};
-        } else {};
-    } else {};
-    if (pos + 7 <= n) {
-        var b0: int = .widen(bytes[pos]);
-        var b1: int = .widen(bytes[pos + 1]);
-        var b2: int = .widen(bytes[pos + 2]);
-        var b3: int = .widen(bytes[pos + 3]);
-        var b4: int = .widen(bytes[pos + 4]);
-        var b5: int = .widen(bytes[pos + 5]);
-        var b6: int = .widen(bytes[pos + 6]);
-        if (b0 == 102 and b1 == 105 and b2 == 108 and b3 == 101 and b4 == 58 and b5 == 47 and b6 == 47) {
-            return true;
-        } else {};
-    } else {};
+fun is_excluded_url_byte(b: int, excl[bor]: vec[u8]): bol = {
+    var en: int = .len(excl);
+    var[mut] i: int = 0;
+    loop (i < en) {
+        var eb: int = .widen(excl[i]);
+        if (eb == b) { return true; } else {};
+        i = i + 1;
+    };
     return false;
 };
 
-fun[exp] find_url_span(line: str, col: int): vec[int] = {
+fun is_ascii_alnum(b: int): bol = {
+    return (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122);
+};
+
+fun to_lower_byte(b: int): int = {
+    if (b >= 65 and b <= 90) { return b + 32; } else {};
+    return b;
+};
+
+fun split_url_prefixes(raw: str): vec[str] = {
+    var bs: vec[u8] = .str_bytes(raw);
+    var n: int = .len(bs);
+    var[mut] out: vec[str] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        loop (i < n) {
+            var b: int = .widen(bs[i]);
+            if (b == 32 or b == 9 or b == 44) { i = i + 1; } else { break; };
+        };
+        var st: int = i;
+        loop (i < n) {
+            var b: int = .widen(bs[i]);
+            if (b != 32 and b != 9 and b != 44) { i = i + 1; } else { break; };
+        };
+        if (i > st) {
+            var p: str = ascii_lower(std::strn::sub(raw, st, i - st));
+            if (p != "javascript" and p != "data" and p != "vbscript") {
+                out.push(p);
+            } else {};
+        } else {};
+    };
+    return out;
+};
+
+fun match_prefix_literal_at(bytes[bor]: vec[u8], pos: int, lit: str): bol = {
+    var lbs: vec[u8] = .str_bytes(lit);
+    var ln: int = .len(lbs);
+    var n: int = .len(bytes);
+    if (ln == 0 or pos + ln > n) { return false; } else {};
+    var[mut] k: int = 0;
+    loop (k < ln) {
+        var cb: int = .widen(bytes[pos + k]);
+        var lb: int = .widen(lbs[k]);
+        if (to_lower_byte(cb) != lb) { return false; } else {};
+        k = k + 1;
+    };
+    return true;
+};
+
+fun match_scheme_prefixes_at(bytes[bor]: vec[u8], pos: int, prefixes[bor]: vec[str]): int = {
+    var n: int = .len(bytes);
+    if (pos > 0) {
+        var prev_b: int = .widen(bytes[pos - 1]);
+        if (is_ascii_alnum(prev_b)) { return 0; } else {};
+    } else {};
+    var pn: int = .len(prefixes);
+    var[mut] pi: int = 0;
+    loop (pi < pn) {
+        var p: str = prefixes[pi];
+        var pl: int = .len(p);
+        if (pl > 0 and match_prefix_literal_at(bytes, pos, p)) {
+            if (p == "mailto" or p == "news") {
+                if (pos + pl + 1 < n) {
+                    var c0: int = .widen(bytes[pos + pl]);
+                    var c1: int = .widen(bytes[pos + pl + 1]);
+                    if (c0 == 58 and is_url_byte(c1)) {
+                        return pl + 1;
+                    } else {};
+                } else {};
+            } else {
+                if (pos + pl + 3 < n) {
+                    var c0: int = .widen(bytes[pos + pl]);
+                    var c1: int = .widen(bytes[pos + pl + 1]);
+                    var c2: int = .widen(bytes[pos + pl + 2]);
+                    if (c0 == 58 and c1 == 47 and c2 == 47) {
+                        return pl + 3;
+                    } else {};
+                } else {};
+            };
+        } else {};
+        pi = pi + 1;
+    };
+    return 0;
+};
+
+fun[exp] find_url_span_ex(line: str, col: int, prefixes_raw: str, excluded_chars: str): vec[int] = {
     var bytes: vec[u8] = .str_bytes(line);
     var n: int = .len(bytes);
     if (col < 0 or col >= n) { return {}; } else {};
+    var prefixes: vec[str] = split_url_prefixes(prefixes_raw);
+    if (.len(prefixes) == 0) { return {}; } else {};
+    var excl: vec[u8] = .str_bytes(excluded_chars);
     var[mut] i: int = 0;
     loop (i < n) {
-        if (match_scheme_at([bor]bytes, i)) {
-            var[mut] end: int = i;
+        var slen: int = match_scheme_prefixes_at([bor]bytes, i, [bor]prefixes);
+        if (slen > 0) {
+            var[mut] end: int = i + slen;
             loop (end < n) {
                 var eb: int = .widen(bytes[end]);
-                if (is_url_byte(eb)) { end = end + 1; } else { break; };
+                if (is_url_byte(eb) and not is_excluded_url_byte(eb, [bor]excl)) {
+                    end = end + 1;
+                } else {
+                    break;
+                };
             };
-            loop (end > i + 8) {
+            loop (end > i + slen) {
                 var tb: int = .widen(bytes[end - 1]);
                 if (is_url_trim_tail(tb)) { end = end - 1; } else { break; };
             };
-            if (col >= i and col < end) {
+            if (end > i + slen and col >= i and col < end) {
                 return { i, end - 1 };
             } else {};
             i = end;
@@ -104,16 +173,26 @@ fun[exp] find_url_span(line: str, col: int): vec[int] = {
     return {};
 };
 
-fun[exp] find_url_at(line: str, col: int): str = {
-    var span: vec[int] = find_url_span(line, col);
+fun[exp] find_url_span(line: str, col: int): vec[int] = {
+    return find_url_span_ex(line, col, "https http file", "");
+};
+
+fun[exp] find_url_at_ex(line: str, col: int, prefixes_raw: str, excluded_chars: str): str = {
+    var span: vec[int] = find_url_span_ex(line, col, prefixes_raw, excluded_chars);
     if (.len(span) < 2) { return ""; } else {};
     return std::strn::sub(line, span[0], span[1] - span[0] + 1);
+};
+
+fun[exp] find_url_at(line: str, col: int): str = {
+    return find_url_at_ex(line, col, "https http file", "");
 };
 
 fun[exp] is_safe_open_url(url: str): bol = {
     var bytes: vec[u8] = .str_bytes(url);
     var n: int = .len(bytes);
-    if (n < 8 or n > 2048) { return false; } else {};
+    if (n < 6 or n > 2048) { return false; } else {};
+    var b0: int = .widen(bytes[0]);
+    if (b0 == 45) { return false; } else {};
     var[mut] i: int = 0;
     loop (i < n) {
         var b: int = .widen(bytes[i]);
@@ -124,5 +203,16 @@ fun[exp] is_safe_open_url(url: str): bol = {
     if (std::strn::starts_with(low, "https://") and n > 8) { return true; } else {};
     if (std::strn::starts_with(low, "http://") and n > 7) { return true; } else {};
     if (std::strn::starts_with(low, "file://") and n > 7) { return true; } else {};
+    if (std::strn::starts_with(low, "mailto:") and n > 7) { return true; } else {};
+    if (std::strn::starts_with(low, "ssh://") and n > 6) { return true; } else {};
+    if (std::strn::starts_with(low, "ftp://") and n > 6) { return true; } else {};
+    if (std::strn::starts_with(low, "ftps://") and n > 7) { return true; } else {};
+    if (std::strn::starts_with(low, "sftp://") and n > 7) { return true; } else {};
+    if (std::strn::starts_with(low, "gemini://") and n > 9) { return true; } else {};
+    if (std::strn::starts_with(low, "git://") and n > 6) { return true; } else {};
+    if (std::strn::starts_with(low, "gopher://") and n > 9) { return true; } else {};
+    if (std::strn::starts_with(low, "irc://") and n > 6) { return true; } else {};
+    if (std::strn::starts_with(low, "ircs://") and n > 7) { return true; } else {};
+    if (std::strn::starts_with(low, "news:") and n > 5) { return true; } else {};
     return false;
 };

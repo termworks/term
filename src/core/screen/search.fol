@@ -131,7 +131,7 @@ fun (Screen[bor])row_ascii_line_composited(row: int): str = {
 };
 
 fun (Screen[bor])find_custom_link_span(line: str, col: int): vec[int] = {
-    var pats: vec[str] = self.link_patterns;
+    var pats: vec[str] = self.url_opts.link_patterns;
     var pn: int = .len(pats);
     if (pn == 0 or col < 0 or col >= .len(line)) { return {}; } else {};
     var raw_bs: vec[u8] = .str_bytes(line);
@@ -157,6 +157,94 @@ fun (Screen[bor])find_custom_link_span(line: str, col: int): vec[int] = {
     return {};
 };
 
+typ WrappedUrlHit: rec = {
+    found: bol,
+    url: str,
+    row_c0: int,
+    row_c1: int,
+};
+
+fun (Screen[bor])abs_row_wrapped(abs_row: int): bol = {
+    if (abs_row < 0) { return false; } else {};
+    if (not self.in_alt and abs_row < self.sb_rows) {
+        return self.sb_wrapped_at(abs_row) != 0;
+    } else {};
+    var[mut] lr: int = abs_row;
+    if (not self.in_alt) { lr = abs_row - self.sb_rows; } else {};
+    if (lr >= 0 and lr < self.rows) {
+        var pr: int = self.phys_row(lr);
+        if (pr >= 0 and pr < .len(self.wrapped)) {
+            return self.wrapped[pr] != 0;
+        } else {};
+    } else {};
+    return false;
+};
+
+fun (Screen[bor])abs_row_ascii_line(abs_row: int, view_top: int): str = {
+    var vis_r: int = abs_row - view_top;
+    if (vis_r >= 0 and vis_r < self.rows) {
+        return self.row_ascii_line_composited(vis_r);
+    } else {};
+    var sp: u8 = .narrow(.bit_and(32, 255)) || 0;
+    var[mut] out: vec[u8] = {};
+    var[mut] c: int = 0;
+    loop (c < self.cols) {
+        var cp: int = self.abs_row_cp(abs_row, c);
+        if (cp >= 32 and cp < 127) {
+            out.push(.narrow(.bit_and(cp, 255)) || 0);
+        } else {
+            out.push(sp);
+        };
+        c = c + 1;
+    };
+    return .str_from_bytes(out);
+};
+
+fun (Screen[bor])wrapped_url_at(col: int, row: int): WrappedUrlHit = {
+    var miss: WrappedUrlHit = { found = false, url = "", row_c0 = 0, row_c1 = 0 - 1 };
+    if (col < 0 or col >= self.cols or row < 0 or row >= self.rows) { return miss; } else {};
+    var[mut] total_rows: int = self.rows;
+    var[mut] view_top: int = 0;
+    if (not self.in_alt) {
+        total_rows = self.sb_rows + self.rows;
+        view_top = self.sb_rows - self.view_offset;
+    } else {};
+    var target_abs: int = view_top + row;
+    if (target_abs < 0 or target_abs >= total_rows) { return miss; } else {};
+    var[mut] r0: int = target_abs;
+    var[mut] steps: int = 0;
+    loop (r0 > 0 and steps < 16 and self.abs_row_wrapped(r0 - 1)) {
+        r0 = r0 - 1;
+        steps = steps + 1;
+    };
+    var[mut] r1: int = target_abs;
+    steps = 0;
+    loop (r1 + 1 < total_rows and steps < 16 and self.abs_row_wrapped(r1)) {
+        r1 = r1 + 1;
+        steps = steps + 1;
+    };
+    var[mut] full_line: str = "";
+    var[mut] rr: int = r0;
+    loop (rr <= r1) {
+        full_line = full_line + self.abs_row_ascii_line(rr, view_top);
+        rr = rr + 1;
+    };
+    var row_off: int = (target_abs - r0) * self.cols;
+    var log_col: int = row_off + col;
+    var[mut] span: vec[int] = {};
+    if (self.url_opts.detect_urls) {
+        span = osc::find_url_span_ex(full_line, log_col, self.url_opts.url_prefixes, self.url_opts.url_excluded_chars);
+    } else {};
+    if (.len(span) != 2) {
+        span = self.find_custom_link_span(full_line, log_col);
+    } else {};
+    if (.len(span) != 2) { return miss; } else {};
+    var u: str = std::strn::sub(full_line, span[0], span[1] - span[0] + 1);
+    var rc0: int = .max(0, span[0] - row_off);
+    var rc1: int = .min(self.cols - 1, span[1] - row_off);
+    return { found = true, url = u, row_c0 = rc0, row_c1 = rc1 };
+};
+
 fun[exp] (Screen[bor])url_at(col: int, row: int): str = {
     if (col >= 0 and col < self.cols and row >= 0 and row < self.rows) {
         var[mut] eff_lid: int = 0;
@@ -176,13 +264,8 @@ fun[exp] (Screen[bor])url_at(col: int, row: int): str = {
             if (.len(uri) > 0) { return uri; } else {};
         } else {};
     } else {};
-    var line: str = self.row_ascii_line_composited(row);
-    var builtin_u: str = osc::find_url_at(line, col);
-    if (.len(builtin_u) > 0) { return builtin_u; } else {};
-    var cspan: vec[int] = self.find_custom_link_span(line, col);
-    if (.len(cspan) == 2) {
-        return std::strn::sub(line, cspan[0], cspan[1] - cspan[0] + 1);
-    } else {};
+    var hit: WrappedUrlHit = self.wrapped_url_at(col, row);
+    if (hit.found) { return hit.url; } else {};
     return "";
 };
 
@@ -222,16 +305,12 @@ pro[exp] (Screen[mut, bor])set_hover_url(col: int, row: int, active: bol): non =
             } else {};
         } else {
             if (active) {
-                var line: str = self.row_ascii_line_composited(row);
-                var[mut] span: vec[int] = osc::find_url_span(line, col);
-                if (.len(span) != 2) {
-                    span = self.find_custom_link_span(line, col);
-                } else {};
-                if (.len(span) == 2) {
+                var hit: WrappedUrlHit = self.wrapped_url_at(col, row);
+                if (hit.found) {
                     new_r = row;
-                    new_c0 = span[0];
-                    new_c1 = span[1];
-                    new_url = std::strn::sub(line, span[0], span[1] - span[0] + 1);
+                    new_c0 = hit.row_c0;
+                    new_c1 = hit.row_c1;
+                    new_url = hit.url;
                 } else {};
             } else {};
         };
