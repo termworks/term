@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.8.4] - 2026-12-15
+
+### <!-- 6 -->🧪 Testing
+
+- Accept `/tmp/<tool>-<uid>` fallback when `XDG_RUNTIME_DIR` is unset in Nix sandbox
+
 ## [0.8.3] - 2026-12-15
 
 ### <!-- 1 -->🐛 Bug Fixes
