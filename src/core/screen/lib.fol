@@ -3,6 +3,7 @@ use app: loc = {"../app"};
 use osc: loc = {"osc"};
 use kitty: loc = {"kitty"};
 use shooks: loc = {"../app/hooks"};
+use vts: asm = {"vt_simd.asm"};
 
 con[exp] FLAG_BOLD: int = 1;
 con[exp] FLAG_DIM: int = 2;
@@ -70,6 +71,17 @@ typ[exp] Cell: rec = {
     color_meta: int,
 };
 
+typ[exp] GridCell: rec = {
+    cp: u32,
+    fg: u32,
+    bg: u32,
+    flags: u32,
+    ul_color: i32,
+    cluster_id: u16,
+    link_id: u16,
+    color_meta: int,
+};
+
 typ[exp] SavedCursor: rec = {
     col: int,
     row: int,
@@ -108,10 +120,10 @@ typ[exp] SgrEntry: rec = {
 typ[exp] Screen: rec = {
     cols: int,
     rows: int,
-    cells: vec[Cell],
+    cells: vec[GridCell],
     wrapped: vec[int],
     live_head: int,
-    alt_cells: vec[Cell],
+    alt_cells: vec[GridCell],
     alt_wrapped: vec[int],
     alt_live_head: int,
     alt_cols: int,
@@ -119,7 +131,7 @@ typ[exp] Screen: rec = {
     alt_cur_col: int,
     alt_cur_row: int,
     in_alt: bol,
-    sb_cells: vec[Cell],
+    sb_cells: vec[GridCell],
     sb_wrapped: vec[int],
     sb_cols: int,
     sb_rows: int,
@@ -363,8 +375,160 @@ typ[exp] Screen: rec = {
     semantic_events: vec[SemanticEvent],
 };
 
+fun[exp] simd_vt_has_avx2(): int = {
+    return vts::vt_cpuid_has_avx2();
+};
+
+fun[exp] simd_vt_scan_ascii(buf[bor]: vec[u8], start: int, max_len: int): int = {
+    return vts::vt_scan_ascii(buf, start, max_len);
+};
+
+fun[exp] simd_vt_scan_ascii_sse2(buf[bor]: vec[u8], start: int, max_len: int): int = {
+    return vts::vt_scan_ascii_sse2(buf, start, max_len);
+};
+
+fun[exp] simd_vt_scan_ascii_avx2(buf[bor]: vec[u8], start: int, max_len: int): int = {
+    return vts::vt_scan_ascii_avx2(buf, start, max_len);
+};
+
+fun[exp] simd_vt_scan_apc_stop(buf[bor]: vec[u8], start: int, end: int): int = {
+    return vts::vt_scan_apc_stop(buf, start, end);
+};
+
+fun[exp] simd_vt_scan_apc_stop_sse2(buf[bor]: vec[u8], start: int, end: int): int = {
+    return vts::vt_scan_apc_stop_sse2(buf, start, end);
+};
+
+fun[exp] simd_vt_scan_apc_stop_avx2(buf[bor]: vec[u8], start: int, end: int): int = {
+    return vts::vt_scan_apc_stop_avx2(buf, start, end);
+};
+
+fun[exp] simd_vt_scan_plain_ascii_cells_sse2(cells[bor]: vec[GridCell], start: int, count: int): int = {
+    return vts::vt_scan_plain_ascii_cells_sse2(cells, start, count);
+};
+
+fun[exp] simd_vt_scan_plain_ascii_cells_avx2(cells[bor]: vec[GridCell], start: int, count: int): int = {
+    return vts::vt_scan_plain_ascii_cells_avx2(cells, start, count);
+};
+
+pro[exp] simd_vt_stamp_cells_sse2(
+    dst[mut, bor]: vec[GridCell],
+    dst_off: int,
+    src[bor]: vec[u8],
+    src_off: int,
+    count: int,
+    tmpl[bor]: GridCell,
+): non = {
+    vts::vt_stamp_ascii_cells_sse2([mut, bor]dst, dst_off, src, src_off, count, tmpl);
+    return;
+};
+
+pro[exp] simd_vt_stamp_cells_avx2(
+    dst[mut, bor]: vec[GridCell],
+    dst_off: int,
+    src[bor]: vec[u8],
+    src_off: int,
+    count: int,
+    tmpl[bor]: GridCell,
+): non = {
+    vts::vt_stamp_ascii_cells_avx2([mut, bor]dst, dst_off, src, src_off, count, tmpl);
+    return;
+};
+
+pro[exp] simd_vt_copy_cells(dst[mut, bor]: vec[GridCell], dst_off: int, src[bor]: vec[GridCell], src_off: int, count: int): non = {
+    vts::vt_copy_cells([mut, bor]dst, dst_off, src, src_off, count);
+    return;
+};
+
+pro[exp] simd_vt_fill_cells(dst[mut, bor]: vec[GridCell], dst_off: int, count: int, tmpl[bor]: GridCell): non = {
+    vts::vt_fill_cells([mut, bor]dst, dst_off, count, tmpl);
+    return;
+};
+
 fun[exp] pack_color_meta(fg_tag: int, bg_tag: int): int = {
     return .bit_and(fg_tag, 511) + .shl(.bit_and(bg_tag, 511), 9);
+};
+
+fun cell_to_u32(v: int): u32 = {
+    var x: u32 = .narrow(.bit_and(v, 0xFFFFFFFF)) || 0;
+    return x;
+};
+
+fun cell_to_i32_ul(v: int): i32 = {
+    if (v < 0) {
+        var neg: i32 = .narrow(0 - 1) || 0;
+        return neg;
+    } else {};
+    var x: i32 = .narrow(.bit_and(v, 0xFFFFFF)) || 0;
+    return x;
+};
+
+fun cell_to_u16(v: int): u16 = {
+    var x: u16 = .narrow(.bit_and(v, 65535)) || 0;
+    return x;
+};
+
+fun[exp] grid_cell_make(
+    cp: int,
+    fg: int,
+    bg: int,
+    flags: int,
+    ul_color: int,
+    cluster_id: int,
+    link_id: int,
+    color_meta: int,
+): GridCell = {
+    return {
+        cp = cell_to_u32(cp),
+        fg = cell_to_u32(fg),
+        bg = cell_to_u32(bg),
+        flags = cell_to_u32(flags),
+        ul_color = cell_to_i32_ul(ul_color),
+        cluster_id = cell_to_u16(cluster_id),
+        link_id = cell_to_u16(link_id),
+        color_meta = color_meta,
+    };
+};
+
+fun[exp] grid_cell_pack(c: Cell): GridCell = {
+    return grid_cell_make(c.cp, c.fg, c.bg, c.flags, c.ul_color, c.cluster_id, c.link_id, c.color_meta);
+};
+
+fun gc_has_flag(g: GridCell, mask: int): bol = {
+    var f: int = .widen(g.flags);
+    return .bit_and(f, mask) != 0;
+};
+
+fun[exp] grid_cell_unpack(g: GridCell): Cell = {
+    var cp_i: int = .widen(g.cp);
+    var fg_i: int = .widen(g.fg);
+    var bg_i: int = .widen(g.bg);
+    var fl_i: int = .widen(g.flags);
+    var ul_i: int = .widen(g.ul_color);
+    var cl_i: int = .widen(g.cluster_id);
+    var lk_i: int = .widen(g.link_id);
+    return {
+        cp = cp_i,
+        fg = fg_i,
+        bg = bg_i,
+        flags = fl_i,
+        ul_color = ul_i,
+        cluster_id = cl_i,
+        link_id = lk_i,
+        color_meta = g.color_meta,
+    };
+};
+
+fun[exp] grid_blank_cell_meta(fg: int, bg: int, meta: int): GridCell = {
+    return grid_cell_make(32, fg, bg, 0, 0 - 1, 0, 0, meta);
+};
+
+fun[exp] grid_blank_cell(fg: int, bg: int): GridCell = {
+    return grid_blank_cell_meta(fg, bg, pack_color_meta(COLOR_TAG_DEFAULT, COLOR_TAG_DEFAULT));
+};
+
+fun[exp] grid_wide_spacer_cell_meta(fg: int, bg: int, meta: int): GridCell = {
+    return grid_cell_make(32, fg, bg, FLAG_WIDE_SPACER, 0 - 1, 0, 0, meta);
 };
 
 fun[exp] blank_cell_meta(fg: int, bg: int, meta: int): Cell = {
@@ -400,8 +564,16 @@ fun (Screen[bor])cur_blank_cell(): Cell = {
     return blank_cell_meta(self.cur_fg, self.cur_bg, self.cur_color_meta());
 };
 
+fun (Screen[bor])cur_grid_blank_cell(): GridCell = {
+    return grid_blank_cell_meta(self.cur_fg, self.cur_bg, self.cur_color_meta());
+};
+
 fun (Screen[bor])cur_wide_spacer_cell(): Cell = {
     return wide_spacer_cell_meta(self.cur_fg, self.cur_bg, self.cur_color_meta());
+};
+
+fun (Screen[bor])cur_grid_wide_spacer_cell(): GridCell = {
+    return grid_wide_spacer_cell_meta(self.cur_fg, self.cur_bg, self.cur_color_meta());
 };
 
 fun default_saved_cursor(fg: int, bg: int): SavedCursor = {
@@ -424,10 +596,11 @@ fun make_tab_stops(cols: int): vec[int] = {
     return out;
 };
 
-fun make_cells_meta(cols: int, rows: int, fg: int, bg: int, meta: int): vec[Cell] = {
-    var[mut] out: vec[Cell] = {};
+fun make_cells_meta(cols: int, rows: int, fg: int, bg: int, meta: int): vec[GridCell] = {
+    var[mut] out: vec[GridCell] = {};
     var total: int = cols * rows;
-    var cell: Cell = blank_cell_meta(fg, bg, meta);
+    out.reserve(total);
+    var cell: GridCell = grid_blank_cell_meta(fg, bg, meta);
     var[mut] i: int = 0;
     loop (i < total) {
         out.push(cell);
@@ -436,7 +609,7 @@ fun make_cells_meta(cols: int, rows: int, fg: int, bg: int, meta: int): vec[Cell
     return out;
 };
 
-fun make_cells(cols: int, rows: int, fg: int, bg: int): vec[Cell] = {
+fun make_cells(cols: int, rows: int, fg: int, bg: int): vec[GridCell] = {
     return make_cells_meta(cols, rows, fg, bg, pack_color_meta(COLOR_TAG_DEFAULT, COLOR_TAG_DEFAULT));
 };
 

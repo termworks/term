@@ -489,11 +489,12 @@ pro (Screen[mut, bor])feed_ascii_run(bytes[bor]: vec[int], start: int, n: int): 
         cell_flags = .bit_or(cell_flags, FLAG_FG_ANSI8 + .shl(self.cur_fg_idx, FLAG_FG_IDX_SHIFT));
     } else {};
     var cmeta: int = self.cur_color_meta();
-    var blank: Cell = self.cur_blank_cell();
+    var blank: GridCell = self.cur_grid_blank_cell();
     var fg: int = self.cur_fg;
     var bg: int = self.cur_bg;
     var ul: int = self.cur_ul_color;
     var lid: int = self.cur_link_id;
+    var[mut] tmpl_i: GridCell = grid_cell_make(32, fg, bg, cell_flags, ul, 0, lid, cmeta);
     var pr: int = self.phys_row(row);
     var base: int = pr * cols;
     var[mut] i: int = start;
@@ -504,11 +505,12 @@ pro (Screen[mut, bor])feed_ascii_run(bytes[bor]: vec[int], start: int, n: int): 
         var b: int = bytes[i];
         if (b < 32 or b >= 127) { break; } else {};
         var idx: int = base + col;
-        var pf: int = self.cells[idx].flags;
+        var pf: int = .widen(self.cells[idx].flags);
         if (.bit_and(pf, FLAG_SIZED_TEXT) != 0) { break; } else {};
         if (.bit_and(pf, FLAG_WIDE_TAIL) != 0 and col > 0) { self.cells[idx - 1] = blank; } else {};
         if (.bit_and(pf, FLAG_WIDE_LEAD) != 0 and col + 1 < cols) { self.cells[idx + 1] = blank; } else {};
-        self.cells[idx] = { cp = b, fg = fg, bg = bg, flags = cell_flags, ul_color = ul, cluster_id = 0, link_id = lid, color_meta = cmeta };
+        tmpl_i.cp = cell_to_u32(b);
+        self.cells[idx] = tmpl_i;
         last_col = col;
         last_cp = b;
         stamped = stamped + 1;
@@ -553,12 +555,12 @@ pro (Screen[mut, bor])feed_ascii_run_u8(bytes[bor]: vec[u8], start: int, n: int)
         cell_flags = .bit_or(cell_flags, FLAG_FG_ANSI8 + .shl(self.cur_fg_idx, FLAG_FG_IDX_SHIFT));
     } else {};
     var[mut] cmeta: int = self.cur_color_meta();
-    var[mut] blank: Cell = self.cur_blank_cell();
+    var[mut] blank: GridCell = self.cur_grid_blank_cell();
     var[mut] fg: int = self.cur_fg;
     var[mut] bg: int = self.cur_bg;
     var[mut] ul: int = self.cur_ul_color;
     var lid: int = self.cur_link_id;
-    var[mut] tmpl: Cell = { cp = 32, fg = fg, bg = bg, flags = cell_flags, ul_color = ul, cluster_id = 0, link_id = lid, color_meta = cmeta };
+    var[mut] tmpl: GridCell = grid_cell_make(32, fg, bg, cell_flags, ul, 0, lid, cmeta);
 
     var[mut] pr: int = self.phys_row(row);
     var[mut] base: int = pr * cols;
@@ -576,45 +578,44 @@ pro (Screen[mut, bor])feed_ascii_run_u8(bytes[bor]: vec[u8], start: int, n: int)
             var dst_base: int = base + col;
             var[mut] k: int = 0;
             if (col >= row_used) {
-                loop (k + 3 < max_run) {
-                    var c0: int = .widen(bytes[i + k]);
-                    var c1: int = .widen(bytes[i + k + 1]);
-                    var c2: int = .widen(bytes[i + k + 2]);
-                    var c3: int = .widen(bytes[i + k + 3]);
-                    if (c0 < 32 or c0 >= 127 or c1 < 32 or c1 >= 127 or c2 < 32 or c2 >= 127 or c3 < 32 or c3 >= 127) { break; } else {};
-                    tmpl.cp = c0;
-                    self.cells[dst_base + k] = tmpl;
-                    tmpl.cp = c1;
-                    self.cells[dst_base + k + 1] = tmpl;
-                    tmpl.cp = c2;
-                    self.cells[dst_base + k + 2] = tmpl;
-                    tmpl.cp = c3;
-                    self.cells[dst_base + k + 3] = tmpl;
-                    k = k + 4;
-                };
-                loop (k < max_run) {
-                    var b: int = .widen(bytes[i + k]);
-                    if (b < 32 or b >= 127) { break; } else {};
-                    tmpl.cp = b;
-                    self.cells[dst_base + k] = tmpl;
-                    k = k + 1;
-                };
+                k = vts::vt_scan_ascii(bytes, i, max_run);
+                if (k > 0) {
+                    vts::vt_stamp_ascii_cells([mut, bor]self.cells, dst_base, bytes, i, k, [bor]tmpl);
+                } else {};
             } else {
-                loop (k < max_run) {
-                    var b: int = .widen(bytes[i + k]);
-                    if (b < 32 or b >= 127) { break; } else {};
-                    var idx: int = dst_base + k;
-                    if (col + k < row_used) {
-                        var pf: int = self.cells[idx].flags;
-                        if (.bit_and(pf, wide_or_sized) != 0) {
-                            if (.bit_and(pf, FLAG_SIZED_TEXT) != 0) { break; } else {};
-                            if (.bit_and(pf, FLAG_WIDE_TAIL) != 0 and col + k > 0) { self.cells[idx - 1] = blank; } else {};
-                            if (.bit_and(pf, FLAG_WIDE_LEAD) != 0 and col + k + 1 < cols) { self.cells[idx + 1] = blank; } else {};
-                        } else {};
+                var run_len: int = vts::vt_scan_ascii(bytes, i, max_run);
+                var check_lim: int = .min(run_len, row_used - col);
+                var[mut] has_special: bol = false;
+                var[mut] ck: int = 0;
+                loop (ck < check_lim) {
+                    var cf: int = .widen(self.cells[dst_base + ck].flags);
+                    if (.bit_and(cf, wide_or_sized) != 0) {
+                        has_special = true;
+                        break;
                     } else {};
-                    tmpl.cp = b;
-                    self.cells[idx] = tmpl;
-                    k = k + 1;
+                    ck = ck + 1;
+                };
+                if (not has_special) {
+                    k = run_len;
+                    if (k > 0) {
+                        vts::vt_stamp_ascii_cells([mut, bor]self.cells, dst_base, bytes, i, k, [bor]tmpl);
+                    } else {};
+                } else {
+                    loop (k < run_len) {
+                        var idx: int = dst_base + k;
+                        if (col + k < row_used) {
+                            var pf: int = .widen(self.cells[idx].flags);
+                            if (.bit_and(pf, wide_or_sized) != 0) {
+                                if (.bit_and(pf, FLAG_SIZED_TEXT) != 0) { break; } else {};
+                                if (.bit_and(pf, FLAG_WIDE_TAIL) != 0 and col + k > 0) { self.cells[idx - 1] = blank; } else {};
+                                if (.bit_and(pf, FLAG_WIDE_LEAD) != 0 and col + k + 1 < cols) { self.cells[idx + 1] = blank; } else {};
+                            } else {};
+                        } else {};
+                        var bu2: u32 = .widen(bytes[i + k]);
+                        tmpl.cp = bu2;
+                        self.cells[idx] = tmpl;
+                        k = k + 1;
+                    };
                 };
             };
             if (k == 0) { break; } else {};
@@ -707,11 +708,11 @@ pro (Screen[mut, bor])feed_ascii_run_u8(bytes[bor]: vec[u8], start: int, n: int)
                 cell_flags = .bit_or(cell_flags, FLAG_FG_ANSI8 + .shl(self.cur_fg_idx, FLAG_FG_IDX_SHIFT));
             } else {};
             cmeta = self.cur_color_meta();
-            blank = self.cur_blank_cell();
+            blank = self.cur_grid_blank_cell();
             fg = self.cur_fg;
             bg = self.cur_bg;
             ul = self.cur_ul_color;
-            tmpl = { cp = 32, fg = fg, bg = bg, flags = cell_flags, ul_color = ul, cluster_id = 0, link_id = lid, color_meta = cmeta };
+            tmpl = grid_cell_make(32, fg, bg, cell_flags, ul, 0, lid, cmeta);
             i = j + 1;
         } else {
             break;
@@ -744,11 +745,12 @@ pro (Screen[mut, bor])feed_bmp_sym_run_u8(bytes[bor]: vec[u8], start: int, n: in
         cell_flags = .bit_or(cell_flags, FLAG_FG_ANSI8 + .shl(self.cur_fg_idx, FLAG_FG_IDX_SHIFT));
     } else {};
     var cmeta: int = self.cur_color_meta();
-    var blank: Cell = self.cur_blank_cell();
+    var blank: GridCell = self.cur_grid_blank_cell();
     var fg: int = self.cur_fg;
     var bg: int = self.cur_bg;
     var ul: int = self.cur_ul_color;
     var lid: int = self.cur_link_id;
+    var[mut] tmpl_b: GridCell = grid_cell_make(32, fg, bg, cell_flags, ul, 0, lid, cmeta);
     var pr: int = self.phys_row(row);
     var base: int = pr * cols;
     var wide_or_sized: int = FLAG_SIZED_TEXT + FLAG_WIDE_TAIL + FLAG_WIDE_LEAD;
@@ -765,13 +767,14 @@ pro (Screen[mut, bor])feed_bmp_sym_run_u8(bytes[bor]: vec[u8], start: int, n: in
         var cp: int = 0x2000 + .shl(b1 - 0x80, 6) + (b2 - 0x80);
         if (cp < 0x2500 or cp > 0x28FF) { break; } else {};
         var idx: int = base + col;
-        var pf: int = self.cells[idx].flags;
+        var pf: int = .widen(self.cells[idx].flags);
         if (.bit_and(pf, wide_or_sized) != 0) {
             if (.bit_and(pf, FLAG_SIZED_TEXT) != 0) { break; } else {};
             if (.bit_and(pf, FLAG_WIDE_TAIL) != 0 and col > 0) { self.cells[idx - 1] = blank; } else {};
             if (.bit_and(pf, FLAG_WIDE_LEAD) != 0 and col + 1 < cols) { self.cells[idx + 1] = blank; } else {};
         } else {};
-        self.cells[idx] = { cp = cp, fg = fg, bg = bg, flags = cell_flags, ul_color = ul, cluster_id = 0, link_id = lid, color_meta = cmeta };
+        tmpl_b.cp = cell_to_u32(cp);
+        self.cells[idx] = tmpl_b;
         last_col = col;
         last_cp = cp;
         stamped = stamped + 1;
@@ -1106,24 +1109,7 @@ pro[exp] (Screen[mut, bor])feed_u8(bytes[bor]: vec[u8]): non = {
                                         } else {};
                                     } else {};
                                     if (not handled_cont) {
-                                        // Fast path: dispatch self-contained APC (ESC _ G ... ESC \) directly without apc_buf copy.
-                                        var[mut] ascan: int = body_s;
-                                        loop (ascan + 3 < n) {
-                                            var a0: int = .widen(bytes[ascan]);
-                                            if (a0 <= 27) { if (a0 == 27 or a0 == 24 or a0 == 26) { break; } else {}; } else {};
-                                            var a1: int = .widen(bytes[ascan + 1]);
-                                            if (a1 <= 27) { if (a1 == 27 or a1 == 24 or a1 == 26) { ascan = ascan + 1; break; } else {}; } else {};
-                                            var a2: int = .widen(bytes[ascan + 2]);
-                                            if (a2 <= 27) { if (a2 == 27 or a2 == 24 or a2 == 26) { ascan = ascan + 2; break; } else {}; } else {};
-                                            var a3: int = .widen(bytes[ascan + 3]);
-                                            if (a3 <= 27) { if (a3 == 27 or a3 == 24 or a3 == 26) { ascan = ascan + 3; break; } else {}; } else {};
-                                            ascan = ascan + 4;
-                                        };
-                                        loop (ascan < n) {
-                                            var ab: int = .widen(bytes[ascan]);
-                                            if (ab <= 27) { if (ab == 27 or ab == 24 or ab == 26) { break; } else {}; } else {};
-                                            ascan = ascan + 1;
-                                        };
+                                        var ascan: int = vts::vt_scan_apc_stop(bytes, body_s, n);
                                         var[mut] apc_closed: bol = false;
                                         if (ascan + 1 < n) {
                                             var ab0: int = .widen(bytes[ascan]);
@@ -1161,12 +1147,7 @@ pro[exp] (Screen[mut, bor])feed_u8(bytes[bor]: vec[u8]): non = {
                 };
             };
         } else if (self.vt_state == STATE_APC) {
-            var[mut] scan: int = i;
-            loop (scan < n) {
-                var sb: int = .widen(bytes[scan]);
-                if (sb == 27 or sb == 24 or sb == 26) { break; } else {};
-                scan = scan + 1;
-            };
+            var scan: int = vts::vt_scan_apc_stop(bytes, i, n);
             if (scan > i) {
                 var run_len: int = scan - i;
                 var cur_len: int = .len(self.apc_buf);

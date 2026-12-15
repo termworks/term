@@ -160,8 +160,8 @@ typ ClusterCompactor: rec = {
     new_len: vec[int],
 };
 
-pro (ClusterCompactor[mut, bor])remap_cells(src: vec[Cell]): vec[Cell] = {
-    var[mut] cells: vec[Cell] = src;
+pro (ClusterCompactor[mut, bor])remap_cells(src: vec[GridCell]): vec[GridCell] = {
+    var[mut] cells: vec[GridCell] = src;
     var old_cps: vec[int] = self.old_cps;
     var old_off: vec[int] = self.old_off;
     var old_len: vec[int] = self.old_len;
@@ -174,7 +174,7 @@ pro (ClusterCompactor[mut, bor])remap_cells(src: vec[Cell]): vec[Cell] = {
     var n: int = .len(cells);
     var[mut] i: int = 0;
     loop (i < n) {
-        var cid: int = cells[i].cluster_id;
+        var cid: int = .widen(cells[i].cluster_id);
         if (cid > 0 and cid <= n_old) {
             if (remap[cid] == 0) {
                 var off: int = old_off[cid - 1];
@@ -189,8 +189,8 @@ pro (ClusterCompactor[mut, bor])remap_cells(src: vec[Cell]): vec[Cell] = {
                 new_len.push(k);
                 remap[cid] = .len(new_off);
             } else {};
-            var[mut] cell: Cell = cells[i];
-            cell.cluster_id = remap[cid];
+            var[mut] cell: GridCell = cells[i];
+            cell.cluster_id = cell_to_u16(remap[cid]);
             cells[i] = cell;
         } else {};
         i = i + 1;
@@ -302,21 +302,23 @@ pro[exp] (Screen[mut, bor])compact_clusters(): non = {
 
 pro (Screen[mut, bor])append_cluster_cp(row: int, col: int, cp: int): non = {
     var idx: int = (self.phys_row(row) * self.cols) + col;
-    var[mut] cell: Cell = self.cells[idx];
-    if (cell.cluster_id == 0) {
+    var[mut] cell: GridCell = self.cells[idx];
+    var cur_cid: int = .widen(cell.cluster_id);
+    if (cur_cid == 0) {
         var off: int = .len(self.cluster_cps);
-        self.cluster_cps.push(cell.cp);
+        var ccp: int = .widen(cell.cp);
+        self.cluster_cps.push(ccp);
         self.cluster_cps.push(cp);
         self.cluster_off.push(off);
         self.cluster_len.push(2);
-        cell.cluster_id = .len(self.cluster_off);
+        cell.cluster_id = cell_to_u16(.len(self.cluster_off));
         self.cells[idx] = cell;
         if (.len(self.cluster_off) > CLUSTER_COMPACT_THRESH) {
             self.compact_clusters();
         } else {};
         return;
     } else {};
-    var cid: int = cell.cluster_id - 1;
+    var cid: int = cur_cid - 1;
     if (cid < 0 or cid >= .len(self.cluster_off)) { return; } else {};
     var off: int = self.cluster_off[cid];
     var clen: int = self.cluster_len[cid];
@@ -346,33 +348,22 @@ pro (Screen[mut, bor])widen_prev_cell(row: int, col: int): non = {
     var[mut] rlim: int = rm;
     if (col > rm) { rlim = self.cols - 1; } else {};
     var base: int = self.phys_row(row) * self.cols;
-    var lead: Cell = self.cells[base + col];
+    var lead: GridCell = self.cells[base + col];
+    var lead_fl: int = .widen(lead.flags);
     if (col + 1 <= rlim) {
-        if (col + 2 < self.cols and .bit_and(self.cells[base + col + 1].flags, FLAG_WIDE_LEAD) != 0) {
-            self.cells[base + col + 2] = self.cur_blank_cell();
+        if (col + 2 < self.cols and gc_has_flag(self.cells[base + col + 1], FLAG_WIDE_LEAD)) {
+            self.cells[base + col + 2] = self.cur_grid_blank_cell();
         } else {};
-        var lead_flags: int = .bit_or(lead.flags, FLAG_WIDE_LEAD);
-        var tail_flags: int = .bit_or(.bit_and(lead.flags, .bit_not(FLAG_WIDE_LEAD)), FLAG_WIDE_TAIL);
-        self.cells[base + col] = {
-            cp = lead.cp,
-            fg = lead.fg,
-            bg = lead.bg,
-            flags = lead_flags,
-            ul_color = lead.ul_color,
-            cluster_id = lead.cluster_id,
-            link_id = lead.link_id,
-            color_meta = lead.color_meta,
-        };
-        self.cells[base + col + 1] = {
-            cp = 32,
-            fg = lead.fg,
-            bg = lead.bg,
-            flags = tail_flags,
-            ul_color = lead.ul_color,
-            cluster_id = 0,
-            link_id = lead.link_id,
-            color_meta = lead.color_meta,
-        };
+        var lead_flags: int = .bit_or(lead_fl, FLAG_WIDE_LEAD);
+        var tail_flags: int = .bit_or(.bit_and(lead_fl, .bit_not(FLAG_WIDE_LEAD)), FLAG_WIDE_TAIL);
+        var[mut] gc_lead: GridCell = lead;
+        gc_lead.flags = cell_to_u32(lead_flags);
+        self.cells[base + col] = gc_lead;
+        var[mut] gc_tail: GridCell = lead;
+        gc_tail.cp = cell_to_u32(32);
+        gc_tail.flags = cell_to_u32(tail_flags);
+        gc_tail.cluster_id = cell_to_u16(0);
+        self.cells[base + col + 1] = gc_tail;
         if (col + 2 > rlim) {
             if (self.auto_wrap) {
                 self.cur_col = col + 1;
@@ -388,7 +379,9 @@ pro (Screen[mut, bor])widen_prev_cell(row: int, col: int): non = {
         return;
     } else {};
     if (self.auto_wrap and col > self.eff_left()) {
-        self.cells[base + col] = wide_spacer_cell_meta(lead.fg, lead.bg, lead.color_meta);
+        var lfg: int = .widen(lead.fg);
+        var lbg: int = .widen(lead.bg);
+        self.cells[base + col] = grid_wide_spacer_cell_meta(lfg, lbg, lead.color_meta);
         self.dirty[row] = 1;
         self.soft_wrap();
         var nr: int = self.cur_row;
@@ -396,40 +389,28 @@ pro (Screen[mut, bor])widen_prev_cell(row: int, col: int): non = {
         var nlim: int = self.eff_right();
         var nbase: int = self.phys_row(nr) * self.cols;
         if (nc + 1 <= nlim) {
-            if (.bit_and(self.cells[nbase + nc].flags, FLAG_SIZED_TEXT) != 0) {
+            if (gc_has_flag(self.cells[nbase + nc], FLAG_SIZED_TEXT)) {
                 self.sized_on_overwrite(nr, nc);
             } else {};
-            if (nc > 0 and .bit_and(self.cells[nbase + nc].flags, FLAG_WIDE_TAIL) != 0) {
-                self.cells[nbase + nc - 1] = self.cur_blank_cell();
+            if (nc > 0 and gc_has_flag(self.cells[nbase + nc], FLAG_WIDE_TAIL)) {
+                self.cells[nbase + nc - 1] = self.cur_grid_blank_cell();
             } else {};
-            if (.bit_and(self.cells[nbase + nc + 1].flags, FLAG_SIZED_TEXT) != 0) {
+            if (gc_has_flag(self.cells[nbase + nc + 1], FLAG_SIZED_TEXT)) {
                 self.sized_on_overwrite(nr, nc + 1);
             } else {};
-            if (nc + 2 < self.cols and .bit_and(self.cells[nbase + nc + 1].flags, FLAG_WIDE_LEAD) != 0) {
-                self.cells[nbase + nc + 2] = self.cur_blank_cell();
+            if (nc + 2 < self.cols and gc_has_flag(self.cells[nbase + nc + 1], FLAG_WIDE_LEAD)) {
+                self.cells[nbase + nc + 2] = self.cur_grid_blank_cell();
             } else {};
-            var lflags: int = .bit_or(lead.flags, FLAG_WIDE_LEAD);
-            var tflags: int = .bit_or(.bit_and(lead.flags, .bit_not(FLAG_WIDE_LEAD)), FLAG_WIDE_TAIL);
-            self.cells[nbase + nc] = {
-                cp = lead.cp,
-                fg = lead.fg,
-                bg = lead.bg,
-                flags = lflags,
-                ul_color = lead.ul_color,
-                cluster_id = lead.cluster_id,
-                link_id = lead.link_id,
-                color_meta = lead.color_meta,
-            };
-            self.cells[nbase + nc + 1] = {
-                cp = 32,
-                fg = lead.fg,
-                bg = lead.bg,
-                flags = tflags,
-                ul_color = lead.ul_color,
-                cluster_id = 0,
-                link_id = lead.link_id,
-                color_meta = lead.color_meta,
-            };
+            var lflags: int = .bit_or(lead_fl, FLAG_WIDE_LEAD);
+            var tflags: int = .bit_or(.bit_and(lead_fl, .bit_not(FLAG_WIDE_LEAD)), FLAG_WIDE_TAIL);
+            var[mut] gc_l2: GridCell = lead;
+            gc_l2.flags = cell_to_u32(lflags);
+            self.cells[nbase + nc] = gc_l2;
+            var[mut] gc_t2: GridCell = lead;
+            gc_t2.cp = cell_to_u32(32);
+            gc_t2.flags = cell_to_u32(tflags);
+            gc_t2.cluster_id = cell_to_u16(0);
+            self.cells[nbase + nc + 1] = gc_t2;
             self.last_cell_row = nr;
             self.last_cell_col = nc;
             if (nc + 2 > nlim) {
@@ -447,11 +428,12 @@ pro (Screen[mut, bor])widen_prev_cell(row: int, col: int): non = {
 
 pro (Screen[mut, bor])narrow_prev_cell(row: int, col: int): non = {
     var base: int = self.phys_row(row) * self.cols;
-    var[mut] cell: Cell = self.cells[base + col];
-    cell.flags = .bit_and(cell.flags, .bit_not(FLAG_WIDE_LEAD));
+    var[mut] cell: GridCell = self.cells[base + col];
+    var fl: int = .widen(cell.flags);
+    cell.flags = cell_to_u32(.bit_and(fl, .bit_not(FLAG_WIDE_LEAD)));
     self.cells[base + col] = cell;
-    if (col + 1 < self.cols and .bit_and(self.cells[base + col + 1].flags, FLAG_WIDE_TAIL) != 0) {
-        self.cells[base + col + 1] = self.cur_blank_cell();
+    if (col + 1 < self.cols and gc_has_flag(self.cells[base + col + 1], FLAG_WIDE_TAIL)) {
+        self.cells[base + col + 1] = self.cur_grid_blank_cell();
     } else {};
     self.cur_col = .min(col + 1, self.eff_right());
     self.wrap_next = false;
@@ -463,7 +445,7 @@ pro (Screen[mut, bor])try_attach_grapheme(cp: int): bol = {
     var r: int = self.last_cell_row;
     var c: int = self.last_cell_col;
     if (r < 0 or r >= self.rows or c < 0 or c >= self.cols) { return false; } else {};
-    var prev: Cell = self.cells[(self.phys_row(r) * self.cols) + c];
+    var prev: Cell = grid_cell_unpack(self.cells[(self.phys_row(r) * self.cols) + c]);
     if (prev.cp == kitty::KITTY_PLACEHOLDER_CP and kitty::diacritic_index(cp) >= 0) {
         self.append_cluster_cp(r, c, cp);
         self.dirty[r] = 1;

@@ -1,0 +1,423 @@
+// Byte-for-byte parity tests across AVX2, SSE2/scalar, and pure-FOL reference kernels.
+
+fun sp_u8(v: int): u8 = {
+    var b: u8 = .narrow(.bit_and(v, 255)) || 0;
+    return b;
+};
+
+fun sp_u8_i(b: u8): int = {
+    var v: int = .widen(b);
+    return v;
+};
+
+fun sp_ref_scan_ascii(buf[bor]: vec[u8], start: int, max_len: int): int = {
+    var[mut] k: int = 0;
+    loop (k < max_len) {
+        var b: int = sp_u8_i(buf[start + k]);
+        if (b < 32 or b >= 127) { return k; } else {};
+        k = k + 1;
+    };
+    return max_len;
+};
+
+fun sp_ref_scan_apc_stop(buf[bor]: vec[u8], start: int, end: int): int = {
+    var[mut] p: int = start;
+    loop (p < end) {
+        var b: int = sp_u8_i(buf[p]);
+        if (b == 27 or b == 24 or b == 26) { return p; } else {};
+        p = p + 1;
+    };
+    return end;
+};
+
+fun sp_ref_b64_val(b: int): int = {
+    if (b >= 65 and b <= 90) { return b - 65; } else {};
+    if (b >= 97 and b <= 122) { return b - 71; } else {};
+    if (b >= 48 and b <= 57) { return b + 4; } else {};
+    if (b == 43) { return 62; } else {};
+    if (b == 47) { return 63; } else {};
+    return 0 - 1;
+};
+
+fun sp_ref_b64_scan(buf[bor]: vec[u8], start: int, end: int): int = {
+    var[mut] p: int = start;
+    loop (p < end) {
+        if (sp_ref_b64_val(sp_u8_i(buf[p])) < 0) { return p; } else {};
+        p = p + 1;
+    };
+    return end;
+};
+
+fun sp_ref_paeth(a: int, b: int, c: int): int = {
+    var p: int = a + b - c;
+    var[mut] pa: int = p - a;
+    if (pa < 0) { pa = 0 - pa; } else {};
+    var[mut] pb: int = p - b;
+    if (pb < 0) { pb = 0 - pb; } else {};
+    var[mut] pc: int = p - c;
+    if (pc < 0) { pc = 0 - pc; } else {};
+    if (pa <= pb and pa <= pc) { return a; } else {};
+    if (pb <= pc) { return b; } else {};
+    return c;
+};
+
+pro sp_ref_png_unfilter(raw[mut, bor]: vec[u8], w: int, h: int, bpp: int): bol = {
+    var stride: int = w * bpp;
+    var[mut] raw_off: int = 0;
+    var[mut] y: int = 0;
+    loop (y < h) {
+        var ftype: int = sp_u8_i(raw[raw_off]);
+        if (ftype < 0 or ftype > 4) { return false; } else {};
+        var r_in: int = raw_off + 1;
+        raw_off = r_in + stride;
+        var cur: int = y * stride;
+        var prev: int = cur - stride;
+        var[mut] x: int = 0;
+        if (ftype == 0) {
+            loop (x < stride) { raw[cur + x] = raw[r_in + x]; x = x + 1; };
+        } else if (ftype == 1) {
+            var lim: int = .min(bpp, stride);
+            loop (x < lim) { raw[cur + x] = raw[r_in + x]; x = x + 1; };
+            loop (x < stride) {
+                raw[cur + x] = sp_u8(sp_u8_i(raw[r_in + x]) + sp_u8_i(raw[cur + x - bpp]));
+                x = x + 1;
+            };
+        } else if (ftype == 2) {
+            if (y == 0) {
+                loop (x < stride) { raw[cur + x] = raw[r_in + x]; x = x + 1; };
+            } else {
+                loop (x < stride) {
+                    raw[cur + x] = sp_u8(sp_u8_i(raw[r_in + x]) + sp_u8_i(raw[prev + x]));
+                    x = x + 1;
+                };
+            };
+        } else if (ftype == 3) {
+            var lim3: int = .min(bpp, stride);
+            if (y == 0) {
+                loop (x < lim3) { raw[cur + x] = raw[r_in + x]; x = x + 1; };
+                loop (x < stride) {
+                    raw[cur + x] = sp_u8(sp_u8_i(raw[r_in + x]) + .shr(sp_u8_i(raw[cur + x - bpp]), 1));
+                    x = x + 1;
+                };
+            } else {
+                loop (x < lim3) {
+                    raw[cur + x] = sp_u8(sp_u8_i(raw[r_in + x]) + .shr(sp_u8_i(raw[prev + x]), 1));
+                    x = x + 1;
+                };
+                loop (x < stride) {
+                    raw[cur + x] = sp_u8(sp_u8_i(raw[r_in + x]) + .shr(sp_u8_i(raw[cur + x - bpp]) + sp_u8_i(raw[prev + x]), 1));
+                    x = x + 1;
+                };
+            };
+        } else {
+            var lim4: int = .min(bpp, stride);
+            if (y == 0) {
+                loop (x < lim4) { raw[cur + x] = raw[r_in + x]; x = x + 1; };
+                loop (x < stride) {
+                    raw[cur + x] = sp_u8(sp_u8_i(raw[r_in + x]) + sp_u8_i(raw[cur + x - bpp]));
+                    x = x + 1;
+                };
+            } else {
+                loop (x < lim4) {
+                    raw[cur + x] = sp_u8(sp_u8_i(raw[r_in + x]) + sp_u8_i(raw[prev + x]));
+                    x = x + 1;
+                };
+                loop (x < stride) {
+                    var pr: int = sp_ref_paeth(sp_u8_i(raw[cur + x - bpp]), sp_u8_i(raw[prev + x]), sp_u8_i(raw[prev + x - bpp]));
+                    raw[cur + x] = sp_u8(sp_u8_i(raw[r_in + x]) + pr);
+                    x = x + 1;
+                };
+            };
+        };
+        y = y + 1;
+    };
+    return true;
+};
+
+fun sp_vec_eq_prefix(a[bor]: vec[u8], b[bor]: vec[u8], n: int): bol = {
+    if (.len(a) < n or .len(b) < n) { return false; } else {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (a[i] != b[i]) { return false; } else {};
+        i = i + 1;
+    };
+    return true;
+};
+
+pro[] run_simd_parity_tests(): int = {
+    var[mut] bad: int = 0;
+    var has_avx2: bol = grid::simd_vt_has_avx2() != 0;
+
+    // 1. VT printable ASCII scan: edge lengths + every stop byte class.
+    var lens: vec[int] = { 0, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 97 };
+    var stops: vec[int] = { 0, 10, 13, 27, 31, 127, 128, 195, 255 };
+    var[mut] vt_ok: bol = true;
+    var[mut] li: int = 0;
+    loop (li < .len(lens)) {
+        var n: int = lens[li];
+        var[mut] buf: vec[u8] = {};
+        var[mut] k: int = 0;
+        loop (k < n) { buf.push(sp_u8(32 + ((k * 13) % 95))); k = k + 1; };
+        var r_ref: int = sp_ref_scan_ascii([bor]buf, 0, n);
+        var r_sse: int = grid::simd_vt_scan_ascii_sse2([bor]buf, 0, n);
+        var r_auto: int = grid::simd_vt_scan_ascii([bor]buf, 0, n);
+        if (r_sse != r_ref or r_auto != r_ref) { vt_ok = false; } else {};
+        if (has_avx2 and grid::simd_vt_scan_ascii_avx2([bor]buf, 0, n) != r_ref) { vt_ok = false; } else {};
+        if (n > 0) {
+            var[mut] si: int = 0;
+            loop (si < .len(stops)) {
+                var pos: int = (si * 7) % n;
+                var saved: u8 = buf[pos];
+                buf[pos] = sp_u8(stops[si]);
+                var er: int = sp_ref_scan_ascii([bor]buf, 0, n);
+                if (grid::simd_vt_scan_ascii_sse2([bor]buf, 0, n) != er) { vt_ok = false; } else {};
+                if (grid::simd_vt_scan_ascii([bor]buf, 0, n) != er) { vt_ok = false; } else {};
+                if (has_avx2 and grid::simd_vt_scan_ascii_avx2([bor]buf, 0, n) != er) { vt_ok = false; } else {};
+                buf[pos] = saved;
+                si = si + 1;
+            };
+        } else {};
+        li = li + 1;
+    };
+    bad = bad + expect_true("SIMD vt_scan_ascii AVX2 == SSE2 == reference across edge lengths and stop bytes", vt_ok);
+
+    // 2. VT APC stop scan (ESC=27, CAN=24, SUB=26).
+    var apc_stops: vec[int] = { 24, 26, 27 };
+    var[mut] apc_ok: bol = true;
+    var[mut] ai: int = 0;
+    loop (ai < .len(lens)) {
+        var n: int = lens[ai];
+        var[mut] buf: vec[u8] = {};
+        var[mut] k: int = 0;
+        loop (k < n) { buf.push(sp_u8(65 + (k % 26))); k = k + 1; };
+        if (grid::simd_vt_scan_apc_stop_sse2([bor]buf, 0, n) != n) { apc_ok = false; } else {};
+        if (has_avx2 and grid::simd_vt_scan_apc_stop_avx2([bor]buf, 0, n) != n) { apc_ok = false; } else {};
+        if (n > 0) {
+            var[mut] si: int = 0;
+            loop (si < .len(apc_stops)) {
+                var pos: int = (n - 1) - (si % n);
+                var saved: u8 = buf[pos];
+                buf[pos] = sp_u8(apc_stops[si]);
+                var er: int = sp_ref_scan_apc_stop([bor]buf, 0, n);
+                if (grid::simd_vt_scan_apc_stop_sse2([bor]buf, 0, n) != er) { apc_ok = false; } else {};
+                if (grid::simd_vt_scan_apc_stop([bor]buf, 0, n) != er) { apc_ok = false; } else {};
+                if (has_avx2 and grid::simd_vt_scan_apc_stop_avx2([bor]buf, 0, n) != er) { apc_ok = false; } else {};
+                buf[pos] = saved;
+                si = si + 1;
+            };
+        } else {};
+        ai = ai + 1;
+    };
+    bad = bad + expect_true("SIMD vt_scan_apc_stop AVX2 == SSE2 == reference", apc_ok);
+
+    // 3. GridCell #[repr(C)] 32-byte layout parity for stamp, copy, fill, and plain-ASCII cell scan.
+    var meta37: int = grid::pack_color_meta(17, 42) + .shl(3, 18) + .shl(25, 23) + .shl(50, 30);
+    var tmpl: grid::GridCell = grid::grid_cell_make(32, 0x112233, 0x445566, 0x12345, 0 - 1, 0, 77, meta37);
+    var blank: grid::GridCell = grid::grid_blank_cell(0xffffff, 0x000000);
+    var[mut] cells_sse: vec[grid::GridCell] = {};
+    var[mut] cells_avx: vec[grid::GridCell] = {};
+    var[mut] cells_dst: vec[grid::GridCell] = {};
+    var[mut] ci: int = 0;
+    loop (ci < 20) {
+        cells_sse.push(blank);
+        cells_avx.push(blank);
+        cells_dst.push(blank);
+        ci = ci + 1;
+    };
+    var txt: vec[u8] = .str_bytes("HelloSIMD0123456");
+    grid::simd_vt_stamp_cells_sse2([mut, bor]cells_sse, 2, [bor]txt, 0, 16, [bor]tmpl);
+    if (has_avx2) {
+        grid::simd_vt_stamp_cells_avx2([mut, bor]cells_avx, 2, [bor]txt, 0, 16, [bor]tmpl);
+    } else {
+        grid::simd_vt_stamp_cells_sse2([mut, bor]cells_avx, 2, [bor]txt, 0, 16, [bor]tmpl);
+    };
+    grid::simd_vt_copy_cells([mut, bor]cells_dst, 2, [bor]cells_avx, 2, 16);
+    var[mut] gc_ok: bol = true;
+    var[mut] gi: int = 0;
+    loop (gi < 16) {
+        var u1: grid::Cell = grid::grid_cell_unpack(cells_sse[2 + gi]);
+        var u2: grid::Cell = grid::grid_cell_unpack(cells_dst[2 + gi]);
+        var exp_cp: int = sp_u8_i(txt[gi]);
+        if (u1.cp != exp_cp or u2.cp != exp_cp) { gc_ok = false; } else {};
+        if (u1.fg != 0x112233 or u1.bg != 0x445566 or u1.flags != 0x12345) { gc_ok = false; } else {};
+        if (u1.ul_color != 0 - 1 or u1.cluster_id != 0 or u1.link_id != 77 or u1.color_meta != meta37) { gc_ok = false; } else {};
+        if (u2.fg != u1.fg or u2.bg != u1.bg or u2.ul_color != u1.ul_color or u2.link_id != u1.link_id or u2.color_meta != u1.color_meta) { gc_ok = false; } else {};
+        gi = gi + 1;
+    };
+    // Verify vt_scan_plain_ascii_cells stops at style change, cluster_id != 0, and non-ASCII cp.
+    var ps_sse: int = grid::simd_vt_scan_plain_ascii_cells_sse2([bor]cells_dst, 2, 18);
+    if (ps_sse != 16) { gc_ok = false; } else {};
+    if (has_avx2 and grid::simd_vt_scan_plain_ascii_cells_avx2([bor]cells_dst, 2, 18) != 16) { gc_ok = false; } else {};
+    cells_dst[10] = grid::grid_cell_make(65, 0x112233, 0x445566, 0x12345, 0 - 1, 1, 77, meta37);
+    if (grid::simd_vt_scan_plain_ascii_cells_sse2([bor]cells_dst, 2, 18) != 8) { gc_ok = false; } else {};
+    if (has_avx2 and grid::simd_vt_scan_plain_ascii_cells_avx2([bor]cells_dst, 2, 18) != 8) { gc_ok = false; } else {};
+    grid::simd_vt_fill_cells([mut, bor]cells_dst, 0, 20, [bor]blank);
+    if (grid::grid_cell_unpack(cells_dst[10]).cp != 32 or grid::grid_cell_unpack(cells_dst[10]).ul_color != 0 - 1) { gc_ok = false; } else {};
+    bad = bad + expect_true("SIMD GridCell stamp/copy/fill/plain-scan preserve all 32B repr(C) fields", gc_ok);
+
+    // 4. Kitty Base64 validator across all 256 byte values & decoder across edge lengths 0..80.
+    var[mut] b64_val_ok: bol = true;
+    var[mut] bv: int = 0;
+    loop (bv < 256) {
+        var[mut] probe: vec[u8] = {};
+        var[mut] pk: int = 0;
+        loop (pk < 33) { probe.push(sp_u8(65)); pk = pk + 1; };
+        probe[17] = sp_u8(bv);
+        var exp_p: int = sp_ref_b64_scan([bor]probe, 0, 33);
+        if (kitty::simd_b64_scan_valid_scalar([bor]probe, 0, 33) != exp_p) { b64_val_ok = false; } else {};
+        if (has_avx2 and kitty::simd_b64_scan_valid_avx2([bor]probe, 0, 33) != exp_p) { b64_val_ok = false; } else {};
+        bv = bv + 1;
+    };
+    bad = bad + expect_true("SIMD b64_scan_valid AVX2 == scalar == reference for all 256 byte values", b64_val_ok);
+
+    var b64_alpha: vec[u8] = .str_bytes("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+    var[mut] b64_dec_ok: bol = true;
+    var[mut] bl: int = 0;
+    loop (bl <= 80) {
+        var[mut] src: vec[u8] = {};
+        var[mut] j: int = 0;
+        loop (j < bl) { src.push(b64_alpha[(j * 11 + bl) % 64]); j = j + 1; };
+        var[mut] out_s: vec[u8] = {};
+        var[mut] out_a: vec[u8] = {};
+        var[mut] z: int = 0;
+        loop (z < 96) { out_s.push(sp_u8(0)); out_a.push(sp_u8(0)); z = z + 1; };
+        var ws: int = kitty::simd_b64_decode_scalar([bor]src, 0, bl, [mut, bor]out_s, 0);
+        var[mut] wa: int = ws;
+        if (has_avx2) {
+            wa = kitty::simd_b64_decode_avx2([bor]src, 0, bl, [mut, bor]out_a, 0);
+        } else {
+            wa = kitty::simd_b64_decode_scalar([bor]src, 0, bl, [mut, bor]out_a, 0);
+        };
+        var exp_w: int = (bl / 4) * 3;
+        if (ws != bl or wa != bl or not sp_vec_eq_prefix([bor]out_s, [bor]out_a, exp_w)) {
+            b64_dec_ok = false;
+        } else {};
+        bl = bl + 4;
+    };
+    bad = bad + expect_true("SIMD b64_decode AVX2 == scalar across lengths 0..80 (including 36/40/44 boundary)", b64_dec_ok);
+
+    // 5. PNG unfilter parity across all 5 filters (0..4), bpp 1/3/4, and edge widths.
+    var png_ws: vec[int] = { 1, 3, 7, 15, 16, 17, 31, 32, 33, 65 };
+    var png_bpps: vec[int] = { 1, 3, 4 };
+    var[mut] png_ok: bol = true;
+    var[mut] bi: int = 0;
+    loop (bi < .len(png_bpps)) {
+        var bpp: int = png_bpps[bi];
+        var[mut] wi: int = 0;
+        loop (wi < .len(png_ws)) {
+            var pw: int = png_ws[wi];
+            var ph: int = 10;
+            var stride: int = pw * bpp;
+            var[mut] raw_ref: vec[u8] = {};
+            var[mut] raw_sse: vec[u8] = {};
+            var[mut] raw_avx: vec[u8] = {};
+            var[mut] raw_pub: vec[u8] = {};
+            var[mut] py: int = 0;
+            loop (py < ph) {
+                var ft: u8 = sp_u8(py % 5);
+                raw_ref.push(ft);
+                raw_sse.push(ft);
+                raw_avx.push(ft);
+                raw_pub.push(ft);
+                var[mut] px: int = 0;
+                loop (px < stride) {
+                    var b: u8 = sp_u8((px * 37 + py * 53 + bpp * 11) % 256);
+                    raw_ref.push(b);
+                    raw_sse.push(b);
+                    raw_avx.push(b);
+                    raw_pub.push(b);
+                    px = px + 1;
+                };
+                py = py + 1;
+            };
+            var ok_r: bol = sp_ref_png_unfilter([mut, bor]raw_ref, pw, ph, bpp);
+            var ok_s: bol = media::simd_png_unfilter_sse2([mut, bor]raw_sse, pw, ph, bpp);
+            var ok_p: bol = media::png_unfilter_inplace([mut, bor]raw_pub, pw, ph, bpp);
+            var nbytes: int = ph * stride;
+            if (not ok_r or not ok_s or not ok_p or .len(raw_pub) != nbytes) { png_ok = false; } else {};
+            if (not sp_vec_eq_prefix([bor]raw_ref, [bor]raw_sse, nbytes)) { png_ok = false; } else {};
+            if (not sp_vec_eq_prefix([bor]raw_ref, [bor]raw_pub, nbytes)) { png_ok = false; } else {};
+            if (has_avx2) {
+                var ok_a: bol = media::simd_png_unfilter_avx2([mut, bor]raw_avx, pw, ph, bpp);
+                if (not ok_a or not sp_vec_eq_prefix([bor]raw_ref, [bor]raw_avx, nbytes)) { png_ok = false; } else {};
+            } else {};
+            wi = wi + 1;
+        };
+        bi = bi + 1;
+    };
+    var[mut] bad_png: vec[u8] = { sp_u8(5), sp_u8(1), sp_u8(2), sp_u8(3), sp_u8(4) };
+    if (media::png_unfilter_inplace([mut, bor]bad_png, 1, 1, 4)) { png_ok = false; } else {};
+    bad = bad + expect_true("SIMD png_unfilter_inplace AVX2 == SSE2 == reference for filters 0..4, bpp 1/3/4, all widths", png_ok);
+
+    // 6. RGBA8888 premul blend & solid-row blend parity across edge pixel counts.
+    var px_counts: vec[int] = { 0, 1, 3, 4, 5, 7, 8, 9, 19, 65 };
+    var[mut] blend_ok: bol = true;
+    var[mut] pi: int = 0;
+    loop (pi < .len(px_counts)) {
+        var np: int = px_counts[pi];
+        var[mut] d_ref: vec[u8] = {};
+        var[mut] d_sse: vec[u8] = {};
+        var[mut] d_avx: vec[u8] = {};
+        var[mut] s_buf: vec[u8] = {};
+        var[mut] p: int = 0;
+        loop (p < np) {
+            var dr: int = (p * 17 + 11) % 256;
+            var dg: int = (p * 29 + 33) % 256;
+            var db: int = (p * 43 + 77) % 256;
+            var da: int = 255;
+            var sa: int = (p * 31) % 256;
+            var sr: int = ((p * 53) % 256) * sa / 255;
+            var sg: int = ((p * 67) % 256) * sa / 255;
+            var sb: int = ((p * 89) % 256) * sa / 255;
+            var inv: int = 255 - sa;
+            d_ref.push(sp_u8(.min(255, sr + .shr(dr * inv + 128, 8))));
+            d_ref.push(sp_u8(.min(255, sg + .shr(dg * inv + 128, 8))));
+            d_ref.push(sp_u8(.min(255, sb + .shr(db * inv + 128, 8))));
+            d_ref.push(sp_u8(.min(255, sa + .shr(da * inv + 128, 8))));
+            d_sse.push(sp_u8(dr)); d_sse.push(sp_u8(dg)); d_sse.push(sp_u8(db)); d_sse.push(sp_u8(da));
+            d_avx.push(sp_u8(dr)); d_avx.push(sp_u8(dg)); d_avx.push(sp_u8(db)); d_avx.push(sp_u8(da));
+            s_buf.push(sp_u8(sr)); s_buf.push(sp_u8(sg)); s_buf.push(sp_u8(sb)); s_buf.push(sp_u8(sa));
+            p = p + 1;
+        };
+        media::simd_blend_premul_rgba_sse2([mut, bor]d_sse, [bor]s_buf, np);
+        if (not sp_vec_eq_prefix([bor]d_ref, [bor]d_sse, np * 4)) { blend_ok = false; } else {};
+        if (has_avx2) {
+            media::simd_blend_premul_rgba_avx2([mut, bor]d_avx, [bor]s_buf, np);
+            if (not sp_vec_eq_prefix([bor]d_ref, [bor]d_avx, np * 4)) { blend_ok = false; } else {};
+        } else {};
+
+        // Solid-color blend exactness against (s*a + d*(255-a) + 127) / 255, A=255.
+        var[mut] sd_ref: vec[u8] = {};
+        var[mut] sd_sse: vec[u8] = {};
+        var[mut] sd_avx: vec[u8] = {};
+        var sr2: int = 183;
+        var sg2: int = 92;
+        var sb2: int = 241;
+        var sa2: int = 137;
+        var rgba_u32: int = sr2 + .shl(sg2, 8) + .shl(sb2, 16) + .shl(sa2, 24);
+        var inv2: int = 255 - sa2;
+        var[mut] q: int = 0;
+        loop (q < np) {
+            var dr2: int = (q * 19 + 5) % 256;
+            var dg2: int = (q * 37 + 99) % 256;
+            var db2: int = (q * 61 + 201) % 256;
+            sd_ref.push(sp_u8((sr2 * sa2 + dr2 * inv2 + 127) / 255));
+            sd_ref.push(sp_u8((sg2 * sa2 + dg2 * inv2 + 127) / 255));
+            sd_ref.push(sp_u8((sb2 * sa2 + db2 * inv2 + 127) / 255));
+            sd_ref.push(sp_u8(255));
+            sd_sse.push(sp_u8(dr2)); sd_sse.push(sp_u8(dg2)); sd_sse.push(sp_u8(db2)); sd_sse.push(sp_u8(255));
+            sd_avx.push(sp_u8(dr2)); sd_avx.push(sp_u8(dg2)); sd_avx.push(sp_u8(db2)); sd_avx.push(sp_u8(255));
+            q = q + 1;
+        };
+        media::simd_blend_solid_rgba_row_sse2([mut, bor]sd_sse, 0, np, rgba_u32);
+        if (not sp_vec_eq_prefix([bor]sd_ref, [bor]sd_sse, np * 4)) { blend_ok = false; } else {};
+        if (has_avx2) {
+            media::simd_blend_solid_rgba_row_avx2([mut, bor]sd_avx, 0, np, rgba_u32);
+            if (not sp_vec_eq_prefix([bor]sd_ref, [bor]sd_avx, np * 4)) { blend_ok = false; } else {};
+        } else {};
+        pi = pi + 1;
+    };
+    bad = bad + expect_true("SIMD RGBA8888 premul & solid-row blend AVX2 == SSE2 == reference across edge lengths", blend_ok);
+
+    return bad;
+};

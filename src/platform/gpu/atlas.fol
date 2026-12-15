@@ -3,7 +3,7 @@
 con HASH_MASK48: int = 281474976710655;
 con HASH_INIT: int = 14695981039346;
 
-typ CellInst: rec = {
+typ[exp] CellInst: rec = {
     col_row: int,
     atlas_xy: int,
     fg_rgb: int,
@@ -11,6 +11,28 @@ typ CellInst: rec = {
     flags: int,
     ul_rgb: int,
     has_glyph: int,
+};
+
+pro[exp] simd_vbo_diff_pack_row(
+    row_insts[bor]: vec[CellInst],
+    vbo_prev[mut, bor]: vec[CellInst],
+    vbo_staging[mut, bor]: vec[u8],
+    row_inst_base: int,
+    cols: int,
+    check_prev: bol,
+): bol = {
+    if (cols < 0 or row_inst_base < 0) { return false; } else {};
+    if (cols > .len(row_insts) or row_inst_base + cols > .len(vbo_prev)) { return false; } else {};
+    if ((row_inst_base + cols) * 32 > .len(vbo_staging)) { return false; } else {};
+    var[mut] chk: int = 0;
+    if (check_prev) { chk = 1; } else {};
+    return vbos::vbo_diff_pack_row(row_insts, [mut, bor]vbo_prev, [mut, bor]vbo_staging, row_inst_base, cols, chk) != 0;
+};
+
+pro[exp] simd_vbo_copy_bytes(dst[mut, bor]: vec[u8], src[bor]: vec[u8], src_off: int, count: int): non = {
+    if (count <= 0 or src_off < 0 or count > .len(dst) or src_off + count > .len(src)) { return; } else {};
+    vbos::vbo_copy_bytes([mut, bor]dst, src, src_off, count);
+    return;
 };
 
 typ GlyphLookup: rec = {
@@ -116,10 +138,14 @@ pro flush_vbo(g[mut, bor]: GpuRenderer): non = {
     if (g.vbo_dirty_lo == g.vbo_dirty_hi) {
         var r0: int = g.vbo_dirty_lo;
         var src_off: int = r0 * row_bytes;
-        var[mut] i: int = 0;
-        loop (i < row_bytes) {
-            g.row_vbo_tmp[i] = g.vbo_staging[src_off + i];
-            i = i + 1;
+        if (row_bytes <= .len(g.row_vbo_tmp) and src_off + row_bytes <= .len(g.vbo_staging)) {
+            vbos::vbo_copy_bytes([mut, bor]g.row_vbo_tmp, [bor]g.vbo_staging, src_off, row_bytes);
+        } else {
+            var[mut] i: int = 0;
+            loop (i < row_bytes) {
+                g.row_vbo_tmp[i] = g.vbo_staging[src_off + i];
+                i = i + 1;
+            };
         };
         gl::glBufferSubData(GL_ARRAY_BUFFER, src_off, row_bytes, [bor]g.row_vbo_tmp);
     } else {
@@ -705,33 +731,39 @@ pro[exp] upload_row(g[mut, bor]: GpuRenderer, f[mut, bor]: font::FontFace, row: 
     var row_byte_base: int = row_inst_base * 32;
     var check_prev: bol = g.vbo_prev_valid and (row_inst_base + cols <= .len(g.vbo_prev));
     var[mut] row_changed: bol = not check_prev;
-    var[mut] bi: int = 0;
-    loop (bi < cols) {
-        var ci: CellInst = g.row_insts[bi];
-        var[mut] diff: bol = true;
-        if (check_prev) {
-            var pv: CellInst = g.vbo_prev[row_inst_base + bi];
-            if (pv.col_row == ci.col_row and pv.atlas_xy == ci.atlas_xy and pv.fg_rgb == ci.fg_rgb
-                and pv.bg_rgb == ci.bg_rgb and pv.flags == ci.flags and pv.ul_rgb == ci.ul_rgb and pv.has_glyph == ci.has_glyph) {
-                diff = false;
+    if (cols <= .len(g.row_insts) and row_inst_base + cols <= .len(g.vbo_prev) and row_byte_base + (cols * 32) <= .len(g.vbo_staging)) {
+        var[mut] chk_i: int = 0;
+        if (check_prev) { chk_i = 1; } else {};
+        row_changed = vbos::vbo_diff_pack_row([bor]g.row_insts, [mut, bor]g.vbo_prev, [mut, bor]g.vbo_staging, row_inst_base, cols, chk_i) != 0;
+    } else {
+        var[mut] bi: int = 0;
+        loop (bi < cols) {
+            var ci: CellInst = g.row_insts[bi];
+            var[mut] diff: bol = true;
+            if (check_prev) {
+                var pv: CellInst = g.vbo_prev[row_inst_base + bi];
+                if (pv.col_row == ci.col_row and pv.atlas_xy == ci.atlas_xy and pv.fg_rgb == ci.fg_rgb
+                    and pv.bg_rgb == ci.bg_rgb and pv.flags == ci.flags and pv.ul_rgb == ci.ul_rgb and pv.has_glyph == ci.has_glyph) {
+                    diff = false;
+                } else {};
             } else {};
-        } else {};
-        if (diff) {
-            if (row_inst_base + bi < .len(g.vbo_prev)) {
-                g.vbo_prev[row_inst_base + bi] = ci;
+            if (diff) {
+                if (row_inst_base + bi < .len(g.vbo_prev)) {
+                    g.vbo_prev[row_inst_base + bi] = ci;
+                } else {};
+                var bo: int = row_byte_base + (bi * 32);
+                write_le32_at([mut, bor]g.vbo_staging, bo, ci.col_row);
+                write_le32_at([mut, bor]g.vbo_staging, bo + 4, ci.atlas_xy);
+                write_le32_at([mut, bor]g.vbo_staging, bo + 8, ci.fg_rgb);
+                write_le32_at([mut, bor]g.vbo_staging, bo + 12, ci.bg_rgb);
+                write_le32_at([mut, bor]g.vbo_staging, bo + 16, ci.flags);
+                write_le32_at([mut, bor]g.vbo_staging, bo + 20, ci.ul_rgb);
+                write_le32_at([mut, bor]g.vbo_staging, bo + 24, ci.has_glyph);
+                write_le32_at([mut, bor]g.vbo_staging, bo + 28, 0);
+                row_changed = true;
             } else {};
-            var bo: int = row_byte_base + (bi * 32);
-            write_le32_at([mut, bor]g.vbo_staging, bo, ci.col_row);
-            write_le32_at([mut, bor]g.vbo_staging, bo + 4, ci.atlas_xy);
-            write_le32_at([mut, bor]g.vbo_staging, bo + 8, ci.fg_rgb);
-            write_le32_at([mut, bor]g.vbo_staging, bo + 12, ci.bg_rgb);
-            write_le32_at([mut, bor]g.vbo_staging, bo + 16, ci.flags);
-            write_le32_at([mut, bor]g.vbo_staging, bo + 20, ci.ul_rgb);
-            write_le32_at([mut, bor]g.vbo_staging, bo + 24, ci.has_glyph);
-            write_le32_at([mut, bor]g.vbo_staging, bo + 28, 0);
-            row_changed = true;
-        } else {};
-        bi = bi + 1;
+            bi = bi + 1;
+        };
     };
     if (row == g.rows - 1 and not g.vbo_prev_valid) {
         g.vbo_prev_valid = true;

@@ -1,6 +1,6 @@
 # term
 
-A minimal, low-level terminal emulator written in **FOL 0.3.14** that runs as a single binary in two modes:
+A minimal, low-level terminal emulator written in **FOL 0.5.1** that runs as a single binary in two modes:
 
 1. **Desktop Wayland window** (default when `WAYLAND_DISPLAY` is set) using a pure-FOL Wayland wire protocol client.
 2. **Linux Boot VT & Login Console** (`--kms --login`) directly on DRM/KMS + `libseat` + `evdev`, replacing kernel `fbcon` + `getty@tty1.service` at the `systemd` handoff.
