@@ -512,5 +512,100 @@ pro[] run_vt_conformance_tests(): int = {
         and u0_after_u < 0.30 and (not anim_off) and .len(k_after_free) == 0
     );
 
+    // --- Hardening: clickable file:line:col paths, allow_hyperlinks, paste sanitizer, modifier remap, scrollback wrapped URLs ---
+    var fp1: vec[int] = osc::find_file_path_span("error at src/main.fol:42:10 here", 14);
+    var fp2: vec[int] = osc::find_file_path_span("open /etc/hosts or ./README.md:5", 24);
+    var fp_ts: vec[int] = osc::find_file_path_span("time 12:34:56 ok", 8);
+    var[mut] fps: grid::Screen = grid::new_screen(48, 4, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    vtc_feed([mut, bor]fps, esc + "]7;file://host/home/dev/proj" + bel + "err src/main.fol:42:10 fail");
+    var empty_v_rules: vec[str] = {};
+    var resolved_rel: str = fps.url_at(8, 0);
+    var open_rel: osc::OpenCmd = osc::resolve_open_command(resolved_rel, [bor]empty_v_rules, "nvim");
+    bad = bad + expect_true(
+        "clickable file:line:col paths resolve against OSC 7 cwd and route to $EDITOR +line",
+        .len(fp1) == 2 and fp1[0] == 9 and fp1[1] == 26
+        and .len(fp2) == 2 and .len(fp_ts) == 0
+        and resolved_rel == "/home/dev/proj/src/main.fol:42:10"
+        and open_rel.valid and open_rel.prog == "nvim" and .len(open_rel.args) == 2
+        and open_rel.args[0] == "+42" and open_rel.args[1] == "/home/dev/proj/src/main.fol"
+    );
+
+    var[mut] ahs: grid::Screen = grid::new_screen(30, 3, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    ahs.set_allow_hyperlinks(app::ALLOW_NO);
+    vtc_feed([mut, bor]ahs, esc + "]8;;https://blocked.dev" + bel + "click" + esc + "]8;;" + bel);
+    bad = bad + expect_true(
+        "allow_hyperlinks=no ignores incoming OSC 8 hyperlinks",
+        ahs.cell_at(0, 0).link_id == 0 and ahs.url_at(0, 0) == ""
+    );
+
+    var san1: str = grid::sanitize_paste_text("a\nb\rc" + esc + "[201~d", true, true, false);
+    var san2: str = grid::sanitize_paste_text("hi\x07there", false, false, true);
+    var rm1: int = input::apply_modifier_remap(input::MOD_CTRL, "ctrl:super,super:ctrl");
+    var rm2: int = input::apply_modifier_remap(input::MOD_SUPER, "ctrl:super,super:ctrl");
+    bad = bad + expect_true(
+        "sanitize_paste_text strips ESC/newlines/controls and apply_modifier_remap swaps modifiers",
+        san1 == "a b c [201~d" and san2 == "hithere"
+        and rm1 == input::MOD_SUPER and rm2 == input::MOD_CTRL
+    );
+
+    // Scrollback wrapped multi-line URLs + DECSC/DECRC origin/wrap restoration + VT throughput gate.
+    var[mut] sbw: grid::Screen = grid::new_screen(20, 4, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    vtc_feed([mut, bor]sbw, "go https://example.org/scroll/wrapped/path.html\r\nline1\r\nline2\r\nline3\r\nline4\r\n");
+    sbw.scroll_view(3);
+    var sb_u0: str = sbw.url_at(5, 0);
+    var sb_u1: str = sbw.url_at(4, 1);
+    bad = bad + expect_true(
+        "wrapped multi-line URLs stay intact when scrolled back in scrollback history",
+        sb_u0 == "https://example.org/scroll/wrapped/path.html"
+        and sb_u1 == "https://example.org/scroll/wrapped/path.html"
+    );
+
+    var[mut] dc: grid::Screen = grid::new_screen(20, 8, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    vtc_feed([mut, bor]dc, esc + "[2;6r" + esc + "[?6h" + esc + "[2;4H" + esc + "7" + esc + "[?6l" + esc + "[1;1H" + esc + "8");
+    bad = bad + expect_true(
+        "esctest DECSC/DECRC saves and restores origin mode and cursor coordinates",
+        dc.origin_mode and dc.cur_row == 2 and dc.cur_col == 3
+    );
+
+    // VT throughput sanity check: 200KB ASCII + ANSI stream under tight wall-clock budget.
+    var[mut] perf_s: grid::Screen = grid::new_screen(80, 24, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    var line80: str = esc + "[32m0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" + esc + "[0m\r\n";
+    var line_u8: vec[u8] = .str_bytes(line80);
+    var t0_perf: int = std::time::now_ms();
+    var[mut] li: int = 0;
+    loop (li < 2500) {
+        perf_s.feed_u8([bor]line_u8);
+        li = li + 1;
+    };
+    var dt_perf: int = std::time::now_ms() - t0_perf;
+    bad = bad + expect_true(
+        "VT throughput gate processes 2500 ANSI lines cleanly with intact final grid",
+        dt_perf < 5000 and perf_s.sb_rows >= 1000 and vtc_row_text([bor]perf_s, 22) == "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    );
+
+    // Newly wired BehaviorConfig: scrollback_fill_enlarged, select_word_chars_fwd, kitty_mod & action_aliases.
+    var[mut] sfe: grid::Screen = grid::new_screen(12, 3, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    sfe.set_scrollback_fill_enlarged(true);
+    vtc_feed([mut, bor]sfe, "L0\r\nL1\r\nL2\r\nL3\r\nL4");
+    sfe.resize(12, 5);
+    var sfe_ok: bol = vtc_row_text([bor]sfe, 0) == "L0" and vtc_row_text([bor]sfe, 4) == "L4" and sfe.sb_rows == 0;
+
+    var[mut] swf: grid::Screen = grid::new_screen(20, 2, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    swf.set_selection_word_chars("");
+    swf.set_selection_word_chars_fwd("=");
+    vtc_feed([mut, bor]swf, "a=foo=bar ");
+    swf.select_word(3, 0);
+    var swf_txt: str = swf.selected_text_ext(false);
+
+    var km_specs: vec[str] = { "kitty_mod+x=my_copy" };
+    var km_als: vec[str] = { "my_copy copy_to_clipboard" };
+    var km_tbl: input::KeybindTable = input::compile_keybinds_ex([bor]km_specs, "alt+shift", [bor]km_als);
+    var[mut] km_st: input::KeybindState = input::new_keybind_state();
+    var km_hit: input::KeybindMatch = km_st.match_key([bor]km_tbl, 45, 120, input::MOD_ALT + input::MOD_SHIFT, 100, 1000);
+    bad = bad + expect_true(
+        "wired BehaviorConfig: scrollback_fill_enlarged, select_word_chars_fwd, kitty_mod + action_aliases",
+        sfe_ok and swf_txt == "foo=bar" and km_hit.kind == input::KB_MATCH_ACTION and km_hit.action == input::ACT_COPY_TO_CLIPBOARD
+    );
+
     return bad;
 };

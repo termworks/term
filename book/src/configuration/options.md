@@ -105,10 +105,10 @@ Every configuration field below is valid inside `init.lua` (`local term = requir
 
 ## `term.bell`, `term.selection`, `term.clipboard`, `term.scrollback`
 
-- **`term.bell`**: `audio` (`true`), `visual_duration` (`0..5000ms`, default `0`), `visual_color` (`"#RRGGBB"|false`), `command` (`"none"`), `path` (`"none"`), `linux_theme` (`"__custom"`).
+- **`term.bell`**: `audio` (`true`), `visual_duration` (`0..5000ms`, default `0`), `visual_color` (`"#RRGGBB"|false`), `command` (`"none"`), `path` (`"none"`).
 - **`term.selection`**: `word_chars` (`"_-./~:"`), `clear_on_typing` (`true`), `clear_on_copy` (`false`), `copy_on_select` (`"clipboard"` | `"primary"` | `"off"` | `bool`).
 - **`term.clipboard`**: `read` (`false`), `write` (`true`), `paste_protection` (`true`), `paste_confirm_large` (`false`), `quote_urls_at_prompt` (`true`), `trim_trailing_spaces` (`false`).
-- **`term.scrollback`**: `lines` (`2000`), `pager` (`"less -R +G"`), `pager_history_size` (`0` MB), `fill_enlarged_window` (`false`), `pixel_scroll` (`false`), `momentum_scroll` (`true`).
+- **`term.scrollback`**: `lines` (`2000`), `pager` (`"less -R +G"`), `fill_enlarged_window` (`false`), `pixel_scroll` (`false`), `momentum_scroll` (`true`).
 
 ## `term.mouse`, `term.hints`, `term.scrollbar`, `term.logo`, `term.performance`
 
@@ -124,8 +124,8 @@ Every configuration field below is valid inside `init.lua` (`local term = requir
 - **`term.quick`**: `enabled` (`false`), `panel` (`false`), `edge` (`"top"` | `"bottom"` | `"left"` | `"right"` | `"center"`), `layer` (`"overlay"` | `"top"` | `"bottom"` | `"background"`), `exclusive_zone` (`0`), `margin` (`0` or `{top,right,bottom,left}`), `keyboard` (`"on_demand"` | `"exclusive"` | `"none"`), `namespace` (`"term-quick"`), `width` (`0`), `height` (`0`).
 - **`term.instance`**: `single_instance` (`false`), `group` (`""`), `mode` (`"tab"` | `"window"`), `systemd_scope` (`false`), `memory_high` (`""`), `memory_max` (`""`), `tasks_max` (`0`).
 - **`term.file_transfer`**: `allow` (`"ask"` | `"allow"` | `"deny"`), `dir` (`""` -> `~/Downloads`).
-- **`term.advanced`**: `editor` (`"."`), `close_on_child_death` (`false`), `exe_search_path` (`""`), `auto_reload_config` (`1000ms`), `clipboard_control`, `clipboard_max_size` (`512` MB), `allow_hyperlinks` (`"yes"`), `allow_cloning` (`"ask"`), `clone_source_strategies`, `terminfo_type` (`"path"`), `forward_stdio` (`false`), `wayland_titlebar_color` (`"system"`), `wayland_enable_ime` (`true`), `filter_notifications` (`{}`), `file_transfer_bypass` (`{}`).
-- **`term.shortcuts`**: `kitty_mod` (`"ctrl+shift"`), `remap_modifiers` (`""`), `action_aliases` (`{}`), `kitten_aliases` (`{}`).
+- **`term.advanced`**: `editor` (`"."`), `close_on_child_death` (`true`), `exe_search_path` (`""`), `auto_reload_config` (`1000ms`), `clipboard_control`, `clipboard_max_size` (`512` MB), `allow_hyperlinks` (`"yes"`), `terminfo_type` (`"path"`), `wayland_enable_ime` (`true`), `filter_notifications` (`{}`), `file_transfer_bypass` (`{}`).
+- **`term.shortcuts`**: `kitty_mod` (`"ctrl+shift"`), `remap_modifiers` (`""`), `action_aliases` (`{}`).
 - **`term.env`**: `{ VAR = "value", REMOVE_ME = false }`.
 
 ## Native UI Overlays (`term.menu`, `term.toast`, `term.popover`, `term.pill`)

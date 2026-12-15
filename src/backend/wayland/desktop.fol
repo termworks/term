@@ -375,9 +375,36 @@ pro (WaylandCtx[mut, bor])sync_desktop_io(db[mut, bor]: dbus::DbusClient, master
             var nid: str = ev.id;
             var rc: int = db.close_notify(nid);
         } else {
-            var skip: bol = (ev.occasion == osc::NOTIFY_OCC_UNFOCUSED or ev.occasion == osc::NOTIFY_OCC_INVISIBLE) and self.client.focused;
+            var is_cmd_done: bol = std::strn::starts_with(ev.id, "cmd-") or ev.app_name == "term-cmd";
+            var[mut] skip: bol = (ev.occasion == osc::NOTIFY_OCC_UNFOCUSED or ev.occasion == osc::NOTIFY_OCC_INVISIBLE) and self.client.focused;
+            if (is_cmd_done) {
+                if (cfg.beh.notify_cmd_focus == app::NOTIFY_FOC_NEVER) { skip = true; }
+                else if (cfg.beh.notify_cmd_focus == app::NOTIFY_FOC_ALWAYS) { skip = false; }
+                else if (cfg.beh.notify_cmd_focus == app::NOTIFY_FOC_UNFOCUSED or cfg.beh.notify_cmd_focus == app::NOTIFY_FOC_INVISIBLE) {
+                    skip = self.client.focused;
+                } else {};
+            } else {};
             var[mut] n_title: str = ev.title;
             var[mut] n_body: str = ev.body;
+            if (not skip and .len(cfg.beh.filter_notifications) > 0) {
+                var fns: vec[str] = cfg.beh.filter_notifications;
+                var[mut] fi: int = 0;
+                loop (fi < .len(fns)) {
+                    var fpat: str = fns[fi];
+                    if (.len(fpat) > 0 and (std::strn::contains(n_title, fpat) or std::strn::contains(n_body, fpat) or std::strn::contains(ev.app_name, fpat))) {
+                        skip = true;
+                        break;
+                    } else {};
+                    fi = fi + 1;
+                };
+            } else {};
+            if (not skip and is_cmd_done and cfg.beh.notify_cmd_action == app::NOTIFY_ACT_BELL) {
+                self.client.ring_bell();
+                skip = true;
+            } else if (not skip and is_cmd_done and cfg.beh.notify_cmd_action == app::NOTIFY_ACT_COMMAND and .len(cfg.beh.notify_cmd_custom) > 0) {
+                var _nc: int = std::os::spawn("sh", { "-c", cfg.beh.notify_cmd_custom });
+                skip = true;
+            } else {};
             if (not skip and self.watchers.lua_rt.active) {
                 var nout: lapi::NotifyInterceptOut = lapi::intercept_notify([mut, bor]self.watchers.lua_rt.vm, n_title, n_body, ev.urgency, ev.id);
                 self.st.set_pending_lua_tx(true);
@@ -456,7 +483,8 @@ pro (WaylandCtx[mut, bor])handle_dbus_poll_cfg(db[mut, bor]: dbus::DbusClient, m
 pro (WaylandCtx[mut, bor])handle_close_request(cfg: app::Config): non = {
     if (not self.client.close_requested) { return; } else {};
     self.client.clear_close_requested();
-    if (cfg.confirm_os_window_close and self.screen.shell.cmd_running and self.screen.banner_kind != app::BANNER_CLOSE) {
+    var want_confirm: bol = cfg.confirm_os_window_close or cfg.beh.confirm_close_count > 0;
+    if (want_confirm and self.screen.shell.cmd_running and self.screen.banner_kind != app::BANNER_CLOSE) {
         self.screen.open_close_banner(self.screen.shell.last_cmdline);
         self.st.set_full_upload(true);
         self.client.mark_dirty();
@@ -468,6 +496,10 @@ pro (WaylandCtx[mut, bor])handle_close_request(cfg: app::Config): non = {
 
 pro (WaylandCtx[mut, bor])tick_ux_timers(cfg: app::Config): non = {
     var now: int = std::time::now_ms();
+    if (cfg.beh.mouse_hide_wait_ms > 0 and not self.st.pointer_hidden_typing and self.st.last_typing_ms > 0 and (now - self.st.last_typing_ms) >= cfg.beh.mouse_hide_wait_ms) {
+        self.st.set_pointer_hidden_typing(true);
+        self.sync_pointer_shape(cfg);
+    } else {};
     if (self.st.bell_flash_start_ms > 0) {
         if (cfg.visual_bell_duration <= 0 or (now - self.st.bell_flash_start_ms) >= cfg.visual_bell_duration) {
             self.st.set_bell_flash_start(0);

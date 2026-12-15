@@ -33,11 +33,11 @@ ESC ] 8 ; ; <BEL | ST>
 
 - Interns each active `(id, uri)` pair into the screen's hyperlink table and tags subsequently written cells with its numeric `hyperlink_id`.
 - **Automatic compaction**: When the hyperlink table reaches **4096** entries, `term` automatically garbage-collects unreferenced links not present on the visible screen or scrollback.
-- **Hover & preview**: Hovering a hyperlinked cell highlights all cells belonging to the same link group, switches the pointer cursor, and displays a floating URL preview tooltip when `link_previews` is enabled.
-- **Click & opening**: Clicking (per mouse map, default `Ctrl+Click` or `open_url_with`) runs the URL through:
+- **Hover & preview**: Holding `Ctrl` over an explicit `OSC 8` link, auto-detected URL (including soft-wrapped multi-line URLs and scrollback), or `file:line:col` path immediately underlines the link, switches the cursor to `pointer`, and displays a floating URL preview tooltip when `link_previews` is enabled (including inside mouse-grabbing TUIs like `hexe` and `nvim`).
+- **Click & opening**: `Ctrl+Click` works everywhere (both plain shells and mouse-grabbing TUIs; non-link `Ctrl+Click` passes through to the TUI). Clicked URLs and `file:line:col` paths (resolved relative to `OSC 7` cwd) run through:
   1. `term.on.open_url` Lua interceptor (can swallow or rewrite the URL).
-  2. `term.open_actions` custom protocol/pattern matchers.
-  3. Built-in URL sanitizer and opener (`xdg-open` / configured `open_url_with`).
+  2. `term.open_actions` custom protocol/pattern matchers (and `$EDITOR +line` for `file:line` targets).
+  3. Configured `term.mouse.open_url_with` (`"default"` → `xdg-open` with `$BROWSER` fallback, `"browser"` → `$BROWSER`, or custom command/args).
 
 ## Security
 

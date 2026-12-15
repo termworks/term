@@ -73,7 +73,7 @@ term --start-as=maximized --opacity=92 --background-blur=true
 | `term +popover [OPTIONS] [MD...]` | Display a non-blocking frosted-glass floating Markdown popover (`OSC 44502`) anchored at cursor, pointer, cell, or corner |
 | `term +pill [OPTIONS] [LABEL...]` | Pin non-blocking frosted-glass HUD status pills (`OSC 44503`) to any of the 6 screen anchors |
 | `term +install-terminfo` | Compile and install `xterm-term.terminfo` into `~/.terminfo` via `tic -x` |
-| `term +ssh [ARGS...]` | Run `env TERM=xterm-256color ssh [ARGS...]` |
+| `term +ssh [--fallback] [ARGS...]` | Auto-provision `xterm-term` terminfo on the remote host if missing and connect with `TERM=xterm-term` + `COLORTERM=truecolor` (falls back to `xterm-256color`) |
 | `term @ [OPTIONS] <cmd> [ARGS...]` | Send a JSON IPC command to a running `term` instance ([Remote Control](../remote-control/ipc.md)) |
 | `term api [--to\|--sock PATH] <verb> [ARGS...]` | Call a verb on `term`'s live Lua RPC server ([Live RPC](../lua-api/live-rpc.md)) |
 | `term lua-api` | Print the standalone plain-Lua client stub for calling into `term` from external scripts |

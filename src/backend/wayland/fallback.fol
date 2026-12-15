@@ -44,13 +44,14 @@ pro wayland_loop_no_face(
     var sig_fd: int = std::unix::signalfd_open({ std::os::SIGINT, std::os::SIGTERM, 17 });
     var init_focused: bol = client.focused;
     var kbs_f: vec[str] = cfg.keybind_specs;
+    var als_f: vec[str] = cfg.beh.action_aliases;
     var mms_f: vec[str] = cfg.mouse_map_specs;
     var[mut] ctx: WaylandCtx = {
         client = [mov]client,
         screen = screen,
         st = new_input_state(init_focused),
-        kb_table = input::compile_keybinds([bor]kbs_f),
-        mm_table = input::compile_mouse_maps([bor]mms_f),
+        kb_table = input::compile_keybinds_ex([bor]kbs_f, cfg.beh.kitty_mod, [bor]als_f),
+        mm_table = input::compile_mouse_maps_ex([bor]mms_f, cfg.beh.kitty_mod),
         tabs = new_tab_manager(cfg.title, child),
         ipc_srv = { listen_fd = 0 - 1, listen_addr = "", fs_path = "", clients = {} },
         si_srv = { listen_fd = 0 - 1, addr = "" },
@@ -75,11 +76,67 @@ pro wayland_loop_no_face(
         var evs: vec[int] = ctx.client.take_events();
         var[mut] ei: int = 0;
         loop (ei + 3 < .len(evs) and not ctx.client.closed) {
-            if (evs[ei] == wayland::EV_KEY_PRESS) {
-                var a: int = evs[ei + 1];
-                var b: int = evs[ei + 2];
-                var enc: vec[int] = encode_xkb_key(xkb, [bor]ctx.screen, a, b, input::KEY_EV_PRESS);
-                if (.len(enc) > 0) { ctx.scroll_bottom_on_input(); write_all_pty(master, [bor]enc); ctx.client.mark_dirty(); } else {};
+            var ek: int = evs[ei];
+            var a: int = evs[ei + 1];
+            var b: int = evs[ei + 2];
+            if (ek == wayland::EV_KEY_PRESS) {
+                if (cfg.instance.menu_enabled and ctx.screen.osc_menu_active()) {
+                    var mcp: int = xkb.key_feed(a, b);
+                    if (mcp >= 0) {
+                        var _omk: bol = ctx.screen.osc_menu_handle_key(a, b, mcp, cfg.instance.menu_max_rows);
+                        ctx.flush_screen_io(master);
+                        ctx.client.mark_dirty();
+                    } else {};
+                } else {
+                    var enc: vec[int] = encode_xkb_key(xkb, [bor]ctx.screen, a, b, input::KEY_EV_PRESS);
+                    if (.len(enc) > 0) { ctx.scroll_bottom_on_input(); write_all_pty(master, [bor]enc); ctx.client.mark_dirty(); } else {};
+                };
+            } else if (ek == wayland::EV_KEY_RELEASE) {
+                if (ctx.screen.kitty_kbd_flags > 0 and not ctx.screen.osc_menu_active()) {
+                    var rel: vec[int] = encode_xkb_key(xkb, [bor]ctx.screen, a, b, input::KEY_EV_RELEASE);
+                    if (.len(rel) > 0) { write_all_pty(master, [bor]rel); } else {};
+                } else {};
+            } else if (ek == wayland::EV_MOUSE_BUTTON) {
+                ctx.handle_mouse_button(master, cfg, a, b == 1);
+            } else if (ek == wayland::EV_MOUSE_MOTION) {
+                ctx.handle_mouse_motion(master, cfg, a, b);
+            } else if (ek == wayland::EV_MOUSE_WHEEL or ek == wayland::EV_MOUSE_WHEEL_120) {
+                if (a != 0) {
+                    var[mut] wd: int = 1;
+                    if (a < 0) { wd = 0 - 1; } else {};
+                    var wpr: app::PadRect = app::compute_padding_ex(
+                        ctx.client.width, ctx.client.height, cfg.padding, cfg.cell_w, cfg.cell_h,
+                        ctx.screen.cols, ctx.screen.rows, cfg.window_padding_balance, cfg.vis,
+                    );
+                    if (cfg.instance.menu_enabled and ctx.screen.osc_menu_active() and b == 0) {
+                        var _mw: bol = ctx.screen.osc_menu_handle_wheel_at(
+                            ctx.client.pointer_x, ctx.client.pointer_y, wd, ctx.client.width, ctx.client.height,
+                            wpr.left, wpr.top, cfg.cell_w, cfg.cell_h,
+                            cfg.instance.menu_max_width, cfg.instance.menu_max_rows,
+                        );
+                        ctx.flush_screen_io(master);
+                        ctx.client.mark_dirty();
+                    } else if (ctx.screen.osc_popover_active() and b == 0 and ctx.screen.osc_popover_handle_wheel(
+                        ctx.client.pointer_x, ctx.client.pointer_y, wd, ctx.client.width, ctx.client.height,
+                        wpr.left, wpr.top, cfg.cell_w, cfg.cell_h,
+                    )) {
+                        ctx.client.mark_dirty();
+                    } else {
+                        var wpx: int = ctx.client.pointer_x;
+                        var wpy: int = ctx.client.pointer_y;
+                        var wmods: int = ctx.client.mods;
+                        var sd: int = handle_wheel(master, [bor]ctx.screen, cfg, wpr.left, wpr.top, wpx, wpy, a, b, wmods);
+                        if (sd != 0) { ctx.screen.scroll_view(sd); ctx.client.mark_dirty(); } else {};
+                    };
+                } else {};
+            } else if (ek == wayland::EV_MOUSE_LEAVE) {
+                ctx.handle_mouse_leave(master, cfg);
+            } else if (ek == wayland::EV_FOCUS_OUT) {
+                ctx.st.set_suppress_tui_release(false);
+                ctx.screen.set_hover_url(0 - 1, 0 - 1, false);
+            } else if (ek == wayland::EV_MODS) {
+                ctx.refresh_hover_at_pointer(cfg);
+                ctx.sync_pointer_shape(cfg);
             } else {};
             ei = ei + 4;
         };
@@ -93,6 +150,10 @@ pro wayland_loop_no_face(
         ctx.sync_ime(master, cfg);
         var now_anim_ms: int = std::time::now_ms();
         if (ctx.screen.tick_kitty_animations(now_anim_ms) or ctx.screen.tick_layer_animations(now_anim_ms)) { ctx.client.mark_dirty(); } else {};
+        if (ctx.screen.tick_osc_toasts(now_anim_ms, cfg.instance.toast_ttl_ms)) { ctx.client.mark_dirty(); } else {};
+        if (ctx.screen.tick_osc_menu(now_anim_ms)) { ctx.client.mark_dirty(); } else {};
+        if (ctx.screen.tick_osc_popover(now_anim_ms)) { ctx.client.mark_dirty(); } else {};
+        if (ctx.screen.tick_osc_pills(now_anim_ms)) { ctx.client.mark_dirty(); } else {};
         var[mut] gops: vec[kitty::KittyGfxOp] = ctx.screen.take_gfx_ops();
         if (.len(gops) > 0) {
             render::sync_kitty_media_cpu([mut, bor]store, [mut, bor]gops);
@@ -122,7 +183,12 @@ pro wayland_loop_no_face(
             var[mut] events: vec[int] = { std::unix::POLL_IN, std::unix::POLL_IN };
             if (sig_fd >= 0) { handles.push(sig_fd); events.push(std::unix::POLL_IN); } else {};
             var[mut] poll_ms: int = sync_w.poll_timeout(ctx.screen.sync_output, 250);
-            poll_ms = fold_timeout_ms(poll_ms, ctx.screen.next_kitty_anim_ms(std::time::now_ms()));
+            var now_p: int = std::time::now_ms();
+            poll_ms = fold_timeout_ms(poll_ms, ctx.screen.next_kitty_anim_ms(now_p));
+            poll_ms = fold_timeout_ms(poll_ms, ctx.screen.next_osc_toast_ms(now_p, cfg.instance.toast_ttl_ms));
+            poll_ms = fold_timeout_ms(poll_ms, ctx.screen.next_osc_menu_ms(now_p));
+            poll_ms = fold_timeout_ms(poll_ms, ctx.screen.next_osc_popover_ms(now_p));
+            poll_ms = fold_timeout_ms(poll_ms, ctx.screen.next_osc_pills_ms(now_p));
             var ready: vec[int] = std::unix::poll(handles, events, poll_ms);
             var[mut] r: int = 0;
             loop (r + 1 < .len(ready)) {

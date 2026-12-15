@@ -46,6 +46,9 @@ typ InputState: rec = {
     mouse_btn_held: int,
     local_sel_drag: bol,
     suppress_tui_release: bol,
+    drag_start_x: int,
+    drag_start_y: int,
+    drag_passed_thresh: bol,
     last_mouse_col: int,
     last_mouse_row: int,
     last_click_ms: int,
@@ -100,6 +103,9 @@ fun new_input_state(focused: bol): InputState = {
         mouse_btn_held = 0 - 1,
         local_sel_drag = false,
         suppress_tui_release = false,
+        drag_start_x = 0,
+        drag_start_y = 0,
+        drag_passed_thresh = true,
         last_mouse_col = 0 - 1,
         last_mouse_row = 0 - 1,
         last_click_ms = 0,
@@ -183,6 +189,13 @@ pro (InputState[mut, bor])set_mouse_held(btn: int): non = { self.mouse_btn_held 
 pro (InputState[mut, bor])set_last_mouse(col: int, row: int): non = { self.last_mouse_col = col; self.last_mouse_row = row; return; };
 pro (InputState[mut, bor])set_local_drag(v: bol): non = { self.local_sel_drag = v; return; };
 pro (InputState[mut, bor])set_suppress_tui_release(v: bol): non = { self.suppress_tui_release = v; return; };
+pro (InputState[mut, bor])set_drag_origin(x: int, y: int, passed: bol): non = {
+    self.drag_start_x = x;
+    self.drag_start_y = y;
+    self.drag_passed_thresh = passed;
+    return;
+};
+pro (InputState[mut, bor])mark_drag_passed(): non = { self.drag_passed_thresh = true; return; };
 pro (InputState[mut, bor])set_repeat(k: int, m: int): non = { self.repeat_key = k; self.repeat_mods = m; return; };
 pro (InputState[mut, bor])set_full_upload(v: bol): non = { self.full_upload = v; return; };
 pro (InputState[mut, bor])set_blink(v: bol): non = { self.blink_on = v; return; };
@@ -352,9 +365,10 @@ typ WaylandCtx: rec = {
 
 pro (WaylandCtx[mut, bor])reload_input_tables(cfg: app::Config): non = {
     var kbs: vec[str] = cfg.keybind_specs;
+    var als: vec[str] = cfg.beh.action_aliases;
     var mms: vec[str] = cfg.mouse_map_specs;
-    self.kb_table = input::compile_keybinds([bor]kbs);
-    self.mm_table = input::compile_mouse_maps([bor]mms);
+    self.kb_table = input::compile_keybinds_ex([bor]kbs, cfg.beh.kitty_mod, [bor]als);
+    self.mm_table = input::compile_mouse_maps_ex([bor]mms, cfg.beh.kitty_mod);
     self.st.reset_kb_chords();
     return;
 };
@@ -369,6 +383,7 @@ pro (WaylandCtx[mut, bor])scroll_bottom_on_input(): non = {
 };
 
 pro (WaylandCtx[mut, bor])sync_ime(master: int, cfg: app::Config): non = {
+    if (not cfg.beh.wayland_enable_ime) { return; } else {};
     if (.len(self.client.ime_commit_out) > 0) {
         var commit: str = self.client.take_ime_commit();
         var bytes_u8: vec[u8] = .str_bytes(commit);
@@ -430,8 +445,14 @@ pro (WaylandCtx[mut, bor])dispatch_events(
     loop (ei + 3 < ev_len and not self.client.closed) {
         var kind: int = evs[ei];
         var a: int = evs[ei + 1];
-        var b: int = evs[ei + 2];
+        var[mut] b: int = evs[ei + 2];
         var ev_c: int = evs[ei + 3];
+        if ((kind == wayland::EV_KEY_PRESS or kind == wayland::EV_KEY_RELEASE) and .len(cfg.beh.remap_modifiers) > 0) {
+            b = input::apply_modifier_remap(b, cfg.beh.remap_modifiers);
+        } else {};
+        if (cfg.beh.debug_input) {
+            std::io::write_err("term[input]: kind=" + std::fmt::int_to_str(kind) + " a=" + std::fmt::int_to_str(a) + " b=" + std::fmt::int_to_str(b) + " c=" + std::fmt::int_to_str(ev_c) + "\n");
+        } else {};
 
         if (kind == wayland::EV_KEY_PRESS) {
             if (lua_live.ui_st.modal.kind != lui::MODAL_NONE) {
@@ -1008,6 +1029,11 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                                                 if (kind == wayland::EV_MODS) {
                                                     self.refresh_hover_at_pointer(cfg);
                                                     self.sync_pointer_shape(cfg);
+                                                } else if (kind == wayland::EV_CLIP_LOST) {
+                                                    if (cfg.beh.clear_sel_on_clip_loss and self.screen.sel_active) {
+                                                        self.screen.clear_selection();
+                                                        self.client.mark_dirty();
+                                                    } else {};
                                                 } else {};
                                             };
                                         };
