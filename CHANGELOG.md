@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.8.2] - 2026-12-15
+
+### <!-- 3 -->📚 Documentation
+
+- Add cross-tool lua ipc guide
+
+### <!-- 6 -->🧪 Testing
+
+- Add live oslo cross-process test and stream timeout hardening
+
 ## [0.8.1] - 2026-12-15
 
 ### <!-- 0 -->⛰️  Features
