@@ -96,6 +96,49 @@
     ret
 }
 
+// Check if fd is immediately readable or hung up via non-blocking poll(fd, POLLIN, 0).
+// Returns >0 if POLLIN|POLLHUP|POLLERR, 0 if not ready, <0 on error.
+.export fn uring_sys_poll_readable(fd: i64) -> i64 {
+    sub rsp, 16
+    mov dword ptr [rsp + 0], edi
+    mov word ptr [rsp + 4], 1
+    mov word ptr [rsp + 6], 0
+    mov rdi, rsp
+    mov rsi, 1
+    xor rdx, rdx
+    mov eax, 7
+    .byte 0x0f, 0x05
+    add rsp, 16
+    ret
+}
+
+// Fill one 64-byte struct io_uring_sqe for IORING_OP_LINK_TIMEOUT (opcode=15).
+// args: rdi=sqes_base, rsi=idx, rdx=ts_ptr (struct __kernel_timespec { tv_sec, tv_nsec }), rcx=user_data
+.export fn uring_prep_link_timeout_sqe(
+    sqes_base: i64,
+    idx: i64,
+    ts_ptr: ptr,
+    user_data: i64
+) -> i64 {
+    shl rsi, 6
+    add rdi, rsi
+    xor rax, rax
+    mov [rdi + 0], rax
+    mov [rdi + 8], rax
+    mov [rdi + 16], rax
+    mov [rdi + 24], rax
+    mov [rdi + 32], rax
+    mov [rdi + 40], rax
+    mov [rdi + 48], rax
+    mov [rdi + 56], rax
+    mov byte ptr [rdi + 0], 15
+    mov [rdi + 16], rdx
+    mov dword ptr [rdi + 24], 1
+    mov [rdi + 32], rcx
+    xor eax, eax
+    ret
+}
+
 // Read one 16-byte struct io_uring_cqe at cqes_base + idx*16.
 // Writes [user_data, sign_extended_res] to out_i64_2 (two i64 values).
 .export fn uring_read_cqe(cqes_base: i64, idx: i64, out_pair: ptr) -> i64 {
