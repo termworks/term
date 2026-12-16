@@ -123,6 +123,22 @@ Scaled typography (`OSC 66`) renders resolution-independently directly from font
 
 ![After: Slug GPU quadratic Bezier winding for OSC 66 scaled text](images/slug-bezier-after.png)
 
+## Optional GLES 3.1 Compute-Shader Cell Grid Fast Path
+
+On GLES 3.1+ GPUs (`src/platform/gpu/compute.fol`), opaque terminal grids can render directly via a single compute dispatch (`layout(local_size_x = 8, local_size_y = 8) in;`, `glDispatchCompute`) with **zero vertex assembly overhead**:
+
+- **Zero-Copy SSBO Binding**: Binds the existing 32-byte-per-cell VBO (`cell_vbo`) directly to `GL_SHADER_STORAGE_BUFFER` binding `0` — zero duplicate upload or buffer copy.
+- **Full Feature Parity**: Evaluates wide-char continuations, monochrome R8 / RGBA8 emoji / RGB LCD subpixel glyphs (`texelFetch`), linear-light blending & stem darkening, WCAG contrast enforcement, all analytical sprites (`eval_analytical_sprite`), styled underlines (single/double/curly/dotted/dashed), strikethrough, overline, and all cursor shapes directly in the compute shader, writing into an immutable `GL_RGBA16F` / `GL_RGBA8` storage image (`imageStore`) followed by `glMemoryBarrier` and a single hardware `glBlitFramebuffer` into the active DMA-BUF FBO.
+- **Automatic Guard & Config**: Controlled via `term.wayland.gpu_renderer = "auto" | "instanced" | "compute"`. Automatically falls back to the VS+FS instanced renderer whenever incompatible passes are active (opacity `< 100`, wallpaper, custom Shadertoy passes, sub-pixel scroll offset, or overflow glyphs). Live state (`compute_mode`, `compute_active`, `compute_dispatches`) is exposed in `term @ ls`.
+
+**Before (VS+FS instanced cell rasterization):**
+
+![Before: VS+FS instanced cell grid](images/compute-grid-before.png)
+
+**After (GLES 3.1 `glDispatchCompute` cell grid fast path with bit-exact visual parity):**
+
+![After: GLES 3.1 compute-shader cell grid fast path](images/compute-grid-after.png)
+
 ## Frame Pacing & Synchronization
 
 - **Wayland frame callbacks**: Presents are gated by `wl_surface.frame` (`frame_pending`), while pending `xdg_surface.configure` events bypass `frame_pending` and flush `ack_configure` atomically right before `wl_surface.commit` to prevent resize deadlocks.
