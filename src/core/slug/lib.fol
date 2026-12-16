@@ -1,0 +1,500 @@
+// Public-domain Slug quadratic Bezier outline decomposer and GPU band acceleration compiler.
+
+con[exp] SLUG_H_BANDS: int = 8;
+con[exp] SLUG_V_BANDS: int = 8;
+con[exp] SLUG_TEX_W: int = 1024;
+con[exp] SLUG_CURVE_TAG_ON: int = 1;
+con[exp] SLUG_CURVE_TAG_CUBIC: int = 2;
+
+typ[exp] QuadCurve: rec = {
+    x0: flt,
+    y0: flt,
+    cx: flt,
+    cy: flt,
+    x1: flt,
+    y1: flt,
+};
+
+typ[exp] SlugOutline: rec = {
+    valid: bol,
+    curves: vec[QuadCurve],
+    min_x: flt,
+    min_y: flt,
+    max_x: flt,
+    max_y: flt,
+    advance: flt,
+    upem: flt,
+    ascender: flt,
+    descender: flt,
+};
+
+typ[exp] SlugCompiledGlyph: rec = {
+    valid: bol,
+    curve_count: int,
+    h_bands: int,
+    v_bands: int,
+    min_x: flt,
+    min_y: flt,
+    max_x: flt,
+    max_y: flt,
+    advance: flt,
+    upem: flt,
+    ascender: flt,
+    descender: flt,
+    curve_rgba32f: vec[u8],
+    band_rg16ui: vec[u8],
+    band_texels: int,
+};
+
+fun sf_min(a: flt, b: flt): flt = {
+    if (a < b) { return a; } else {};
+    return b;
+};
+
+fun sf_max(a: flt, b: flt): flt = {
+    if (a > b) { return a; } else {};
+    return b;
+};
+
+fun s_u8(v: int): u8 = {
+    return .narrow(.bit_and(v, 255)) || 0;
+};
+
+// Encodes finite flt into exact IEEE-754 binary32 bit pattern.
+fun[exp] f32_to_bits(v: flt): int = {
+    if (v == 0.0) { return 0; } else {};
+    var[mut] sign: int = 0;
+    var[mut] a: flt = v;
+    if (a < 0.0) {
+        sign = 1;
+        a = 0.0 - a;
+    } else {};
+    var[mut] exp: int = 0;
+    loop (a >= 2.0 and exp < 128) {
+        a = a * 0.5;
+        exp = exp + 1;
+    };
+    loop (a < 1.0 and exp > (0 - 126)) {
+        a = a * 2.0;
+        exp = exp - 1;
+    };
+    if (exp >= 128) {
+        return .bit_or(.shl(sign, 31), .shl(255, 23));
+    } else {};
+    if (exp <= (0 - 126) and a < 1.0) {
+        return .shl(sign, 31);
+    } else {};
+    var[mut] biased: int = exp + 127;
+    var[mut] mant: int = .flt_to_int((a - 1.0) * 8388608.0 + 0.5);
+    if (mant >= 8388608) {
+        mant = 0;
+        biased = biased + 1;
+    } else {};
+    return .bit_or(.bit_or(.shl(sign, 31), .shl(.bit_and(biased, 255), 23)), .bit_and(mant, 8388607));
+};
+
+pro push_f32_le(buf[mut, bor]: vec[u8], v: flt): non = {
+    var b: int = f32_to_bits(v);
+    buf.push(s_u8(b));
+    buf.push(s_u8(.shr(b, 8)));
+    buf.push(s_u8(.shr(b, 16)));
+    buf.push(s_u8(.shr(b, 24)));
+    return;
+};
+
+pro push_u16_le(buf[mut, bor]: vec[u8], v: int): non = {
+    buf.push(s_u8(v));
+    buf.push(s_u8(.shr(v, 8)));
+    return;
+};
+
+fun[exp] empty_slug_outline(): SlugOutline = {
+    return {
+        valid = false, curves = {},
+        min_x = 0.0, min_y = 0.0, max_x = 0.0, max_y = 0.0,
+        advance = 0.0, upem = 1000.0, ascender = 800.0, descender = 0.0 - 200.0,
+    };
+};
+
+// Appends a quadratic curve, dropping zero-length degenerate segments.
+pro push_quad(dst[mut, bor]: vec[QuadCurve], x0: flt, y0: flt, cx: flt, cy: flt, x1: flt, y1: flt): non = {
+    var dx: flt = x1 - x0;
+    var dy: flt = y1 - y0;
+    var dcx: flt = cx - x0;
+    var dcy: flt = cy - y0;
+    if ((dx * dx + dy * dy) < 0.0001 and (dcx * dcx + dcy * dcy) < 0.0001) { return; } else {};
+    dst.push({ x0 = x0, y0 = y0, cx = cx, cy = cy, x1 = x1, y1 = y1 });
+    return;
+};
+
+// Subdivides a cubic Bezier into two quadratic Beziers using midpoint splitting.
+pro push_cubic_as_quads(
+    dst[mut, bor]: vec[QuadCurve],
+    x0: flt, y0: flt,
+    c1x: flt, c1y: flt,
+    c2x: flt, c2y: flt,
+    x3: flt, y3: flt,
+): non = {
+    var mx: flt = (x0 + 3.0 * c1x + 3.0 * c2x + x3) * 0.125;
+    var my: flt = (y0 + 3.0 * c1y + 3.0 * c2y + y3) * 0.125;
+    var q1x: flt = (x0 + 3.0 * c1x) * 0.25;
+    var q1y: flt = (y0 + 3.0 * c1y) * 0.25;
+    var q2x: flt = (3.0 * c2x + x3) * 0.25;
+    var q2y: flt = (3.0 * c2y + y3) * 0.25;
+    push_quad(dst, x0, y0, q1x, q1y, mx, my);
+    push_quad(dst, mx, my, q2x, q2y, x3, y3);
+    return;
+};
+
+// Decomposes a single closed FreeType contour slice [start..end] into quadratic Bezier curves.
+pro[exp] decompose_ft_contour(
+    xs[bor]: vec[flt],
+    ys[bor]: vec[flt],
+    tags[bor]: vec[int],
+    start: int,
+    end: int,
+    dst[mut, bor]: vec[QuadCurve],
+): non = {
+    var count: int = (end - start) + 1;
+    if (count < 2) { return; } else {};
+    var[mut] first_on: int = 0 - 1;
+    var[mut] i: int = 0;
+    loop (i < count and first_on < 0) {
+        if (.bit_and(tags[start + i], 3) == SLUG_CURVE_TAG_ON) {
+            first_on = i;
+        } else {};
+        i = i + 1;
+    };
+
+    var[mut] cur_x: flt = 0.0;
+    var[mut] cur_y: flt = 0.0;
+    var[mut] idx0: int = 0;
+    var[mut] step_start: int = 0;
+    if (first_on >= 0) {
+        idx0 = first_on;
+        cur_x = xs[start + idx0];
+        cur_y = ys[start + idx0];
+        step_start = 1;
+    } else {
+        // All-conic contour: start at midpoint between last and first point.
+        idx0 = 0;
+        cur_x = (xs[end] + xs[start]) * 0.5;
+        cur_y = (ys[end] + ys[start]) * 0.5;
+        step_start = 0;
+    };
+    var start_x: flt = cur_x;
+    var start_y: flt = cur_y;
+
+    var[mut] step: int = step_start;
+    loop (step < count) {
+        var pi: int = start + ((idx0 + step) % count);
+        var t: int = .bit_and(tags[pi], 3);
+        if (t == SLUG_CURVE_TAG_ON) {
+            var nx: flt = xs[pi];
+            var ny: flt = ys[pi];
+            push_quad(dst, cur_x, cur_y, (cur_x + nx) * 0.5, (cur_y + ny) * 0.5, nx, ny);
+            cur_x = nx;
+            cur_y = ny;
+            step = step + 1;
+        } else if (t == 0) {
+            // Quadratic off-curve control point.
+            var cx: flt = xs[pi];
+            var cy: flt = ys[pi];
+            if (step + 1 < count) {
+                var ni: int = start + ((idx0 + step + 1) % count);
+                var nt: int = .bit_and(tags[ni], 3);
+                if (nt == SLUG_CURVE_TAG_ON) {
+                    var nx: flt = xs[ni];
+                    var ny: flt = ys[ni];
+                    push_quad(dst, cur_x, cur_y, cx, cy, nx, ny);
+                    cur_x = nx;
+                    cur_y = ny;
+                    step = step + 2;
+                } else {
+                    var mx: flt = (cx + xs[ni]) * 0.5;
+                    var my: flt = (cy + ys[ni]) * 0.5;
+                    push_quad(dst, cur_x, cur_y, cx, cy, mx, my);
+                    cur_x = mx;
+                    cur_y = my;
+                    step = step + 1;
+                };
+            } else {
+                push_quad(dst, cur_x, cur_y, cx, cy, start_x, start_y);
+                cur_x = start_x;
+                cur_y = start_y;
+                step = step + 1;
+            };
+        } else if (t == SLUG_CURVE_TAG_CUBIC) {
+            // CFF cubic Bezier: two consecutive cubic off-curve points + endpoint.
+            var c1x: flt = xs[pi];
+            var c1y: flt = ys[pi];
+            if (step + 1 < count) {
+                var p2i: int = start + ((idx0 + step + 1) % count);
+                var c2x: flt = xs[p2i];
+                var c2y: flt = ys[p2i];
+                var[mut] ex: flt = start_x;
+                var[mut] ey: flt = start_y;
+                var[mut] adv: int = 2;
+                if (step + 2 < count) {
+                    var p3i: int = start + ((idx0 + step + 2) % count);
+                    ex = xs[p3i];
+                    ey = ys[p3i];
+                    adv = 3;
+                } else {};
+                push_cubic_as_quads(dst, cur_x, cur_y, c1x, c1y, c2x, c2y, ex, ey);
+                cur_x = ex;
+                cur_y = ey;
+                step = step + adv;
+            } else {
+                step = step + 1;
+            };
+        } else {
+            step = step + 1;
+        };
+    };
+
+    if ((cur_x - start_x) * (cur_x - start_x) + (cur_y - start_y) * (cur_y - start_y) > 0.0001) {
+        push_quad(dst, cur_x, cur_y, (cur_x + start_x) * 0.5, (cur_y + start_y) * 0.5, start_x, start_y);
+    } else {};
+    return;
+};
+
+fun[exp] finalize_slug_outline(
+    curves: vec[QuadCurve],
+    advance: flt,
+    upem: flt,
+    ascender: flt,
+    descender: flt,
+): SlugOutline = {
+    var n: int = .len(curves);
+    if (n <= 0) { return empty_slug_outline(); } else {};
+    var[mut] min_x: flt = curves[0].x0;
+    var[mut] max_x: flt = curves[0].x0;
+    var[mut] min_y: flt = curves[0].y0;
+    var[mut] max_y: flt = curves[0].y0;
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var q: QuadCurve = curves[i];
+        min_x = sf_min(min_x, sf_min(q.x0, sf_min(q.cx, q.x1)));
+        max_x = sf_max(max_x, sf_max(q.x0, sf_max(q.cx, q.x1)));
+        min_y = sf_min(min_y, sf_min(q.y0, sf_min(q.cy, q.y1)));
+        max_y = sf_max(max_y, sf_max(q.y0, sf_max(q.cy, q.y1)));
+        i = i + 1;
+    };
+    return {
+        valid = true,
+        curves = curves,
+        min_x = min_x, min_y = min_y, max_x = max_x, max_y = max_y,
+        advance = advance, upem = upem, ascender = ascender, descender = descender,
+    };
+};
+
+// Sorts curve index list in descending order of key values (simple insertion sort for short bands).
+pro sort_band_desc(idxs[mut, bor]: vec[int], keys[bor]: vec[flt]): non = {
+    var n: int = .len(idxs);
+    var[mut] i: int = 1;
+    loop (i < n) {
+        var cur: int = idxs[i];
+        var ck: flt = keys[cur];
+        var[mut] j: int = i - 1;
+        loop (j >= 0 and keys[idxs[j]] < ck) {
+            idxs[j + 1] = idxs[j];
+            j = j - 1;
+        };
+        idxs[j + 1] = cur;
+        i = i + 1;
+    };
+    return;
+};
+
+// Compiles a SlugOutline into GPU-ready RGBA32F curve texels and RG16UI band tables.
+pro[exp] compile_slug_glyph(outl[bor]: SlugOutline, curve_texel_base: int): SlugCompiledGlyph = {
+    var empty: SlugCompiledGlyph = {
+        valid = false, curve_count = 0, h_bands = 0, v_bands = 0,
+        min_x = 0.0, min_y = 0.0, max_x = 0.0, max_y = 0.0,
+        advance = 0.0, upem = 1000.0, ascender = 800.0, descender = 0.0 - 200.0,
+        curve_rgba32f = {}, band_rg16ui = {}, band_texels = 0,
+    };
+    var n: int = .len(outl.curves);
+    if (not outl.valid or n <= 0) { return empty; } else {};
+    var hb: int = SLUG_H_BANDS;
+    var vb: int = SLUG_V_BANDS;
+
+    // Pack curves as 2 RGBA32F texels per curve: (x0, y0, cx, cy) and (x1, y1, 0, 0).
+    var[mut] cbytes: vec[u8] = {};
+    cbytes.reserve(n * 32);
+    var[mut] c_min_x: vec[flt] = {};
+    var[mut] c_max_x: vec[flt] = {};
+    var[mut] c_min_y: vec[flt] = {};
+    var[mut] c_max_y: vec[flt] = {};
+    var[mut] ci: int = 0;
+    loop (ci < n) {
+        var q: QuadCurve = outl.curves[ci];
+        push_f32_le([mut, bor]cbytes, q.x0);
+        push_f32_le([mut, bor]cbytes, q.y0);
+        push_f32_le([mut, bor]cbytes, q.cx);
+        push_f32_le([mut, bor]cbytes, q.cy);
+        push_f32_le([mut, bor]cbytes, q.x1);
+        push_f32_le([mut, bor]cbytes, q.y1);
+        push_f32_le([mut, bor]cbytes, 0.0);
+        push_f32_le([mut, bor]cbytes, 0.0);
+        c_min_x.push(sf_min(q.x0, sf_min(q.cx, q.x1)));
+        c_max_x.push(sf_max(q.x0, sf_max(q.cx, q.x1)));
+        c_min_y.push(sf_min(q.y0, sf_min(q.cy, q.y1)));
+        c_max_y.push(sf_max(q.y0, sf_max(q.cy, q.y1)));
+        ci = ci + 1;
+    };
+
+    var w_span: flt = sf_max(1.0, outl.max_x - outl.min_x);
+    var h_span: flt = sf_max(1.0, outl.max_y - outl.min_y);
+    var eps_y: flt = h_span * 0.002;
+    var eps_x: flt = w_span * 0.002;
+
+    var[mut] h_lists: vec[vec[int]] = {};
+    var[mut] bi: int = 0;
+    loop (bi < hb) {
+        var y0: flt = outl.min_y + (.int_to_flt(bi) / .int_to_flt(hb)) * h_span - eps_y;
+        var y1: flt = outl.min_y + (.int_to_flt(bi + 1) / .int_to_flt(hb)) * h_span + eps_y;
+        var[mut] lst: vec[int] = {};
+        var[mut] k: int = 0;
+        loop (k < n) {
+            // Skip strictly horizontal curves for horizontal ray cast.
+            var q: QuadCurve = outl.curves[k];
+            var not_flat_h: bol = (q.y0 != q.y1) or (q.y0 != q.cy);
+            if (not_flat_h and c_max_y[k] >= y0 and c_min_y[k] <= y1) {
+                lst.push(k);
+            } else {};
+            k = k + 1;
+        };
+        sort_band_desc([mut, bor]lst, [bor]c_max_x);
+        h_lists.push(lst);
+        bi = bi + 1;
+    };
+
+    var[mut] v_lists: vec[vec[int]] = {};
+    bi = 0;
+    loop (bi < vb) {
+        var x0: flt = outl.min_x + (.int_to_flt(bi) / .int_to_flt(vb)) * w_span - eps_x;
+        var x1: flt = outl.min_x + (.int_to_flt(bi + 1) / .int_to_flt(vb)) * w_span + eps_x;
+        var[mut] lst: vec[int] = {};
+        var[mut] k: int = 0;
+        loop (k < n) {
+            var q: QuadCurve = outl.curves[k];
+            var not_flat_v: bol = (q.x0 != q.x1) or (q.x0 != q.cx);
+            if (not_flat_v and c_max_x[k] >= x0 and c_min_x[k] <= x1) {
+                lst.push(k);
+            } else {};
+            k = k + 1;
+        };
+        sort_band_desc([mut, bor]lst, [bor]c_max_y);
+        v_lists.push(lst);
+        bi = bi + 1;
+    };
+
+    // Band texture layout (RG16UI = 4 bytes per texel):
+    // First (hb + vb) texels: (curve_count, local_list_offset) headers.
+    // Followed by curve coordinate texels: (curve_tex_x, curve_tex_y) in curve_tex.
+    var header_cnt: int = hb + vb;
+    var[mut] list_off: int = header_cnt;
+    var[mut] bbytes: vec[u8] = {};
+    var[mut] payload_idxs: vec[int] = {};
+    bi = 0;
+    loop (bi < hb) {
+        var cnt: int = .len(h_lists[bi]);
+        push_u16_le([mut, bor]bbytes, cnt);
+        push_u16_le([mut, bor]bbytes, list_off);
+        var[mut] k: int = 0;
+        loop (k < cnt) { payload_idxs.push(h_lists[bi][k]); k = k + 1; };
+        list_off = list_off + cnt;
+        bi = bi + 1;
+    };
+    bi = 0;
+    loop (bi < vb) {
+        var cnt: int = .len(v_lists[bi]);
+        push_u16_le([mut, bor]bbytes, cnt);
+        push_u16_le([mut, bor]bbytes, list_off);
+        var[mut] k: int = 0;
+        loop (k < cnt) { payload_idxs.push(v_lists[bi][k]); k = k + 1; };
+        list_off = list_off + cnt;
+        bi = bi + 1;
+    };
+    var np: int = .len(payload_idxs);
+    var[mut] pi: int = 0;
+    loop (pi < np) {
+        var cidx: int = payload_idxs[pi];
+        var t_linear: int = curve_texel_base + (cidx * 2);
+        var tx: int = t_linear % SLUG_TEX_W;
+        var ty: int = t_linear / SLUG_TEX_W;
+        push_u16_le([mut, bor]bbytes, tx);
+        push_u16_le([mut, bor]bbytes, ty);
+        pi = pi + 1;
+    };
+
+    return {
+        valid = true,
+        curve_count = n,
+        h_bands = hb,
+        v_bands = vb,
+        min_x = outl.min_x, min_y = outl.min_y, max_x = outl.max_x, max_y = outl.max_y,
+        advance = outl.advance, upem = outl.upem, ascender = outl.ascender, descender = outl.descender,
+        curve_rgba32f = cbytes,
+        band_rg16ui = bbytes,
+        band_texels = list_off,
+    };
+};
+
+// CPU reference horizontal ray-cast winding test for unit verification.
+fun[exp] eval_slug_winding_cpu(outl[bor]: SlugOutline, px: flt, py: flt): int = {
+    var n: int = .len(outl.curves);
+    var[mut] wind: int = 0;
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var q: QuadCurve = outl.curves[i];
+        var y0: flt = q.y0 - py;
+        var y1: flt = q.cy - py;
+        var y2: flt = q.y1 - py;
+        var[mut] s0: int = 0;
+        var[mut] s1: int = 0;
+        var[mut] s2: int = 0;
+        if (y0 > 0.0) { s0 = 1; } else {};
+        if (y1 > 0.0) { s1 = 2; } else {};
+        if (y2 > 0.0) { s2 = 4; } else {};
+        var shift: int = s0 + s1 + s2;
+        var code: int = .bit_and(.shr(0x2E74, shift * 2), 3);
+        if (code != 0) {
+            var a: flt = y0 - 2.0 * y1 + y2;
+            var b: flt = y0 - y1;
+            var c: flt = y0;
+            var[mut] t1: flt = 0.0 - 1.0;
+            var[mut] t2: flt = 0.0 - 1.0;
+            if (.flt_abs(a) < 0.0001) {
+                if (.flt_abs(b) > 0.000001) {
+                    t1 = c / (2.0 * b);
+                    t2 = t1;
+                } else {};
+            } else {
+                var disc: flt = sf_max(0.0, b * b - a * c);
+                var[mut] d: flt = disc;
+                if (d > 0.0) {
+                    var[mut] k: int = 0;
+                    loop (k < 12) { d = 0.5 * (d + disc / d); k = k + 1; };
+                } else {};
+                t1 = (b - d) / a;
+                t2 = (b + d) / a;
+            };
+            var x0: flt = q.x0 - px;
+            var x1: flt = q.cx - px;
+            var x2: flt = q.x1 - px;
+            if (.bit_and(code, 1) != 0 and t1 >= 0.0 and t1 <= 1.0) {
+                var xr1: flt = (x0 - 2.0 * x1 + x2) * t1 * t1 + 2.0 * (x1 - x0) * t1 + x0;
+                if (xr1 > 0.0) { wind = wind + 1; } else {};
+            } else {};
+            if (.bit_and(code, 2) != 0 and t2 >= 0.0 and t2 <= 1.0) {
+                var xr2: flt = (x0 - 2.0 * x1 + x2) * t2 * t2 + 2.0 * (x1 - x0) * t2 + x0;
+                if (xr2 > 0.0) { wind = wind - 1; } else {};
+            } else {};
+        } else {};
+        i = i + 1;
+    };
+    return wind;
+};

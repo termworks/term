@@ -2,8 +2,11 @@
 
 use ft2: pkg = {"ft2"};
 use colrv1: loc = {"../../core/colrv1"};
+use slug: loc = {"../../core/slug"};
 
+con FT2_LOAD_NO_SCALE: int = 1;
 con FT2_LOAD_NO_BITMAP: int = 8;
+con FT2_GLYPH_FORMAT_OUTLINE: int = 1869968492;
 con FT2_LOAD_TARGET_NORMAL: int = 0;
 con FT2_LOAD_TARGET_LIGHT: int = 65536;
 con FT2_LOAD_TARGET_MONO: int = 131072;
@@ -622,6 +625,93 @@ pro ft_ext_try_overflow(
                             };
                             out = { kind = GLYPH_MONO, mono = mono, rgba = {} };
                         };
+                    } else {};
+                } else {};
+            } else {};
+            ft2_put_face([mut, bor]st.faces, id, [mov]face);
+        }
+        * {}
+    };
+    return out;
+};
+
+// Extracts raw quadratic Bezier curves in font units from FreeType FT_Outline for GPU Slug rendering.
+pro ft_ext_extract_outline(
+    st[mut, bor]: FtExtStore,
+    path: str,
+    face_index: int,
+    glyph_id: int,
+    pt_size: flt,
+    style: int,
+    user_axes[bor]: vec[bspec::VarAxis],
+): slug::SlugOutline = {
+    var empty: slug::SlugOutline = slug::empty_slug_outline();
+    if (.len(path) == 0 or glyph_id <= 0) { return empty; } else {};
+    var id: int = ft_ext_ensure_face(st, path, face_index);
+    if (id < 0 or id >= .len(st.entries)) { return empty; } else {};
+    var has_var: bol = st.entries[id].has_var;
+    var upem: int = st.entries[id].units_per_em;
+    var[mut] out: slug::SlugOutline = empty;
+    var fopt: opt[ft2::Ft2Face] = ft2_take_face([mut, bor]st.faces, id);
+    when (fopt) {
+        on (face) {
+            if (has_var) {
+                var ureqs: vec[colrv1::UserAxisReq] = axes_to_user_reqs(user_axes);
+                var[mut] coords: vec[int] = colrv1::resolve_var_coords([bor]st.entries[id].fvar_axes, [bor]ureqs, pt_size, style);
+                var n_coords: u32 = .narrow(.len(coords)) || 0;
+                if (n_coords > 0) {
+                    var _sv: i32 = ft2::FT_Set_Var_Design_Coordinates([bor]face, n_coords, [mut, bor]coords);
+                } else {};
+            } else {};
+            var g_u32: u32 = .narrow(glyph_id) || 0;
+            var lflags: i32 = .narrow(.bit_or(FT2_LOAD_NO_SCALE, FT2_LOAD_NO_BITMAP)) || 9;
+            var err_i: int = .widen(ft2::FT_Load_Glyph([bor]face, g_u32, lflags));
+            if (err_i == 0) {
+                var slot: ft2::Ft2GlyphSlot = ft2::Ft2Face_glyph([bor]face);
+                var fmt_i: int = .widen(ft2::Ft2GlyphSlot_format([bor]slot));
+                if (fmt_i == FT2_GLYPH_FORMAT_OUTLINE) {
+                    var outl: ft2::Ft2Outline = ft2::Ft2GlyphSlot_outline([bor]slot);
+                    var n_pts: int = .widen(ft2::Ft2Outline_n_points([bor]outl));
+                    var n_cnt: int = .widen(ft2::Ft2Outline_n_contours([bor]outl));
+                    var gm: ft2::Ft2GlyphMetrics = ft2::Ft2GlyphSlot_metrics([bor]slot);
+                    var adv: flt = .int_to_flt(ft2::Ft2GlyphMetrics_horiAdvance([bor]gm));
+                    var asc: flt = .int_to_flt(.widen(ft2::Ft2Face_ascender([bor]face)));
+                    var desc: flt = .int_to_flt(.widen(ft2::Ft2Face_descender([bor]face)));
+                    if (n_pts > 0 and n_cnt > 0 and n_pts <= 8192) {
+                        var raw_tags: vec[u8] = ft2::Ft2Outline_tags([bor]outl, n_pts);
+                        var[mut] xs: vec[flt] = {};
+                        var[mut] ys: vec[flt] = {};
+                        var[mut] tags: vec[int] = {};
+                        xs.reserve(n_pts);
+                        ys.reserve(n_pts);
+                        tags.reserve(n_pts);
+                        var[mut] pi: int = 0;
+                        loop (pi < n_pts) {
+                            when (ft2::Ft2Outline_points_at([bor]outl, pi)) {
+                                on (pt) {
+                                    xs.push(.int_to_flt(ft2::Ft2Vector_x([bor]pt)));
+                                    ys.push(.int_to_flt(ft2::Ft2Vector_y([bor]pt)));
+                                }
+                                * {
+                                    xs.push(0.0);
+                                    ys.push(0.0);
+                                }
+                            };
+                            if (pi < .len(raw_tags)) { tags.push(.widen(raw_tags[pi])); } else { tags.push(1); };
+                            pi = pi + 1;
+                        };
+                        var[mut] curves: vec[slug::QuadCurve] = {};
+                        var[mut] start: int = 0;
+                        var[mut] ci: int = 0;
+                        loop (ci < n_cnt) {
+                            var end: int = .widen(ft2::Ft2Outline_contours_at([bor]outl, ci));
+                            if (end >= start and end < n_pts) {
+                                slug::decompose_ft_contour([bor]xs, [bor]ys, [bor]tags, start, end, [mut, bor]curves);
+                            } else {};
+                            start = end + 1;
+                            ci = ci + 1;
+                        };
+                        out = slug::finalize_slug_outline(curves, adv, .int_to_flt(.max(1, upem)), asc, desc);
                     } else {};
                 } else {};
             } else {};

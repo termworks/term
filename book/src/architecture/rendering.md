@@ -108,6 +108,21 @@ Procedural geometric glyphs bypass the R8 bitmap atlas completely on the GPU pat
 
 ![After: live 16-bit ABGR16161616F linear FBO with Wayland scRGB color management](images/hdr-linear-fbo-after.png)
 
+## Public-Domain Slug GPU Quadratic Bézier Text Engine
+
+Scaled typography (`OSC 66`) renders resolution-independently directly from font Bézier outlines on the GPU using Eric Lengyel's public-domain Slug algorithm:
+
+- **Outline Decomposition & 8×8 Band Compiler (`src/core/slug/lib.fol`, `src/platform/font/ft_ext.fol`)**: Loads unhinted font-unit outlines via `FT_Load_Glyph(..., FT_LOAD_NO_SCALE | FT_LOAD_NO_BITMAP)` (preserving variable font `fvar` coordinates), decomposes TrueType quadratic contours and midpoint-splits CFF/OTF cubic curves into pure quadratic Béziers, and partitions each glyph into 8 horizontal and 8 vertical sorted acceleration bands.
+- **GPU Curve & Band Winding Shader (`src/platform/gpu/slug.fol`)**: Packs quadratic curves into an `RGBA32F` curve texture (`2` texels/curve) and band headers + sorted curve indices into an `RG16UI` band texture. The GLSL ES 3.00 fragment shader computes exact em-space pixel footprints via `fwidth(v_em)`, evaluates the 8-case quadratic root eligibility bitmask (`0x2E74u`) along horizontal and vertical rays with early exit, and outputs crisp anti-aliased vector coverage at any scale without re-rasterizing CPU bitmaps. Bitmap glyphs (such as color emoji) fall back transparently to `rasterize_sized_rgba`. Live telemetry (`slug_glyphs`, `slug_curves`, `slug_draws`) is exposed in `term @ ls`.
+
+**Before (CPU bitmap `OSC 66` scaled textures):**
+
+![Before: CPU bitmap OSC 66 scaled text](images/slug-bezier-before.png)
+
+**After (35 Slug glyphs / 636 GPU quadratic Bézier curves evaluated analytically in GLSL):**
+
+![After: Slug GPU quadratic Bezier winding for OSC 66 scaled text](images/slug-bezier-after.png)
+
 ## Frame Pacing & Synchronization
 
 - **Wayland frame callbacks**: Presents are gated by `wl_surface.frame` (`frame_pending`), while pending `xdg_surface.configure` events bypass `frame_pending` and flush `ack_configure` atomically right before `wl_surface.commit` to prevent resize deadlocks.

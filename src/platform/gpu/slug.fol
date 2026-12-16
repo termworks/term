@@ -1,0 +1,536 @@
+// Public-domain Slug GPU quadratic Bezier text renderer (RGBA32F curve + RG16UI band textures).
+
+con GL_RGBA32F: i32 = 0x8814;
+con GL_RG16UI: i32 = 0x823A;
+con GL_RG_INTEGER: u32 = 0x8228;
+con GL_FLOAT: u32 = 0x1406;
+con GL_UNSIGNED_SHORT: u32 = 0x1403;
+con SLUG_TEX_H: int = 256;
+
+typ SlugGlyphEntry: rec = {
+    key: int,
+    valid: bol,
+    has_outline: bol,
+    band_base: int,
+    h_bands: int,
+    v_bands: int,
+    min_x: flt,
+    min_y: flt,
+    max_x: flt,
+    max_y: flt,
+    advance: flt,
+    upem: flt,
+    ascender: flt,
+    descender: flt,
+};
+
+typ SlugGpuState: rec = {
+    prog: u32,
+    vao: u32,
+    vbo: u32,
+    vbo_cap: int,
+    curve_tex: u32,
+    band_tex: u32,
+    u_fb: i32,
+    u_flip: i32,
+    u_curves: i32,
+    u_bands: i32,
+    curve_cursor: int,
+    band_cursor: int,
+    cache: vec[SlugGlyphEntry],
+    glyphs_cached: int,
+    curves_uploaded: int,
+    draws: int,
+};
+
+fun empty_slug_gpu_state(): SlugGpuState = {
+    var neg1: i32 = to_i32(0 - 1);
+    return {
+        prog = 0, vao = 0, vbo = 0, vbo_cap = 0,
+        curve_tex = 0, band_tex = 0,
+        u_fb = neg1, u_flip = neg1, u_curves = neg1, u_bands = neg1,
+        curve_cursor = 0, band_cursor = 0,
+        cache = {},
+        glyphs_cached = 0, curves_uploaded = 0, draws = 0,
+    };
+};
+
+fun slug_vs_src(): str = {
+    var[mut] s: str = "#version 300 es\nprecision highp float;\nprecision highp int;\n";
+    s = s + "layout(location=0) in uvec4 a_rect_u;\n";
+    s = s + "layout(location=1) in uvec4 a_em_u;\n";
+    s = s + "layout(location=2) in uvec4 a_col_u;\n";
+    s = s + "layout(location=3) in uvec4 a_band;\n";
+    s = s + "uniform vec2 u_fb;\nuniform float u_flip;\n";
+    s = s + "out vec2 v_em;\nflat out vec4 v_em_box;\nflat out vec4 v_col;\nflat out uvec4 v_band;\n";
+    s = s + "void main() {\n";
+    s = s + "  vec4 a_rect = uintBitsToFloat(a_rect_u);\n";
+    s = s + "  vec4 a_em = uintBitsToFloat(a_em_u);\n";
+    s = s + "  vec4 a_col = uintBitsToFloat(a_col_u);\n";
+    s = s + "  vec2 c = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));\n";
+    s = s + "  vec2 pad_px = vec2(1.5);\n";
+    s = s + "  vec2 q0 = a_rect.xy - pad_px;\n  vec2 q1 = a_rect.xy + a_rect.zw + pad_px;\n";
+    s = s + "  vec2 px = mix(q0, q1, c);\n";
+    s = s + "  float nx = (px.x / u_fb.x) * 2.0 - 1.0;\n";
+    s = s + "  float ny = ((px.y / u_fb.y) * 2.0 - 1.0) * u_flip;\n";
+    s = s + "  gl_Position = vec4(nx, ny, 0.0, 1.0);\n";
+    s = s + "  vec2 uv = (px - a_rect.xy) / max(a_rect.zw, vec2(1e-3));\n";
+    s = s + "  v_em = vec2(mix(a_em.x, a_em.z, uv.x), mix(a_em.w, a_em.y, uv.y));\n";
+    s = s + "  v_em_box = a_em;\n  v_col = a_col;\n  v_band = a_band;\n}\n";
+    return s;
+};
+
+fun slug_fs_src(): str = {
+    var[mut] s: str = "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp usampler2D;\n";
+    s = s + "in vec2 v_em;\nflat in vec4 v_em_box;\nflat in vec4 v_col;\nflat in uvec4 v_band;\n";
+    s = s + "uniform sampler2D u_curves;\nuniform usampler2D u_bands;\n";
+    s = s + "out vec4 o_color;\n";
+    s = s + "uvec2 fetch_band(uint idx) {\n";
+    s = s + "  return texelFetch(u_bands, ivec2(int(idx & 1023u), int(idx >> 10u)), 0).rg;\n}\n";
+    s = s + "vec4 fetch_curve(int cx, int cy) {\n";
+    s = s + "  return texelFetch(u_curves, ivec2(cx, cy), 0);\n}\n";
+    s = s + "uint calc_root_code(float y0, float y1, float y2) {\n";
+    s = s + "  uint s0 = (y0 > 0.0) ? 1u : 0u;\n";
+    s = s + "  uint s1 = (y1 > 0.0) ? 2u : 0u;\n";
+    s = s + "  uint s2 = (y2 > 0.0) ? 4u : 0u;\n";
+    s = s + "  return (0x2E74u >> ((s0 | s1 | s2) * 2u)) & 3u;\n}\n";
+    s = s + "vec2 solve_roots(float y0, float y1, float y2) {\n";
+    s = s + "  float a = y0 - 2.0 * y1 + y2;\n  float b = y0 - y1;\n  float c = y0;\n";
+    s = s + "  if (abs(a) < 1e-2) {\n    float t = (abs(b) > 1e-5) ? (c / (2.0 * b)) : -1.0;\n    return vec2(t, t);\n  }\n";
+    s = s + "  float d = sqrt(max(b * b - a * c, 0.0));\n";
+    s = s + "  return vec2((b - d) / a, (b + d) / a);\n}\n";
+    s = s + "float eval_axis(float p0, float p1, float p2, float t) {\n";
+    s = s + "  return (p0 - 2.0 * p1 + p2) * t * t + 2.0 * (p1 - p0) * t + p0;\n}\n";
+    s = s + "vec3 srgb_to_lin(vec3 c) { return mix(c / 12.92, pow((max(c, vec3(0.0)) + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c)); }\n";
+    s = s + "vec3 lin_to_srgb(vec3 c) { return mix(c * 12.92, 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c)); }\n";
+    s = s + "void main() {\n";
+    s = s + "  vec2 em_fw = max(fwidth(v_em), vec2(1e-4));\n";
+    s = s + "  vec2 ppm = 1.0 / em_fw;\n";
+    s = s + "  uint base = v_band.x;\n  uint hb = v_band.y;\n  uint vb = v_band.z;\n";
+    s = s + "  float w_span = max(1.0, v_em_box.z - v_em_box.x);\n";
+    s = s + "  float h_span = max(1.0, v_em_box.w - v_em_box.y);\n";
+    s = s + "  int hi = clamp(int(((v_em.y - v_em_box.y) / h_span) * float(hb)), 0, int(hb) - 1);\n";
+    s = s + "  uvec2 h_hdr = fetch_band(base + uint(hi));\n";
+    s = s + "  float xcov = 0.0;\n  float xw = 0.0;\n";
+    s = s + "  for (uint i = 0u; i < h_hdr.x; i++) {\n";
+    s = s + "    uvec2 cloc = fetch_band(base + h_hdr.y + i);\n";
+    s = s + "    int cx = int(cloc.x); int cy = int(cloc.y);\n";
+    s = s + "    vec4 p12 = fetch_curve(cx, cy) - v_em.xyxy;\n";
+    s = s + "    int cx1 = (cx + 1 < 1024) ? (cx + 1) : 0;\n";
+    s = s + "    int cy1 = (cx + 1 < 1024) ? cy : (cy + 1);\n";
+    s = s + "    vec2 p3 = fetch_curve(cx1, cy1).xy - v_em;\n";
+    s = s + "    if (max(max(p12.x, p12.z), p3.x) * ppm.x < -0.5) break;\n";
+    s = s + "    uint code = calc_root_code(p12.y, p12.w, p3.y);\n";
+    s = s + "    if (code != 0u) {\n";
+    s = s + "      vec2 r = solve_roots(p12.y, p12.w, p3.y);\n";
+    s = s + "      if ((code & 1u) != 0u) {\n";
+    s = s + "        float rx = eval_axis(p12.x, p12.z, p3.x, r.x) * ppm.x;\n";
+    s = s + "        float c1 = clamp(rx + 0.5, 0.0, 1.0);\n";
+    s = s + "        xcov -= c1;\n        xw = max(xw, clamp(1.0 - abs(rx) * 2.0, 0.0, 1.0));\n      }\n";
+    s = s + "      if ((code & 2u) != 0u) {\n";
+    s = s + "        float rx = eval_axis(p12.x, p12.z, p3.x, r.y) * ppm.x;\n";
+    s = s + "        float c2 = clamp(rx + 0.5, 0.0, 1.0);\n";
+    s = s + "        xcov += c2;\n        xw = max(xw, clamp(1.0 - abs(rx) * 2.0, 0.0, 1.0));\n      }\n";
+    s = s + "    }\n  }\n";
+    s = s + "  int vi = clamp(int(((v_em.x - v_em_box.x) / w_span) * float(vb)), 0, int(vb) - 1);\n";
+    s = s + "  uvec2 v_hdr = fetch_band(base + hb + uint(vi));\n";
+    s = s + "  float ycov = 0.0;\n  float yw = 0.0;\n";
+    s = s + "  for (uint i = 0u; i < v_hdr.x; i++) {\n";
+    s = s + "    uvec2 cloc = fetch_band(base + v_hdr.y + i);\n";
+    s = s + "    int cx = int(cloc.x); int cy = int(cloc.y);\n";
+    s = s + "    vec4 p12 = fetch_curve(cx, cy) - v_em.xyxy;\n";
+    s = s + "    int cx1 = (cx + 1 < 1024) ? (cx + 1) : 0;\n";
+    s = s + "    int cy1 = (cx + 1 < 1024) ? cy : (cy + 1);\n";
+    s = s + "    vec2 p3 = fetch_curve(cx1, cy1).xy - v_em;\n";
+    s = s + "    if (max(max(p12.y, p12.w), p3.y) * ppm.y < -0.5) break;\n";
+    s = s + "    uint code = calc_root_code(p12.x, p12.z, p3.x);\n";
+    s = s + "    if (code != 0u) {\n";
+    s = s + "      vec2 r = solve_roots(p12.x, p12.z, p3.x);\n";
+    s = s + "      if ((code & 1u) != 0u) {\n";
+    s = s + "        float ry = eval_axis(p12.y, p12.w, p3.y, r.x) * ppm.y;\n";
+    s = s + "        float c1 = clamp(ry + 0.5, 0.0, 1.0);\n";
+    s = s + "        ycov += c1;\n        yw = max(yw, clamp(1.0 - abs(ry) * 2.0, 0.0, 1.0));\n      }\n";
+    s = s + "      if ((code & 2u) != 0u) {\n";
+    s = s + "        float ry = eval_axis(p12.y, p12.w, p3.y, r.y) * ppm.y;\n";
+    s = s + "        float c2 = clamp(ry + 0.5, 0.0, 1.0);\n";
+    s = s + "        ycov -= c2;\n        yw = max(yw, clamp(1.0 - abs(ry) * 2.0, 0.0, 1.0));\n      }\n";
+    s = s + "    }\n  }\n";
+    s = s + "  float wsum = xw + yw;\n";
+    s = s + "  float cov = (wsum > 1e-4) ? clamp(abs(xcov * xw + ycov * yw) / wsum, 0.0, 1.0) : clamp(abs(xcov + ycov) * 0.5, 0.0, 1.0);\n";
+    s = s + "  float a = cov * v_col.a;\n";
+    s = s + "  if (a <= 0.002) discard;\n";
+    s = s + "  vec3 rgb = v_col.rgb;\n";
+    s = s + "  if (v_band.w == 2u) { rgb = srgb_to_lin(rgb); }\n";
+    s = s + "  else if (v_band.w == 1u) {\n";
+    s = s + "    vec3 lin = srgb_to_lin(rgb);\n";
+    s = s + "    rgb = lin_to_srgb(clamp(vec3(0.8224621*lin.r+0.1775380*lin.g, 0.0331941*lin.r+0.9668058*lin.g, 0.0170827*lin.r+0.0723974*lin.g+0.9105199*lin.b), 0.0, 1.0));\n";
+    s = s + "  }\n";
+    s = s + "  o_color = vec4(rgb * a, a);\n}\n";
+    return s;
+};
+
+pro slug_free_gl(g[mut, bor]: GpuRenderer): non = {
+    if (g.ext.slug.prog != 0) { gl::glDeleteProgram(g.ext.slug.prog); g.ext.slug.prog = 0; } else {};
+    del_one_vao(g.ext.slug.vao); g.ext.slug.vao = 0;
+    del_one_buf(g.ext.slug.vbo); g.ext.slug.vbo = 0;
+    del_one_tex(g.ext.slug.curve_tex); g.ext.slug.curve_tex = 0;
+    del_one_tex(g.ext.slug.band_tex); g.ext.slug.band_tex = 0;
+    g.ext.slug.vbo_cap = 0;
+    g.ext.slug.curve_cursor = 0;
+    g.ext.slug.band_cursor = 0;
+    g.ext.slug.cache = {};
+    g.ext.slug.glyphs_cached = 0;
+    g.ext.slug.curves_uploaded = 0;
+    return;
+};
+
+pro slug_clear_cache(g[mut, bor]: GpuRenderer): non = {
+    g.ext.slug.curve_cursor = 0;
+    g.ext.slug.band_cursor = 0;
+    g.ext.slug.cache = {};
+    g.ext.slug.glyphs_cached = 0;
+    g.ext.slug.curves_uploaded = 0;
+    return;
+};
+
+pro ensure_slug_gl(g[mut, bor]: GpuRenderer): bol = {
+    if (g.ext.slug.prog != 0 and g.ext.slug.curve_tex != 0 and g.ext.slug.band_tex != 0) { return true; } else {};
+    var prog: u32 = build_program(slug_vs_src(), slug_fs_src(), "slug_bezier");
+    if (prog == 0) { return false; } else {};
+    var vao: u32 = gen_one_vao();
+    var vbo: u32 = gen_one_buf();
+    gl::glBindVertexArray(vao);
+    gl::glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    var init_cap: int = 256;
+    var empty_v: vec[u8] = zero_bytes(init_cap * 64);
+    gl::glBufferData(GL_ARRAY_BUFFER, init_cap * 64, [bor]empty_v, GL_DYNAMIC_DRAW);
+    gl::glEnableVertexAttribArray(0);
+    gl::glVertexAttribIPointer(0, 4, GL_UNSIGNED_INT, 64, 0);
+    gl::glVertexAttribDivisor(0, 1);
+    gl::glEnableVertexAttribArray(1);
+    gl::glVertexAttribIPointer(1, 4, GL_UNSIGNED_INT, 64, 16);
+    gl::glVertexAttribDivisor(1, 1);
+    gl::glEnableVertexAttribArray(2);
+    gl::glVertexAttribIPointer(2, 4, GL_UNSIGNED_INT, 64, 32);
+    gl::glVertexAttribDivisor(2, 1);
+    gl::glEnableVertexAttribArray(3);
+    gl::glVertexAttribIPointer(3, 4, GL_UNSIGNED_INT, 64, 48);
+    gl::glVertexAttribDivisor(3, 1);
+    gl::glBindVertexArray(0);
+
+    var ctex: u32 = gen_one_tex();
+    set_tex_clamp(ctex, GL_NEAREST);
+    var cz: vec[u8] = zero_bytes(slug::SLUG_TEX_W * SLUG_TEX_H * 16);
+    gl::glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    gl::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, to_i32(slug::SLUG_TEX_W), to_i32(SLUG_TEX_H), 0, GL_RGBA, GL_FLOAT, [bor]cz);
+
+    var btex: u32 = gen_one_tex();
+    set_tex_clamp(btex, GL_NEAREST);
+    var bz: vec[u8] = zero_bytes(slug::SLUG_TEX_W * SLUG_TEX_H * 4);
+    gl::glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
+    gl::glTexImage2D(GL_TEXTURE_2D, 0, GL_RG16UI, to_i32(slug::SLUG_TEX_W), to_i32(SLUG_TEX_H), 0, GL_RG_INTEGER, GL_UNSIGNED_SHORT, [bor]bz);
+
+    g.ext.slug.prog = prog;
+    g.ext.slug.vao = vao;
+    g.ext.slug.vbo = vbo;
+    g.ext.slug.vbo_cap = init_cap;
+    g.ext.slug.curve_tex = ctex;
+    g.ext.slug.band_tex = btex;
+    g.ext.slug.u_fb = get_uloc(prog, "u_fb");
+    g.ext.slug.u_flip = get_uloc(prog, "u_flip");
+    g.ext.slug.u_curves = get_uloc(prog, "u_curves");
+    g.ext.slug.u_bands = get_uloc(prog, "u_bands");
+    return true;
+};
+
+pro slice_bytes(src[bor]: vec[u8], off: int, count: int): vec[u8] = {
+    var[mut] out: vec[u8] = {};
+    out.reserve(count);
+    var[mut] i: int = 0;
+    loop (i < count and off + i < .len(src)) {
+        out.push(src[off + i]);
+        i = i + 1;
+    };
+    return out;
+};
+
+pro upload_linear_tex(
+    tex: u32,
+    start_texel: int,
+    n_texels: int,
+    bpp: int,
+    fmt: u32,
+    ty: u32,
+    bytes[bor]: vec[u8],
+): non = {
+    gl::glBindTexture(GL_TEXTURE_2D, tex);
+    var[mut] cur: int = start_texel;
+    var[mut] rem: int = n_texels;
+    var[mut] src_off: int = 0;
+    loop (rem > 0) {
+        var tx: int = cur % slug::SLUG_TEX_W;
+        var row: int = cur / slug::SLUG_TEX_W;
+        var chunk: int = .min(rem, slug::SLUG_TEX_W - tx);
+        if (row < SLUG_TEX_H and chunk > 0) {
+            var sub: vec[u8] = slice_bytes(bytes, src_off, chunk * bpp);
+            gl::glTexSubImage2D(GL_TEXTURE_2D, 0, to_i32(tx), to_i32(row), to_i32(chunk), 1, fmt, ty, [bor]sub);
+        } else {};
+        cur = cur + chunk;
+        rem = rem - chunk;
+        src_off = src_off + (chunk * bpp);
+    };
+    return;
+};
+
+pro slug_ensure_glyph(g[mut, bor]: GpuRenderer, f[mut, bor]: font::FontFace, cp: int, style: int): int = {
+    var key: int = .bit_or(.shl(cp, 4), .bit_and(style, 3));
+    var n: int = .len(g.ext.slug.cache);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (g.ext.slug.cache[i].key == key) { return i; } else {};
+        i = i + 1;
+    };
+    var outl: slug::SlugOutline = font::extract_slug_outline(f, cp, style);
+    if (not outl.valid or .len(outl.curves) == 0) {
+        g.ext.slug.cache.push({
+            key = key, valid = true, has_outline = false,
+            band_base = 0, h_bands = 0, v_bands = 0,
+            min_x = 0.0, min_y = 0.0, max_x = 0.0, max_y = 0.0,
+            advance = 0.0, upem = 1000.0, ascender = 800.0, descender = 0.0 - 200.0,
+        });
+        return n;
+    } else {};
+    var need_c: int = .len(outl.curves) * 2;
+    var max_texels: int = slug::SLUG_TEX_W * SLUG_TEX_H;
+    if (g.ext.slug.curve_cursor + need_c >= max_texels or g.ext.slug.band_cursor + 4096 >= max_texels) {
+        slug_clear_cache(g);
+        n = 0;
+    } else {};
+    var cbase: int = g.ext.slug.curve_cursor;
+    var comp: slug::SlugCompiledGlyph = slug::compile_slug_glyph([bor]outl, cbase);
+    if (not comp.valid or g.ext.slug.band_cursor + comp.band_texels >= max_texels) {
+        return 0 - 1;
+    } else {};
+    var bbase: int = g.ext.slug.band_cursor;
+    var cc2: int = comp.curve_count * 2;
+    var bt: int = comp.band_texels;
+    gl::glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    upload_linear_tex(g.ext.slug.curve_tex, cbase, cc2, 16, GL_RGBA, GL_FLOAT, [bor]comp.curve_rgba32f);
+    gl::glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
+    upload_linear_tex(g.ext.slug.band_tex, bbase, bt, 4, GL_RG_INTEGER, GL_UNSIGNED_SHORT, [bor]comp.band_rg16ui);
+    g.ext.slug.curve_cursor = cbase + (comp.curve_count * 2);
+    g.ext.slug.band_cursor = bbase + comp.band_texels;
+    g.ext.slug.glyphs_cached = g.ext.slug.glyphs_cached + 1;
+    g.ext.slug.curves_uploaded = g.ext.slug.curves_uploaded + comp.curve_count;
+    g.ext.slug.cache.push({
+        key = key, valid = true, has_outline = true,
+        band_base = bbase, h_bands = comp.h_bands, v_bands = comp.v_bands,
+        min_x = comp.min_x, min_y = comp.min_y, max_x = comp.max_x, max_y = comp.max_y,
+        advance = comp.advance, upem = comp.upem, ascender = comp.ascender, descender = comp.descender,
+    });
+    return n;
+};
+
+fun decode_utf8_cps(s: str): vec[int] = {
+    var bs: vec[u8] = .str_bytes(s);
+    var n: int = .len(bs);
+    var[mut] out: vec[int] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var b0: int = .widen(bs[i]);
+        if (b0 < 128) {
+            out.push(b0);
+            i = i + 1;
+        } else if (b0 >= 192 and b0 < 224 and i + 1 < n) {
+            var cp: int = .bit_or(.shl(.bit_and(b0, 31), 6), .bit_and(.widen(bs[i + 1]), 63));
+            out.push(cp);
+            i = i + 2;
+        } else if (b0 >= 224 and b0 < 240 and i + 2 < n) {
+            var cp: int = .bit_or(.bit_or(.shl(.bit_and(b0, 15), 12), .shl(.bit_and(.widen(bs[i + 1]), 63), 6)), .bit_and(.widen(bs[i + 2]), 63));
+            out.push(cp);
+            i = i + 3;
+        } else if (b0 >= 240 and b0 < 248 and i + 3 < n) {
+            var cp: int = .bit_or(.bit_or(.bit_or(.shl(.bit_and(b0, 7), 18), .shl(.bit_and(.widen(bs[i + 1]), 63), 12)), .shl(.bit_and(.widen(bs[i + 2]), 63), 6)), .bit_and(.widen(bs[i + 3]), 63));
+            out.push(cp);
+            i = i + 4;
+        } else {
+            i = i + 1;
+        };
+    };
+    return out;
+};
+
+pro push_f32_bytes(buf[mut, bor]: vec[u8], v: flt): non = {
+    var b: int = slug::f32_to_bits(v);
+    push_le32(buf, b);
+    return;
+};
+
+// Renders OSC 66 scaled text via GPU quadratic Bezier curves; returns false to fall back to CPU bitmap.
+pro slug_draw_sized_text(
+    g[mut, bor]: GpuRenderer,
+    f[mut, bor]: font::FontFace,
+    dst_x: int,
+    dst_y: int,
+    box_w: int,
+    box_h: int,
+    scale: int,
+    frac_n: int,
+    frac_d: int,
+    valign: int,
+    halign: int,
+    fg_rgb: int,
+    flags: int,
+    utf8_text: str,
+): bol = {
+    if (not g.ok or not ensure_slug_gl(g)) { return false; } else {};
+    var cps: vec[int] = decode_utf8_cps(utf8_text);
+    var nc: int = .len(cps);
+    if (nc <= 0) { return false; } else {};
+    var[mut] style: int = 0;
+    if (.bit_and(flags, FLAG_BOLD) != 0) { style = .bit_or(style, 1); } else {};
+    if (.bit_and(flags, FLAG_ITALIC) != 0) { style = .bit_or(style, 2); } else {};
+
+    var[mut] g_idxs: vec[int] = {};
+    var[mut] ref_upem: flt = 1000.0;
+    var[mut] ref_asc: flt = 800.0;
+    var[mut] ref_desc: flt = 0.0 - 200.0;
+    var[mut] ref_adv: flt = 600.0;
+    var[mut] have_ref: bol = false;
+    var[mut] i: int = 0;
+    loop (i < nc) {
+        var cp: int = cps[i];
+        if (cp <= 32) {
+            g_idxs.push(0 - 1);
+        } else {
+            var gi: int = slug_ensure_glyph(g, f, cp, style);
+            if (gi < 0 or gi >= .len(g.ext.slug.cache) or not g.ext.slug.cache[gi].has_outline) {
+                return false;
+            } else {};
+            if (not have_ref) {
+                var e: SlugGlyphEntry = g.ext.slug.cache[gi];
+                ref_upem = e.upem;
+                ref_asc = e.ascender;
+                ref_desc = e.descender;
+                if (e.advance > 1.0) { ref_adv = e.advance; } else {};
+                have_ref = true;
+            } else {};
+            g_idxs.push(gi);
+        };
+        i = i + 1;
+    };
+    if (not have_ref) { return false; } else {};
+
+    var[mut] eff_scale: flt = .int_to_flt(.max(1, scale));
+    if (frac_n > 0 and frac_d > 0 and frac_n < frac_d) {
+        eff_scale = eff_scale * (.int_to_flt(frac_n) / .int_to_flt(frac_d));
+    } else {};
+    var line_em: flt = ref_asc - ref_desc;
+    if (line_em < 1.0) { line_em = ref_upem; } else {};
+    var target_h_px: flt = .int_to_flt(g.cell_h) * eff_scale;
+    var em_to_px: flt = target_h_px / line_em;
+    var cell_adv_px: flt = .int_to_flt(g.cell_w) * eff_scale;
+
+    var[mut] total_w_px: flt = 0.0;
+    i = 0;
+    loop (i < nc) {
+        if (g_idxs[i] < 0) {
+            total_w_px = total_w_px + cell_adv_px;
+        } else {
+            var e: SlugGlyphEntry = g.ext.slug.cache[g_idxs[i]];
+            var adv_px: flt = e.advance * em_to_px;
+            if (adv_px < 1.0) { total_w_px = total_w_px + cell_adv_px; } else { total_w_px = total_w_px + adv_px; };
+        };
+        i = i + 1;
+    };
+
+    var[mut] ox: flt = .int_to_flt(dst_x);
+    var bw_f: flt = .int_to_flt(box_w);
+    if (halign == 1 and bw_f > total_w_px) { ox = ox + (bw_f - total_w_px); } else {};
+    if (halign == 2 and bw_f > total_w_px) { ox = ox + (bw_f - total_w_px) * 0.5; } else {};
+
+    var bh_f: flt = .int_to_flt(box_h);
+    var[mut] top_y: flt = .int_to_flt(dst_y);
+    if (valign == 1 and bh_f > target_h_px) { top_y = top_y + (bh_f - target_h_px); } else {};
+    if (valign == 2 and bh_f > target_h_px) { top_y = top_y + (bh_f - target_h_px) * 0.5; } else {};
+    var base_y: flt = top_y + (ref_asc * em_to_px);
+
+    var[mut] fg_r: flt = rgb_ch_flt(fg_rgb, 16);
+    var[mut] fg_g: flt = rgb_ch_flt(fg_rgb, 8);
+    var[mut] fg_b: flt = rgb_ch_flt(fg_rgb, 0);
+    var[mut] fg_a: flt = 1.0;
+    if (.bit_and(flags, FLAG_DIM) != 0) {
+        var f_m: flt = .int_to_flt(g.faint_pct) / 100.0;
+        fg_r = fg_r * f_m; fg_g = fg_g * f_m; fg_b = fg_b * f_m;
+    } else {};
+    if (g.focused == 0) {
+        fg_a = .int_to_flt(g.inactive_text_alpha_pct) / 100.0;
+    } else {};
+
+    var[mut] staging: vec[u8] = {};
+    var[mut] inst_cnt: int = 0;
+    var[mut] pen_x: flt = ox;
+    i = 0;
+    loop (i < nc) {
+        var gi: int = g_idxs[i];
+        if (gi < 0) {
+            pen_x = pen_x + cell_adv_px;
+        } else {
+            var e: SlugGlyphEntry = g.ext.slug.cache[gi];
+            var rx: flt = pen_x + (e.min_x * em_to_px);
+            var ry: flt = base_y - (e.max_y * em_to_px);
+            var rw: flt = (e.max_x - e.min_x) * em_to_px;
+            var rh: flt = (e.max_y - e.min_y) * em_to_px;
+            push_f32_bytes([mut, bor]staging, rx);
+            push_f32_bytes([mut, bor]staging, ry);
+            push_f32_bytes([mut, bor]staging, rw);
+            push_f32_bytes([mut, bor]staging, rh);
+            push_f32_bytes([mut, bor]staging, e.min_x);
+            push_f32_bytes([mut, bor]staging, e.min_y);
+            push_f32_bytes([mut, bor]staging, e.max_x);
+            push_f32_bytes([mut, bor]staging, e.max_y);
+            push_f32_bytes([mut, bor]staging, fg_r);
+            push_f32_bytes([mut, bor]staging, fg_g);
+            push_f32_bytes([mut, bor]staging, fg_b);
+            push_f32_bytes([mut, bor]staging, fg_a);
+            push_le32([mut, bor]staging, e.band_base);
+            push_le32([mut, bor]staging, e.h_bands);
+            push_le32([mut, bor]staging, e.v_bands);
+            push_le32([mut, bor]staging, g.ext.color_gamut);
+            inst_cnt = inst_cnt + 1;
+            var adv_px: flt = e.advance * em_to_px;
+            if (adv_px < 1.0) { pen_x = pen_x + cell_adv_px; } else { pen_x = pen_x + adv_px; };
+        };
+        i = i + 1;
+    };
+    if (inst_cnt <= 0) { return true; } else {};
+
+    gl::glBindBuffer(GL_ARRAY_BUFFER, g.ext.slug.vbo);
+    if (inst_cnt > g.ext.slug.vbo_cap) {
+        var[mut] ncap: int = .max(256, g.ext.slug.vbo_cap * 2);
+        loop (ncap < inst_cnt) { ncap = ncap * 2; };
+        g.ext.slug.vbo_cap = ncap;
+        var empty_b: vec[u8] = zero_bytes(ncap * 64);
+        gl::glBufferData(GL_ARRAY_BUFFER, ncap * 64, [bor]empty_b, GL_DYNAMIC_DRAW);
+    } else {};
+    gl::glBufferSubData(GL_ARRAY_BUFFER, 0, inst_cnt * 64, [bor]staging);
+
+    gl::glEnable(GL_BLEND);
+    gl::glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    gl::glUseProgram(g.ext.slug.prog);
+    gl::glUniform2f(g.ext.slug.u_fb, i_to_f32(g.width), i_to_f32(g.height));
+    gl::glUniform1f(g.ext.slug.u_flip, effective_flip_y(g));
+    gl::glUniform1i(g.ext.slug.u_curves, 0);
+    gl::glUniform1i(g.ext.slug.u_bands, 1);
+    gl::glActiveTexture(GL_TEXTURE0);
+    gl::glBindTexture(GL_TEXTURE_2D, g.ext.slug.curve_tex);
+    gl::glActiveTexture(GL_TEXTURE1);
+    gl::glBindTexture(GL_TEXTURE_2D, g.ext.slug.band_tex);
+    gl::glBindVertexArray(g.ext.slug.vao);
+    gl::glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, to_i32(inst_cnt));
+    gl::glBindVertexArray(0);
+    gl::glActiveTexture(GL_TEXTURE0);
+    gl::glDisable(GL_BLEND);
+    g.ext.slug.draws = g.ext.slug.draws + 1;
+    return true;
+};
