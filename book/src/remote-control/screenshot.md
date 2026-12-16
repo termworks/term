@@ -2,6 +2,8 @@
 
 `term` can capture pixel-accurate PNG screenshots directly — without `grim`, `slurp`, or external screenshot utilities — from the keyboard, CLI, IPC, or Lua.
 
+![Native PNG Screenshot Capture Modes (Clipboard, IPC, Headless CLI & Lua)](images/rc-screenshot-modes.png)
+
 ## Instant Clipboard Screenshot (`Ctrl+Shift+S`)
 
 - **`Ctrl+Shift+S`** (`screenshot_to_clipboard`): Captures the live terminal (or **only the active selection** if text is currently selected!) and copies an `image/png` payload directly to the Wayland clipboard (`wl_data_source`).

@@ -2,6 +2,10 @@
 
 `term` supports standard ECMA-48 / XTerm SGR attributes (`CSI Ps... m`), 24-bit TrueColor, independent underline colors, and all 5 Kitty underline styles with GPU anti-aliased rendering and descender exclusion.
 
+![SGR Attributes, 24-Bit TrueColor & All 5 Styled Underlines with SGR 58 Color](images/proto-sgr-underlines.png)
+
+![Animated TrueColor Spectrum & Styled Undercurl Showcase](images/proto-sgr-anim.webp)
+
 ## Standard SGR Attributes
 
 | Code | Effect | Reset Code |

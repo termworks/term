@@ -2,6 +2,8 @@
 
 `term` implements a full VT100/VT220/VT420/XTerm/Kitty state machine (`src/core/vt/` and `src/core/screen/`), with full UTF-8 + grapheme cluster handling, independent main and alternate screen buffers, scroll margins (`DECSTBM`, `DECSLRM`), and synchronous frame updates.
 
+![VT420 Rectangular Fill (DECFRA), DECSET Private Modes & DECRQM Queries](images/proto-vt-decdhl.png)
+
 ## ANSI Modes (`CSI Ps h` / `CSI Ps l` / `CSI Ps $ p`)
 
 | Mode | Name | Behavior |

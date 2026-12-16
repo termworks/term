@@ -2,6 +2,10 @@
 
 `term @` provides a Kitty-style remote control interface over a Unix domain socket (and optionally in-band via DCS) so scripts, editors, and shells can query or drive a running `term` window.
 
+![Animated Remote Control IPC Commands via term @](images/rc-ipc-anim.webp)
+
+![Remote Control IPC Overview & JSON Inspection](images/rc-ipc-ls.png)
+
 ## Enabling Remote Control
 
 Remote control is governed by `term.remote.allow` (config key `allow_remote_control`):

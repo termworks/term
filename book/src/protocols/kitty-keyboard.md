@@ -2,6 +2,8 @@
 
 `term` implements the full **Kitty Keyboard Protocol** (`CSI u`) alongside XTerm `modifyOtherKeys`, enabling unambiguous key reporting (e.g. distinguishing `Ctrl+I` from `Tab`, `Ctrl+[` from `Escape`, `Ctrl+Shift+A` from `Ctrl+A`, release events, and alternate shifted/layout keys) for modern TUI apps such as Neovim, Helix, Kakoune, fish, and `oslo`.
 
+![Kitty Keyboard Protocol (CSI u) Disambiguated Keys & Stack Isolation](images/proto-kitty-kbd.png)
+
 ## Progressive Enhancement Stack
 
 Main and alternate screen buffers each maintain an **independent 64-entry mode stack**. Entering or exiting the alternate screen never leaks keyboard enhancement flags into the parent shell.

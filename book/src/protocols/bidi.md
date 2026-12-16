@@ -2,6 +2,8 @@
 
 `term` implements the core **Unicode Bidirectional Algorithm (UAX #9)** directly in the rendering pipeline so right-to-left (RTL) scripts such as **Hebrew** and **Arabic** render in correct visual order while keeping embedded left-to-right (LTR) text, ASCII digits, and logical cell coordinates intact.
 
+![Unicode UAX #9 Bidirectional Text — Arabic, Hebrew, LTR Digits & Bracket Mirroring](images/proto-bidi-rtl.png)
+
 ## Zero-Cost Fast Path
 
 Every terminal row performs a single linear scan for RTL or BiDi control codepoints (`cp >= U+0590`). Standard ASCII, Latin, Greek, Cyrillic, and CJK rows exit immediately with **zero allocations and zero reordering overhead**.

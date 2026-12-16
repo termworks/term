@@ -4,6 +4,8 @@
 
 When `allow_remote_control` is `"yes"` or `"password"`, programs running **inside** the PTY (including over SSH) can issue remote control commands in-band without access to the host Unix socket by emitting a Device Control String (DCS) prefixed with **`@term-cmd`**:
 
+![In-Band DCS Wire Frame & Boolean --match Window Selectors](images/rc-dcs-match.png)
+
 ```text
 ESC P @term-cmd <json> ESC \
 ```
