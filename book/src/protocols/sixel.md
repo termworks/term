@@ -49,3 +49,35 @@ ESC P P1 ; P2 ; P3 q <sixel-data> ESC \
 ## Unified Storage & Scrollback
 
 Decoded Sixel bitmaps are uploaded as RGBA8 images into `term`'s unified `KittyState` / `MediaStore` pipeline. Consequently, Sixel graphics automatically scroll into scrollback, survive viewport scrolling, clear on `ED 2`/`ED 3`/alt-screen exit, and appear identically in `term +screenshot` and `Ctrl+Shift+S`.
+
+---
+
+## Native DEC VT340 ReGIS (`DCS ... p`) & Inline Vector Figures
+
+In addition to raster Sixel (`DCS ... q`), `term` natively decodes **DEC VT340 ReGIS** (`ESC P <P1> p <commands> ESC \`) in `src/core/screen/regis.fol` and compiles vector commands directly into the unified GPU vector canvas (`OSC 44300`) instead of downsampling into a low-DPI bitmap.
+
+### Supported ReGIS Commands
+
+| Command | Syntax | Behavior |
+| --- | --- | --- |
+| Screen | `S(E)`, `S(A[x0,y0][x1,y1])` | Clears ReGIS canvas shapes or sets logical coordinate window (default `0..799` × `0..479`) |
+| Write | `W(I(R\|G\|B\|C\|M\|Y\|W\|D\|<0-7>))`, `W(S0\|S1)`, `W(M<n>)` | Selects VT340 pen color, polygon shading toggle, and stroke width multiplier |
+| Position | `P[x,y]`, `P[+dx,-dy]` | Moves pen cursor in absolute or signed relative coordinates |
+| Vector | `V[x,y]...`, `V(B)[x,y]...(E)` | Draws anti-aliased polylines or shaded polygons via `OSC 44300` vector meshes |
+| Curve | `C[+r]`, `C(C)[x,y]`, `C(A<deg>)[x,y]` | Draws GPU SDF circles, center-to-rim circles, and stroked circular arcs |
+| Text | `T"..."`, `T'...'` | Places selectable terminal text mapped from ReGIS coordinates to cell grid columns/rows |
+| Macrograph | `@:A...@`, `@A` | Records and invokes single-letter ReGIS macrographs (`A`–`Z`) with bounded recursion |
+
+### Inline SVG Figures (`OSC 44300;op=svg`)
+
+`OSC 44300` also advertises `regis,svg` in `OSC 44300;ask` and accepts `op=svg` (or `svg`) as an inline vector figure command accepting standard SVG `d=` path geometry (`M/m/L/l/H/h/V/v/Q/q/C/c/Z/z`), filled and stroked directly on the GPU canvas.
+
+### Before & After Verification
+
+Before native ReGIS (`DCS ... p`) and `OSC 44300;op=svg` support, ReGIS commands were silently ignored:
+
+![Before ReGIS and inline SVG](../architecture/images/regis-vectors-before.png)
+
+After implementation, concentric VT340 ReGIS circles, axes, polyline waveforms, selectable ReGIS text, and inline `OSC 44300;op=svg` Bezier figures render natively on the GPU vector canvas:
+
+![After ReGIS and inline SVG](../architecture/images/regis-vectors-after.png)

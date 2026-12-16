@@ -1,0 +1,564 @@
+// Native DEC VT340 ReGIS (DCS ... p) vector graphics parser compiling into the unified canvas store.
+
+con REGIS_MAX_SHAPES: int = 256;
+con REGIS_MAX_MACRO_DEPTH: int = 8;
+
+typ RegisState: rec = {
+    addr_x0: flt,
+    addr_y0: flt,
+    addr_x1: flt,
+    addr_y1: flt,
+    pen_x: flt,
+    pen_y: flt,
+    fg_idx: int,
+    bg_idx: int,
+    shade: bol,
+    stroke_w: int,
+    palette: vec[int],
+    macros: vec[str],
+    shape_seq: int,
+    origin_x: flt,
+    origin_y: flt,
+    view_w: flt,
+    view_h: flt,
+};
+
+fun regis_u8i(b: u8): int = { return .widen(b); };
+
+fun regis_default_palette(): vec[int] = {
+    return {
+        0x0d1016, 0x4b7bec, 0xf7768e, 0xbb9af7,
+        0x9ece6a, 0x7dcfff, 0xe0af68, 0xe6edf3,
+        0x565f89, 0x7aa2f7, 0xff899d, 0xc099ff,
+        0xb9f27c, 0x89ddff, 0xffcb6b, 0xffffff,
+    };
+};
+
+fun new_regis_state(ox: flt, oy: flt, vw: flt, vh: flt): RegisState = {
+    var[mut] macs: vec[str] = {};
+    var[mut] i: int = 0;
+    loop (i < 26) { macs.push(""); i = i + 1; };
+    return {
+        addr_x0 = 0.0, addr_y0 = 0.0, addr_x1 = 799.0, addr_y1 = 479.0,
+        pen_x = 0.0, pen_y = 0.0,
+        fg_idx = 7, bg_idx = 0, shade = false, stroke_w = 2,
+        palette = regis_default_palette(),
+        macros = macs,
+        shape_seq = 0,
+        origin_x = ox, origin_y = oy, view_w = vw, view_h = vh,
+    };
+};
+
+// Detects DEC ReGIS DCS prefix ([0-9;]* 'p') and returns byte offset right after 'p', or -1.
+fun[exp] regis_find_p(raw[bor]: vec[u8]): int = {
+    var n: int = .len(raw);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var b: int = regis_u8i(raw[i]);
+        if (b == 112) { return i + 1; } else {};
+        if ((b >= 48 and b <= 57) or b == 59) {
+            i = i + 1;
+        } else {
+            return 0 - 1;
+        };
+    };
+    return 0 - 1;
+};
+
+fun regis_is_ws(b: int): bol = {
+    return b == 32 or b == 9 or b == 10 or b == 13 or b == 59;
+};
+
+fun regis_upper(b: int): int = {
+    if (b >= 97 and b <= 122) { return b - 32; } else {};
+    return b;
+};
+
+fun regis_color_letter(b: int): int = {
+    var u: int = regis_upper(b);
+    if (u == 68) { return 0; } else {}; // D = Dark
+    if (u == 66) { return 1; } else {}; // B = Blue
+    if (u == 82) { return 2; } else {}; // R = Red
+    if (u == 77) { return 3; } else {}; // M = Magenta
+    if (u == 71) { return 4; } else {}; // G = Green
+    if (u == 67) { return 5; } else {}; // C = Cyan
+    if (u == 89) { return 6; } else {}; // Y = Yellow
+    if (u == 87) { return 7; } else {}; // W = White
+    return 0 - 1;
+};
+
+fun regis_skip_ws(bs[bor]: vec[u8], pos: int): int = {
+    var n: int = .len(bs);
+    var[mut] i: int = pos;
+    loop (i < n and regis_is_ws(regis_u8i(bs[i]))) { i = i + 1; };
+    return i;
+};
+
+typ RegisCoordRes: rec = {
+    ok: bol,
+    x: flt,
+    y: flt,
+    has_x: bol,
+    has_y: bol,
+    rel_x: bol,
+    rel_y: bol,
+    next: int,
+};
+
+typ RegisNumPart: rec = {
+    ok: bol,
+    val: flt,
+    rel: bol,
+    next: int,
+};
+
+fun regis_parse_num(bs[bor]: vec[u8], pos: int): RegisNumPart = {
+    var n: int = .len(bs);
+    var[mut] i: int = regis_skip_ws(bs, pos);
+    if (i >= n) { return { ok = false, val = 0.0, rel = false, next = pos }; } else {};
+    var[mut] rel: bol = false;
+    var[mut] neg: bol = false;
+    var b0: int = regis_u8i(bs[i]);
+    if (b0 == 43) { rel = true; i = i + 1; }
+    else if (b0 == 45) { rel = true; neg = true; i = i + 1; }
+    else {};
+    var[mut] acc: flt = 0.0;
+    var[mut] any: bol = false;
+    loop (i < n) {
+        var b: int = regis_u8i(bs[i]);
+        if (b >= 48 and b <= 57) {
+            acc = acc * 10.0 + .int_to_flt(b - 48);
+            any = true;
+            i = i + 1;
+        } else { break; };
+    };
+    if (i < n and regis_u8i(bs[i]) == 46) {
+        i = i + 1;
+        var[mut] div: flt = 1.0;
+        loop (i < n) {
+            var b: int = regis_u8i(bs[i]);
+            if (b >= 48 and b <= 57) {
+                div = div * 10.0;
+                acc = acc + (.int_to_flt(b - 48) / div);
+                any = true;
+                i = i + 1;
+            } else { break; };
+        };
+    } else {};
+    if (not any) { return { ok = false, val = 0.0, rel = false, next = pos }; } else {};
+    if (neg) { acc = 0.0 - acc; } else {};
+    return { ok = true, val = acc, rel = rel, next = i };
+};
+
+// Parses ReGIS bracket coordinate [x,y], [+dx,-dy], [,y], or [+r].
+fun regis_parse_coord(bs[bor]: vec[u8], pos: int): RegisCoordRes = {
+    var n: int = .len(bs);
+    var[mut] i: int = regis_skip_ws(bs, pos);
+    if (i >= n or regis_u8i(bs[i]) != 91) {
+        return { ok = false, x = 0.0, y = 0.0, has_x = false, has_y = false, rel_x = false, rel_y = false, next = pos };
+    } else {};
+    i = regis_skip_ws(bs, i + 1);
+    var rx: RegisNumPart = regis_parse_num(bs, i);
+    i = regis_skip_ws(bs, rx.next);
+    var[mut] ry: RegisNumPart = { ok = false, val = 0.0, rel = false, next = i };
+    if (i < n and regis_u8i(bs[i]) == 44) {
+        i = regis_skip_ws(bs, i + 1);
+        ry = regis_parse_num(bs, i);
+        i = regis_skip_ws(bs, ry.next);
+    } else {};
+    loop (i < n and regis_u8i(bs[i]) != 93) { i = i + 1; };
+    if (i < n and regis_u8i(bs[i]) == 93) { i = i + 1; } else {};
+    return {
+        ok = true,
+        x = rx.val, y = ry.val,
+        has_x = rx.ok, has_y = ry.ok,
+        rel_x = rx.rel, rel_y = ry.rel,
+        next = i,
+    };
+};
+
+fun regis_map_x(st[bor]: RegisState, rx: flt): flt = {
+    var span: flt = st.addr_x1 - st.addr_x0;
+    if (.flt_abs(span) < 0.001) { return st.origin_x; } else {};
+    return st.origin_x + ((rx - st.addr_x0) / span) * st.view_w;
+};
+
+fun regis_map_y(st[bor]: RegisState, ry: flt): flt = {
+    var span: flt = st.addr_y1 - st.addr_y0;
+    if (.flt_abs(span) < 0.001) { return st.origin_y; } else {};
+    return st.origin_y + ((ry - st.addr_y0) / span) * st.view_h;
+};
+
+fun regis_scale_r(st[bor]: RegisState, dr: flt): flt = {
+    var sx: flt = st.view_w / .flt_abs(st.addr_x1 - st.addr_x0);
+    var sy: flt = st.view_h / .flt_abs(st.addr_y1 - st.addr_y0);
+    if (sx < sy) { return dr * sx; } else {};
+    return dr * sy;
+};
+
+fun regis_active_rgb(st[bor]: RegisState): int = {
+    var idx: int = .max(0, .min(.len(st.palette) - 1, st.fg_idx));
+    return st.palette[idx];
+};
+
+fun regis_make_base_shape(id: str, kind: int): CanvasShape = {
+    return {
+        id = id, kind = kind, unit = osc::VEC_UNIT_PX,
+        x = 0, y = 0, w = 0, h = 0, ox = 0, oy = 0,
+        fill_rgb = 0, fill_a = 0, fill2_rgb = 0, fill2_a = 0, grad = osc::VEC_GRAD_NONE,
+        stroke_rgb = 0xffffff, stroke_a = 100, stroke_w = 2,
+        radius = 0, shadow_blur = 0, shadow_rgb = 0, shadow_a = 0, shadow_dx = 0, shadow_dy = 0,
+        pct = 100, start_deg = 0 - 90, z = 0, layer = 0, pin = false, hit = false,
+        pts = {}, path_d = "", join = osc::VEC_JOIN_ROUND, cap = osc::VEC_CAP_ROUND,
+        chart_kind = osc::CHART_LINE, chart_data = {}, chart_min = 0.0, chart_max = 100.0,
+        has_min = false, has_max = false, chart_grid = false, chart_smooth = false, chart_max_pts = 256,
+    };
+};
+
+pro (Screen[mut, bor])regis_clear_shapes(): non = {
+    var[mut] kept: vec[CanvasShape] = {};
+    if (self.in_alt) {
+        var[mut] i: int = 0;
+        loop (i < .len(self.canvas_alt.shapes)) {
+            if (not std::strn::starts_with(self.canvas_alt.shapes[i].id, "regis_")) {
+                kept.push(self.canvas_alt.shapes[i]);
+            } else {};
+            i = i + 1;
+        };
+        self.canvas_alt.shapes = kept;
+    } else {
+        var[mut] i: int = 0;
+        loop (i < .len(self.canvas_main.shapes)) {
+            if (not std::strn::starts_with(self.canvas_main.shapes[i].id, "regis_")) {
+                kept.push(self.canvas_main.shapes[i]);
+            } else {};
+            i = i + 1;
+        };
+        self.canvas_main.shapes = kept;
+    };
+    return;
+};
+
+pro (Screen[mut, bor])regis_emit_shape(st[mut, bor]: RegisState, sh: CanvasShape): non = {
+    if (st.shape_seq >= REGIS_MAX_SHAPES) { return; } else {};
+    st.shape_seq = st.shape_seq + 1;
+    if (self.in_alt) { self.canvas_alt.upsert(sh); } else { self.canvas_main.upsert(sh); };
+    return;
+};
+
+pro (Screen[mut, bor])regis_write_text(st[bor]: RegisState, text: str): non = {
+    var cw: int = .max(1, self.cell_w);
+    var ch: int = .max(1, self.cell_h);
+    var px_now: flt = st.pen_x;
+    var py_now: flt = st.pen_y;
+    var col0: int = .max(0, .min(self.cols - 1, .flt_to_int(regis_map_x(st, px_now)) / cw));
+    var row0: int = .max(0, .min(self.rows - 1, .flt_to_int(regis_map_y(st, py_now)) / ch));
+    var rgb: int = regis_active_rgb(st);
+    var saved_col: int = self.cur_col;
+    var saved_row: int = self.cur_row;
+    var saved_fg: int = self.cur_fg;
+    var saved_fg_pal: int = self.cur_fg_pal;
+    self.cur_col = col0;
+    self.cur_row = row0;
+    self.cur_fg = rgb;
+    self.cur_fg_pal = 0;
+    var tbs: vec[u8] = .str_bytes(text);
+    var[mut] i: int = 0;
+    loop (i < .len(tbs) and self.cur_col < self.cols) {
+        var b: int = regis_u8i(tbs[i]);
+        if (b >= 32 and b < 127) {
+            self.put_char(b);
+        } else {};
+        i = i + 1;
+    };
+    self.cur_col = saved_col;
+    self.cur_row = saved_row;
+    self.cur_fg = saved_fg;
+    self.cur_fg_pal = saved_fg_pal;
+    return;
+};
+
+fun regis_find_matching_paren(bs[bor]: vec[u8], start: int): int = {
+    var n: int = .len(bs);
+    var[mut] depth: int = 0;
+    var[mut] i: int = start;
+    loop (i < n) {
+        var b: int = regis_u8i(bs[i]);
+        if (b == 40) { depth = depth + 1; }
+        else if (b == 41) {
+            depth = depth - 1;
+            if (depth <= 0) { return i; } else {};
+        } else {};
+        i = i + 1;
+    };
+    return n;
+};
+
+pro (Screen[mut, bor])regis_exec_str(st[mut, bor]: RegisState, body: str, depth: int): non = {
+    if (depth > REGIS_MAX_MACRO_DEPTH) { return; } else {};
+    var bs: vec[u8] = .str_bytes(body);
+    var n: int = .len(bs);
+    var[mut] i: int = 0;
+    var[mut] mode: int = 0;
+    var[mut] poly_pts: vec[flt] = {};
+    var[mut] in_poly: bol = false;
+    var[mut] arc_deg: flt = 360.0;
+    var[mut] circle_center_mode: bol = false;
+
+    loop (i < n) {
+        i = regis_skip_ws([bor]bs, i);
+        if (i >= n) { break; } else {};
+        var b: int = regis_u8i(bs[i]);
+        var u: int = regis_upper(b);
+
+        // Macrograph definition @:<A..Z>...;@ or invocation @<A..Z>
+        if (b == 64) {
+            i = i + 1;
+            if (i < n and regis_u8i(bs[i]) == 58 and i + 1 < n) {
+                var mch: int = regis_upper(regis_u8i(bs[i + 1]));
+                var mstart: int = i + 2;
+                var[mut] mend: int = mstart;
+                loop (mend < n and regis_u8i(bs[mend]) != 64) { mend = mend + 1; };
+                if (mch >= 65 and mch <= 90) {
+                    st.macros[mch - 65] = std::strn::sub(body, mstart, mend - mstart);
+                } else {};
+                if (mend < n) { i = mend + 1; } else { i = n; };
+            } else if (i < n) {
+                var mch: int = regis_upper(regis_u8i(bs[i]));
+                i = i + 1;
+                if (mch >= 65 and mch <= 90 and .len(st.macros[mch - 65]) > 0) {
+                    var mbody: str = [cln]st.macros[mch - 65];
+                    self.regis_exec_str(st, mbody, depth + 1);
+                } else {};
+            } else {};
+        } else if (u == 83 or u == 87 or u == 80 or u == 86 or u == 67 or u == 84 or u == 70) {
+            if (in_poly and .len(poly_pts) >= 4) {
+                var[mut] psh: CanvasShape = regis_make_base_shape("regis_" + std::fmt::int_to_str(st.shape_seq), osc::VEC_KIND_POLYGON);
+                psh.fill_rgb = regis_active_rgb([bor]st);
+                psh.fill_a = 80;
+                psh.stroke_rgb = regis_active_rgb([bor]st);
+                psh.stroke_a = 100;
+                psh.stroke_w = st.stroke_w;
+                psh.pts = poly_pts;
+                self.regis_emit_shape(st, psh);
+                poly_pts = {};
+                in_poly = false;
+            } else {};
+            mode = u;
+            arc_deg = 360.0;
+            circle_center_mode = false;
+            i = i + 1;
+        } else if (b == 40) {
+            // Option block (...) for S, W, V, C, T, F
+            var pend: int = regis_find_matching_paren([bor]bs, i);
+            var opt_s: str = std::strn::sub(body, i + 1, .max(0, pend - (i + 1)));
+            var obs: vec[u8] = .str_bytes(opt_s);
+            var on_len: int = .len(obs);
+            var[mut] oi: int = 0;
+            if (mode == 83) {
+                // Screen options: E (erase), A[x0,y0][x1,y1] (addressing), M<n>(...)
+                loop (oi < on_len) {
+                    var ou: int = regis_upper(regis_u8i(obs[oi]));
+                    if (ou == 69) {
+                        self.regis_clear_shapes();
+                        oi = oi + 1;
+                    } else if (ou == 65) {
+                        var c0: RegisCoordRes = regis_parse_coord([bor]obs, oi + 1);
+                        var c1: RegisCoordRes = regis_parse_coord([bor]obs, c0.next);
+                        if (c0.ok and c1.ok) {
+                            st.addr_x0 = c0.x; st.addr_y0 = c0.y;
+                            st.addr_x1 = c1.x; st.addr_y1 = c1.y;
+                            oi = c1.next;
+                        } else { oi = oi + 1; };
+                    } else {
+                        oi = oi + 1;
+                    };
+                };
+            } else if (mode == 87) {
+                // Write options: I(color), S0/S1 (shade), M<n> (stroke multiplier)
+                loop (oi < on_len) {
+                    var ou: int = regis_upper(regis_u8i(obs[oi]));
+                    if (ou == 73) {
+                        oi = regis_skip_ws([bor]obs, oi + 1);
+                        if (oi < on_len and regis_u8i(obs[oi]) == 40) {
+                            var ip_end: int = regis_find_matching_paren([bor]obs, oi);
+                            if (oi + 1 < ip_end) {
+                                var cl: int = regis_color_letter(regis_u8i(obs[oi + 1]));
+                                if (cl >= 0) {
+                                    st.fg_idx = cl;
+                                } else {
+                                    var cn: RegisNumPart = regis_parse_num([bor]obs, oi + 1);
+                                    if (cn.ok) { st.fg_idx = .max(0, .min(15, .flt_to_int(cn.val))); } else {};
+                                };
+                            } else {};
+                            oi = .min(on_len, ip_end + 1);
+                        } else {
+                            var cn: RegisNumPart = regis_parse_num([bor]obs, oi);
+                            if (cn.ok) { st.fg_idx = .max(0, .min(15, .flt_to_int(cn.val))); oi = cn.next; }
+                            else { oi = oi + 1; };
+                        };
+                    } else if (ou == 83) {
+                        var sn: RegisNumPart = regis_parse_num([bor]obs, oi + 1);
+                        if (sn.ok) { st.shade = sn.val > 0.5; oi = sn.next; } else { st.shade = true; oi = oi + 1; };
+                    } else if (ou == 77) {
+                        var mn: RegisNumPart = regis_parse_num([bor]obs, oi + 1);
+                        if (mn.ok) { st.stroke_w = .max(1, .min(8, .flt_to_int(mn.val) * 2)); oi = mn.next; } else { oi = oi + 1; };
+                    } else {
+                        oi = oi + 1;
+                    };
+                };
+            } else if (mode == 86 or mode == 70) {
+                var ou0: int = 0;
+                if (on_len > 0) { ou0 = regis_upper(regis_u8i(obs[0])); } else {};
+                if (ou0 == 66) {
+                    in_poly = true;
+                    var p_x0: flt = st.pen_x;
+                    var p_y0: flt = st.pen_y;
+                    poly_pts = { regis_map_x([bor]st, p_x0), regis_map_y([bor]st, p_y0) };
+                } else if (ou0 == 69 and in_poly and .len(poly_pts) >= 4) {
+                    var[mut] psh: CanvasShape = regis_make_base_shape("regis_" + std::fmt::int_to_str(st.shape_seq), osc::VEC_KIND_POLYGON);
+                    psh.fill_rgb = regis_active_rgb([bor]st);
+                    psh.fill_a = 80;
+                    psh.stroke_rgb = regis_active_rgb([bor]st);
+                    psh.stroke_a = 100;
+                    psh.stroke_w = st.stroke_w;
+                    psh.pts = poly_pts;
+                    self.regis_emit_shape(st, psh);
+                    poly_pts = {};
+                    in_poly = false;
+                } else {};
+            } else if (mode == 67) {
+                loop (oi < on_len) {
+                    var ou: int = regis_upper(regis_u8i(obs[oi]));
+                    if (ou == 65) {
+                        var an: RegisNumPart = regis_parse_num([bor]obs, oi + 1);
+                        if (an.ok) { arc_deg = an.val; oi = an.next; } else { oi = oi + 1; };
+                    } else if (ou == 67) {
+                        circle_center_mode = true;
+                        oi = oi + 1;
+                    } else {
+                        oi = oi + 1;
+                    };
+                };
+            } else {};
+            if (pend < n) { i = pend + 1; } else { i = n; };
+        } else if (b == 91) {
+            // Coordinate argument [...]
+            var cr: RegisCoordRes = regis_parse_coord([bor]bs, i);
+            i = cr.next;
+            if (cr.ok) {
+                var[mut] nx: flt = st.pen_x;
+                var[mut] ny: flt = st.pen_y;
+                if (cr.has_x) {
+                    if (cr.rel_x) { nx = st.pen_x + cr.x; } else { nx = cr.x; };
+                } else {};
+                if (cr.has_y) {
+                    if (cr.rel_y) { ny = st.pen_y + cr.y; } else { ny = cr.y; };
+                } else {};
+                if (mode == 80) {
+                    st.pen_x = nx;
+                    st.pen_y = ny;
+                } else if (mode == 86 or mode == 70) {
+                    if (in_poly) {
+                        poly_pts.push(regis_map_x([bor]st, nx));
+                        poly_pts.push(regis_map_y([bor]st, ny));
+                    } else {
+                        var p_x0: flt = st.pen_x;
+                        var p_y0: flt = st.pen_y;
+                        var[mut] pts: vec[flt] = {
+                            regis_map_x([bor]st, p_x0), regis_map_y([bor]st, p_y0),
+                            regis_map_x([bor]st, nx), regis_map_y([bor]st, ny),
+                        };
+                        var[mut] lsh: CanvasShape = regis_make_base_shape("regis_" + std::fmt::int_to_str(st.shape_seq), osc::VEC_KIND_POLYLINE);
+                        lsh.stroke_rgb = regis_active_rgb([bor]st);
+                        lsh.stroke_a = 100;
+                        lsh.stroke_w = st.stroke_w;
+                        lsh.pts = pts;
+                        self.regis_emit_shape(st, lsh);
+                    };
+                    st.pen_x = nx;
+                    st.pen_y = ny;
+                } else if (mode == 67) {
+                    var[mut] cx_r: flt = st.pen_x;
+                    var[mut] cy_r: flt = st.pen_y;
+                    var[mut] px_r: flt = nx;
+                    var[mut] py_r: flt = ny;
+                    if (circle_center_mode) {
+                        cx_r = nx; cy_r = ny;
+                        px_r = st.pen_x; py_r = st.pen_y;
+                    } else {};
+                    var rad_r: flt = .hypot(px_r - cx_r, py_r - cy_r);
+                    var rad_px: flt = regis_scale_r([bor]st, rad_r);
+                    if (rad_px >= 1.0) {
+                        var mcx: flt = regis_map_x([bor]st, cx_r);
+                        var mcy: flt = regis_map_y([bor]st, cy_r);
+                        if (.flt_abs(arc_deg) >= 359.0) {
+                            var[mut] csh: CanvasShape = regis_make_base_shape("regis_" + std::fmt::int_to_str(st.shape_seq), osc::VEC_KIND_CIRCLE);
+                            csh.x = .flt_to_int(mcx - rad_px);
+                            csh.y = .flt_to_int(mcy - rad_px);
+                            csh.w = .max(2, .flt_to_int(rad_px * 2.0 + 0.5));
+                            csh.h = csh.w;
+                            csh.stroke_rgb = regis_active_rgb([bor]st);
+                            csh.stroke_a = 100;
+                            csh.stroke_w = st.stroke_w;
+                            if (st.shade) {
+                                csh.fill_rgb = regis_active_rgb([bor]st);
+                                csh.fill_a = 75;
+                            } else {};
+                            self.regis_emit_shape(st, csh);
+                        } else {
+                            var[mut] rsh: CanvasShape = regis_make_base_shape("regis_" + std::fmt::int_to_str(st.shape_seq), osc::VEC_KIND_RING);
+                            rsh.x = .flt_to_int(mcx - rad_px);
+                            rsh.y = .flt_to_int(mcy - rad_px);
+                            rsh.w = .max(2, .flt_to_int(rad_px * 2.0 + 0.5));
+                            rsh.h = rsh.w;
+                            rsh.stroke_rgb = regis_active_rgb([bor]st);
+                            rsh.stroke_a = 100;
+                            rsh.stroke_w = st.stroke_w;
+                            rsh.pct = .max(1, .min(100, .flt_to_int((.flt_abs(arc_deg) * 100.0) / 360.0 + 0.5)));
+                            self.regis_emit_shape(st, rsh);
+                        };
+                    } else {};
+                } else {};
+            } else {};
+        } else if ((b == 34 or b == 39) and mode == 84) {
+            // ReGIS text string T"..." or T'...'
+            var q: int = b;
+            var tstart: int = i + 1;
+            var[mut] tend: int = tstart;
+            loop (tend < n and regis_u8i(bs[tend]) != q) { tend = tend + 1; };
+            if (tend > tstart) {
+                var txt: str = std::strn::sub(body, tstart, tend - tstart);
+                self.regis_write_text([bor]st, txt);
+            } else {};
+            if (tend < n) { i = tend + 1; } else { i = n; };
+        } else {
+            i = i + 1;
+        };
+    };
+    return;
+};
+
+pro[exp] (Screen[mut, bor])handle_regis_bytes(raw[bor]: vec[u8], start: int): non = {
+    var n: int = .len(raw);
+    if (start < 0 or start >= n) { return; } else {};
+    var[mut] sub: vec[u8] = {};
+    sub.reserve(n - start);
+    var[mut] i: int = start;
+    loop (i < n) { sub.push(raw[i]); i = i + 1; };
+    var body: str = .str_from_bytes(sub);
+    var cw: int = .max(1, self.cell_w);
+    var ch: int = .max(1, self.cell_h);
+    var ox: flt = .int_to_flt(self.cur_col * cw);
+    var oy: flt = .int_to_flt(self.cur_row * ch);
+    var max_w: flt = .int_to_flt(.max(160, self.cols * cw));
+    var max_h: flt = .int_to_flt(.max(120, self.rows * ch));
+    var[mut] vw: flt = 800.0;
+    var[mut] vh: flt = 480.0;
+    if (vw > max_w) { vw = max_w; } else {};
+    if (vh > max_h) { vh = max_h; } else {};
+    var[mut] st: RegisState = new_regis_state(ox, oy, vw, vh);
+    self.regis_exec_str([mut, bor]st, body, 0);
+    self.mark_gfx_dirty();
+    return;
+};
