@@ -79,6 +79,18 @@ Sealed `TPG1` pages beyond the 2-page warm tail are compressed in-memory using a
 
 ![After: 24.6 KB LZ4 compressed TPG1 slabs](images/page-lz4-after.png)
 
+### Trigram Bloom Search & Encrypted `VteSnake` Spill (`trigram_index.fol`, `page_spill.fol`)
+
+Each sealed page carries a 256-byte (2,048-bit) case-insensitive trigram Bloom filter computed before compression. During literal and regex searches (`search.fol`), non-matching cold pages are skipped in O(1) without decompressing or decrypting (`14 / 15` pages skipped on 4,000-line log search). When opt-in `VteSnake` disk spilling is enabled (`enable_disk_spill`), cold LZ4 blobs beyond the RAM budget are encrypted with a pure-FOL RFC 8439 ChaCha20 stream cipher (ephemeral RAM-only 256-bit key, unique `page_id` nonce) into an anonymous `memfd_create` mmap ring, leaving only the 256-byte trigram filter in RAM (`10.5 bytes/row` total).
+
+**Before (linear cell scan across every cold page + heap-only cap):**
+
+![Before: linear search and heap-pinned cold scrollback](images/trigram-spill-before.png)
+
+**After (93.3% cold pages skipped via trigram Bloom + ChaCha20 `VteSnake` spill):**
+
+![After: trigram Bloom search and encrypted VteSnake spill at 42.2 KB RAM](images/trigram-spill-after.png)
+
 ## Language & Dependencies
 
 `term` is written in **FOL** (`build.fol`) with `fol_model = "memo"`. Its sole external FOL package dependency is **`luna`** (`https://github.com/fol-libs/luna`), providing the embedded Lua 5.4 VM. All C library interop is declared cleanly in `binds.fol` using `pkg-config`.

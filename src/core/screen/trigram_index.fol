@@ -1,0 +1,179 @@
+// Per-page 2048-bit case-insensitive trigram Bloom index for sub-millisecond cold scrollback search.
+
+con[exp] TRIGRAM_BLOOM_BYTES: int = 256;
+con TRIGRAM_BLOOM_BITS: int = 2048;
+con TRIGRAM_BLOOM_MASK: int = 2047;
+
+fun tri_fold(cp: int): int = {
+    if (cp >= 65 and cp <= 90) { return cp + 32; } else {};
+    if (cp >= 32 and cp < 127) { return cp; } else {};
+    return 32;
+};
+
+fun tri_h1(a: int, b: int, c: int): int = {
+    var v: int = (a * 16384) + (b * 128) + c;
+    var h: int = .bit_xor(v * 2654435, .shr(v, 5));
+    return .bit_and(h, TRIGRAM_BLOOM_MASK);
+};
+
+fun tri_h2(a: int, b: int, c: int): int = {
+    var v: int = (c * 16384) + (a * 128) + b;
+    var h: int = .bit_xor(v * 40503, .shr(v, 7));
+    return .bit_and(h, TRIGRAM_BLOOM_MASK);
+};
+
+pro bloom_set_bit(bloom[mut, bor]: vec[u8], bit: int): non = {
+    var byte_i: int = .shr(bit, 3);
+    var mask: int = .shl(1, .bit_and(bit, 7));
+    var cur: int = .widen(bloom[byte_i]);
+    bloom[byte_i] = .narrow(.bit_or(cur, mask)) || 0;
+    return;
+};
+
+fun bloom_has_bit(bloom[bor]: vec[u8], bit: int): bol = {
+    var byte_i: int = .shr(bit, 3);
+    if (byte_i < 0 or byte_i >= .len(bloom)) { return true; } else {};
+    var mask: int = .shl(1, .bit_and(bit, 7));
+    var cur: int = .widen(bloom[byte_i]);
+    return .bit_and(cur, mask) != 0;
+};
+
+pro bloom_add_trigram(bloom[mut, bor]: vec[u8], a: int, b: int, c: int): non = {
+    var fa: int = tri_fold(a);
+    var fb: int = tri_fold(b);
+    var fc: int = tri_fold(c);
+    bloom_set_bit(bloom, tri_h1(fa, fb, fc));
+    bloom_set_bit(bloom, tri_h2(fa, fb, fc));
+    return;
+};
+
+// Builds a 256-byte trigram Bloom filter for an open ColdChunk before sealing.
+pro[exp] build_chunk_trigram_bloom(ch[bor]: ColdChunk): vec[u8] = {
+    var[mut] bloom: vec[u8] = {};
+    bloom.reserve(TRIGRAM_BLOOM_BYTES);
+    var[mut] bi: int = 0;
+    loop (bi < TRIGRAM_BLOOM_BYTES) { bloom.push(0); bi = bi + 1; };
+
+    var rc: int = ch.count;
+    var[mut] ri: int = 0;
+    loop (ri < rc) {
+        var roff: int = ch.row_run_off[ri];
+        var rcnt: int = ch.row_run_cnt[ri];
+        if (rcnt > 0) {
+            var[mut] prev2: int = 0 - 1;
+            var[mut] prev1: int = 0 - 1;
+            var[mut] j: int = 0;
+            loop (j < rcnt) {
+                var idx: int = roff + j;
+                var rlen: int = ch.run_len[idx];
+                var rcp: int = ch.run_cp[idx];
+                if (rcp < 0) {
+                    var aoff: int = ch.run_extra[idx];
+                    var alim: int = .min(.len(ch.ascii_bytes), aoff + rlen);
+                    var[mut] k: int = aoff;
+                    loop (k < alim) {
+                        var ch_b: int = .widen(ch.ascii_bytes[k]);
+                        if (prev2 >= 0 and prev1 >= 0) {
+                            bloom_add_trigram([mut, bor]bloom, prev2, prev1, ch_b);
+                        } else {};
+                        prev2 = prev1;
+                        prev1 = ch_b;
+                        k = k + 1;
+                    };
+                } else {
+                    var lim_rep: int = .min(rlen, 4);
+                    var[mut] rk: int = 0;
+                    loop (rk < lim_rep) {
+                        if (prev2 >= 0 and prev1 >= 0) {
+                            bloom_add_trigram([mut, bor]bloom, prev2, prev1, rcp);
+                        } else {};
+                        prev2 = prev1;
+                        prev1 = rcp;
+                        rk = rk + 1;
+                    };
+                };
+                j = j + 1;
+            };
+        } else {};
+        ri = ri + 1;
+    };
+    return bloom;
+};
+
+fun is_regex_meta(b: int): bol = {
+    return b == 46 or b == 42 or b == 43 or b == 63 or b == 91 or b == 93
+        or b == 40 or b == 41 or b == 123 or b == 125 or b == 124 or b == 94
+        or b == 36 or b == 92;
+};
+
+// Extracts required (h1, h2) Bloom bit pairs from a literal query or a regex's literal spans.
+fun[exp] extract_query_trigrams(qbytes[bor]: vec[u8], is_regex: bol): vec[int] = {
+    var qlen: int = .len(qbytes);
+    var[mut] hashes: vec[int] = {};
+    if (qlen < 3) { return hashes; } else {};
+    if (not is_regex) {
+        var[mut] i: int = 0;
+        loop (i + 2 < qlen) {
+            var a: int = tri_fold(.widen(qbytes[i]));
+            var b: int = tri_fold(.widen(qbytes[i + 1]));
+            var c: int = tri_fold(.widen(qbytes[i + 2]));
+            hashes.push(tri_h1(a, b, c));
+            hashes.push(tri_h2(a, b, c));
+            i = i + 1;
+        };
+        return hashes;
+    } else {};
+    // For regexes without top-level alternation, extract any fixed literal run >= 3 chars.
+    var[mut] has_alt: bol = false;
+    var[mut] ai: int = 0;
+    loop (ai < qlen) {
+        var ab: int = .widen(qbytes[ai]);
+        if (ab == 124) { has_alt = true; break; } else {};
+        ai = ai + 1;
+    };
+    if (has_alt) { return hashes; } else {};
+    var[mut] span_start: int = 0;
+    var[mut] i: int = 0;
+    loop (i <= qlen) {
+        var[mut] is_lit: bol = false;
+        if (i < qlen) {
+            var b: int = .widen(qbytes[i]);
+            if (not is_regex_meta(b)) {
+                var[mut] next_opt: bol = false;
+                if (i + 1 < qlen) {
+                    var nb: int = .widen(qbytes[i + 1]);
+                    if (nb == 63 or nb == 42 or nb == 123) { next_opt = true; } else {};
+                } else {};
+                if (not next_opt) { is_lit = true; } else {};
+            } else {};
+        } else {};
+        if (not is_lit) {
+            var slen: int = i - span_start;
+            if (slen >= 3) {
+                var[mut] k: int = span_start;
+                loop (k + 2 < i) {
+                    var a: int = tri_fold(.widen(qbytes[k]));
+                    var b: int = tri_fold(.widen(qbytes[k + 1]));
+                    var c: int = tri_fold(.widen(qbytes[k + 2]));
+                    hashes.push(tri_h1(a, b, c));
+                    hashes.push(tri_h2(a, b, c));
+                    k = k + 1;
+                };
+            } else {};
+            span_start = i + 1;
+        } else {};
+        i = i + 1;
+    };
+    return hashes;
+};
+
+fun[exp] bloom_matches_trigrams(bloom[bor]: vec[u8], q_hashes[bor]: vec[int]): bol = {
+    if (.len(bloom) != TRIGRAM_BLOOM_BYTES or .len(q_hashes) == 0) { return true; } else {};
+    var n: int = .len(q_hashes);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (not bloom_has_bit(bloom, q_hashes[i])) { return false; } else {};
+        i = i + 1;
+    };
+    return true;
+};
