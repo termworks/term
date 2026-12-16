@@ -2,6 +2,8 @@
 
 `term` implements the **Kitty Graphics Protocol** for high-resolution inline images, animations, relative placements, and Unicode placeholders, rendered with full 3-tier z-ordering across all four backends: **OpenGL ES 3.0 GPU** (bilinear filtering + premultiplied alpha), **Wayland SHM**, **DRM/KMS fallback**, and **headless `+screenshot`**.
 
+![Animated Kitty Graphics Protocol (APC G) 32-Bit RGBA Alpha Showcase](images/kitty-gfx-showcase-anim.webp)
+
 > **Note on Sixel**: Sixel graphics (`DCS ... q`) are **not** implemented. Use the Kitty Graphics Protocol (`APC G`), which supports 32-bit RGBA alpha, lossless PNG/zlib compression, animation frames, z-index layering, and tmux/multiplexer-safe Unicode placeholders.
 
 ## Wire Framing & Limits

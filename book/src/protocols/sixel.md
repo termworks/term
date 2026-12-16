@@ -2,6 +2,8 @@
 
 `term` implements the VT340/xterm **Sixel Graphics Protocol**, enabling inline pixel-accurate images from classic and modern CLI tools (`chafa`, `img2sixel`, `lsix`, `gnuplot`, `viu`, `yazi`, etc.) across all rendering backends (**GPU OpenGL ES 3.0**, **Wayland SHM**, **DRM/KMS**, and headless **`+screenshot`**).
 
+![Animated Transparent VT340 Sixel Multi-Channel Waveform](images/sixel-regis-anim.webp)
+
 ## Capability Advertisement
 
 `term` advertises Sixel support via **Primary Device Attributes (`DA1`, `CSI c`)**:

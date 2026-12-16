@@ -2,6 +2,8 @@
 
 Since `v0.5.0`, `term` uses the pure-FOL **`buzz`** text shaping and rasterization library (`fol-libs/buzz`) paired with FreeType, HarfBuzz, and Fontconfig for high-DPI, crisp monospace typography.
 
+![Animated buzz Typography, Procedural Sprites & Multi-Script Fallback Scaling](images/varfont-morph-anim.webp)
+
 ## Pipeline Overview
 
 1. **Font Discovery & Fallback**:
