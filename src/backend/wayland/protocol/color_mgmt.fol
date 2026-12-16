@@ -3,8 +3,11 @@
 con[exp] CM_FEATURE_PARAMETRIC: int = 1;
 con[exp] CM_INTENT_PERCEPTUAL: int = 0;
 con[exp] CM_PRIM_SRGB: int = 1;
+con[exp] CM_PRIM_BT2020: int = 3;
 con[exp] CM_PRIM_DISPLAY_P3: int = 9;
 con[exp] CM_TF_GAMMA22: int = 2;
+con[exp] CM_TF_EXT_LINEAR: int = 5;
+con[exp] CM_TF_ST2084_PQ: int = 8;
 con[exp] CM_TF_SRGB: int = 9;
 
 con[exp] TEARING_HINT_VSYNC: int = 0;
@@ -61,21 +64,33 @@ pro[exp] (Client[mut, bor])set_tearing_allowed(allow: bol): bol = {
 pro[exp] (Client[mut, bor])apply_color_space(color_space_cfg: int): bol = {
     if (self.sock < 0 or self.ext.cm_mgr_id == 0 or self.surface_id == 0) { return false; } else {};
     if (not self.ext.cm_has_parametric) { return false; } else {};
-    var[mut] want_p3: bol = (color_space_cfg == app::COLOR_SPACE_DISPLAY_P3) and self.ext.cm_has_prim_p3;
     var[mut] prim: int = CM_PRIM_SRGB;
+    var[mut] tf: int = 0;
     var[mut] next_gamut: int = 0;
-    if (want_p3) {
+    if (color_space_cfg == app::COLOR_SPACE_HDR_PQ and self.ext.cm_has_prim_bt2020 and self.ext.cm_has_tf_st2084_pq) {
+        prim = CM_PRIM_BT2020;
+        tf = CM_TF_ST2084_PQ;
+        next_gamut = 3;
+    } else if ((color_space_cfg == app::COLOR_SPACE_SCRGB_LINEAR or (color_space_cfg == app::COLOR_SPACE_HDR_PQ and self.ext.cm_has_tf_ext_linear))
+        and self.ext.cm_has_prim_srgb and self.ext.cm_has_tf_ext_linear and self.ext.dmabuf_has_abgr16f) {
+        prim = CM_PRIM_SRGB;
+        tf = CM_TF_EXT_LINEAR;
+        next_gamut = 2;
+    } else if (color_space_cfg == app::COLOR_SPACE_DISPLAY_P3 and self.ext.cm_has_prim_p3) {
         prim = CM_PRIM_DISPLAY_P3;
         next_gamut = 1;
     } else {
         if (not self.ext.cm_has_prim_srgb) { return false; } else {};
     };
-    var[mut] tf: int = 0;
-    if (self.ext.cm_has_tf_srgb) {
-        tf = CM_TF_SRGB;
-    } else {
-        if (self.ext.cm_has_tf_gamma22) { tf = CM_TF_GAMMA22; } else { return false; };
-    };
+    if (tf == 0) {
+        if (self.ext.cm_has_tf_srgb) {
+            tf = CM_TF_SRGB;
+        } else if (self.ext.cm_has_tf_gamma22) {
+            tf = CM_TF_GAMMA22;
+        } else {
+            return false;
+        };
+    } else {};
     if (self.ext.cm_surf_id == 0) {
         var sid: int = self.alloc_id();
         var[mut] gs: WireBuf = wire_buf();
@@ -109,6 +124,17 @@ fun[exp] (Client[bor])active_color_gamut(): int = {
     return self.ext.cm_active_gamut;
 };
 
+fun[exp] (Client[bor])preferred_dmabuf_tier(opacity: int, color_space_cfg: int): int = {
+    var want_hdr: bol = (color_space_cfg == app::COLOR_SPACE_SCRGB_LINEAR) or (color_space_cfg == app::COLOR_SPACE_HDR_PQ);
+    if (self.ext.dmabuf_has_abgr16f and (want_hdr or opacity < 100 or color_space_cfg == app::COLOR_SPACE_AUTO)) {
+        return 2;
+    } else {};
+    if (self.ext.dmabuf_has_argb2101010 or (opacity >= 100 and self.ext.dmabuf_has_xrgb2101010)) {
+        return 1;
+    } else {};
+    return 0;
+};
+
 pro (Client[mut, bor])handle_color_mgmt_event(obj_id: int, opcode: int, body_off: int, body_len: int): bol = {
     if (obj_id == self.ext.cm_mgr_id and self.ext.cm_mgr_id != 0) {
         if (opcode == 0 and body_len >= 4) {
@@ -119,10 +145,13 @@ pro (Client[mut, bor])handle_color_mgmt_event(obj_id: int, opcode: int, body_off
             var tf: int = read_u32([bor]self.rx, body_off);
             if (tf == CM_TF_SRGB) { self.ext.cm_has_tf_srgb = true; } else {};
             if (tf == CM_TF_GAMMA22) { self.ext.cm_has_tf_gamma22 = true; } else {};
+            if (tf == CM_TF_EXT_LINEAR) { self.ext.cm_has_tf_ext_linear = true; } else {};
+            if (tf == CM_TF_ST2084_PQ) { self.ext.cm_has_tf_st2084_pq = true; } else {};
         } else if (opcode == 3 and body_len >= 4) {
             var pr: int = read_u32([bor]self.rx, body_off);
             if (pr == CM_PRIM_SRGB) { self.ext.cm_has_prim_srgb = true; } else {};
             if (pr == CM_PRIM_DISPLAY_P3) { self.ext.cm_has_prim_p3 = true; } else {};
+            if (pr == CM_PRIM_BT2020) { self.ext.cm_has_prim_bt2020 = true; } else {};
         } else if (opcode == 4) {
             self.ext.cm_done = true;
         } else {};

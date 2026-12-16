@@ -145,10 +145,25 @@ fun cell_fs_src_ex(dual_src: bol): str = {
     s = s + "vec3 lin_to_srgb(vec3 c) {\n  vec3 lo = c * 12.92;\n";
     s = s + "  vec3 hi = 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055;\n";
     s = s + "  return mix(lo, hi, step(vec3(0.0031308), c));\n}\n";
+    s = s + "vec3 lin_to_pq(vec3 c) {\n";
+    s = s + "  vec3 y = clamp(c * (203.0 / 10000.0), 0.0, 1.0);\n";
+    s = s + "  vec3 ym = pow(y, vec3(0.1593017578125));\n";
+    s = s + "  return pow((0.8359375 + 18.8515625 * ym) / (1.0 + 18.6875 * ym), vec3(78.84375));\n}\n";
     s = s + "vec4 apply_gamut(vec3 rgb, float a) {\n";
     s = s + "  if (u_deco_opts.z < 0.5 || a <= 0.0001) return vec4(rgb, a);\n";
     s = s + "  vec3 straight = clamp(rgb / a, 0.0, 1.0);\n";
     s = s + "  vec3 lin = srgb_to_lin(straight);\n";
+    s = s + "  if (u_deco_opts.z > 2.5) {\n";
+    s = s + "    vec3 bt2020 = vec3(\n";
+    s = s + "      0.6274039 * lin.r + 0.3292830 * lin.g + 0.0433131 * lin.b,\n";
+    s = s + "      0.0690973 * lin.r + 0.9195404 * lin.g + 0.0113623 * lin.b,\n";
+    s = s + "      0.0163914 * lin.r + 0.0880133 * lin.g + 0.8955953 * lin.b\n";
+    s = s + "    );\n";
+    s = s + "    return vec4(lin_to_pq(clamp(bt2020, 0.0, 1.0)) * a, a);\n";
+    s = s + "  }\n";
+    s = s + "  if (u_deco_opts.z > 1.5) {\n";
+    s = s + "    return vec4(lin * a, a);\n";
+    s = s + "  }\n";
     s = s + "  vec3 p3 = vec3(\n";
     s = s + "    0.8224621 * lin.r + 0.1775380 * lin.g,\n";
     s = s + "    0.0331941 * lin.r + 0.9668058 * lin.g,\n";
@@ -732,12 +747,27 @@ fun post_fs_header(): str = {
     s = s + "uniform float iTime;\nuniform float iTimeDelta;\nuniform int iFrame;\nuniform sampler2D iChannel0;\nuniform sampler2D iChannel1;\nuniform vec4 iMouse;\n";
     s = s + "uniform vec4 iCurrentCursor;\nuniform vec4 iPreviousCursor;\nuniform vec4 iCurrentCursorColor;\n";
     s = s + "uniform vec4 iPreviousCursorColor;\nuniform float iTimeCursorChange;\nuniform int iFocus;\n";
-    s = s + "uniform vec3 iPalette[16];\nuniform vec4 iBackgroundColor;\nout vec4 _term_frag_out;\n#line 1\n";
+    s = s + "uniform vec3 iPalette[16];\nuniform vec4 iBackgroundColor;\nuniform int _term_hdr_linear;\nout vec4 _term_frag_out;\n#line 1\n";
+    return s;
+};
+
+fun post_fs_footer_ex(hdr_linear_opt_in: bol): str = {
+    if (hdr_linear_opt_in) {
+        return "\nvoid main() {\n  vec4 _c = vec4(0.0);\n  mainImage(_c, gl_FragCoord.xy);\n  _term_frag_out = _c;\n}\n";
+    } else {};
+    var[mut] s: str = "\nvec3 _t_s2l(vec3 c) { return mix(c / 12.92, pow((max(c, vec3(0.0)) + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c)); }\n";
+    s = s + "void main() {\n  vec4 _c = vec4(0.0);\n  mainImage(_c, gl_FragCoord.xy);\n";
+    s = s + "  if (_term_hdr_linear == 1 && _c.a > 0.0001) { _c.rgb = _t_s2l(clamp(_c.rgb / _c.a, 0.0, 1.0)) * _c.a; }\n";
+    s = s + "  _term_frag_out = _c;\n}\n";
     return s;
 };
 
 fun post_fs_footer(): str = {
-    return "\nvoid main() {\n  vec4 _c = vec4(0.0);\n  mainImage(_c, gl_FragCoord.xy);\n  _term_frag_out = _c;\n}\n";
+    return post_fs_footer_ex(false);
+};
+
+fun[exp] shader_has_hdr_linear_pragma(src: str): bol = {
+    return std::strn::contains(src, "// hdr: linear") or std::strn::contains(src, "//hdr: linear");
 };
 
 fun zero_i8(n: int): vec[i8] = {
@@ -961,7 +991,8 @@ pro compile_shadertoy_file(path: str): CustomShader = {
         std::io::write_err("term: unable to read shader file: " + path + "\n");
         return empty;
     } else {};
-    var wrapped: str = post_fs_header() + strip_version_line(raw) + post_fs_footer();
+    var hdr_lin: bol = shader_has_hdr_linear_pragma(raw);
+    var wrapped: str = post_fs_header() + strip_version_line(raw) + post_fs_footer_ex(hdr_lin);
     var prog: u32 = build_program(post_vs_src(), wrapped, path);
     if (prog == 0) { return empty; } else {};
     return {

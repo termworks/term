@@ -424,13 +424,73 @@ pro[exp] read_slot_rgba(g[mut, bor]: GpuRenderer, slot: int): vec[u8] = {
     if (not g.ok or g.width <= 0 or g.height <= 0) { return {}; } else {};
     var fbo: u32 = slot_fbo(g, slot);
     if (fbo == 0) { return {}; } else {};
+    var fmt: int = dmabuf_format(g, slot);
+    var hi_bpc: bol = fmt == GBM_FORMAT_ABGR16161616F or fmt == GBM_FORMAT_XBGR16161616F
+        or fmt == GBM_FORMAT_ARGB2101010 or fmt == GBM_FORMAT_XRGB2101010;
     var nbytes: int = g.width * g.height * 4;
     var[mut] buf: vec[u8] = zero_bytes(nbytes);
-    gl::glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-    gl::glFinish();
-    gl::glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    gl::glReadPixels(0, 0, to_i32(g.width), to_i32(g.height), GL_RGBA, GL_UNSIGNED_BYTE, [mut, bor]buf);
-    gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (hi_bpc) {
+        var tmp: vec[u32] = alloc_rgba_fbo_ex(g.width, g.height, false);
+        if (tmp[0] != 0) {
+            gl::glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+            gl::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, tmp[0]);
+            gl::glBlitFramebuffer(0, 0, to_i32(g.width), to_i32(g.height), 0, 0, to_i32(g.width), to_i32(g.height), GL_COLOR_BUFFER_BIT, to_u32(0x2600));
+            gl::glBindFramebuffer(GL_FRAMEBUFFER, tmp[0]);
+            gl::glFinish();
+            gl::glPixelStorei(GL_PACK_ALIGNMENT, 1);
+            gl::glReadPixels(0, 0, to_i32(g.width), to_i32(g.height), GL_RGBA, GL_UNSIGNED_BYTE, [mut, bor]buf);
+            gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            del_one_fbo(tmp[0]);
+            del_one_tex(tmp[1]);
+        } else {
+            gl::glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            gl::glFinish();
+            gl::glPixelStorei(GL_PACK_ALIGNMENT, 1);
+            gl::glReadPixels(0, 0, to_i32(g.width), to_i32(g.height), GL_RGBA, GL_UNSIGNED_BYTE, [mut, bor]buf);
+            gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        };
+    } else {
+        gl::glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        gl::glFinish();
+        gl::glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        gl::glReadPixels(0, 0, to_i32(g.width), to_i32(g.height), GL_RGBA, GL_UNSIGNED_BYTE, [mut, bor]buf);
+        gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    };
+    if (g.ext.color_gamut == 2) {
+        var[mut] lut: vec[u8] = {};
+        var[mut] li: int = 0;
+        loop (li < 256) {
+            var x: flt = .int_to_flt(li) / 255.0;
+            var[mut] s: flt = x * 12.92;
+            if (x > 0.0031308) {
+                var[mut] sq1: flt = .hypot(x, 0.0);
+                var[mut] y2: flt = x;
+                var[mut] k: int = 0;
+                loop (k < 10) { y2 = 0.5 * (y2 + x / y2); k = k + 1; };
+                var[mut] y4: flt = y2;
+                k = 0;
+                loop (k < 10) { y4 = 0.5 * (y4 + y2 / y4); k = k + 1; };
+                var[mut] y3: flt = y2;
+                k = 0;
+                loop (k < 10) { y3 = (2.0 * y3 + x / (y3 * y3)) / 3.0; k = k + 1; };
+                var[mut] y6: flt = y3;
+                k = 0;
+                loop (k < 10) { y6 = 0.5 * (y6 + y3 / y6); k = k + 1; };
+                var _ign: flt = sq1;
+                s = 1.055 * (y4 * y6) - 0.055;
+            } else {};
+            var v: int = .max(0, .min(255, .flt_to_int(s * 255.0 + 0.5)));
+            lut.push(.narrow(v) || 0);
+            li = li + 1;
+        };
+        var[mut] pi: int = 0;
+        loop (pi + 3 < nbytes) {
+            buf[pi] = lut[.widen(buf[pi])];
+            buf[pi + 1] = lut[.widen(buf[pi + 1])];
+            buf[pi + 2] = lut[.widen(buf[pi + 2])];
+            pi = pi + 4;
+        };
+    } else {};
     return buf;
 };
 

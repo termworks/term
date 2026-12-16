@@ -24,6 +24,10 @@ con FLAG_WIDE_SPACER: int = 262144;
 
 con GBM_FORMAT_XRGB8888: int = 0x34325258;
 con GBM_FORMAT_ARGB8888: int = 0x34325241;
+con GBM_FORMAT_XRGB2101010: int = 0x30335258;
+con GBM_FORMAT_ARGB2101010: int = 0x30335241;
+con GBM_FORMAT_ABGR16161616F: int = 0x48344241;
+con GBM_FORMAT_XBGR16161616F: int = 0x48344258;
 con GBM_BO_USE_SCANOUT: int = 1;
 con GBM_BO_USE_RENDERING: int = 4;
 con GBM_BO_USE_LINEAR: int = 16;
@@ -59,6 +63,7 @@ con GL_PACK_ALIGNMENT: u32 = 0x0D05;
 con GL_TEXTURE_2D: u32 = 0x0DE1;
 con GL_UNSIGNED_BYTE: u32 = 0x1401;
 con GL_UNSIGNED_INT: u32 = 0x1405;
+con GL_HALF_FLOAT: u32 = 0x140B;
 con GL_RED: u32 = 0x1903;
 con GL_RGB: u32 = 0x1907;
 con GL_RGBA: u32 = 0x1908;
@@ -71,6 +76,7 @@ con GL_TEXTURE_WRAP_T: u32 = 0x2803;
 con GL_REPEAT: i32 = 0x2901;
 con GL_RGB8: i32 = 0x8051;
 con GL_RGBA8: i32 = 0x8058;
+con GL_RGBA16F: i32 = 0x881A;
 con GL_CLAMP_TO_EDGE: i32 = 0x812F;
 con GL_R8: i32 = 0x8229;
 con GL_TEXTURE0: u32 = 0x84C0;
@@ -654,6 +660,20 @@ pro free_slot(g[mut, bor]: GpuRenderer, slot_idx: int): non = {
     return;
 };
 
+fun candidate_dmabuf_formats(fb_tier: int, has_fp16: bol, for_kms: bol): vec[int] = {
+    if (for_kms) {
+        if (fb_tier >= 1) { return { GBM_FORMAT_XRGB2101010, GBM_FORMAT_XRGB8888 }; } else {};
+        return { GBM_FORMAT_XRGB8888 };
+    } else {};
+    if (fb_tier >= 2 and has_fp16) {
+        return { GBM_FORMAT_ABGR16161616F, GBM_FORMAT_ARGB2101010, GBM_FORMAT_ARGB8888, GBM_FORMAT_XRGB8888 };
+    } else {};
+    if (fb_tier >= 1) {
+        return { GBM_FORMAT_ARGB2101010, GBM_FORMAT_ARGB8888, GBM_FORMAT_XRGB8888 };
+    } else {};
+    return { GBM_FORMAT_ARGB8888, GBM_FORMAT_XRGB8888 };
+};
+
 pro alloc_dmabuf_slot(g[mut, bor]: GpuRenderer, slot_idx: int, w: int, h: int, for_kms: bol): bol = {
     var[mut] prev_sh: int = g.slot0.sync_h;
     var[mut] prev_sfd: int = g.slot0.sync_fd;
@@ -664,78 +684,71 @@ pro alloc_dmabuf_slot(g[mut, bor]: GpuRenderer, slot_idx: int, w: int, h: int, f
         prev_spt = g.slot1.sync_pt;
     } else {};
     free_slot(g, slot_idx);
-    var[mut] s: GpuSlot = empty_slot();
-    s.sync_h = prev_sh;
-    s.sync_fd = prev_sfd;
-    s.sync_pt = prev_spt;
-    var[mut] keep_bo: opt[gbm::GbmBo] = nil;
-    var[mut] chosen_fmt: int = GBM_FORMAT_ARGB8888;
-    var[mut] have_bo: bol = false;
-    when (g.gbm_dev) {
-        on (dev) {
-            if (for_kms) {
-                chosen_fmt = GBM_FORMAT_XRGB8888;
-                when (gbm::gbm_bo_create(
-                        [bor]dev, to_u32(w), to_u32(h), to_u32(chosen_fmt),
-                        to_u32(GBM_BO_USE_SCANOUT + GBM_BO_USE_RENDERING),
-                )) {
-                    on (b) { have_bo = true; keep_bo = [mov]b; }
-                    * {}
-                };
-            } else {
-                var fmts: vec[int] = { GBM_FORMAT_ARGB8888, GBM_FORMAT_XRGB8888 };
-                var uses: vec[int] = { GBM_BO_USE_RENDERING, GBM_BO_USE_RENDERING + GBM_BO_USE_LINEAR };
-                var[mut] fi: int = 0;
-                loop (fi < 2 and not have_bo) {
-                    var[mut] ui: int = 0;
-                    loop (ui < 2 and not have_bo) {
-                        when (gbm::gbm_bo_create([bor]dev, to_u32(w), to_u32(h), to_u32(fmts[fi]), to_u32(uses[ui]))) {
-                            on (b) { have_bo = true; chosen_fmt = fmts[fi]; keep_bo = [mov]b; }
-                            * {}
-                        };
-                        ui = ui + 1;
+    var fmts: vec[int] = candidate_dmabuf_formats(g.ext.fb_tier, g.ext.has_half_float_rt, for_kms);
+    var uses: vec[int] = { GBM_BO_USE_RENDERING, GBM_BO_USE_RENDERING + GBM_BO_USE_LINEAR };
+    var nf: int = .len(fmts);
+    var[mut] fi: int = 0;
+    loop (fi < nf) {
+        var fmt: int = fmts[fi];
+        var[mut] umax: int = 2;
+        if (for_kms) { umax = 1; } else {};
+        var[mut] ui: int = 0;
+        loop (ui < umax) {
+            var[mut] uflags: int = uses[ui];
+            if (for_kms) { uflags = GBM_BO_USE_SCANOUT + GBM_BO_USE_RENDERING; } else {};
+            var[mut] cand_bo: opt[gbm::GbmBo] = nil;
+            when (g.gbm_dev) {
+                on (dev) {
+                    when (gbm::gbm_bo_create([bor]dev, to_u32(w), to_u32(h), to_u32(fmt), to_u32(uflags))) {
+                        on (b) { cand_bo = [mov]b; }
+                        * {}
                     };
-                    fi = fi + 1;
-                };
+                }
+                * {}
             };
-        }
-        * {}
-    };
-    if (not have_bo) { return false; } else {};
-    s.format = chosen_fmt;
-    var[mut] slot_ok: bol = false;
-    when (keep_bo) {
-        on (b) {
-            s.dmabuf_fd = .widen(gbm::gbm_bo_get_fd([bor]b));
-            s.stride = .widen(gbm::gbm_bo_get_stride([bor]b));
-            var m: u64 = gbm::gbm_bo_get_modifier([bor]b);
-            var base32: u64 = 4294967296;
-            var lo_i: int = .narrow(m % base32) || 0;
-            var hi_i: int = .narrow(m / base32) || 0;
-            s.mod_lo = lo_i;
-            s.mod_hi = hi_i;
-            s.mod_valid = not (s.mod_hi == 0x00ffffff and s.mod_lo == 0xffffffff);
-            if (s.dmabuf_fd >= 0) {
-                s.tex = egl_import_dmabuf_tex(g, slot_idx, w, h, s.format, s.dmabuf_fd, s.stride, s.mod_hi, s.mod_lo, s.mod_valid);
-                if (s.tex != 0) {
-                    s.fbo = gen_one_fbo();
-                    gl::glBindFramebuffer(GL_FRAMEBUFFER, s.fbo);
-                    gl::glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s.tex, 0);
-                    var st: u32 = gl::glCheckFramebufferStatus(GL_FRAMEBUFFER);
-                    gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
-                    if (st == GL_FRAMEBUFFER_COMPLETE) { slot_ok = true; } else {};
-                } else {};
-            } else {};
-            if (slot_ok) {
-                if (slot_idx == 0) { g.slot0 = s; g.bo0 = [mov]b; } else { g.slot1 = s; g.bo1 = [mov]b; };
-            } else {
-                free_slot_val([mut, bor]s);
-                gbm::gbm_bo_destroy([bor]b);
+            var[mut] slot_ok: bol = false;
+            when (cand_bo) {
+                on (b) {
+                    var[mut] s: GpuSlot = empty_slot();
+                    s.sync_h = prev_sh;
+                    s.sync_fd = prev_sfd;
+                    s.sync_pt = prev_spt;
+                    s.format = fmt;
+                    s.dmabuf_fd = .widen(gbm::gbm_bo_get_fd([bor]b));
+                    s.stride = .widen(gbm::gbm_bo_get_stride([bor]b));
+                    var m: u64 = gbm::gbm_bo_get_modifier([bor]b);
+                    var base32: u64 = 4294967296;
+                    var lo_i: int = .narrow(m % base32) || 0;
+                    var hi_i: int = .narrow(m / base32) || 0;
+                    s.mod_lo = lo_i;
+                    s.mod_hi = hi_i;
+                    s.mod_valid = not (s.mod_hi == 0x00ffffff and s.mod_lo == 0xffffffff);
+                    if (s.dmabuf_fd >= 0) {
+                        s.tex = egl_import_dmabuf_tex(g, slot_idx, w, h, s.format, s.dmabuf_fd, s.stride, s.mod_hi, s.mod_lo, s.mod_valid);
+                        if (s.tex != 0) {
+                            s.fbo = gen_one_fbo();
+                            gl::glBindFramebuffer(GL_FRAMEBUFFER, s.fbo);
+                            gl::glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s.tex, 0);
+                            var st: u32 = gl::glCheckFramebufferStatus(GL_FRAMEBUFFER);
+                            gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                            if (st == GL_FRAMEBUFFER_COMPLETE) { slot_ok = true; } else {};
+                        } else {};
+                    } else {};
+                    if (slot_ok) {
+                        if (slot_idx == 0) { g.slot0 = s; g.bo0 = [mov]b; } else { g.slot1 = s; g.bo1 = [mov]b; };
+                    } else {
+                        free_slot_val([mut, bor]s);
+                        gbm::gbm_bo_destroy([bor]b);
+                    };
+                }
+                * {}
             };
-        }
-        * {}
+            if (slot_ok) { return true; } else {};
+            ui = ui + 1;
+        };
+        fi = fi + 1;
     };
-    return slot_ok;
+    return false;
 };
 
 // Allocate a self-contained DMA-BUF GpuSlot for secondary windows (releases transient GBM/EGLImage handles immediately).

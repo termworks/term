@@ -84,11 +84,16 @@ pro shaders_on_resize(g[mut, bor]: GpuRenderer): non = {
     return;
 };
 
-pro alloc_rgba_fbo(w: int, h: int): vec[u32] = {
+pro alloc_rgba_fbo_ex(w: int, h: int, use_fp16: bol): vec[u32] = {
     var tex: u32 = gen_one_tex();
     set_tex_clamp(tex, GL_LINEAR);
-    var init_px: vec[u8] = zero_bytes(w * h * 4);
-    gl::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, to_i32(w), to_i32(h), 0, GL_RGBA, GL_UNSIGNED_BYTE, [bor]init_px);
+    if (use_fp16) {
+        var init_fp: vec[u8] = zero_bytes(w * h * 8);
+        gl::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, to_i32(w), to_i32(h), 0, GL_RGBA, GL_HALF_FLOAT, [bor]init_fp);
+    } else {
+        var init_px: vec[u8] = zero_bytes(w * h * 4);
+        gl::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, to_i32(w), to_i32(h), 0, GL_RGBA, GL_UNSIGNED_BYTE, [bor]init_px);
+    };
     var fbo: u32 = gen_one_fbo();
     gl::glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     gl::glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
@@ -97,9 +102,14 @@ pro alloc_rgba_fbo(w: int, h: int): vec[u32] = {
     if (st != GL_FRAMEBUFFER_COMPLETE) {
         del_one_fbo(fbo);
         del_one_tex(tex);
+        if (use_fp16) { return alloc_rgba_fbo_ex(w, h, false); } else {};
         return { 0, 0 };
     } else {};
     return { fbo, tex };
+};
+
+pro alloc_rgba_fbo(w: int, h: int): vec[u32] = {
+    return alloc_rgba_fbo_ex(w, h, false);
 };
 
 pro ensure_post_fbos(g[mut, bor]: GpuRenderer): bol = {
@@ -107,10 +117,11 @@ pro ensure_post_fbos(g[mut, bor]: GpuRenderer): bol = {
     if (g.fbo_scene != 0 and g.fbo_w == g.width and g.fbo_h == g.height) { return true; } else {};
     free_scene_fbos(g);
     if (g.width < 1 or g.height < 1) { return false; } else {};
-    var sc: vec[u32] = alloc_rgba_fbo(g.width, g.height);
-    var p0: vec[u32] = alloc_rgba_fbo(g.width, g.height);
-    var p1: vec[u32] = alloc_rgba_fbo(g.width, g.height);
-    var pp: vec[u32] = alloc_rgba_fbo(g.width, g.height);
+    var want_fp16: bol = g.ext.has_half_float_rt and (g.ext.fb_tier >= 2 or g.ext.color_gamut >= 2);
+    var sc: vec[u32] = alloc_rgba_fbo_ex(g.width, g.height, want_fp16);
+    var p0: vec[u32] = alloc_rgba_fbo_ex(g.width, g.height, want_fp16);
+    var p1: vec[u32] = alloc_rgba_fbo_ex(g.width, g.height, want_fp16);
+    var pp: vec[u32] = alloc_rgba_fbo_ex(g.width, g.height, want_fp16);
     g.fbo_scene = sc[0];
     g.tex_scene = sc[1];
     g.fbo_post0 = p0[0];
@@ -463,6 +474,12 @@ pro finish_post_shaders(g[mut, bor]: GpuRenderer, slot: int): non = {
         var cs: CustomShader = g.shaders[s];
         gl::glUseProgram(cs.prog);
         if (cs.u_res >= 0) { gl::glUniform3f(cs.u_res, i_to_f32(g.width), i_to_f32(g.height), to_f32(1.0)); } else {};
+        var u_hdr: i32 = get_uloc(cs.prog, "_term_hdr_linear");
+        if (u_hdr >= 0) {
+            var[mut] hlin: int = 0;
+            if (g.ext.color_gamut == 2) { hlin = 1; } else {};
+            gl::glUniform1i(u_hdr, to_i32(hlin));
+        } else {};
         if (cs.u_time >= 0) { gl::glUniform1f(cs.u_time, itime); } else {};
         if (cs.u_time_delta >= 0) { gl::glUniform1f(cs.u_time_delta, idelta); } else {};
         if (cs.u_frame >= 0) { gl::glUniform1i(cs.u_frame, to_i32(g.shader_frame)); } else {};

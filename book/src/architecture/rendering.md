@@ -92,6 +92,22 @@ Procedural geometric glyphs bypass the R8 bitmap atlas completely on the GPU pat
 
 ![After: GPU-shader analytical box drawing, Powerline, sextants, and Unicode 16 octants](images/analytical-box-after.png)
 
+## 10-Bit / 16-Bit Linear Framebuffers & HDR Wayland Output
+
+`term` negotiates high-bit-depth DMA-BUF framebuffers and Wayland HDR color management automatically with graceful fallback:
+
+- **DMA-BUF Format Tier Negotiation (`egl_ctx.fol`, `events.fol`)**: Listens to `zwp_linux_dmabuf_v1` `format`/`modifier` advertisements and ranks candidate GBM formats in descending precision order (`ABGR16161616F` 16-bit half-float -> `ARGB2101010`/`XRGB2101010` 10-bit -> `ARGB8888`/`XRGB8888` 8-bit), verifying GBM allocation, EGLImage import, and `GL_FRAMEBUFFER_COMPLETE` before committing each slot.
+- **Extended `wp_color_management_v1` (`color_mgmt.fol`, `glsl.fol`)**: Supports `term.wayland.color_space = "auto" | "srgb" | "display_p3" | "scrgb" | "hdr_pq"`. When the compositor advertises `CM_TF_EXT_LINEAR` (scRGB extended linear) or `CM_PRIM_BT2020` + `CM_TF_ST2084_PQ` (HDR PQ), `apply_gamut()` outputs linear light or Rec.2020 PQ directly into the 16-bit FP16 framebuffer, and `begin_frame()` matches `glClearColor` in linear space.
+- **FP16 Post-Processing & Legacy Shadertoy Guard (`post.fol`, `glsl.fol`)**: Scene and ping-pong post-processing FBOs upgrade to `GL_RGBA16F` when high-bit-depth or linear output is active. Custom Shadertoy passes without a `// hdr: linear` pragma are automatically converted from sRGB to linear output under `scrgb_linear` so legacy shaders stay color-accurate. Live state (`fb_format`, `fb_bpc`, `hdr_mode`) is exposed in `term @ ls`.
+
+**Before (8-bit `ARGB8888` sRGB-only framebuffer):**
+
+![Before: 8-bit ARGB8888 sRGB framebuffer](images/hdr-linear-fbo-before.png)
+
+**After (live `ABGR16161616F` 16-bit FP16 DMA-BUF + `wp_color_management_v1` `scrgb_linear`):**
+
+![After: live 16-bit ABGR16161616F linear FBO with Wayland scRGB color management](images/hdr-linear-fbo-after.png)
+
 ## Frame Pacing & Synchronization
 
 - **Wayland frame callbacks**: Presents are gated by `wl_surface.frame` (`frame_pending`), while pending `xdg_surface.configure` events bypass `frame_pending` and flush `ack_configure` atomically right before `wl_surface.commit` to prevent resize deadlocks.
