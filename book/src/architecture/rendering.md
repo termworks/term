@@ -70,6 +70,28 @@ When the driver advertises `GL_EXT_blend_func_extended` (`dual_src_blend: true`)
 
 ![After: unclipped italic swashes with GPU slot_prev scroll-blit](images/overflow-scrollblit-after.png)
 
+## GPU-Shader Analytical Box-Drawing, Powerline & Unicode 16 Sprites
+
+Procedural geometric glyphs bypass the R8 bitmap atlas completely on the GPU path (`has_glyph == 4u`):
+
+- `sprites::analytical_encode()` (`src/core/sprites/lib.fol`) packs a 32-bit `(kind << 24) | data` descriptor directly into `CellInst.atlas_xy` (zero texture atlas slots, zero CPU rasterization, zero `glTexSubImage2D` traffic):
+  - **Kind 1**: Straight, heavy, double, half, and mixed box-drawing (`U+2500..257F`) via 8-bit arm masks with mitered double-line corners.
+  - **Kind 2**: Rounded box arcs (`U+256D..2570`), diagonals (`U+2571..2573`), and dashed strokes (`U+2504..250B`, `U+254C..254F`) evaluated via analytical SDFs.
+  - **Kind 3**: Block elements, fractional bars, uniform shades, and 2×2 quadrants (`U+2580..259F`).
+  - **Kind 4**: Legacy Computing 2×3 sextants (`U+1FB00..1FB3B`).
+  - **Kind 5**: Unicode 16 2×4 octants (`U+1CD00..1CDE5`).
+  - **Kind 6**: Braille dot grids (`U+2800..28FF`).
+  - **Kind 7**: Powerline filled/outline triangles, rounded pills, and corner diagonals (`U+E0B0..E0BF`, `U+E0D6..E0D7`).
+- `eval_analytical_sprite()` (`src/platform/gpu/glsl.fol`) evaluates coverage analytically in `u_pass = 1, 2, 3, 4` at native pixel resolution (and scales cleanly under fractional HiDPI and `OSC 66`). `src/core/sprites/` remains intact for the `wl_shm` and KMS CPU fallbacks. Live counts are exposed as `analytical_sprites` in `term @ ls`.
+
+**Before (CPU-rasterized procedural sprites consuming R8 atlas slots):**
+
+![Before: CPU-rasterized box drawing, Powerline, sextants, and octants](images/analytical-box-before.png)
+
+**After (276 live GPU-analytical sprites evaluated in GLSL with zero atlas slots):**
+
+![After: GPU-shader analytical box drawing, Powerline, sextants, and Unicode 16 octants](images/analytical-box-after.png)
+
 ## Frame Pacing & Synchronization
 
 - **Wayland frame callbacks**: Presents are gated by `wl_surface.frame` (`frame_pending`), while pending `xdg_surface.configure` events bypass `frame_pending` and flush `ack_configure` atomically right before `wl_surface.commit` to prevent resize deadlocks.
