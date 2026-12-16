@@ -2,6 +2,10 @@
 
 The `term.ui` namespace lets Lua render native GPU/SHM overlays directly inside the terminal window — status badges, full-width inset bars, cell-anchored annotations, transient toasts, confirmation modals, text prompts, and fuzzy choosers — without touching the PTY grid or interfering with running terminal applications.
 
+![Animated Lua UI Overlays — Toasts, Markdown Popovers, Choosers & Modals](images/lua-ui-overlays-anim.webp)
+
+![Native Fuzzy Chooser via term.ui.choose](images/lua-ui-chooser.png)
+
 ## Persistent Overlays (`term.ui.overlays`)
 
 Up to **64** concurrent overlays can be active. Assign a spec table to `term.ui.overlays.<id>` to create or update an overlay, and assign `nil` to remove it:

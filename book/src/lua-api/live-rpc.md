@@ -2,6 +2,8 @@
 
 In addition to Kitty-compatible remote control (`term @`), `term` exposes a structured **Live Lua RPC** socket so external tools, scripts, status bars, and sibling Lua programs (`oslo`, `hexe`, `magi`, `trek`, `knot`) can inspect and control running `term` instances programmatically.
 
+![Animated Cross-Process Live Lua RPC Calls](images/lua-live-rpc-anim.webp)
+
 ## Transport & Discovery
 
 - **Socket path**: `$XDG_RUNTIME_DIR/term/<pid>.sock` (fallback `/tmp/term-<uid>/<pid>.sock`).

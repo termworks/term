@@ -2,6 +2,8 @@
 
 `term` routes lifecycle events, host input/output interception, and raw VT protocol matching through a unified `term.on.*` namespace (plus map shorthands `term.osc`, `term.dcs`, and `term.apc`). Every hook registration returns a numeric hook ID that can be removed with `term.off(id)`.
 
+![Spatial VT Output Interception & Native Toast Trigger](images/lua-hooks-spatial.png)
+
 ## Lifecycle Hooks (`term.on.<event>`)
 
 ### Core Events (Lua Function or Shell Command String)

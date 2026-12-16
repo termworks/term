@@ -2,6 +2,8 @@
 
 `term` embeds a persistent Lua 5.4 VM (via `luna`) that remains alive for the entire lifetime of the terminal process. Your `~/.config/term/init.lua` is not merely a static config file parsed once at startup — it registers live proxies, watchers, timers, spatial VT hooks, interceptors, context rules, custom actions, and UI overlays that react to terminal state in real time.
 
+![Persistent Lua 5.4 Runtime & Live Proxy Architecture](images/lua-runtime-dashboard.png)
+
 ## Execution Lifecycle
 
 1. **Startup evaluation (`init.lua` + plugins)**:

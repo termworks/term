@@ -4,6 +4,8 @@ Every tool in the family (`oslo`, `hexe`, `term`, `magi`, `trek`, `knot`) speaks
 
 Any tool with an embedded Lua VM can load another tool's client library with `load(src)(transport)` and call its live verbs directly — no C bindings, no external JSON libraries, and no shelling out per call.
 
+![Unified Cross-Tool Lua Socket Bus](images/lua-cross-tool-ipc.png)
+
 ---
 
 ## 1. Architecture Overview

@@ -2,6 +2,8 @@
 
 `term` lets your terminal adapt automatically to what is running inside it — shrinking the grid by one column or adding top/bottom padding when inside a multiplexer, changing cursor shape for `oslo` vs `nvim`, swapping keybinding layers during SSH sessions, or dimming opacity on idle prompts.
 
+![Animated Reversible Context Rules Across Shell, Neovim & SSH](images/lua-rules-anim.webp)
+
 ## Context Rules (`term.rules.<name>`)
 
 Up to **64** declarative rules can be registered on `term.rules`. Rules are evaluated in ascending `priority` order whenever relevant state changes and on a **250 ms** background poll (which inspects foreground process, process tree, CWD, alt-screen state, user vars, and focus).

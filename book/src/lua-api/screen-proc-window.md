@@ -2,6 +2,8 @@
 
 Beyond watchers, hooks, and overlays, `term` exposes a full standard library to inspect the live terminal grid, query OS processes, control the Wayland window and OpenGL shaders, compute perceptual colors, and interact with the filesystem and subprocesses.
 
+![Live Screen, Process, Window & GPU Introspection](images/lua-screen-proc.png)
+
 ## Screen Inspection & Injection (`term.screen.*`)
 
 ### Reading Screen State

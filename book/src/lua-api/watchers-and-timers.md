@@ -2,6 +2,8 @@
 
 `term` provides event-driven watchers backed by Linux `inotify`, `signalfd`, async child pipes, and D-Bus, alongside high-resolution timers backed by a single `timerfd`. Because everything feeds into the native `poll()` loop, idle watchers consume zero CPU.
 
+![Animated Event-Driven Watchers & Timers Dashboard](images/lua-watchers-anim.webp)
+
 ## File & Format Watchers (`term.watch.*`)
 
 Up to **128** active watches can be registered simultaneously. File watchers watch the parent directory as well as the target inode so atomic editor writes (`write temp -> rename`, as used by `wal`, `lule`, Neovim, and `nix` activation) are tracked reliably without losing the watch.
