@@ -1,0 +1,359 @@
+// Direct Linux io_uring PTY batch reader with transparent poll() fallback.
+
+use std: pkg = {"std"};
+use usys: asm = {"uring_sys.asm"};
+
+con IORING_OFF_SQ_RING: int = 0;
+con IORING_OFF_CQ_RING: int = 134217728;
+con IORING_OFF_SQES: int = 268435456;
+con IORING_ENTER_GETEVENTS: int = 1;
+con IORING_FEAT_SINGLE_MMAP: int = 1;
+con URING_ENTRIES: int = 32;
+con URING_BATCH: int = 4;
+con URING_CHUNK_BYTES: int = 65536;
+con URING_LINK_BIT: int = 17179869184;
+
+typ[exp] IoUringPty: rec = {
+    active: bol,
+    ring_fd: int,
+    sq_ring_ptr: int,
+    sq_ring_sz: int,
+    cq_ring_ptr: int,
+    cq_ring_sz: int,
+    single_mmap: bol,
+    sqes_ptr: int,
+    sqes_sz: int,
+    sq_head_off: int,
+    sq_tail_off: int,
+    sq_mask: int,
+    sq_array_off: int,
+    cq_head_off: int,
+    cq_tail_off: int,
+    cq_mask: int,
+    cq_cqes_off: int,
+    buf0: vec[u8],
+    buf1: vec[u8],
+    buf2: vec[u8],
+    buf3: vec[u8],
+    bytes_drained: int,
+    sqes_submitted: int,
+    enters_called: int,
+};
+
+typ[exp] UringDrainResult: rec = {
+    data: vec[u8],
+    eof: bol,
+    sqes: int,
+    enters: int,
+};
+
+typ[exp] UringBatchResult: rec = {
+    len0: int,
+    len1: int,
+    len2: int,
+    len3: int,
+    total_bytes: int,
+    eof: bol,
+    more: bol,
+};
+
+fun read_u32_le(bs[bor]: vec[u8], off: int): int = {
+    if (off < 0 or off + 4 > .len(bs)) { return 0; } else {};
+    var b0: int = .widen(bs[off]);
+    var b1: int = .widen(bs[off + 1]);
+    var b2: int = .widen(bs[off + 2]);
+    var b3: int = .widen(bs[off + 3]);
+    return b0 + (b1 * 256) + (b2 * 65536) + (b3 * 16777216);
+};
+
+fun make_zero_buf(n: int): vec[u8] = {
+    var[mut] out: vec[u8] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        out.push(0);
+        i = i + 1;
+    };
+    return out;
+};
+
+fun[exp] disabled_uring_pty(): IoUringPty = {
+    return {
+        active = false,
+        ring_fd = 0 - 1,
+        sq_ring_ptr = 0,
+        sq_ring_sz = 0,
+        cq_ring_ptr = 0,
+        cq_ring_sz = 0,
+        single_mmap = false,
+        sqes_ptr = 0,
+        sqes_sz = 0,
+        sq_head_off = 0,
+        sq_tail_off = 0,
+        sq_mask = 0,
+        sq_array_off = 0,
+        cq_head_off = 0,
+        cq_tail_off = 0,
+        cq_mask = 0,
+        cq_cqes_off = 0,
+        buf0 = {},
+        buf1 = {},
+        buf2 = {},
+        buf3 = {},
+        bytes_drained = 0,
+        sqes_submitted = 0,
+        enters_called = 0,
+    };
+};
+
+// Opens a Linux io_uring instance via direct syscalls; returns active=false when blocked/unsupported.
+pro[exp] open_uring_pty(): IoUringPty = {
+    var[mut] params: vec[u8] = make_zero_buf(120);
+    var rfd: int = usys::uring_sys_setup(URING_ENTRIES, [mut, bor]params);
+    if (rfd < 0) {
+        return disabled_uring_pty();
+    } else {};
+
+    var sq_entries: int = read_u32_le([bor]params, 0);
+    var cq_entries: int = read_u32_le([bor]params, 4);
+    var features: int = read_u32_le([bor]params, 20);
+    var sq_head_off: int = read_u32_le([bor]params, 40);
+    var sq_tail_off: int = read_u32_le([bor]params, 44);
+    var sq_mask_off: int = read_u32_le([bor]params, 48);
+    var sq_array_off: int = read_u32_le([bor]params, 64);
+    var cq_head_off: int = read_u32_le([bor]params, 80);
+    var cq_tail_off: int = read_u32_le([bor]params, 84);
+    var cq_mask_off: int = read_u32_le([bor]params, 88);
+    var cq_cqes_off: int = read_u32_le([bor]params, 100);
+
+    var single: bol = .bit_and(features, IORING_FEAT_SINGLE_MMAP) != 0;
+    var[mut] sq_sz: int = sq_array_off + (sq_entries * 4);
+    var cq_sz: int = cq_cqes_off + (cq_entries * 16);
+    if (single and cq_sz > sq_sz) { sq_sz = cq_sz; } else {};
+    var sqes_sz: int = sq_entries * 64;
+
+    var sq_ptr: int = usys::uring_sys_mmap(rfd, sq_sz, IORING_OFF_SQ_RING);
+    if (sq_ptr < 0 and sq_ptr >= (0 - 4096)) {
+        var _c0: int = usys::uring_sys_close(rfd);
+        return disabled_uring_pty();
+    } else {};
+
+    var[mut] cq_ptr: int = sq_ptr;
+    if (not single) {
+        cq_ptr = usys::uring_sys_mmap(rfd, cq_sz, IORING_OFF_CQ_RING);
+        if (cq_ptr < 0 and cq_ptr >= (0 - 4096)) {
+            var _u0: int = usys::uring_sys_munmap(sq_ptr, sq_sz);
+            var _c1: int = usys::uring_sys_close(rfd);
+            return disabled_uring_pty();
+        } else {};
+    } else {};
+
+    var sqes_ptr: int = usys::uring_sys_mmap(rfd, sqes_sz, IORING_OFF_SQES);
+    if (sqes_ptr < 0 and sqes_ptr >= (0 - 4096)) {
+        if (not single) { var _u1: int = usys::uring_sys_munmap(cq_ptr, cq_sz); } else {};
+        var _u2: int = usys::uring_sys_munmap(sq_ptr, sq_sz);
+        var _c2: int = usys::uring_sys_close(rfd);
+        return disabled_uring_pty();
+    } else {};
+
+    var sq_mask: int = usys::uring_load_u32(sq_ptr, sq_mask_off);
+    var cq_mask: int = usys::uring_load_u32(cq_ptr, cq_mask_off);
+    return {
+        active = true,
+        ring_fd = rfd,
+        sq_ring_ptr = sq_ptr,
+        sq_ring_sz = sq_sz,
+        cq_ring_ptr = cq_ptr,
+        cq_ring_sz = cq_sz,
+        single_mmap = single,
+        sqes_ptr = sqes_ptr,
+        sqes_sz = sqes_sz,
+        sq_head_off = sq_head_off,
+        sq_tail_off = sq_tail_off,
+        sq_mask = sq_mask,
+        sq_array_off = sq_array_off,
+        cq_head_off = cq_head_off,
+        cq_tail_off = cq_tail_off,
+        cq_mask = cq_mask,
+        cq_cqes_off = cq_cqes_off,
+        buf0 = make_zero_buf(URING_CHUNK_BYTES),
+        buf1 = make_zero_buf(URING_CHUNK_BYTES),
+        buf2 = make_zero_buf(URING_CHUNK_BYTES),
+        buf3 = make_zero_buf(URING_CHUNK_BYTES),
+        bytes_drained = 0,
+        sqes_submitted = 0,
+        enters_called = 0,
+    };
+};
+
+fun[exp] (IoUringPty[bor])backend_name(): str = {
+    if (self.active) { return "io_uring"; } else {};
+    return "poll";
+};
+
+pro[exp] (IoUringPty[mut, bor])close(): non = {
+    if (not self.active) { return; } else {};
+    if (self.sqes_ptr != 0) { var _u0: int = usys::uring_sys_munmap(self.sqes_ptr, self.sqes_sz); } else {};
+    if (not self.single_mmap and self.cq_ring_ptr != 0) { var _u1: int = usys::uring_sys_munmap(self.cq_ring_ptr, self.cq_ring_sz); } else {};
+    if (self.sq_ring_ptr != 0) { var _u2: int = usys::uring_sys_munmap(self.sq_ring_ptr, self.sq_ring_sz); } else {};
+    if (self.ring_fd >= 0) { var _c: int = usys::uring_sys_close(self.ring_fd); } else {};
+    self.active = false;
+    self.ring_fd = 0 - 1;
+    self.sq_ring_ptr = 0;
+    self.cq_ring_ptr = 0;
+    self.sqes_ptr = 0;
+    return;
+};
+
+pro append_prefix_u8(dst[mut, bor]: vec[u8], src[bor]: vec[u8], n: int): non = {
+    var lim: int = .min(n, .len(src));
+    var[mut] i: int = 0;
+    loop (i < lim) {
+        dst.push(src[i]);
+        i = i + 1;
+    };
+    return;
+};
+
+// Submits up to 4 ordered IOSQE_IO_LINK read SQEs per io_uring_enter syscall.
+pro[exp] (IoUringPty[mut, bor])drain_fd(raw_fd: int, max_bytes: int, max_ms: int): UringDrainResult = {
+    var[mut] out: vec[u8] = {};
+    var[mut] eof: bol = false;
+    var[mut] tot_sqes: int = 0;
+    var[mut] tot_enters: int = 0;
+    if (not self.active or raw_fd < 0) {
+        return { data = [mov]out, eof = false, sqes = 0, enters = 0 };
+    } else {};
+    var t0_ms: int = std::time::now_ms();
+    var[mut] cqe_pair: vec[int] = { 0, 0 };
+    var[mut] rounds: int = 0;
+    loop (.len(out) < max_bytes and rounds < 16) {
+        if (rounds > 0 and max_ms > 0 and (std::time::now_ms() - t0_ms) >= max_ms) { break; } else {};
+        var sq_tail: int = usys::uring_load_u32(self.sq_ring_ptr, self.sq_tail_off);
+        var s0: int = .bit_and(sq_tail, self.sq_mask);
+        var s1: int = .bit_and(sq_tail + 1, self.sq_mask);
+        var s2: int = .bit_and(sq_tail + 2, self.sq_mask);
+        var s3: int = .bit_and(sq_tail + 3, self.sq_mask);
+        var linked_len: int = URING_CHUNK_BYTES + URING_LINK_BIT;
+        var sqes_p: int = self.sqes_ptr;
+        var _p0: int = usys::uring_prep_read_sqe(sqes_p, s0, raw_fd, [mut, bor]self.buf0, linked_len, 0);
+        var _p1: int = usys::uring_prep_read_sqe(sqes_p, s1, raw_fd, [mut, bor]self.buf1, linked_len, 1);
+        var _p2: int = usys::uring_prep_read_sqe(sqes_p, s2, raw_fd, [mut, bor]self.buf2, linked_len, 2);
+        var _p3: int = usys::uring_prep_read_sqe(sqes_p, s3, raw_fd, [mut, bor]self.buf3, URING_CHUNK_BYTES, 3);
+        var _a0: int = usys::uring_store_u32(self.sq_ring_ptr, self.sq_array_off + (s0 * 4), s0);
+        var _a1: int = usys::uring_store_u32(self.sq_ring_ptr, self.sq_array_off + (s1 * 4), s1);
+        var _a2: int = usys::uring_store_u32(self.sq_ring_ptr, self.sq_array_off + (s2 * 4), s2);
+        var _a3: int = usys::uring_store_u32(self.sq_ring_ptr, self.sq_array_off + (s3 * 4), s3);
+        var _st: int = usys::uring_store_u32(self.sq_ring_ptr, self.sq_tail_off, sq_tail + URING_BATCH);
+
+        var sub: int = usys::uring_sys_enter(self.ring_fd, URING_BATCH, URING_BATCH, IORING_ENTER_GETEVENTS);
+        tot_sqes = tot_sqes + URING_BATCH;
+        tot_enters = tot_enters + 1;
+        self.sqes_submitted = self.sqes_submitted + URING_BATCH;
+        self.enters_called = self.enters_called + 1;
+        if (sub < 0) {
+            break;
+        } else {};
+
+        var[mut] cq_head: int = usys::uring_load_u32(self.cq_ring_ptr, self.cq_head_off);
+        var cq_tail: int = usys::uring_load_u32(self.cq_ring_ptr, self.cq_tail_off);
+        var cqes_base: int = self.cq_ring_ptr + self.cq_cqes_off;
+        var[mut] got_any_full: bol = false;
+        var[mut] hit_eagain: bol = false;
+        var[mut] batch_bytes: int = 0;
+        loop (cq_head != cq_tail) {
+            var ci: int = .bit_and(cq_head, self.cq_mask);
+            var _rc: int = usys::uring_read_cqe(cqes_base, ci, [mut, bor]cqe_pair);
+            var ud: int = cqe_pair[0];
+            var res: int = cqe_pair[1];
+            cq_head = cq_head + 1;
+            if (res > 0) {
+                batch_bytes = batch_bytes + res;
+                if (ud == 0) { append_prefix_u8([mut, bor]out, [bor]self.buf0, res); } else {};
+                if (ud == 1) { append_prefix_u8([mut, bor]out, [bor]self.buf1, res); } else {};
+                if (ud == 2) { append_prefix_u8([mut, bor]out, [bor]self.buf2, res); } else {};
+                if (ud == 3) { append_prefix_u8([mut, bor]out, [bor]self.buf3, res); } else {};
+                if (ud == 3 and res > 0) { got_any_full = true; } else {};
+            } else if (res == 0) {
+                eof = true;
+                hit_eagain = true;
+            } else if (res == (0 - 11) or res == (0 - 4) or res == (0 - 125)) {
+                hit_eagain = true;
+            } else {
+                eof = true;
+                hit_eagain = true;
+            };
+        };
+        var _ch: int = usys::uring_store_u32(self.cq_ring_ptr, self.cq_head_off, cq_head);
+        self.bytes_drained = self.bytes_drained + batch_bytes;
+        rounds = rounds + 1;
+        if (hit_eagain or eof or not got_any_full) { break; } else {};
+    };
+    return { data = [mov]out, eof = eof, sqes = tot_sqes, enters = tot_enters };
+};
+
+// Submits 4 ordered IOSQE_IO_LINK read SQEs directly into buf0..buf3 with zero copy.
+pro[exp] (IoUringPty[mut, bor])submit_reap_batch(raw_fd: int): UringBatchResult = {
+    if (not self.active or raw_fd < 0) {
+        return { len0 = 0, len1 = 0, len2 = 0, len3 = 0, total_bytes = 0, eof = false, more = false };
+    } else {};
+    var sq_tail: int = usys::uring_load_u32(self.sq_ring_ptr, self.sq_tail_off);
+    var s0: int = .bit_and(sq_tail, self.sq_mask);
+    var s1: int = .bit_and(sq_tail + 1, self.sq_mask);
+    var s2: int = .bit_and(sq_tail + 2, self.sq_mask);
+    var s3: int = .bit_and(sq_tail + 3, self.sq_mask);
+    var linked_len: int = URING_CHUNK_BYTES + URING_LINK_BIT;
+    var sqes_p: int = self.sqes_ptr;
+    var _p0: int = usys::uring_prep_read_sqe(sqes_p, s0, raw_fd, [mut, bor]self.buf0, linked_len, 0);
+    var _p1: int = usys::uring_prep_read_sqe(sqes_p, s1, raw_fd, [mut, bor]self.buf1, linked_len, 1);
+    var _p2: int = usys::uring_prep_read_sqe(sqes_p, s2, raw_fd, [mut, bor]self.buf2, linked_len, 2);
+    var _p3: int = usys::uring_prep_read_sqe(sqes_p, s3, raw_fd, [mut, bor]self.buf3, URING_CHUNK_BYTES, 3);
+    var _a0: int = usys::uring_store_u32(self.sq_ring_ptr, self.sq_array_off + (s0 * 4), s0);
+    var _a1: int = usys::uring_store_u32(self.sq_ring_ptr, self.sq_array_off + (s1 * 4), s1);
+    var _a2: int = usys::uring_store_u32(self.sq_ring_ptr, self.sq_array_off + (s2 * 4), s2);
+    var _a3: int = usys::uring_store_u32(self.sq_ring_ptr, self.sq_array_off + (s3 * 4), s3);
+    var _st: int = usys::uring_store_u32(self.sq_ring_ptr, self.sq_tail_off, sq_tail + URING_BATCH);
+
+    var sub: int = usys::uring_sys_enter(self.ring_fd, URING_BATCH, URING_BATCH, IORING_ENTER_GETEVENTS);
+    self.sqes_submitted = self.sqes_submitted + URING_BATCH;
+    self.enters_called = self.enters_called + 1;
+    if (sub < 0) {
+        return { len0 = 0, len1 = 0, len2 = 0, len3 = 0, total_bytes = 0, eof = false, more = false };
+    } else {};
+
+    var[mut] l0: int = 0;
+    var[mut] l1: int = 0;
+    var[mut] l2: int = 0;
+    var[mut] l3: int = 0;
+    var[mut] eof: bol = false;
+    var[mut] hit_eagain: bol = false;
+    var[mut] cqe_pair: vec[int] = { 0, 0 };
+    var[mut] cq_head: int = usys::uring_load_u32(self.cq_ring_ptr, self.cq_head_off);
+    var cq_tail: int = usys::uring_load_u32(self.cq_ring_ptr, self.cq_tail_off);
+    var cqes_base: int = self.cq_ring_ptr + self.cq_cqes_off;
+    loop (cq_head != cq_tail) {
+        var ci: int = .bit_and(cq_head, self.cq_mask);
+        var _rc: int = usys::uring_read_cqe(cqes_base, ci, [mut, bor]cqe_pair);
+        var ud: int = cqe_pair[0];
+        var res: int = cqe_pair[1];
+        cq_head = cq_head + 1;
+        if (res > 0) {
+            if (ud == 0) { l0 = res; } else {};
+            if (ud == 1) { l1 = res; } else {};
+            if (ud == 2) { l2 = res; } else {};
+            if (ud == 3) { l3 = res; } else {};
+        } else if (res == 0) {
+            eof = true;
+            hit_eagain = true;
+        } else if (res == (0 - 11) or res == (0 - 4) or res == (0 - 125)) {
+            hit_eagain = true;
+        } else {
+            eof = true;
+            hit_eagain = true;
+        };
+    };
+    var _ch: int = usys::uring_store_u32(self.cq_ring_ptr, self.cq_head_off, cq_head);
+    var tot: int = l0 + l1 + l2 + l3;
+    self.bytes_drained = self.bytes_drained + tot;
+    var more: bol = (not eof) and (not hit_eagain) and l3 > 0;
+    return { len0 = l0, len1 = l1, len2 = l2, len3 = l3, total_bytes = tot, eof = eof, more = more };
+};

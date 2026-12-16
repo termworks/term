@@ -107,6 +107,22 @@ Each sealed page carries a 256-byte (2,048-bit) case-insensitive trigram Bloom f
 
 ![After: live GPU Instant Replay recovering wiped alt-screen diagnostic TUI](images/instant-replay-after.png)
 
+## Direct Linux `io_uring` PTY Reactor & Flood Coalescing
+
+`src/platform/iouring/` (`uring_sys.asm`, `lib.fol`) invokes Linux `io_uring_setup` (425) and `io_uring_enter` (426) via direct x86_64 syscalls with **zero `liburing` runtime dependency**, falling back transparently to `poll()` when `io_uring` is unavailable or blocked by seccomp:
+
+- **Zero-copy 4×64 KiB `IOSQE_IO_LINK` batches**: submits 4 strictly-ordered `IORING_OP_READ` SQEs per `io_uring_enter` syscall into pinned buffers and feeds them directly into `Screen::feed_u8_n` (`vt_simd.asm`) with zero extra allocation or memcpy.
+- **Dirty-Row `RenderStatePair` Double-Buffering (`src/core/screen/render_state.fol`)**: captures dirty-row bitmasks and cursor metadata into alternating front/back snapshot slots (`snapshot_gen`) prior to GPU submission.
+- **Keyboard-Priority Adaptive Flood Coalescing (`PtyFloodState`)**: services `wl_keyboard` / `wl_pointer` events ahead of PTY drains, polls the Wayland socket non-blockingly every 8 batches to preempt floods immediately on input, and coalesces redundant intermediate repaints within one refresh interval (`flood_coalesced_frames`, `kbd_preempts`, `io_backend`, `io_sqes`, `io_enters` exposed in `term @ ls`).
+
+**Before (synchronous `poll()` read loop without `io_uring` or mid-flood paint coalescing):**
+
+![Before: poll() PTY read loop](images/iouring-pty-before.png)
+
+**After (direct Linux `io_uring` 4×64 KiB batches, 124 coalesced mid-flood frames, and keyboard-priority preemption):**
+
+![After: io_uring PTY reactor and flood coalescing](images/iouring-pty-after.png)
+
 ## Language & Dependencies
 
 `term` is written in **FOL** (`build.fol`) with `fol_model = "memo"`. Its sole external FOL package dependency is **`luna`** (`https://github.com/fol-libs/luna`), providing the embedded Lua 5.4 VM. All C library interop is declared cleanly in `binds.fol` using `pkg-config`.

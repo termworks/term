@@ -409,5 +409,61 @@ pro run_v090_engine_tests(): int = {
         and gfb.fallback_switches == 1 and gfb.recover_switches == 1 and gfb.total_stalls == 3
     );
 
+    var[mut] snap_scr: grid::Screen = grid::new_screen(80, 24, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    snap_scr.clear_dirty();
+    snap_scr.mark_row(5);
+    snap_scr.mark_row(7);
+    var[mut] rsp: grid::RenderStatePair = grid::new_render_state_pair();
+    var g1: int = rsp.publish_from_screen([bor]snap_scr);
+    var f1_idx: int = rsp.front_idx;
+    var f1_min: int = rsp.front_dirty_min();
+    var f1_max: int = rsp.front_dirty_max();
+    var g2: int = rsp.publish_from_screen([bor]snap_scr);
+    bad = bad + expect_true(
+        "RenderStatePair double-buffers dirty-row snapshots and toggles front/back slots atomically",
+        g1 == 1 and g2 == 2 and f1_idx == 1 and rsp.front_idx == 0 and f1_min == 5 and f1_max == 7 and rsp.swaps == 2
+    );
+
+    var[mut] pf: grid::PtyFloodState = grid::new_pty_flood_state();
+    pf.on_paint_done(1000);
+    pf.on_pty_bytes(200000, 1004);
+    var coal1: bol = pf.should_coalesce_paint(1005, 16666666, false);
+    pf.on_keyboard_input(1006);
+    var coal_after_kbd: bol = pf.should_coalesce_paint(1007, 16666666, false);
+    var coal_after_frame: bol = pf.should_coalesce_paint(1060, 16666666, false);
+    bad = bad + expect_true(
+        "PtyFloodState coalesces mid-flood paints within refresh window and preempts immediately on keyboard input",
+        pf.flood_active and coal1 and (not coal_after_kbd) and (not coal_after_frame)
+        and pf.coalesced_frames == 1 and pf.kbd_preempts == 1
+    );
+
+    var[mut] ur: piouring::IoUringPty = piouring::open_uring_pty();
+    var[mut] ur_ok: bol = true;
+    if (ur.active) {
+        var pfds: vec[int] = std::term::pty_open(80, 24, 800, 480);
+        if (.len(pfds) >= 2 and pfds[0] >= 0 and pfds[1] >= 0) {
+            var _nb: int = std::unix::set_nonblock(pfds[0], true);
+            var msg: vec[u8] = .str_bytes("IO_URING_PTY_TEST_PAYLOAD\n");
+            var _wn: int = std::unix::write(pfds[1], msg);
+            var br: piouring::UringBatchResult = ur.submit_reap_batch(rawfd::raw_fd(pfds[0]));
+            var[mut] got_scr: grid::Screen = grid::new_screen(80, 24, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+            if (br.len0 > 0) { got_scr.feed_u8_n([bor]ur.buf0, br.len0); } else {};
+            if (br.len1 > 0) { got_scr.feed_u8_n([bor]ur.buf1, br.len1); } else {};
+            var row0_t: str = got_scr.row_plain_text(0);
+            ur_ok = br.total_bytes >= 26 and std::strn::contains(row0_t, "IO_URING_PTY_TEST_PAYLOAD") and ur.enters_called >= 1;
+            var _c0: int = std::unix::close(pfds[0]);
+            var _c1: int = std::unix::close(pfds[1]);
+        } else {
+            ur_ok = false;
+        };
+        ur.close();
+    } else {
+        ur_ok = ur.backend_name() == "poll";
+    };
+    bad = bad + expect_true(
+        "Direct Linux io_uring PTY batch reader drains non-blocking PTY cleanly or falls back to poll",
+        ur_ok
+    );
+
     return bad;
 };

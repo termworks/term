@@ -1,0 +1,182 @@
+// Dirty-row RenderState double-buffer and keyboard-priority PTY flood coalescer.
+
+typ[exp] RenderSnapshot: rec = {
+    gen: int,
+    rows: int,
+    cols: int,
+    cur_col: int,
+    cur_row: int,
+    view_offset: int,
+    all_dirty: bol,
+    dirty_min_row: int,
+    dirty_max_row: int,
+    dirty_mask: vec[int],
+};
+
+typ[exp] RenderStatePair: rec = {
+    front_idx: int,
+    gen: int,
+    slot0: RenderSnapshot,
+    slot1: RenderSnapshot,
+    swaps: int,
+};
+
+fun empty_snapshot(): RenderSnapshot = {
+    return {
+        gen = 0,
+        rows = 0,
+        cols = 0,
+        cur_col = 0,
+        cur_row = 0,
+        view_offset = 0,
+        all_dirty = false,
+        dirty_min_row = 0 - 1,
+        dirty_max_row = 0 - 1,
+        dirty_mask = {},
+    };
+};
+
+fun[exp] new_render_state_pair(): RenderStatePair = {
+    return {
+        front_idx = 0,
+        gen = 0,
+        slot0 = empty_snapshot(),
+        slot1 = empty_snapshot(),
+        swaps = 0,
+    };
+};
+
+// Captures dirty-row metadata into the back slot and atomically swaps front/back.
+pro[exp] (RenderStatePair[mut, bor])publish_from_screen(scr[bor]: Screen): int = {
+    var next_gen: int = self.gen + 1;
+    var r: int = scr.rows;
+    var dr: vec[int] = scr.dirty_row_range();
+    var[mut] dmin: int = 0 - 1;
+    var[mut] dmax: int = 0 - 1;
+    if (.len(dr) >= 2) {
+        dmin = dr[0];
+        dmax = dr[1];
+    } else {};
+    var[mut] words: vec[int] = {};
+    var nwords: int = (r + 63) / 64;
+    var[mut] wi: int = 0;
+    loop (wi < nwords) {
+        words.push(0);
+        wi = wi + 1;
+    };
+    if (not scr.all_dirty and dmin >= 0 and dmax >= dmin) {
+        var[mut] ri: int = dmin;
+        var lim: int = .min(.min(r, .len(scr.dirty)) - 1, dmax);
+        loop (ri <= lim) {
+            if (scr.dirty[ri] != 0) {
+                var widx: int = ri / 64;
+                var bit: int = 1;
+                var bsh: int = ri % 64;
+                var[mut] sh: int = 0;
+                var[mut] m: int = bit;
+                loop (sh < bsh) { m = m * 2; sh = sh + 1; };
+                words[widx] = .bit_or(words[widx], m);
+            } else {};
+            ri = ri + 1;
+        };
+    } else {};
+    var snap: RenderSnapshot = {
+        gen = next_gen,
+        rows = r,
+        cols = scr.cols,
+        cur_col = scr.cur_col,
+        cur_row = scr.cur_row,
+        view_offset = scr.view_offset,
+        all_dirty = scr.all_dirty,
+        dirty_min_row = dmin,
+        dirty_max_row = dmax,
+        dirty_mask = [mov]words,
+    };
+    if (self.front_idx == 0) {
+        self.slot1 = [mov]snap;
+        self.front_idx = 1;
+    } else {
+        self.slot0 = [mov]snap;
+        self.front_idx = 0;
+    };
+    self.gen = next_gen;
+    self.swaps = self.swaps + 1;
+    return next_gen;
+};
+
+fun[exp] (RenderStatePair[bor])front_dirty_min(): int = {
+    if (self.front_idx == 1) { return self.slot1.dirty_min_row; } else {};
+    return self.slot0.dirty_min_row;
+};
+
+fun[exp] (RenderStatePair[bor])front_dirty_max(): int = {
+    if (self.front_idx == 1) { return self.slot1.dirty_max_row; } else {};
+    return self.slot0.dirty_max_row;
+};
+
+typ[exp] PtyFloodState: rec = {
+    flood_active: bol,
+    burst_bytes: int,
+    total_bytes: int,
+    last_paint_ms: int,
+    last_kbd_ms: int,
+    coalesced_frames: int,
+    kbd_preempts: int,
+    drain_slices: int,
+};
+
+fun[exp] new_pty_flood_state(): PtyFloodState = {
+    return {
+        flood_active = false,
+        burst_bytes = 0,
+        total_bytes = 0,
+        last_paint_ms = 0,
+        last_kbd_ms = 0,
+        coalesced_frames = 0,
+        kbd_preempts = 0,
+        drain_slices = 0,
+    };
+};
+
+// Records bytes drained from the PTY in one turn; enters flood mode above 128 KiB/turn.
+pro[exp] (PtyFloodState[mut, bor])on_pty_bytes(nbytes: int, now_ms: int): non = {
+    if (nbytes <= 0) { return; } else {};
+    self.total_bytes = self.total_bytes + nbytes;
+    self.burst_bytes = self.burst_bytes + nbytes;
+    self.drain_slices = self.drain_slices + 1;
+    if (nbytes >= 131072 or self.burst_bytes >= 262144) {
+        self.flood_active = true;
+    } else {};
+    return;
+};
+
+// Signals high-priority interactive keyboard/mouse input to preempt flood coalescing immediately.
+pro[exp] (PtyFloodState[mut, bor])on_keyboard_input(now_ms: int): non = {
+    self.last_kbd_ms = now_ms;
+    if (self.flood_active) {
+        self.kbd_preempts = self.kbd_preempts + 1;
+    } else {};
+    return;
+};
+
+// Returns true when an intermediate paint during sustained PTY flood should be coalesced.
+pro[exp] (PtyFloodState[mut, bor])should_coalesce_paint(now_ms: int, refresh_ns: int, has_urgent: bol): bol = {
+    if (has_urgent) { return false; } else {};
+    if (self.last_kbd_ms > 0 and (now_ms - self.last_kbd_ms) < 50) {
+        return false;
+    } else {};
+    if (not self.flood_active) { return false; } else {};
+    var frame_ms: int = .max(8, .min(33, refresh_ns / 1000000));
+    if (self.last_paint_ms > 0 and (now_ms - self.last_paint_ms) < frame_ms) {
+        self.coalesced_frames = self.coalesced_frames + 1;
+        return true;
+    } else {};
+    return false;
+};
+
+pro[exp] (PtyFloodState[mut, bor])on_paint_done(now_ms: int): non = {
+    self.last_paint_ms = now_ms;
+    self.burst_bytes = 0;
+    self.flood_active = false;
+    return;
+};
