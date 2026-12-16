@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.9.2] - 2026-12-16
+
+### <!-- 0 -->⛰️  Features
+
+- Add F12 terminal info overlay
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Snap analytical sprites to int pixels
+- Prevent io_uring and syncobj hangs
+
 ## [0.9.1] - 2026-12-16
 
 ### <!-- 1 -->🐛 Bug Fixes
@@ -13,6 +24,10 @@
 - Add Lua API showcases and animations
 - Add configuration showcases and demos
 - Add intro and getting-started demos
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.9.1
 
 ## [0.9.0] - 2026-12-16
 
