@@ -1,0 +1,616 @@
+// Rio Glyph Protocol runtime vector & COLRv1 APC streaming (APC Gg=...;<payload> ST).
+
+con[exp] MAX_CUSTOM_GLYPHS: int = 512;
+con[exp] GLYPH_FMT_SVG: int = 1;
+con[exp] GLYPH_FMT_GLYF: int = 2;
+con[exp] GLYPH_FMT_COLRV1: int = 3;
+
+typ[exp] CustomColorLayer: rec = {
+    rgb: int,
+    outline: slug::SlugOutline,
+};
+
+typ[exp] CustomGlyphEntry: rec = {
+    cp: int,
+    fmt: int,
+    cells: int,
+    outline: slug::SlugOutline,
+    layers: vec[CustomColorLayer],
+};
+
+typ[exp] GlyphProtoStore: rec = {
+    gen: int,
+    entries: vec[CustomGlyphEntry],
+};
+
+fun[exp] new_glyph_proto_store(): GlyphProtoStore = {
+    return { gen = 0, entries = {} };
+};
+
+fun[exp] is_valid_glyph_pua(cp: int): bol = {
+    if (cp >= 0xE000 and cp <= 0xF8FF) { return true; } else {};
+    if (cp >= 0xF0000 and cp <= 0xFFFFD) { return true; } else {};
+    if (cp >= 0x100000 and cp <= 0x10FFFD) { return true; } else {};
+    return false;
+};
+
+fun gp_u8i(b: u8): int = { return .widen(b); };
+
+fun gp_is_digit(b: int): bol = { return b >= 48 and b <= 57; };
+
+fun gp_hex_val(b: int): int = {
+    if (b >= 48 and b <= 57) { return b - 48; } else {};
+    if (b >= 65 and b <= 70) { return 10 + (b - 65); } else {};
+    if (b >= 97 and b <= 102) { return 10 + (b - 97); } else {};
+    return 0 - 1;
+};
+
+fun gp_parse_int(s: str, def_v: int): int = {
+    var bs: vec[u8] = .str_bytes(std::strn::trim(s));
+    var n: int = .len(bs);
+    if (n == 0) { return def_v; } else {};
+    var[mut] i: int = 0;
+    var[mut] neg: bol = false;
+    if (gp_u8i(bs[0]) == 45) { neg = true; i = 1; } else {};
+    if (i + 2 <= n and gp_u8i(bs[i]) == 48 and (gp_u8i(bs[i + 1]) == 120 or gp_u8i(bs[i + 1]) == 88)) {
+        i = i + 2;
+        var[mut] acc: int = 0;
+        var[mut] any: bol = false;
+        loop (i < n) {
+            var hv: int = gp_hex_val(gp_u8i(bs[i]));
+            if (hv < 0) { break; } else {};
+            acc = acc * 16 + hv;
+            any = true;
+            i = i + 1;
+        };
+        if (not any) { return def_v; } else {};
+        if (neg) { return 0 - acc; } else {};
+        return acc;
+    } else {};
+    var[mut] acc: int = 0;
+    var[mut] any: bol = false;
+    loop (i < n) {
+        var b: int = .widen(bs[i]);
+        if (not gp_is_digit(b)) { break; } else {};
+        acc = acc * 10 + (b - 48);
+        any = true;
+        i = i + 1;
+    };
+    if (not any) { return def_v; } else {};
+    if (neg) { return 0 - acc; } else {};
+    return acc;
+};
+
+fun gp_parse_hex_rgb(s: str): int = {
+    var bs: vec[u8] = .str_bytes(std::strn::trim(s));
+    var n: int = .len(bs);
+    var[mut] i: int = 0;
+    if (n > 0 and gp_u8i(bs[0]) == 35) { i = 1; } else {};
+    if (n - i < 6) { return 0xffffff; } else {};
+    var[mut] acc: int = 0;
+    var[mut] k: int = 0;
+    loop (k < 6) {
+        var hv: int = gp_hex_val(gp_u8i(bs[i + k]));
+        if (hv < 0) { return 0xffffff; } else {};
+        acc = acc * 16 + hv;
+        k = k + 1;
+    };
+    return acc;
+};
+
+fun gp_b64_val(b: int): int = {
+    if (b >= 65 and b <= 90) { return b - 65; } else {};
+    if (b >= 97 and b <= 122) { return 26 + (b - 97); } else {};
+    if (b >= 48 and b <= 57) { return 52 + (b - 48); } else {};
+    if (b == 43 or b == 45) { return 62; } else {};
+    if (b == 47 or b == 95) { return 63; } else {};
+    return 0 - 1;
+};
+
+fun gp_decode_b64(s: str): vec[u8] = {
+    var bs: vec[u8] = .str_bytes(s);
+    var n: int = .len(bs);
+    var[mut] out: vec[u8] = {};
+    var[mut] acc: int = 0;
+    var[mut] bits: int = 0;
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var b: int = .widen(bs[i]);
+        if (b == 61) { break; } else {};
+        var v: int = gp_b64_val(b);
+        if (v >= 0) {
+            acc = .bit_or(.shl(acc, 6), v);
+            bits = bits + 6;
+            if (bits >= 8) {
+                bits = bits - 8;
+                out.push(.narrow(.bit_and(.shr(acc, bits), 255)) || 0);
+            } else {};
+        } else {};
+        i = i + 1;
+    };
+    return out;
+};
+
+fun gp_skip_ws(bs[bor]: vec[u8], pos: int): int = {
+    var n: int = .len(bs);
+    var[mut] i: int = pos;
+    loop (i < n) {
+        var b: int = .widen(bs[i]);
+        if (b == 32 or b == 9 or b == 10 or b == 13 or b == 44) { i = i + 1; } else { break; };
+    };
+    return i;
+};
+
+typ SvgNumRes: rec = {
+    ok: bol,
+    val: flt,
+    next: int,
+};
+
+fun gp_parse_num(bs[bor]: vec[u8], pos: int): SvgNumRes = {
+    var n: int = .len(bs);
+    var[mut] i: int = gp_skip_ws(bs, pos);
+    if (i >= n) { return { ok = false, val = 0.0, next = i }; } else {};
+    var[mut] neg: bol = false;
+    var b0: int = .widen(bs[i]);
+    if (b0 == 45) { neg = true; i = i + 1; } else if (b0 == 43) { i = i + 1; } else {};
+    var[mut] whole: flt = 0.0;
+    var[mut] frac: flt = 0.0;
+    var[mut] fdiv: flt = 1.0;
+    var[mut] any: bol = false;
+    loop (i < n and gp_is_digit(gp_u8i(bs[i]))) {
+        whole = whole * 10.0 + .int_to_flt(gp_u8i(bs[i]) - 48);
+        any = true;
+        i = i + 1;
+    };
+    if (i < n and gp_u8i(bs[i]) == 46) {
+        i = i + 1;
+        loop (i < n and gp_is_digit(gp_u8i(bs[i]))) {
+            fdiv = fdiv * 10.0;
+            frac = frac + (.int_to_flt(gp_u8i(bs[i]) - 48) / fdiv);
+            any = true;
+            i = i + 1;
+        };
+    } else {};
+    if (not any) { return { ok = false, val = 0.0, next = pos }; } else {};
+    var[mut] v: flt = whole + frac;
+    if (neg) { v = 0.0 - v; } else {};
+    return { ok = true, val = v, next = i };
+};
+
+// Parses SVG path d-string (M/m/L/l/H/h/V/v/Q/q/C/c/Z/z) into a SlugOutline in font units.
+pro[exp] parse_svg_path_to_slug(path_d: str, upem: flt, advance: flt): slug::SlugOutline = {
+    var bs: vec[u8] = .str_bytes(path_d);
+    var n: int = .len(bs);
+    var[mut] curves: vec[slug::QuadCurve] = {};
+    var[mut] cx: flt = 0.0;
+    var[mut] cy: flt = 0.0;
+    var[mut] sx: flt = 0.0;
+    var[mut] sy: flt = 0.0;
+    var[mut] cmd: int = 0;
+    var[mut] i: int = 0;
+    loop (i < n) {
+        i = gp_skip_ws([bor]bs, i);
+        if (i >= n) { break; } else {};
+        var b: int = .widen(bs[i]);
+        if ((b >= 65 and b <= 90) or (b >= 97 and b <= 122)) {
+            cmd = b;
+            i = i + 1;
+            if (cmd == 90 or cmd == 122) {
+                var dx: flt = sx - cx;
+                var dy: flt = sy - cy;
+                if (dx * dx + dy * dy > 0.0001) {
+                    curves.push({ x0 = cx, y0 = cy, cx = (cx + sx) * 0.5, cy = (cy + sy) * 0.5, x1 = sx, y1 = sy });
+                } else {};
+                cx = sx;
+                cy = sy;
+                cmd = 0;
+            } else {};
+        } else if (cmd == 0) {
+            i = i + 1;
+        } else if (cmd == 77 or cmd == 109) {
+            var rx: SvgNumRes = gp_parse_num([bor]bs, i);
+            var ry: SvgNumRes = gp_parse_num([bor]bs, rx.next);
+            if (not rx.ok or not ry.ok) { break; } else {};
+            i = ry.next;
+            if (cmd == 109) { cx = cx + rx.val; cy = cy + ry.val; } else { cx = rx.val; cy = ry.val; };
+            sx = cx;
+            sy = cy;
+            if (cmd == 77) { cmd = 76; } else { cmd = 108; };
+        } else if (cmd == 76 or cmd == 108) {
+            var rx: SvgNumRes = gp_parse_num([bor]bs, i);
+            var ry: SvgNumRes = gp_parse_num([bor]bs, rx.next);
+            if (not rx.ok or not ry.ok) { break; } else {};
+            i = ry.next;
+            var nx: flt = rx.val;
+            var ny: flt = ry.val;
+            var[mut] tx: flt = nx;
+            var[mut] ty: flt = ny;
+            if (cmd == 108) { tx = cx + nx; ty = cy + ny; } else {};
+            if ((tx - cx) * (tx - cx) + (ty - cy) * (ty - cy) > 0.0001) {
+                curves.push({ x0 = cx, y0 = cy, cx = (cx + tx) * 0.5, cy = (cy + ty) * 0.5, x1 = tx, y1 = ty });
+            } else {};
+            cx = tx;
+            cy = ty;
+        } else if (cmd == 72 or cmd == 104) {
+            var rx: SvgNumRes = gp_parse_num([bor]bs, i);
+            if (not rx.ok) { break; } else {};
+            i = rx.next;
+            var[mut] tx: flt = rx.val;
+            if (cmd == 104) { tx = cx + rx.val; } else {};
+            if ((tx - cx) * (tx - cx) > 0.0001) {
+                curves.push({ x0 = cx, y0 = cy, cx = (cx + tx) * 0.5, cy = cy, x1 = tx, y1 = cy });
+            } else {};
+            cx = tx;
+        } else if (cmd == 86 or cmd == 118) {
+            var ry: SvgNumRes = gp_parse_num([bor]bs, i);
+            if (not ry.ok) { break; } else {};
+            i = ry.next;
+            var[mut] ty: flt = ry.val;
+            if (cmd == 118) { ty = cy + ry.val; } else {};
+            if ((ty - cy) * (ty - cy) > 0.0001) {
+                curves.push({ x0 = cx, y0 = cy, cx = cx, cy = (cy + ty) * 0.5, x1 = cx, y1 = ty });
+            } else {};
+            cy = ty;
+        } else if (cmd == 81 or cmd == 113) {
+            var r1: SvgNumRes = gp_parse_num([bor]bs, i);
+            var r2: SvgNumRes = gp_parse_num([bor]bs, r1.next);
+            var r3: SvgNumRes = gp_parse_num([bor]bs, r2.next);
+            var r4: SvgNumRes = gp_parse_num([bor]bs, r3.next);
+            if (not r1.ok or not r2.ok or not r3.ok or not r4.ok) { break; } else {};
+            i = r4.next;
+            var[mut] qx: flt = r1.val;
+            var[mut] qy: flt = r2.val;
+            var[mut] tx: flt = r3.val;
+            var[mut] ty: flt = r4.val;
+            if (cmd == 113) { qx = cx + qx; qy = cy + qy; tx = cx + tx; ty = cy + ty; } else {};
+            curves.push({ x0 = cx, y0 = cy, cx = qx, cy = qy, x1 = tx, y1 = ty });
+            cx = tx;
+            cy = ty;
+        } else if (cmd == 67 or cmd == 99) {
+            var r1: SvgNumRes = gp_parse_num([bor]bs, i);
+            var r2: SvgNumRes = gp_parse_num([bor]bs, r1.next);
+            var r3: SvgNumRes = gp_parse_num([bor]bs, r2.next);
+            var r4: SvgNumRes = gp_parse_num([bor]bs, r3.next);
+            var r5: SvgNumRes = gp_parse_num([bor]bs, r4.next);
+            var r6: SvgNumRes = gp_parse_num([bor]bs, r5.next);
+            if (not r1.ok or not r2.ok or not r3.ok or not r4.ok or not r5.ok or not r6.ok) { break; } else {};
+            i = r6.next;
+            var[mut] c1x: flt = r1.val;
+            var[mut] c1y: flt = r2.val;
+            var[mut] c2x: flt = r3.val;
+            var[mut] c2y: flt = r4.val;
+            var[mut] tx: flt = r5.val;
+            var[mut] ty: flt = r6.val;
+            if (cmd == 99) {
+                c1x = cx + c1x; c1y = cy + c1y;
+                c2x = cx + c2x; c2y = cy + c2y;
+                tx = cx + tx; ty = cy + ty;
+            } else {};
+            // Subdivide cubic Bezier into 2 quadratic Beziers for Slug.
+            var mx: flt = (cx + 3.0 * c1x + 3.0 * c2x + tx) * 0.125;
+            var my: flt = (cy + 3.0 * c1y + 3.0 * c2y + ty) * 0.125;
+            curves.push({ x0 = cx, y0 = cy, cx = (cx + 3.0 * c1x) * 0.25, cy = (cy + 3.0 * c1y) * 0.25, x1 = mx, y1 = my });
+            curves.push({ x0 = mx, y0 = my, cx = (3.0 * c2x + tx) * 0.25, cy = (3.0 * c2y + ty) * 0.25, x1 = tx, y1 = ty });
+            cx = tx;
+            cy = ty;
+        } else {
+            i = i + 1;
+        };
+    };
+    var asc: flt = upem * 0.85;
+    var desc: flt = 0.0 - (upem * 0.15);
+    return slug::finalize_slug_outline(curves, advance, upem, asc, desc);
+};
+
+fun gp_be_i16(bs[bor]: vec[u8], off: int): int = {
+    if (off < 0 or off + 1 >= .len(bs)) { return 0; } else {};
+    var u: int = .bit_or(.shl(gp_u8i(bs[off]), 8), gp_u8i(bs[off + 1]));
+    if (u >= 32768) { return u - 65536; } else {};
+    return u;
+};
+
+fun gp_be_u16(bs[bor]: vec[u8], off: int): int = {
+    if (off < 0 or off + 1 >= .len(bs)) { return 0; } else {};
+    return .bit_or(.shl(gp_u8i(bs[off]), 8), gp_u8i(bs[off + 1]));
+};
+
+// Decodes an OpenType simple 'glyf' table entry into a SlugOutline.
+pro[exp] parse_glyf_to_slug(raw[bor]: vec[u8], upem: flt, advance: flt): slug::SlugOutline = {
+    var n: int = .len(raw);
+    if (n < 12) { return slug::empty_slug_outline(); } else {};
+    var n_cnt: int = gp_be_i16(raw, 0);
+    if (n_cnt <= 0 or n_cnt > 256) { return slug::empty_slug_outline(); } else {};
+    var hdr_end: int = 10 + (n_cnt * 2);
+    if (hdr_end + 2 > n) { return slug::empty_slug_outline(); } else {};
+    var[mut] ends: vec[int] = {};
+    var[mut] ci: int = 0;
+    loop (ci < n_cnt) {
+        ends.push(gp_be_u16(raw, 10 + (ci * 2)));
+        ci = ci + 1;
+    };
+    var n_pts: int = ends[n_cnt - 1] + 1;
+    if (n_pts <= 0 or n_pts > 4096) { return slug::empty_slug_outline(); } else {};
+    var ins_len: int = gp_be_u16(raw, hdr_end);
+    var[mut] pos: int = hdr_end + 2 + ins_len;
+    if (pos >= n) { return slug::empty_slug_outline(); } else {};
+    var[mut] flags: vec[int] = {};
+    var[mut] tags: vec[int] = {};
+    loop (.len(flags) < n_pts and pos < n) {
+        var fl: int = .widen(raw[pos]);
+        pos = pos + 1;
+        flags.push(fl);
+        tags.push(.bit_and(fl, 1));
+        if (.bit_and(fl, 8) != 0 and pos < n) {
+            var rep: int = .widen(raw[pos]);
+            pos = pos + 1;
+            var[mut] r: int = 0;
+            loop (r < rep and .len(flags) < n_pts) {
+                flags.push(fl);
+                tags.push(.bit_and(fl, 1));
+                r = r + 1;
+            };
+        } else {};
+    };
+    if (.len(flags) < n_pts) { return slug::empty_slug_outline(); } else {};
+    var[mut] xs: vec[flt] = {};
+    var[mut] cur_x: int = 0;
+    var[mut] pi: int = 0;
+    loop (pi < n_pts) {
+        var fl: int = flags[pi];
+        if (.bit_and(fl, 2) != 0) {
+            if (pos < n) {
+                var dx: int = .widen(raw[pos]);
+                pos = pos + 1;
+                if (.bit_and(fl, 16) != 0) { cur_x = cur_x + dx; } else { cur_x = cur_x - dx; };
+            } else {};
+        } else if (.bit_and(fl, 16) == 0) {
+            cur_x = cur_x + gp_be_i16(raw, pos);
+            pos = pos + 2;
+        } else {};
+        xs.push(.int_to_flt(cur_x));
+        pi = pi + 1;
+    };
+    var[mut] ys: vec[flt] = {};
+    var[mut] cur_y: int = 0;
+    pi = 0;
+    loop (pi < n_pts) {
+        var fl: int = flags[pi];
+        if (.bit_and(fl, 4) != 0) {
+            if (pos < n) {
+                var dy: int = .widen(raw[pos]);
+                pos = pos + 1;
+                if (.bit_and(fl, 32) != 0) { cur_y = cur_y + dy; } else { cur_y = cur_y - dy; };
+            } else {};
+        } else if (.bit_and(fl, 32) == 0) {
+            cur_y = cur_y + gp_be_i16(raw, pos);
+            pos = pos + 2;
+        } else {};
+        ys.push(.int_to_flt(cur_y));
+        pi = pi + 1;
+    };
+    var[mut] curves: vec[slug::QuadCurve] = {};
+    var[mut] start: int = 0;
+    ci = 0;
+    loop (ci < n_cnt) {
+        var end: int = ends[ci];
+        if (end >= start and end < n_pts) {
+            slug::decompose_ft_contour([bor]xs, [bor]ys, [bor]tags, start, end, [mut, bor]curves);
+        } else {};
+        start = end + 1;
+        ci = ci + 1;
+    };
+    return slug::finalize_slug_outline(curves, advance, upem, upem * 0.85, 0.0 - (upem * 0.15));
+};
+
+fun gp_split_char(s: str, sep: int): vec[str] = {
+    var bs: vec[u8] = .str_bytes(s);
+    var n: int = .len(bs);
+    var[mut] out: vec[str] = {};
+    var[mut] start: int = 0;
+    var[mut] i: int = 0;
+    loop (i <= n) {
+        if (i == n or gp_u8i(bs[i]) == sep) {
+            out.push(std::strn::sub(s, start, i - start));
+            start = i + 1;
+        } else {};
+        i = i + 1;
+    };
+    return out;
+};
+
+fun[exp] (GlyphProtoStore[bor])find_idx(cp: int): int = {
+    var n: int = .len(self.entries);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (self.entries[i].cp == cp) { return i; } else {};
+        i = i + 1;
+    };
+    return 0 - 1;
+};
+
+fun[exp] (GlyphProtoStore[bor])count(): int = {
+    return .len(self.entries);
+};
+
+// Rasterizes a multi-layer COLRv1 custom glyph into premultiplied RGBA8 for GPU/CPU color atlas.
+fun[exp] rasterize_custom_layers_rgba(layers[bor]: vec[CustomColorLayer], w: int, h: int): vec[u8] = {
+    var total: int = w * h * 4;
+    var[mut] out: vec[u8] = {};
+    if (w < 1 or h < 1 or .len(layers) == 0) { return out; } else {};
+    out.reserve(total);
+    var[mut] zi: int = 0;
+    loop (zi < total) { out.push(0); zi = zi + 1; };
+    var nl: int = .len(layers);
+    var[mut] li: int = 0;
+    loop (li < nl) {
+        var lay: CustomColorLayer = layers[li];
+        if (lay.outline.valid) {
+            var upem: flt = lay.outline.upem;
+            var r_f: flt = .int_to_flt(.bit_and(.shr(lay.rgb, 16), 255)) / 255.0;
+            var g_f: flt = .int_to_flt(.bit_and(.shr(lay.rgb, 8), 255)) / 255.0;
+            var b_f: flt = .int_to_flt(.bit_and(lay.rgb, 255)) / 255.0;
+            var[mut] y: int = 0;
+            loop (y < h) {
+                var[mut] x: int = 0;
+                loop (x < w) {
+                    var[mut] hits: int = 0;
+                    var[mut] sy: int = 0;
+                    loop (sy < 2) {
+                        var py: flt = (1.0 - ((.int_to_flt(y) + 0.25 + 0.5 * .int_to_flt(sy)) / .int_to_flt(h))) * upem;
+                        var[mut] sx: int = 0;
+                        loop (sx < 2) {
+                            var px: flt = ((.int_to_flt(x) + 0.25 + 0.5 * .int_to_flt(sx)) / .int_to_flt(w)) * upem;
+                            if (slug::eval_slug_winding_cpu([bor]lay.outline, px, py) != 0) { hits = hits + 1; } else {};
+                            sx = sx + 1;
+                        };
+                        sy = sy + 1;
+                    };
+                    if (hits > 0) {
+                        var a: flt = .int_to_flt(hits) * 0.25;
+                        var di: int = (y * w + x) * 4;
+                        var dr: flt = .int_to_flt(gp_u8i(out[di])) / 255.0;
+                        var dg: flt = .int_to_flt(gp_u8i(out[di + 1])) / 255.0;
+                        var db: flt = .int_to_flt(gp_u8i(out[di + 2])) / 255.0;
+                        var da: flt = .int_to_flt(gp_u8i(out[di + 3])) / 255.0;
+                        var nr: flt = (r_f * a) + dr * (1.0 - a);
+                        var ng: flt = (g_f * a) + dg * (1.0 - a);
+                        var nb: flt = (b_f * a) + db * (1.0 - a);
+                        var na: flt = a + da * (1.0 - a);
+                        out[di] = .narrow(.max(0, .min(255, .flt_to_int(nr * 255.0 + 0.5)))) || 0;
+                        out[di + 1] = .narrow(.max(0, .min(255, .flt_to_int(ng * 255.0 + 0.5)))) || 0;
+                        out[di + 2] = .narrow(.max(0, .min(255, .flt_to_int(nb * 255.0 + 0.5)))) || 0;
+                        out[di + 3] = .narrow(.max(0, .min(255, .flt_to_int(na * 255.0 + 0.5)))) || 0;
+                    } else {};
+                    x = x + 1;
+                };
+                y = y + 1;
+            };
+        } else {};
+        li = li + 1;
+    };
+    return out;
+};
+
+// Dispatches Rio Glyph Protocol APC body starting with "Gg=...". Returns optional reply string.
+pro[exp] (GlyphProtoStore[mut, bor])dispatch_apc(body: str): str = {
+    if (not std::strn::starts_with(body, "Gg=")) { return ""; } else {};
+    var bs: vec[u8] = .str_bytes(body);
+    var n: int = .len(bs);
+    var[mut] semi: int = n;
+    var[mut] i: int = 1;
+    loop (i < n) {
+        if (gp_u8i(bs[i]) == 59) { semi = i; break; } else {};
+        i = i + 1;
+    };
+    var hdr: str = std::strn::sub(body, 1, semi - 1);
+    var[mut] payload: str = "";
+    if (semi + 1 < n) { payload = std::strn::sub(body, semi + 1, n - (semi + 1)); } else {};
+
+    var[mut] action: str = "";
+    var[mut] cp: int = 0;
+    var[mut] fmt_s: str = "svg";
+    var[mut] upem_i: int = 1000;
+    var[mut] adv_i: int = 0;
+    var[mut] cells_i: int = 1;
+    var kvs: vec[str] = gp_split_char(hdr, 44);
+    var[mut] ki: int = 0;
+    loop (ki < .len(kvs)) {
+        var kv: str = kvs[ki];
+        var eq_bs: vec[u8] = .str_bytes(kv);
+        var[mut] eq: int = 0 - 1;
+        var[mut] ei: int = 0;
+        loop (ei < .len(eq_bs)) { if (gp_u8i(eq_bs[ei]) == 61) { eq = ei; break; } else {}; ei = ei + 1; };
+        if (eq > 0) {
+            var k: str = std::strn::sub(kv, 0, eq);
+            var v: str = std::strn::sub(kv, eq + 1, .len(kv) - (eq + 1));
+            if (k == "g") { action = v; }
+            else if (k == "c") { cp = gp_parse_int(v, 0); }
+            else if (k == "f") { fmt_s = v; }
+            else if (k == "u") { upem_i = .max(64, .min(16384, gp_parse_int(v, 1000))); }
+            else if (k == "a") { adv_i = .max(0, .min(32768, gp_parse_int(v, 0))); }
+            else if (k == "w") { cells_i = .max(1, .min(2, gp_parse_int(v, 1))); }
+            else {};
+        } else {};
+        ki = ki + 1;
+    };
+
+    if (action == "q") {
+        return .byte_to_str(27) + "_Gg=1,ok=1,formats=svg|glyf|colrv1" + .byte_to_str(27) + "\\";
+    } else {};
+    if (action == "2") {
+        self.entries = {};
+        self.gen = self.gen + 1;
+        return "";
+    } else {};
+    if (action == "0") {
+        var idx: int = self.find_idx(cp);
+        if (idx >= 0) {
+            var[mut] kept: vec[CustomGlyphEntry] = {};
+            var[mut] j: int = 0;
+            loop (j < .len(self.entries)) {
+                if (j != idx) { kept.push(self.entries[j]); } else {};
+                j = j + 1;
+            };
+            self.entries = kept;
+            self.gen = self.gen + 1;
+        } else {};
+        return "";
+    } else {};
+    if (action != "1" or not is_valid_glyph_pua(cp) or .len(payload) == 0) {
+        return "";
+    } else {};
+
+    var upem_f: flt = .int_to_flt(upem_i);
+    var[mut] adv_f: flt = upem_f;
+    if (adv_i > 0) { adv_f = .int_to_flt(adv_i); } else {};
+
+    var[mut] ent: CustomGlyphEntry = {
+        cp = cp, fmt = GLYPH_FMT_SVG, cells = cells_i,
+        outline = slug::empty_slug_outline(), layers = {},
+    };
+    if (fmt_s == "colrv1") {
+        ent.fmt = GLYPH_FMT_COLRV1;
+        var parts: vec[str] = gp_split_char(payload, 124);
+        var[mut] pi: int = 0;
+        loop (pi < .len(parts)) {
+            var part: str = parts[pi];
+            var pbs: vec[u8] = .str_bytes(part);
+            var[mut] col_i: int = 0 - 1;
+            var[mut] ci: int = 0;
+            loop (ci < .len(pbs)) { if (gp_u8i(pbs[ci]) == 58) { col_i = ci; break; } else {}; ci = ci + 1; };
+            if (col_i > 0 and col_i + 1 < .len(part)) {
+                var rgb: int = gp_parse_hex_rgb(std::strn::sub(part, 0, col_i));
+                var dstr: str = std::strn::sub(part, col_i + 1, .len(part) - (col_i + 1));
+                var lo: slug::SlugOutline = parse_svg_path_to_slug(dstr, upem_f, adv_f);
+                if (lo.valid) { ent.layers.push({ rgb = rgb, outline = lo }); } else {};
+            } else {};
+            pi = pi + 1;
+        };
+        if (.len(ent.layers) == 0) { return ""; } else {};
+    } else if (fmt_s == "glyf") {
+        ent.fmt = GLYPH_FMT_GLYF;
+        var raw_g: vec[u8] = gp_decode_b64(payload);
+        ent.outline = parse_glyf_to_slug([bor]raw_g, upem_f, adv_f);
+        if (not ent.outline.valid) { return ""; } else {};
+    } else {
+        ent.fmt = GLYPH_FMT_SVG;
+        ent.outline = parse_svg_path_to_slug(payload, upem_f, adv_f);
+        if (not ent.outline.valid) { return ""; } else {};
+    };
+
+    var existing: int = self.find_idx(cp);
+    if (existing >= 0) {
+        self.entries[existing] = ent;
+    } else {
+        if (.len(self.entries) >= MAX_CUSTOM_GLYPHS) {
+            var[mut] trimmed: vec[CustomGlyphEntry] = {};
+            var[mut] ti: int = 1;
+            loop (ti < .len(self.entries)) { trimmed.push(self.entries[ti]); ti = ti + 1; };
+            self.entries = trimmed;
+        } else {};
+        self.entries.push(ent);
+    };
+    self.gen = self.gen + 1;
+    return "";
+};

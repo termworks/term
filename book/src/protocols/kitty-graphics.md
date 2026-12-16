@@ -74,3 +74,27 @@ Lowercase selectors remove **placements only** (keeping image data cached); uppe
 # Query Kitty graphics support (replies ESC _ G i=1;OK ESC \)
 printf '\033_Gi=1,s=1,v=1,a=q,t=d,f=24;AAAA\033\\'
 ```
+
+## Rio Glyph Protocol (Runtime Vector & `COLRv1` APC Streaming)
+
+`term` supports streaming custom vector and multi-color glyphs at runtime over APC without installing fonts (`src/core/screen/glyph_proto.fol`, routed into the Slug GPU Bézier engine and RGBA8 color atlas):
+
+```text
+ESC _ G g=<action>,c=<pua_codepoint>,f=<svg|glyf|colrv1>,u=<upem>,a=<advance>;<payload> ESC \
+```
+
+- **Actions**: `g=1` defines/updates a glyph, `g=0` deletes `c`, `g=2` clears all custom glyphs, `g=q` queries support (replies `ESC _ Gg=1,ok=1,formats=svg|glyf|colrv1 ESC \`).
+- **PUA Security Gate**: Only Private Use Area codepoints (`U+E000–F8FF`, `U+F0000–FFFFD`, `U+100000–10FFFD`) are accepted; non-PUA codepoints are rejected so applications cannot spoof ASCII text.
+- **Formats**:
+  - `f=svg`: SVG path `d` commands (`M/m/L/l/H/h/V/v/Q/q/C/c/Z/z`) compiled directly into the Slug GPU `RGBA32F` curve + `RG16UI` band textures (renders resolution-independently in both regular cells and `OSC 66` scaled text).
+  - `f=glyf`: Base64-encoded OpenType simple `glyf` contour binary decomposed directly into Slug quadratic Béziers.
+  - `f=colrv1`: Multi-layer colored vector glyph (`#RRGGBB:<svg_path>|#RRGGBB:<svg_path>`) composited into the RGBA8 color atlas.
+- Live count is reported as `custom_glyphs` in `term @ ls`.
+
+**Before (streamed PUA codepoints `U+E900..U+E902` fall back to unrelated font icons):**
+
+![Before: unstreamed PUA codepoints falling back to random font icons](../architecture/images/glyph-protocol-before.png)
+
+**After (4 runtime-streamed Star, Ring, Diamond Slug Bézier glyphs + multi-color `COLRv1` badge in normal cells & `OSC 66` 4×):**
+
+![After: runtime-streamed Rio Glyph Protocol vector and COLRv1 glyphs](../architecture/images/glyph-protocol-after.png)
