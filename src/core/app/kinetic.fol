@@ -1,0 +1,287 @@
+// Per-pixel kinetic scrollback integrator and dynamic GPU-contention SHM fallback state machine.
+
+con[exp] GPU_FALLBACK_AUTO: int = 0;
+con[exp] GPU_FALLBACK_NEVER: int = 1;
+con[exp] GPU_FALLBACK_ALWAYS: int = 2;
+
+fun[exp] parse_gpu_fallback(text: str, fallback: int): int = {
+    if (text == "auto" or text == "default") { return GPU_FALLBACK_AUTO; } else {};
+    if (text == "never" or text == "off" or text == "false" or text == "0" or text == "no") { return GPU_FALLBACK_NEVER; } else {};
+    if (text == "always" or text == "on" or text == "true" or text == "1" or text == "yes" or text == "shm") { return GPU_FALLBACK_ALWAYS; } else {};
+    return fallback;
+};
+
+fun[exp] gpu_fallback_name(m: int): str = {
+    if (m == GPU_FALLBACK_NEVER) { return "never"; } else {};
+    if (m == GPU_FALLBACK_ALWAYS) { return "always"; } else {};
+    return "auto";
+};
+
+typ[exp] KineticScroll: rec = {
+    sub_px: flt,
+    vel_px_s: flt,
+    coasting: bol,
+    last_sample_ms: int,
+    last_tick_ns: int,
+    samples: int,
+};
+
+fun[exp] new_kinetic_scroll(): KineticScroll = {
+    return {
+        sub_px = 0.0,
+        vel_px_s = 0.0,
+        coasting = false,
+        last_sample_ms = 0,
+        last_tick_ns = 0,
+        samples = 0,
+    };
+};
+
+fun abs_flt(v: flt): flt = {
+    if (v < 0.0) { return 0.0 - v; } else {};
+    return v;
+};
+
+fun clamp_flt(v: flt, lo: flt, hi: flt): flt = {
+    if (v < lo) { return lo; } else {};
+    if (v > hi) { return hi; } else {};
+    return v;
+};
+
+pro[exp] (KineticScroll[mut, bor])cancel(): bol = {
+    var was: bol = self.coasting or self.sub_px != 0.0 or self.vel_px_s != 0.0;
+    self.sub_px = 0.0;
+    self.vel_px_s = 0.0;
+    self.coasting = false;
+    self.last_sample_ms = 0;
+    self.last_tick_ns = 0;
+    return was;
+};
+
+fun[exp] (KineticScroll[bor])is_active(): bol = {
+    return self.coasting or self.sub_px != 0.0;
+};
+
+fun[exp] (KineticScroll[bor])visual_offset_px(): flt = {
+    return 0.0 - self.sub_px;
+};
+
+pro[exp] (KineticScroll[mut, bor])on_scroll_px(
+    delta_px: flt,
+    cell_h: int,
+    now_ms: int,
+    is_touchpad: bol,
+): int = {
+    var ch: flt = .int_to_flt(.max(1, cell_h));
+    var dt_ms: int = .max(4, .min(120, now_ms - self.last_sample_ms));
+    if (self.last_sample_ms > 0 and (now_ms - self.last_sample_ms) <= 150) {
+        var inst_v: flt = (delta_px * 1000.0) / .int_to_flt(dt_ms);
+        self.vel_px_s = clamp_flt((self.vel_px_s * 0.55) + (inst_v * 0.45), 0.0 - 12000.0, 12000.0);
+    } else {
+        var init_v: flt = (delta_px * 1000.0) / 16.0;
+        self.vel_px_s = clamp_flt(init_v * 0.6, 0.0 - 9000.0, 9000.0);
+    };
+    self.last_sample_ms = now_ms;
+    self.samples = self.samples + 1;
+    if (not is_touchpad) {
+        self.coasting = false;
+    } else {
+        self.coasting = false;
+    };
+    self.sub_px = self.sub_px + delta_px;
+    var[mut] row_delta: int = 0;
+    loop (self.sub_px >= ch) {
+        self.sub_px = self.sub_px - ch;
+        row_delta = row_delta + 1;
+    };
+    loop (self.sub_px <= (0.0 - ch)) {
+        self.sub_px = self.sub_px + ch;
+        row_delta = row_delta - 1;
+    };
+    return row_delta;
+};
+
+pro[exp] (KineticScroll[mut, bor])on_axis_stop(now_ms: int): non = {
+    if (self.last_sample_ms > 0 and (now_ms - self.last_sample_ms) <= 90 and abs_flt(self.vel_px_s) >= 45.0) {
+        self.coasting = true;
+        self.last_tick_ns = 0;
+    } else {
+        self.vel_px_s = 0.0;
+        self.coasting = false;
+    };
+    return;
+};
+
+pro[exp] (KineticScroll[mut, bor])tick(
+    now_ns: int,
+    cell_h: int,
+    refresh_ns: int,
+    can_up: bol,
+    can_down: bol,
+    cancel_now: bol,
+): int = {
+    if (cancel_now) {
+        var _c: bol = self.cancel();
+        return 0;
+    } else {};
+    if (not self.coasting and self.sub_px == 0.0) {
+        return 0;
+    } else {};
+    var ch: flt = .int_to_flt(.max(1, cell_h));
+    var[mut] dt_ns: int = .max(4000000, .min(33333333, refresh_ns));
+    if (self.last_tick_ns > 0 and now_ns > self.last_tick_ns) {
+        dt_ns = .max(1000000, .min(50000000, now_ns - self.last_tick_ns));
+    } else {};
+    self.last_tick_ns = now_ns;
+    var dt_s: flt = .int_to_flt(dt_ns) / 1000000000.0;
+    var[mut] row_delta: int = 0;
+
+    if (self.coasting) {
+        var k: flt = 5.2 * dt_s;
+        var decay: flt = 1.0 / (1.0 + k + (0.5 * k * k));
+        var step_px: flt = self.vel_px_s * dt_s;
+        self.vel_px_s = self.vel_px_s * decay;
+        self.sub_px = self.sub_px + step_px;
+        loop (self.sub_px >= ch) {
+            if (can_up) {
+                self.sub_px = self.sub_px - ch;
+                row_delta = row_delta + 1;
+            } else {
+                self.sub_px = 0.0;
+                self.vel_px_s = 0.0;
+                self.coasting = false;
+                break;
+            };
+        };
+        loop (self.sub_px <= (0.0 - ch)) {
+            if (can_down) {
+                self.sub_px = self.sub_px + ch;
+                row_delta = row_delta - 1;
+            } else {
+                self.sub_px = 0.0;
+                self.vel_px_s = 0.0;
+                self.coasting = false;
+                break;
+            };
+        };
+        if (abs_flt(self.vel_px_s) < 18.0) {
+            self.vel_px_s = 0.0;
+            self.coasting = false;
+        } else {};
+        return row_delta;
+    } else {};
+
+    var settle_k: flt = 22.0 * dt_s;
+    var settle_decay: flt = 1.0 / (1.0 + settle_k + (0.5 * settle_k * settle_k));
+    self.sub_px = self.sub_px * settle_decay;
+    if (abs_flt(self.sub_px) < 0.35) {
+        self.sub_px = 0.0;
+        self.last_tick_ns = 0;
+    } else {};
+    return 0;
+};
+
+typ[exp] GpuFallbackState: rec = {
+    in_shm_fallback: bol,
+    consec_stalls: int,
+    total_stalls: int,
+    fallback_switches: int,
+    recover_switches: int,
+    next_probe_ms: int,
+    probing_gpu: bol,
+    last_gpu_dt_ns: int,
+    shm_frames: int,
+};
+
+fun[exp] new_gpu_fallback_state(): GpuFallbackState = {
+    return {
+        in_shm_fallback = false,
+        consec_stalls = 0,
+        total_stalls = 0,
+        fallback_switches = 0,
+        recover_switches = 0,
+        next_probe_ms = 0,
+        probing_gpu = false,
+        last_gpu_dt_ns = 0,
+        shm_frames = 0,
+    };
+};
+
+fun[exp] (GpuFallbackState[bor])backend_name(policy: int): str = {
+    if (policy == GPU_FALLBACK_ALWAYS or (policy == GPU_FALLBACK_AUTO and self.in_shm_fallback)) {
+        return "shm_fallback";
+    } else {};
+    return "gpu";
+};
+
+pro[exp] (GpuFallbackState[mut, bor])should_use_shm(policy: int, now_ms: int): bol = {
+    if (policy == GPU_FALLBACK_NEVER) {
+        self.in_shm_fallback = false;
+        self.probing_gpu = false;
+        return false;
+    } else {};
+    if (policy == GPU_FALLBACK_ALWAYS) {
+        if (not self.in_shm_fallback) {
+            self.in_shm_fallback = true;
+            self.fallback_switches = self.fallback_switches + 1;
+        } else {};
+        self.probing_gpu = false;
+        return true;
+    } else {};
+    if (not self.in_shm_fallback) {
+        return false;
+    } else {};
+    if (self.next_probe_ms > 0 and now_ms >= self.next_probe_ms) {
+        self.probing_gpu = true;
+        return false;
+    } else {};
+    return true;
+};
+
+pro[exp] (GpuFallbackState[mut, bor])record_gpu_frame(
+    frame_dt_ns: int,
+    refresh_ns: int,
+    policy: int,
+    now_ms: int,
+): bol = {
+    self.last_gpu_dt_ns = frame_dt_ns;
+    if (policy != GPU_FALLBACK_AUTO) {
+        self.consec_stalls = 0;
+        self.probing_gpu = false;
+        return false;
+    } else {};
+    var ref_ns: int = .max(8333333, refresh_ns);
+    var stall_thresh: int = .max(33333333, ref_ns * 2);
+    if (self.probing_gpu) {
+        self.probing_gpu = false;
+        if (frame_dt_ns <= ref_ns) {
+            self.in_shm_fallback = false;
+            self.consec_stalls = 0;
+            self.recover_switches = self.recover_switches + 1;
+            self.next_probe_ms = 0;
+            return false;
+        } else {
+            self.total_stalls = self.total_stalls + 1;
+            self.next_probe_ms = now_ms + 5000;
+            return true;
+        };
+    } else {};
+    if (frame_dt_ns > stall_thresh) {
+        self.consec_stalls = self.consec_stalls + 1;
+        self.total_stalls = self.total_stalls + 1;
+        if (self.consec_stalls >= 3) {
+            self.in_shm_fallback = true;
+            self.fallback_switches = self.fallback_switches + 1;
+            self.next_probe_ms = now_ms + 3000;
+            return true;
+        } else {};
+    } else {
+        self.consec_stalls = 0;
+    };
+    return false;
+};
+
+pro[exp] (GpuFallbackState[mut, bor])on_shm_frame(): non = {
+    self.shm_frames = self.shm_frames + 1;
+    return;
+};

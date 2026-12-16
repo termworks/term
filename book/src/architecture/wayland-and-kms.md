@@ -29,6 +29,19 @@ Live presentation telemetry is exposed via `term @ ls` (and `debug_rendering`):
 
 ![After wp_presentation: hardware vblank clock, 60 Hz refresh, 0.79 ms render EMA, and 3.4 ms commit-to-scanout latency](images/wp-presentation-after.png)
 
+### Per-Pixel Kinetic Scrollback & Dynamic GPU-Contention SHM Fallback
+
+- **Per-Pixel Kinetic Scrollback (`src/core/app/kinetic.fol`)**: Consumes high-resolution Wayland `wl_pointer.axis` / `axis_value120` events and touchpad `axis_stop` releases to drive critically-damped inertial scrollback physics (`KineticScroll`) paced by `wp_presentation` refresh intervals. Sub-pixel offsets stream directly into the GPU shader `u_scroll_px` while integer `cell_h` carries seamlessly advance `view_offset` across row boundaries and settle crisply onto integer pixel lines at rest. Configurable via `term.wayland.kinetic_scroll = true` (default).
+- **Dynamic GPU-Contention CPU Fallback (`GpuFallbackState`)**: Monitors per-frame GPU render + `wp_linux_drm_syncobj_v1` wait durations against `2 × refresh_ns`. After 3 consecutive stalled interactive frames under `term.wayland.gpu_contention_fallback = "auto"` (or unconditionally under `"always"`), `term` cleanly detaches `wp_linux_drm_syncobj_surface_v1` and switches the active `wl_surface` to double-buffered `wl_shm` CPU rendering (`draw_screen_mmap_ft`) **without recreating `xdg_toplevel` or dropping the PTY**, periodically probing GPU health to re-attach explicit sync and return to DMA-BUF rendering once load subsides. Live status (`render_backend`, `gpu_stalls`, `fallback_switches`, `shm_frames`, `kinetic_active`, `kinetic_vel_px_s`) is exposed in `term @ ls`.
+
+**Before (discrete cell-step scrollback without kinetic coast or live `wl_shm` contention fallback):**
+
+![Before kinetic scroll and dynamic SHM fallback](images/kinetic-fallback-before.png)
+
+**After (live `wl_shm` CPU fallback active on the GPU `wl_surface` + per-pixel kinetic scrollback engine):**
+
+![After kinetic scroll and dynamic SHM fallback](images/kinetic-fallback-after.png)
+
 ### Quick-Terminal & Panel Mode (`zwlr_layer_shell_v1`)
 
 Launch a slide-down dropdown terminal or docked panel on wlroots/Hyprland/Sway/Niri compositors:

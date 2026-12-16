@@ -86,6 +86,8 @@ typ InputState: rec = {
     wheel_accum_h_px: int,
     scroll_anim_px: flt,
     scroll_anim_last_ms: int,
+    kinetic: app::KineticScroll,
+    gpu_fb: app::GpuFallbackState,
     pinch_scale_acc: int,
     pending_lua_tx: bol,
     pending_screenshot: str,
@@ -145,6 +147,8 @@ fun new_input_state(focused: bol): InputState = {
         wheel_accum_h_px = 0,
         scroll_anim_px = 0.0,
         scroll_anim_last_ms = 0,
+        kinetic = app::new_kinetic_scroll(),
+        gpu_fb = app::new_gpu_fallback_state(),
         pinch_scale_acc = 256,
         pending_lua_tx = false,
         pending_screenshot = "",
@@ -298,6 +302,7 @@ pro (InputState[mut, bor])set_wheel_accum_h_px(v: int): non = { self.wheel_accum
 pro (InputState[mut, bor])reset_scroll_anim(): non = {
     self.scroll_anim_px = 0.0;
     self.scroll_anim_last_ms = 0;
+    var _kc: bol = self.kinetic.cancel();
     return;
 };
 pro (InputState[mut, bor])add_scroll_anim_px(delta_px: flt, max_abs_px: flt, now_ms: int): non = {
@@ -747,30 +752,55 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                                     var[mut] mult10: int = cfg.beh.touch_scroll_mult_x10;
                                     if (ev_c == 0) { mult10 = cfg.beh.wheel_scroll_mult_x10; } else {};
                                     var scaled_a: int = (a * mult10) / 10;
-                                    var[mut] acc_px: int = self.st.wheel_accum_px + scaled_a;
-                                    var[mut] step_px: int = .max(256, (cfg.cell_h * 120 * 256) / es_w);
-                                    if (is_tui_scroll) { step_px = .max(4096, (step_px * 3) / 2); } else {};
-                                    var[mut] wnow_s: int = 0;
-                                    var max_anim: flt = .int_to_flt(cfg.cell_h * 3);
-                                    loop (acc_px >= step_px or acc_px <= 0 - step_px) {
-                                        var[mut] sdir: int = 1;
-                                        if (acc_px < 0) { sdir = 0 - 1; acc_px = acc_px + step_px; } else { acc_px = acc_px - step_px; };
-                                        if (is_tui_scroll) {
-                                            var _sd_t: int = handle_wheel(master, [bor]self.screen, cfg, pr.left, pr.top + (w_off * cfg.cell_h), px, py, sdir, b, mods);
-                                        } else {
-                                            var prev_vo: int = self.screen.view_offset;
-                                            var[mut] line_d: int = 0 - sdir;
-                                            self.screen.scroll_view(line_d);
-                                            var actual_d: int = self.screen.view_offset - prev_vo;
-                                            if (actual_d != 0) {
-                                                if (wnow_s == 0) { wnow_s = std::time::now_ms(); } else {};
-                                                self.st.add_scroll_anim_px(.int_to_flt(0 - (actual_d * cfg.cell_h)), max_anim, wnow_s);
+                                    if (not is_tui_scroll and cfg.instance.kinetic_scroll) {
+                                        var delta_px_k: flt = (0.0 - .int_to_flt(scaled_a * es_w)) / (256.0 * 120.0);
+                                        var wnow_k: int = std::time::now_ms();
+                                        var rdelta_k: int = self.st.kinetic.on_scroll_px(delta_px_k, cfg.cell_h, wnow_k, ev_c != 0);
+                                        if (rdelta_k != 0) {
+                                            var prev_vo_k: int = self.screen.view_offset;
+                                            self.screen.scroll_view(rdelta_k);
+                                            if (self.screen.view_offset == prev_vo_k) {
+                                                var _kc_b: bol = self.st.kinetic.cancel();
+                                            } else {
                                                 self.st.set_full_upload(true);
-                                                self.client.mark_dirty();
-                                            } else {};
+                                            };
+                                        } else {};
+                                        if (self.screen.view_offset == 0 and self.st.kinetic.sub_px < 0.0) {
+                                            self.st.kinetic.sub_px = 0.0;
+                                            self.st.kinetic.vel_px_s = 0.0;
+                                        } else {};
+                                        if (self.screen.view_offset >= self.screen.sb_rows and self.st.kinetic.sub_px > 0.0) {
+                                            self.st.kinetic.sub_px = 0.0;
+                                            self.st.kinetic.vel_px_s = 0.0;
+                                        } else {};
+                                        self.st.scroll_anim_px = self.st.kinetic.visual_offset_px();
+                                        self.client.mark_dirty();
+                                    } else {
+                                        var[mut] acc_px: int = self.st.wheel_accum_px + scaled_a;
+                                        var[mut] step_px: int = .max(256, (cfg.cell_h * 120 * 256) / es_w);
+                                        if (is_tui_scroll) { step_px = .max(4096, (step_px * 3) / 2); } else {};
+                                        var[mut] wnow_s: int = 0;
+                                        var max_anim: flt = .int_to_flt(cfg.cell_h * 3);
+                                        loop (acc_px >= step_px or acc_px <= 0 - step_px) {
+                                            var[mut] sdir: int = 1;
+                                            if (acc_px < 0) { sdir = 0 - 1; acc_px = acc_px + step_px; } else { acc_px = acc_px - step_px; };
+                                            if (is_tui_scroll) {
+                                                var _sd_t: int = handle_wheel(master, [bor]self.screen, cfg, pr.left, pr.top + (w_off * cfg.cell_h), px, py, sdir, b, mods);
+                                            } else {
+                                                var prev_vo: int = self.screen.view_offset;
+                                                var[mut] line_d: int = 0 - sdir;
+                                                self.screen.scroll_view(line_d);
+                                                var actual_d: int = self.screen.view_offset - prev_vo;
+                                                if (actual_d != 0) {
+                                                    if (wnow_s == 0) { wnow_s = std::time::now_ms(); } else {};
+                                                    self.st.add_scroll_anim_px(.int_to_flt(0 - (actual_d * cfg.cell_h)), max_anim, wnow_s);
+                                                    self.st.set_full_upload(true);
+                                                    self.client.mark_dirty();
+                                                } else {};
+                                            };
                                         };
+                                        self.st.set_wheel_accum_px(acc_px);
                                     };
-                                    self.st.set_wheel_accum_px(acc_px);
                                 } else {
                                     var[mut] acc_h: int = self.st.wheel_accum_h_px + a;
                                     var step_h: int = 6144;
@@ -846,29 +876,54 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                                         if (neg120) { abs_m120 = 0 - abs_m120; } else {};
                                         var[mut] mult120: int = .max(cfg.beh.wheel_scroll_min_lines, (abs_m120 + 5) / 10);
                                         if (mult120 < 1) { mult120 = .max(1, cfg.mouse_scroll_multiplier); } else {};
-                                        var line_step120: int = .max(1, 120 / mult120);
-                                        var max_anim120: flt = .int_to_flt(cfg.cell_h * 4);
-                                        var[mut] wnow120: int = 0;
-                                        loop (rem >= line_step120 or rem <= 0 - line_step120) {
-                                            var[mut] up120: bol = false;
-                                            if (rem < 0) {
-                                                up120 = not neg120;
-                                                rem = rem + line_step120;
-                                            } else {
-                                                up120 = neg120;
-                                                rem = rem - line_step120;
-                                            };
-                                            var prev_vo120: int = self.screen.view_offset;
-                                            var[mut] ldelta: int = 0 - 1;
-                                            if (up120) { ldelta = 1; } else {};
-                                            self.screen.scroll_view(ldelta);
-                                            var act120: int = self.screen.view_offset - prev_vo120;
-                                            if (act120 != 0) {
-                                                if (wnow120 == 0) { wnow120 = std::time::now_ms(); } else {};
-                                                self.st.add_scroll_anim_px(.int_to_flt(0 - (act120 * cfg.cell_h)), max_anim120, wnow120);
-                                                self.st.set_full_upload(true);
-                                                self.client.mark_dirty();
+                                        if (cfg.instance.kinetic_scroll) {
+                                            var[mut] sign120: flt = 0.0 - 1.0;
+                                            if (neg120) { sign120 = 1.0; } else {};
+                                            var dpx120: flt = (sign120 * .int_to_flt(a * mult120 * cfg.cell_h)) / 120.0;
+                                            var rdk120: int = self.st.kinetic.on_scroll_px(dpx120, cfg.cell_h, std::time::now_ms(), false);
+                                            if (rdk120 != 0) {
+                                                var prev_vo120: int = self.screen.view_offset;
+                                                self.screen.scroll_view(rdk120);
+                                                if (self.screen.view_offset == prev_vo120) {
+                                                    var _kc120: bol = self.st.kinetic.cancel();
+                                                } else {
+                                                    self.st.set_full_upload(true);
+                                                };
                                             } else {};
+                                            if (self.screen.view_offset == 0 and self.st.kinetic.sub_px < 0.0) {
+                                                self.st.kinetic.sub_px = 0.0;
+                                            } else {};
+                                            if (self.screen.view_offset >= self.screen.sb_rows and self.st.kinetic.sub_px > 0.0) {
+                                                self.st.kinetic.sub_px = 0.0;
+                                            } else {};
+                                            self.st.scroll_anim_px = self.st.kinetic.visual_offset_px();
+                                            self.client.mark_dirty();
+                                            rem = 0;
+                                        } else {
+                                            var line_step120: int = .max(1, 120 / mult120);
+                                            var max_anim120: flt = .int_to_flt(cfg.cell_h * 4);
+                                            var[mut] wnow120: int = 0;
+                                            loop (rem >= line_step120 or rem <= 0 - line_step120) {
+                                                var[mut] up120: bol = false;
+                                                if (rem < 0) {
+                                                    up120 = not neg120;
+                                                    rem = rem + line_step120;
+                                                } else {
+                                                    up120 = neg120;
+                                                    rem = rem - line_step120;
+                                                };
+                                                var prev_vo120: int = self.screen.view_offset;
+                                                var[mut] ldelta: int = 0 - 1;
+                                                if (up120) { ldelta = 1; } else {};
+                                                self.screen.scroll_view(ldelta);
+                                                var act120: int = self.screen.view_offset - prev_vo120;
+                                                if (act120 != 0) {
+                                                    if (wnow120 == 0) { wnow120 = std::time::now_ms(); } else {};
+                                                    self.st.add_scroll_anim_px(.int_to_flt(0 - (act120 * cfg.cell_h)), max_anim120, wnow120);
+                                                    self.st.set_full_upload(true);
+                                                    self.client.mark_dirty();
+                                                } else {};
+                                            };
                                         };
                                     };
                                     self.st.set_wheel_accum_120(rem);
@@ -879,6 +934,10 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                                     self.st.set_wheel_accum_120(0);
                                     self.st.set_wheel_accum_px(0);
                                     self.st.set_wheel_accum_h_px(0);
+                                    if (cfg.instance.kinetic_scroll and a == 0 and not self.screen.in_alt) {
+                                        self.st.kinetic.on_axis_stop(std::time::now_ms());
+                                        if (self.st.kinetic.is_active()) { self.client.mark_dirty(); } else {};
+                                    } else {};
                                 } else {
                                     if (kind == wayland::EV_GESTURE_PINCH or kind == wayland::EV_GESTURE_PINCH_BEGIN or kind == wayland::EV_GESTURE_PINCH_END) {
                                         if (kind == wayland::EV_GESTURE_PINCH_BEGIN) {
