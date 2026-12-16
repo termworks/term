@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.9.0] - 2026-12-16
+
+### <!-- 0 -->🚀 Features
+
+- Add `wp_presentation` (v1/v2) scanout-deadline frame pacing and live Wayland presentation telemetry
+- Add relocatable 64 KiB `TPG1` scrollback page arena, lazy LZ4 cold page compression, 256-byte trigram Bloom search index, and opt-in RFC 8439 ChaCha20 encrypted `VteSnake` disk spill
+- Add Instant Replay LZ4 GOP frame delta ring (`ctrl+shift+b` / `term @ replay`) preserving wiped and alt-screen TUI frames
+- Add variable font `fvar` axes and `COLRv1` vector color emoji support
+- Add opportunistic GLES 3.1/3.2 probing, SIMD diff-packed VBO uploads, dual-source LCD subpixel blending (`GL_EXT_blend_func_extended`), 4× subpixel horizontal glyph bins, overflow glyph quads, and GPU scroll-blit
+- Add GPU-shader analytical rendering for box drawing, Powerline, Legacy Computing sextants, Unicode 16 octants, blocks, shades, and Braille
+- Add 10/16-bit linear DMA-BUF framebuffers (`ABGR16161616F` / `ARGB2101010`), extended `wp_color_management_v1` (`scrgb` / `hdr_pq`), and FP16 post-processing FBOs
+- Add public-domain Slug GPU quadratic Bézier text engine (`RGBA32F` curve + `RG16UI` band winding) for `OSC 66` scaled text
+- Add Rio Glyph Protocol (`APC Gg=...`) PUA vector & multi-layer `COLRv1` glyph streaming
+- Add native DEC VT340 ReGIS (`DCS ... p`) and inline SVG (`OSC 44300;op=svg`) vector figures compiled into the unified GPU canvas
+- Add per-pixel kinetic scrollback physics (`KineticScroll`) and dynamic GPU-contention `wl_shm` CPU fallback (`term.wayland.gpu_contention_fallback`)
+- Add optional GLES 3.1 compute-shader cell grid fast path (`term.wayland.gpu_renderer = "auto" | "instanced" | "compute"`)
+
+### <!-- 4 -->⚡ Performance
+
+- Defer cold scrollback resize reflow behind a background frame budget
+- Add direct Linux `io_uring` PTY batch reader (`uring_sys.asm`, zero `liburing` dependency) with transparent `poll()` fallback, dirty-row `RenderStatePair` double-buffering, and keyboard-priority flood coalescing
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Avoid signed 64-bit bitmask shift overflow for rows >= 63 in `RenderStatePair`
+
 ## [0.8.6] - 2026-12-16
 
 ### <!-- 1 -->🐛 Bug Fixes
