@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.8.6] - 2026-12-16
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Track actual mouse idle time (`last_mouse_ms`) instead of `last_typing_ms` for Wayland pointer auto-hide, preventing cursor flicker and premature hiding over the terminal
+
 ## [0.8.5] - 2026-12-16
 
 ### <!-- 4 -->⚡ Performance
