@@ -6,14 +6,22 @@
 
 On Wayland compositors advertising `zwp_linux_dmabuf_v1` (v3+) and on `--kms` consoles:
 
-1. **Device & Context Init**: Probes DRM render nodes `/dev/dri/renderD128..130` (or the KMS DRM FD), creates a `gbm_device`, initializes surfaceless EGL (`EGL_PLATFORM_SURFACELESS_MESA`) with an **OpenGL ES 3.0** context.
+1. **Device & Context Init**: Probes DRM render nodes `/dev/dri/renderD128..130` (or the KMS DRM FD), creates a `gbm_device`, and initializes surfaceless EGL (`EGL_PLATFORM_SURFACELESS_MESA`) requesting an opportunistic **OpenGL ES 3.1+** context (falling back cleanly to **3.0**). Right after context creation, `probe_gles_caps()` records runtime support for compute shaders, `GL_EXT_blend_func_extended`, `GL_EXT_buffer_storage`, and `GL_EXT_color_buffer_half_float`, exposing live capabilities and VBO upload telemetry via `term @ ls`.
 2. **Double-Buffered DMA-BUF Slots**: Allocates two GBM BOs (`slot0`, `slot1`) exported via `gbm_bo_get_fd`, imported as EGL images (`EGL_LINUX_DMA_BUF_EXT`) bound to GLES3 FBO textures, and attached to Wayland via `zwp_linux_dmabuf_v1` (or DRM framebuffers via `drmModeAddFB` on KMS).
 3. **Glyph Atlas (`atlas.fol`)**:
    - **R8 monochrome atlas** (`2048×2048`) for normal text, bold/italic, ligatures, and procedural sprites.
    - **RGBA8 color atlas** (`1024×1024`) for color emoji (`FT_LOAD_COLOR` / `BGRA`).
    - 8192-slot open-addressed hash table + fast direct ASCII cache. If the atlas fills or hash probes overflow mid-frame, `atlas_gen` increments and `draw_screen_gpu_tabs_ui` triggers a single full-grid re-upload so no cell is ever drawn stale.
 4. **Instanced Cell Drawing (`glsl.fol`, `draw.fol`)**:
-   - Each terminal cell is uploaded as a compact 32-byte VBO instance record (`vbo_dirty_lo..vbo_dirty_hi` dirty-row range updates only modified rows).
+   - Each terminal cell is uploaded as a compact 32-byte VBO instance record. `flush_vbo()` uploads only the tight dirty byte span `[vbo_dirty_lo .. vbo_dirty_hi]` using AVX2 staging copies (`vbo_copy_bytes`), avoiding prefix re-uploads of unchanged top rows when editing near the bottom of large terminals.
+
+**Before (hardcoded GLES 3.0 + `0..dirty_hi` prefix upload):**
+
+![Before: GLES 3.0 and prefix VBO upload](images/gles31-vbo-before.png)
+
+**After (opportunistic GLES 3.1/3.2 capability probing + tight `[lo..hi]` span upload):**
+
+![After: GLES 3.2 runtime probes and 7.36 MB VBO upload savings](images/gles31-vbo-after.png)
    - Single-pass opaque draw (`u_pass = 2`) when no Kitty graphics, wallpaper, or active cursor trail are present; switches automatically to 2-pass (`u_pass = 0` backgrounds + `u_pass = 1` foregrounds) to sandwich Kitty graphics tiers (`z < -2^30`, `-2^30 <= z < 0`, `z >= 0`) and smooth cursor trails.
    - Text alpha compositing defaults to `text_gamma = 100` (`1.0`) and `linear_compositing = false`, matching `mmap.fol`'s direct sRGB blend on top of FreeType's stem-darkened outlines for maximum crispness.
 5. **Post-Processing Pipeline (`post.fol`)**: When custom GLSL shaders are configured, the scene renders to an offscreen `fbo_scene` and ping-pongs through up to 8 Shadertoy-compatible fragment passes before blitting to the DMA-BUF slot.

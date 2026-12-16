@@ -86,6 +86,10 @@ con GL_DRAW_FRAMEBUFFER: u32 = 0x8CA9;
 con GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
 con GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
 con GL_FRAMEBUFFER: u32 = 0x8D40;
+con GL_EXTENSIONS: u32 = 0x1F03;
+con GL_MAJOR_VERSION: u32 = 0x821B;
+con GL_MINOR_VERSION: u32 = 0x821C;
+con GL_NUM_EXTENSIONS: u32 = 0x821D;
 
 pro gen_one_tex(): u32 = {
     var[mut] ids: vec[u32] = { 0 };
@@ -291,6 +295,36 @@ fun empty_renderer(): GpuRenderer = {
     };
 };
 
+pro probe_gles_caps(g[mut, bor]: GpuRenderer): non = {
+    var[mut] maj: vec[i32] = { 3 };
+    var[mut] min: vec[i32] = { 0 };
+    var[mut] ext_cnt_buf: vec[i32] = { 0 };
+    gl::glGetIntegerv(GL_MAJOR_VERSION, [mut, bor]maj);
+    gl::glGetIntegerv(GL_MINOR_VERSION, [mut, bor]min);
+    gl::glGetIntegerv(GL_NUM_EXTENSIONS, [mut, bor]ext_cnt_buf);
+    var mj: int = .widen(maj[0]);
+    var mn: int = .widen(min[0]);
+    if (mj >= 3) {
+        g.ext.gles_major = mj;
+        g.ext.gles_minor = mn;
+    } else {};
+    g.ext.has_compute = (g.ext.gles_major > 3) or (g.ext.gles_major == 3 and g.ext.gles_minor >= 1);
+    var ext_count: int = .min(1024, .max(0, .widen(ext_cnt_buf[0])));
+    var[mut] i: int = 0;
+    loop (i < ext_count) {
+        var ext_s: str = gl::glGetStringi(GL_EXTENSIONS, to_u32(i));
+        if (ext_s == "GL_EXT_blend_func_extended") {
+            g.ext.has_dual_src_blend = true;
+        } else if (ext_s == "GL_EXT_buffer_storage") {
+            g.ext.has_buffer_storage = true;
+        } else if (ext_s == "GL_EXT_color_buffer_half_float" or ext_s == "GL_EXT_color_buffer_float") {
+            g.ext.has_half_float_rt = true;
+        } else {};
+        i = i + 1;
+    };
+    return;
+};
+
 // Surfaceless EGL lifecycle retaining borrow-only EglObj handles on GpuRenderer.
 pro egl_init_surfaceless(g[mut, bor]: GpuRenderer): bol = {
     var[mut] have_dpy: bol = false;
@@ -309,30 +343,50 @@ pro egl_init_surfaceless(g[mut, bor]: GpuRenderer): bol = {
     when (g.egl_dpy) {
         on (dpy) {
             if (egl::eglInitialize([bor]dpy) != 0 and egl::eglBindAPI(EGL_OPENGL_ES_API) != 0) {
-                var ctx_attr: vec[i32] = {
+                var ctx_attr31: vec[i32] = {
                     to_i32(EGL_CONTEXT_MAJOR_VERSION), 3,
-                    to_i32(EGL_CONTEXT_MINOR_VERSION), 0,
+                    to_i32(EGL_CONTEXT_MINOR_VERSION), 1,
                     to_i32(EGL_NONE),
                 };
-                when (egl::eglCreateContext([bor]dpy, [bor]ctx_attr)) {
+                when (egl::eglCreateContext([bor]dpy, [bor]ctx_attr31)) {
                     on (ctx) {
                         if (egl::eglMakeCurrent([bor]dpy, [bor]ctx) != 0) {
                             ok = true;
                             g.egl_ctx = [mov]ctx;
                         } else {
-                            var dc: u32 = egl::eglDestroyContext([bor]dpy, [bor]ctx);
+                            var dc1: u32 = egl::eglDestroyContext([bor]dpy, [bor]ctx);
                         };
                     }
                     * {}
                 };
+                if (not ok) {
+                    var ctx_attr30: vec[i32] = {
+                        to_i32(EGL_CONTEXT_MAJOR_VERSION), 3,
+                        to_i32(EGL_CONTEXT_MINOR_VERSION), 0,
+                        to_i32(EGL_NONE),
+                    };
+                    when (egl::eglCreateContext([bor]dpy, [bor]ctx_attr30)) {
+                        on (ctx) {
+                            if (egl::eglMakeCurrent([bor]dpy, [bor]ctx) != 0) {
+                                ok = true;
+                                g.egl_ctx = [mov]ctx;
+                            } else {
+                                var dc0: u32 = egl::eglDestroyContext([bor]dpy, [bor]ctx);
+                            };
+                        }
+                        * {}
+                    };
+                } else {};
             } else {};
         }
         * {}
     };
-    if (not ok) {
+    if (ok) {
+        probe_gles_caps(g);
+    } else {
         when (g.egl_dpy) { on (dpy) { var td: u32 = egl::eglTerminate([bor]dpy); } * {} };
         g.egl_dpy = nil;
-    } else {};
+    };
     return ok;
 };
 

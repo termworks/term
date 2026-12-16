@@ -130,28 +130,48 @@ pro ensure_bmp_sym_fast(
     return;
 };
 
+fun[exp] compute_vbo_dirty_span(lo: int, hi: int, row_bytes: int): vec[int] = {
+    if (lo > hi or lo < 0 or row_bytes <= 0) { return { 0, 0, 0 }; } else {};
+    var start_off: int = lo * row_bytes;
+    var span_bytes: int = (hi - lo + 1) * row_bytes;
+    var saved_bytes: int = start_off;
+    return { start_off, span_bytes, saved_bytes };
+};
+
 pro flush_vbo(g[mut, bor]: GpuRenderer): non = {
     if (g.vbo_dirty_lo > g.vbo_dirty_hi) { return; } else {};
     var cols: int = g.cols;
     var row_bytes: int = cols * 32;
+    var lo: int = g.vbo_dirty_lo;
+    var hi: int = g.vbo_dirty_hi;
+    var span: vec[int] = compute_vbo_dirty_span(lo, hi, row_bytes);
+    var start_off: int = span[0];
+    var span_bytes: int = span[1];
+    var saved_bytes: int = span[2];
+    if (span_bytes <= 0 or start_off + span_bytes > .len(g.vbo_staging)) {
+        g.vbo_dirty_lo = 1;
+        g.vbo_dirty_hi = 0;
+        return;
+    } else {};
     gl::glBindBuffer(GL_ARRAY_BUFFER, g.cell_vbo);
-    if (g.vbo_dirty_lo == g.vbo_dirty_hi) {
-        var r0: int = g.vbo_dirty_lo;
-        var src_off: int = r0 * row_bytes;
-        if (row_bytes <= .len(g.row_vbo_tmp) and src_off + row_bytes <= .len(g.vbo_staging)) {
-            vbos::vbo_copy_bytes([mut, bor]g.row_vbo_tmp, [bor]g.vbo_staging, src_off, row_bytes);
-        } else {
-            var[mut] i: int = 0;
-            loop (i < row_bytes) {
-                g.row_vbo_tmp[i] = g.vbo_staging[src_off + i];
-                i = i + 1;
-            };
-        };
-        gl::glBufferSubData(GL_ARRAY_BUFFER, src_off, row_bytes, [bor]g.row_vbo_tmp);
+    if (lo == 0) {
+        gl::glBufferSubData(GL_ARRAY_BUFFER, 0, span_bytes, [bor]g.vbo_staging);
+    } else if (lo == hi and row_bytes <= .len(g.row_vbo_tmp)) {
+        vbos::vbo_copy_bytes([mut, bor]g.row_vbo_tmp, [bor]g.vbo_staging, start_off, row_bytes);
+        gl::glBufferSubData(GL_ARRAY_BUFFER, start_off, row_bytes, [bor]g.row_vbo_tmp);
     } else {
-        var upload_bytes: int = (g.vbo_dirty_hi + 1) * row_bytes;
-        gl::glBufferSubData(GL_ARRAY_BUFFER, 0, upload_bytes, [bor]g.vbo_staging);
+        if (.len(g.ext.vbo_span_tmp) < span_bytes) {
+            var[mut] tmp: vec[u8] = {};
+            var[mut] ti: int = 0;
+            loop (ti < span_bytes) { tmp.push(0); ti = ti + 1; };
+            g.ext.vbo_span_tmp = tmp;
+        } else {};
+        vbos::vbo_copy_bytes([mut, bor]g.ext.vbo_span_tmp, [bor]g.vbo_staging, start_off, span_bytes);
+        gl::glBufferSubData(GL_ARRAY_BUFFER, start_off, span_bytes, [bor]g.ext.vbo_span_tmp);
     };
+    g.ext.vbo_uploads = g.ext.vbo_uploads + 1;
+    g.ext.vbo_bytes_uploaded = g.ext.vbo_bytes_uploaded + span_bytes;
+    g.ext.vbo_bytes_saved = g.ext.vbo_bytes_saved + saved_bytes;
     g.vbo_dirty_lo = 1;
     g.vbo_dirty_hi = 0;
     return;
