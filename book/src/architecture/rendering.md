@@ -38,6 +38,21 @@ If DMA-BUF / EGL initialization fails (or on compositors without `zwp_linux_dmab
 
 If FreeType itself cannot be loaded or no font can be opened, `term` still starts using its embedded 8×16 bitmap font (`src/core/font/lib.fol`) over `wl_shm` or DRM dumb buffers.
 
+## Hardware Dual-Source LCD Subpixel Blending & 4× Subpixel X
+
+When the driver advertises `GL_EXT_blend_func_extended` (`dual_src_blend: true`), `src/platform/gpu/glsl.fol` compiles the cell fragment shader with dual fragment outputs (`layout(location=0, index=0) out vec4 o_color; layout(location=0, index=1) out vec4 o_blend;`) and binds `glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC1_COLOR_EXT)` (`0x88FA`) on pass 1:
+
+- **Per-channel RGB subpixel AA everywhere**: LCD glyphs (`v_has_glyph == 3u`) retain full 3-channel RGB subpixel coverage over translucent terminal windows (`opacity < 100`), background images, and Kitty graphics z-layers instead of collapsing to monochrome luminance.
+- **4× Subpixel horizontal positioning**: `src/platform/gpu/atlas.fol` (`ensure_glyph_subpx`) keys 4 fractional horizontal phase buckets (`0, 0.25, 0.50, 0.75` px) in the atlas hash table, shifting FreeType outlines via `FT_Outline_Translate` before rasterization.
+
+**Before (single-source blend collapses translucent LCD text to grayscale):**
+
+![Before: translucent LCD text collapsing to monochrome grayscale](images/dual-src-lcd-before.png)
+
+**After (`GL_EXT_blend_func_extended` `SRC1_COLOR` active with 4× subpixel X buckets over 70% translucent surface):**
+
+![After: live GPU dual-source LCD subpixel blending over translucent background](images/dual-src-lcd-after.png)
+
 ## Frame Pacing & Synchronization
 
 - **Wayland frame callbacks**: Presents are gated by `wl_surface.frame` (`frame_pending`), while pending `xdg_surface.configure` events bypass `frame_pending` and flush `ack_configure` atomically right before `wl_surface.commit` to prevent resize deadlocks.
