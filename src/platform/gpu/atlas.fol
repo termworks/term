@@ -75,13 +75,93 @@ pro write_le32_at(buf[mut, bor]: vec[u8], off: int, v: int): non = {
     return;
 };
 
+pro ensure_overflow_glyph(
+    g[mut, bor]: GpuRenderer,
+    f[mut, bor]: font::FontFace,
+    cp: int,
+    style: int,
+): GlyphLookup = {
+    var bits: int = .bit_and(style, 3);
+    var key: int = .bit_or(.bit_or(.shl(.bit_and(cp, 0x1FFFFF), 4), bits), .shl(1, 27));
+    var slot: int = .bit_and(.bit_xor(key, .shr(key, 11)) * 2654435, GLYPH_MASK);
+    var gw: int = g.cell_w * 2;
+    var[mut] pass: int = 0;
+    loop (pass < 2) {
+        var[mut] probe: int = 0;
+        loop (probe < 32) {
+            var idx: int = .bit_and(slot + probe, GLYPH_MASK);
+            var ent: GlyphEntry = g.glyph_tab[idx];
+            if (not ent.used) {
+                if (gw < 2 or g.cell_h < 1) { return { kind = font::GLYPH_NONE, ax = 0, ay = 0 }; } else {};
+                var rr: font::RasterResult = font::rasterize_cell_overflow(f, cp, style, g.cell_w, g.cell_h, true);
+                if (rr.kind == font::GLYPH_NONE) {
+                    g.glyph_tab[idx] = { key = key, ax = 0 - 1, ay = 0, used = true, kind = 0 };
+                    return { kind = font::GLYPH_NONE, ax = 0, ay = 0 };
+                } else {};
+                var rk: int = rr.kind;
+                var rmono: vec[u8] = rr.mono;
+                var rrgba: vec[u8] = rr.rgba;
+                var pl: AtlasPlacement = upload_atlas_slot(g, rk, gw, slot, idx, [bor]rmono, [bor]rrgba);
+                g.glyph_tab[pl.idx] = { key = key, ax = pl.gx, ay = pl.gy, used = true, kind = rk };
+                return { kind = rk, ax = pl.gx, ay = pl.gy };
+            } else {};
+            if (ent.key == key) {
+                if (ent.ax < 0 or ent.kind == 0) { return { kind = font::GLYPH_NONE, ax = 0, ay = 0 }; } else {};
+                return { kind = ent.kind, ax = ent.ax, ay = ent.ay };
+            } else {};
+            probe = probe + 1;
+        };
+        if (pass == 0) { clear_atlas(g); } else {};
+        pass = pass + 1;
+    };
+    return { kind = font::GLYPH_NONE, ax = 0, ay = 0 };
+};
+
+pro try_record_overflow(
+    g[mut, bor]: GpuRenderer,
+    f[mut, bor]: font::FontFace,
+    cp: int,
+    style: int,
+    cell_idx: int,
+    row: int,
+): bol = {
+    if (cp <= 32 or row < 0 or row >= g.rows) { return false; } else {};
+    if (.bit_and(style, 2) == 0 and not font::has_narrow_cell_adjust(f)) { return false; } else {};
+    var ovk: GlyphLookup = ensure_overflow_glyph(g, f, cp, style);
+    if (ovk.kind == font::GLYPH_NONE) { return false; } else {};
+    if (.len(g.ext.ov_by_row) != g.rows) {
+        var[mut] empty_ov: vec[vec[OverflowGlyph]] = {};
+        var[mut] ri_ov: int = 0;
+        loop (ri_ov < g.rows) { empty_ov.push({}); ri_ov = ri_ov + 1; };
+        g.ext.ov_by_row = empty_ov;
+    } else {};
+    var ov: OverflowGlyph = {
+        col = cell_idx,
+        row = row,
+        ax = ovk.ax,
+        ay = ovk.ay,
+        fg_rgb = g.row_insts[cell_idx].fg_rgb,
+        bg_rgb = g.row_insts[cell_idx].bg_rgb,
+        flags = g.row_insts[cell_idx].flags,
+        has_glyph = ovk.kind,
+        ox_px = 0 - (g.cell_w / 2),
+    };
+    var[mut] rvec: vec[OverflowGlyph] = g.ext.ov_by_row[row];
+    rvec.push(ov);
+    g.ext.ov_by_row[row] = rvec;
+    g.row_insts[cell_idx].has_glyph = 0;
+    return true;
+};
+
 pro ensure_ascii_glyph_fast(
     g[mut, bor]: GpuRenderer,
     f[mut, bor]: font::FontFace,
     cp: int,
     style: int,
     cell_idx: int,
+    row: int,
 ): non = {
+    if (try_record_overflow(g, f, cp, style, cell_idx, row)) { return; } else {};
     var slot: int = .shl(.bit_and(style, 3), 7) + cp;
     var k: int = g.ascii_kind[slot];
     if (k > 0) {
@@ -403,6 +483,7 @@ pro emit_shaped_run(
     g[mut, bor]: GpuRenderer,
     f[mut, bor]: font::FontFace,
     run_start: int,
+    row: int,
     run_cps: vec[int],
     run_gids[bor]: vec[int],
     style: int,
@@ -414,9 +495,11 @@ pro emit_shaped_run(
     if (ng <= 0) {
         var[mut] i: int = 0;
         loop (i < run_len) {
-            var glk: GlyphLookup = ensure_glyph(g, f, run_cps[i], style, false, false);
-            g.row_insts[run_start + i].atlas_xy = pack_atlas_xy(glk.ax, glk.ay);
-            g.row_insts[run_start + i].has_glyph = glk.kind;
+            if (not try_record_overflow(g, f, run_cps[i], style, run_start + i, row)) {
+                var glk: GlyphLookup = ensure_glyph(g, f, run_cps[i], style, false, false);
+                g.row_insts[run_start + i].atlas_xy = pack_atlas_xy(glk.ax, glk.ay);
+                g.row_insts[run_start + i].has_glyph = glk.kind;
+            } else {};
             i = i + 1;
         };
         return;
@@ -456,9 +539,11 @@ pro emit_shaped_run(
         and (sg.x_offset == 0 and sg.y_offset == 0)
         and (next_cl == cl + 1);
         if (unchanged) {
-            var glk: GlyphLookup = ensure_glyph(g, f, run_cps[cl], style, false, false);
-            g.row_insts[run_start + cl].atlas_xy = pack_atlas_xy(glk.ax, glk.ay);
-            g.row_insts[run_start + cl].has_glyph = glk.kind;
+            if (not try_record_overflow(g, f, run_cps[cl], style, run_start + cl, row)) {
+                var glk: GlyphLookup = ensure_glyph(g, f, run_cps[cl], style, false, false);
+                g.row_insts[run_start + cl].atlas_xy = pack_atlas_xy(glk.ax, glk.ay);
+                g.row_insts[run_start + cl].has_glyph = glk.kind;
+            } else {};
             k = k + 1;
         } else {
             var g0: int = k;
@@ -521,6 +606,13 @@ pro emit_shaped_run(
 
 pro[exp] upload_row(g[mut, bor]: GpuRenderer, f[mut, bor]: font::FontFace, row: int, row_data[bor]: vec[int]): non = {
     if (not g.ok or row < 0 or row >= g.rows or .len(row_data) < g.cols * 5) { return; } else {};
+    if (.len(g.ext.ov_by_row) != g.rows) {
+        var[mut] empty_ov: vec[vec[OverflowGlyph]] = {};
+        var[mut] ri_ov: int = 0;
+        loop (ri_ov < g.rows) { empty_ov.push({}); ri_ov = ri_ov + 1; };
+        g.ext.ov_by_row = empty_ov;
+    } else {};
+    g.ext.ov_by_row[row] = {};
     var cols: int = g.cols;
     var rlen: int = .len(row_data);
     var[mut] ci_i: int = 0;
@@ -581,7 +673,7 @@ pro[exp] upload_row(g[mut, bor]: GpuRenderer, f[mut, bor]: font::FontFace, row: 
                 } else {
                     if (raw_cp < 127 and .bit_and(flags, wide_mask) == 0) {
                         if (not use_hb) {
-                            ensure_ascii_glyph_fast(g, f, raw_cp, style, c);
+                            ensure_ascii_glyph_fast(g, f, raw_cp, style, c, row);
                             c = c + 1;
                         } else {
                             var run_start: int = c;
@@ -620,7 +712,7 @@ pro[exp] upload_row(g[mut, bor]: GpuRenderer, f[mut, bor]: font::FontFace, row: 
                             if (not needs_hb and scan_c > run_start) {
                                 var[mut] ji: int = run_start;
                                 loop (ji < scan_c) {
-                                    ensure_ascii_glyph_fast(g, f, row_data[ji * 5], style, ji);
+                                    ensure_ascii_glyph_fast(g, f, row_data[ji * 5], style, ji, row);
                                     ji = ji + 1;
                                 };
                                 c = scan_c;
@@ -657,14 +749,14 @@ pro[exp] upload_row(g[mut, bor]: GpuRenderer, f[mut, bor]: font::FontFace, row: 
                                     var rlen_run: int = .len(run_cps);
                                     if (rlen_run >= 2 or (rlen_run == 1 and has_custom)) {
                                         var allow_lig: bol = (g.disable_ligatures != 2) and (not solo_cur);
-                                        emit_shaped_run(g, f, run_start, run_cps, [bor]run_gids, style, allow_lig);
+                                        emit_shaped_run(g, f, run_start, row, run_cps, [bor]run_gids, style, allow_lig);
                                     } else {
                                         if (rlen_run == 1) {
-                                            ensure_ascii_glyph_fast(g, f, run_cps[0], style, run_start);
+                                            ensure_ascii_glyph_fast(g, f, run_cps[0], style, run_start, row);
                                         } else {};
                                     };
                                 } else {
-                                    ensure_ascii_glyph_fast(g, f, raw_cp, style, c);
+                                    ensure_ascii_glyph_fast(g, f, raw_cp, style, c, row);
                                     c = c + 1;
                                 };
                             };
@@ -744,7 +836,7 @@ pro[exp] upload_row(g[mut, bor]: GpuRenderer, f[mut, bor]: font::FontFace, row: 
                                 var rlen_run: int = .len(run_cps);
                                 if (rlen_run >= 2 or (rlen_run == 1 and has_custom)) {
                                     var allow_lig: bol = (g.disable_ligatures != 2) and (not solo_cur);
-                                    emit_shaped_run(g, f, run_start, run_cps, [bor]run_gids, style, allow_lig);
+                                    emit_shaped_run(g, f, run_start, row, run_cps, [bor]run_gids, style, allow_lig);
                                 } else {
                                     if (rlen_run == 1) {
                                         var glk: GlyphLookup = ensure_glyph(g, f, run_cps[0], style, false, false);

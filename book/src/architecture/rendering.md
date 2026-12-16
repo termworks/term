@@ -53,6 +53,23 @@ When the driver advertises `GL_EXT_blend_func_extended` (`dual_src_blend: true`)
 
 ![After: live GPU dual-source LCD subpixel blending over translucent background](images/dual-src-lcd-after.png)
 
+## Non-Clipping Overflow Glyph Quads & GPU `slot_prev` Scroll-Blit
+
+1. **Non-Clipping `2 * cell_w` Overflow Glyph Pass (`u_pass = 6`)**:
+   - Italic swashes (`f`, `j`, `g`, `W`), bold-italic flourishes, and glyphs under narrow horizontal adjustments (`term.font.adjust_cell_w < 0`) often extend past `[0 .. cell_w]`.
+   - `font::rasterize_cell_overflow` (`src/platform/font/ft_ext.fol`) checks FreeType's real bitmap bounds (`left < 0` or `left + bw > cell_w`). Overhanging glyphs are packed at `2 * cell_w` width centered at `pad_l = cell_w / 2` in the atlas (`ensure_overflow_glyph`, wired into both `emit_shaped_run` and `ensure_ascii_glyph_fast`), suppressed on the base cell quad, and drawn in a dedicated blended `u_pass = 6` pass (`draw_overflow_glyphs`) shifted left by `-(cell_w / 2)` with full dual-source LCD AA.
+2. **GPU Framebuffer `slot_prev -> slot_cur` Scroll-Blit (`begin_frame_scroll_blit`)**:
+   - `Screen.lifecycle.scroll_blit_delta` accumulates pure full-screen vertical scrolls (`scroll_up_region`) between presents.
+   - When the window size, background, and compositor state are stable (`allow_scissor`), `begin_frame_scroll_blit()` uses `glBlitFramebuffer` from the previously presented DMA-BUF slot (`last_presented_slot`) into the active slot, shifts the retained grid rows in VRAM, and scissors rendering strictly to the newly exposed rows. Live counters (`overflow_glyphs`, `scroll_blits`, `scroll_blit_rows_saved`) are reported in `term @ ls`.
+
+**Before (italic swashes clipped to `[0..cell_w]` and full-frame redraws on every vertical scroll):**
+
+![Before: clipped italic swashes and full-frame scroll redraw](images/overflow-scrollblit-before.png)
+
+**After (296 unclipped `2 * cell_w` overflow quads + 6 GPU `slot_prev` scroll-blits saving 414 rows):**
+
+![After: unclipped italic swashes with GPU slot_prev scroll-blit](images/overflow-scrollblit-after.png)
+
 ## Frame Pacing & Synchronization
 
 - **Wayland frame callbacks**: Presents are gated by `wl_surface.frame` (`frame_pending`), while pending `xdg_surface.configure` events bypass `frame_pending` and flush `ack_configure` atomically right before `wl_surface.commit` to prevent resize deadlocks.

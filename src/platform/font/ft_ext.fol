@@ -492,3 +492,142 @@ pro ft_ext_try_rasterize(
     };
     return out;
 };
+
+pro ft_ext_try_overflow(
+    st[mut, bor]: FtExtStore,
+    path: str,
+    face_index: int,
+    glyph_id: int,
+    px_size: int,
+    pt_size: flt,
+    style: int,
+    user_axes[bor]: vec[bspec::VarAxis],
+    rcfg[bor]: braster::RasterConfig,
+    cell_w: int,
+    cell_h: int,
+    baseline: int,
+    want_rgba: bol,
+): RasterResult = {
+    var empty: RasterResult = { kind = GLYPH_NONE, mono = {}, rgba = {} };
+    if (.len(path) == 0 or glyph_id <= 0 or cell_w < 2 or cell_h < 2) { return empty; } else {};
+    var id: int = ft_ext_ensure_face(st, path, face_index);
+    if (id < 0 or id >= .len(st.entries)) { return empty; } else {};
+    var has_var: bol = st.entries[id].has_var;
+    var out_w: int = cell_w * 2;
+    var pad_l: int = cell_w / 2;
+    var[mut] out: RasterResult = empty;
+    var fopt: opt[ft2::Ft2Face] = ft2_take_face([mut, bor]st.faces, id);
+    when (fopt) {
+        on (face) {
+            if (has_var) {
+                var ureqs: vec[colrv1::UserAxisReq] = axes_to_user_reqs(user_axes);
+                var[mut] coords: vec[int] = colrv1::resolve_var_coords([bor]st.entries[id].fvar_axes, [bor]ureqs, pt_size, style);
+                var n_coords: u32 = .narrow(.len(coords)) || 0;
+                if (n_coords > 0) {
+                    var _sv: i32 = ft2::FT_Set_Var_Design_Coordinates([bor]face, n_coords, [mut, bor]coords);
+                } else {};
+            } else {};
+            var p_u32: u32 = .narrow(.max(1, px_size)) || 16;
+            var _sp: i32 = ft2::FT_Set_Pixel_Sizes([bor]face, 0, p_u32);
+            var[mut] lflags: int = FT2_LOAD_NO_BITMAP;
+            var[mut] rmode: int = FT2_RENDER_MODE_NORMAL;
+            var use_lcd: bol = rcfg.lcd_mode and want_rgba;
+            if (use_lcd) {
+                lflags = .bit_or(lflags, FT2_LOAD_TARGET_LCD);
+                rmode = FT2_RENDER_MODE_LCD;
+            } else if (rcfg.hint_mode == braster::HINT_LIGHT) {
+                lflags = .bit_or(lflags, FT2_LOAD_TARGET_LIGHT);
+                rmode = FT2_RENDER_MODE_LIGHT;
+            } else {};
+            var g_u32: u32 = .narrow(glyph_id) || 0;
+            var err: i32 = ft2::FT_Load_Glyph([bor]face, g_u32, .narrow(lflags) || 0);
+            var err_i: int = .widen(err);
+            if (err_i == 0) {
+                var slot: ft2::Ft2GlyphSlot = ft2::Ft2Face_glyph([bor]face);
+                var rerr: i32 = ft2::FT_Render_Glyph([bor]slot, .narrow(rmode) || 0);
+                var rerr_i: int = .widen(rerr);
+                if (rerr_i == 0) {
+                    var bmp: ft2::Ft2Bitmap = ft2::Ft2GlyphSlot_bitmap([bor]slot);
+                    var bw_raw: int = .widen(ft2::Ft2Bitmap_width([bor]bmp));
+                    var bh: int = .widen(ft2::Ft2Bitmap_rows([bor]bmp));
+                    var pitch: int = .widen(ft2::Ft2Bitmap_pitch([bor]bmp));
+                    var pmode: int = .widen(ft2::Ft2Bitmap_pixel_mode([bor]bmp));
+                    var left: int = .widen(ft2::Ft2GlyphSlot_bitmap_left([bor]slot));
+                    var top: int = .widen(ft2::Ft2GlyphSlot_bitmap_top([bor]slot));
+                    var[mut] bw: int = bw_raw;
+                    if (pmode == FT2_PIXEL_MODE_LCD and bw_raw >= 3) { bw = bw_raw / 3; } else {};
+                    var overflows: bol = (bw > 0 and bh > 0) and (left < 0 or (left + bw) > cell_w);
+                    if (overflows) {
+                        var[mut] abs_p: int = pitch;
+                        if (abs_p < 0) { abs_p = 0 - abs_p; } else {};
+                        var raw: vec[u8] = ft2::Ft2Bitmap_buffer([bor]bmp, abs_p * bh);
+                        var dy0: int = baseline - top;
+                        if (pmode == FT2_PIXEL_MODE_LCD and bw_raw >= 3) {
+                            var[mut] rgba: vec[u8] = {};
+                            rgba.reserve(out_w * cell_h * 4);
+                            var[mut] zi: int = 0;
+                            loop (zi < out_w * cell_h) {
+                                rgba.push(0); rgba.push(0); rgba.push(0); rgba.push(255);
+                                zi = zi + 1;
+                            };
+                            var[mut] y: int = 0;
+                            loop (y < bh) {
+                                var ty: int = dy0 + y;
+                                if (ty >= 0 and ty < cell_h) {
+                                    var[mut] srow: int = y * abs_p;
+                                    if (pitch < 0) { srow = (bh - 1 - y) * abs_p; } else {};
+                                    var[mut] x: int = 0;
+                                    loop (x < bw) {
+                                        var tx: int = pad_l + left + x;
+                                        var si: int = srow + (x * 3);
+                                        if (tx >= 0 and tx < out_w and si + 2 < .len(raw)) {
+                                            var di: int = ((ty * out_w) + tx) * 4;
+                                            if (rcfg.lcd_bgr) {
+                                                rgba[di] = raw[si + 2];
+                                                rgba[di + 1] = raw[si + 1];
+                                                rgba[di + 2] = raw[si];
+                                            } else {
+                                                rgba[di] = raw[si];
+                                                rgba[di + 1] = raw[si + 1];
+                                                rgba[di + 2] = raw[si + 2];
+                                            };
+                                        } else {};
+                                        x = x + 1;
+                                    };
+                                } else {};
+                                y = y + 1;
+                            };
+                            out = { kind = GLYPH_LCD, mono = {}, rgba = rgba };
+                        } else {
+                            var[mut] mono: vec[u8] = {};
+                            mono.reserve(out_w * cell_h);
+                            var[mut] zi: int = 0;
+                            loop (zi < out_w * cell_h) { mono.push(0); zi = zi + 1; };
+                            var[mut] y: int = 0;
+                            loop (y < bh) {
+                                var ty: int = dy0 + y;
+                                if (ty >= 0 and ty < cell_h) {
+                                    var[mut] srow: int = y * abs_p;
+                                    if (pitch < 0) { srow = (bh - 1 - y) * abs_p; } else {};
+                                    var[mut] x: int = 0;
+                                    loop (x < bw_raw) {
+                                        var tx: int = pad_l + left + x;
+                                        if (tx >= 0 and tx < out_w and srow + x < .len(raw)) {
+                                            mono[(ty * out_w) + tx] = raw[srow + x];
+                                        } else {};
+                                        x = x + 1;
+                                    };
+                                } else {};
+                                y = y + 1;
+                            };
+                            out = { kind = GLYPH_MONO, mono = mono, rgba = {} };
+                        };
+                    } else {};
+                } else {};
+            } else {};
+            ft2_put_face([mut, bor]st.faces, id, [mov]face);
+        }
+        * {}
+    };
+    return out;
+};

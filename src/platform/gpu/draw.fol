@@ -61,6 +61,79 @@ pro[exp] begin_frame_scissored(
     return true;
 };
 
+pro[exp] begin_frame_scroll_blit(
+    g[mut, bor]: GpuRenderer,
+    slot: int,
+    bg_rgb: int,
+    opacity: int,
+    delta_rows: int,
+    pad_top: int,
+): bol = {
+    if (not g.ok or g.is_kms or .len(g.shaders) > 0 or g.bg_tex != 0 or g.ext.scroll_px_y != 0.0) {
+        return false;
+    } else {};
+    var prev_slot: int = g.ext.last_presented_slot;
+    if (prev_slot < 0 or prev_slot == slot or g.ext.last_blit_w != g.width or g.ext.last_blit_h != g.height) {
+        return false;
+    } else {};
+    var abs_d: int = .max(delta_rows, 0 - delta_rows);
+    if (abs_d <= 0 or abs_d >= (g.rows / 2) or g.cell_h < 1) { return false; } else {};
+    var[mut] src_fbo: u32 = g.slot0.fbo;
+    if (prev_slot == 1) { src_fbo = g.slot1.fbo; } else {};
+    var[mut] dst_fbo: u32 = g.slot0.fbo;
+    if (slot == 1) { dst_fbo = g.slot1.fbo; } else {};
+    if (src_fbo == 0 or dst_fbo == 0) { return false; } else {};
+
+    var shift_px: int = abs_d * g.cell_h;
+    var grid_h: int = g.rows * g.cell_h;
+    var copy_h: int = grid_h - shift_px;
+    if (copy_h <= 0 or pad_top < 0 or pad_top + grid_h > g.height) { return false; } else {};
+
+    var ign: int = begin_scene_target(g, slot);
+    gl::glViewport(0, 0, to_i32(g.width), to_i32(g.height));
+    g.def_bg_rgb = bg_rgb;
+    var[mut] a: flt = 1.0;
+    if (opacity < 100) {
+        if (opacity <= 0) { a = 0.0; } else { a = .int_to_flt(opacity) / 100.0; };
+    } else {};
+    g.bg_alpha = a;
+
+    // Copy full previous frame first to preserve top/bottom padding, then shift scrolled grid region.
+    gl::glBindFramebuffer(GL_READ_FRAMEBUFFER, src_fbo);
+    gl::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dst_fbo);
+    gl::glBlitFramebuffer(0, 0, to_i32(g.width), to_i32(g.height), 0, 0, to_i32(g.width), to_i32(g.height), GL_COLOR_BUFFER_BIT, to_u32(0x2600));
+    var[mut] exp_y0: int = pad_top;
+    var[mut] exp_y1: int = pad_top + grid_h;
+    if (delta_rows > 0) {
+        var sy0: int = pad_top + shift_px;
+        var sy1: int = pad_top + grid_h;
+        var dy0: int = pad_top;
+        var dy1: int = pad_top + copy_h;
+        gl::glBlitFramebuffer(0, to_i32(sy0), to_i32(g.width), to_i32(sy1), 0, to_i32(dy0), to_i32(g.width), to_i32(dy1), GL_COLOR_BUFFER_BIT, to_u32(0x2600));
+        exp_y0 = .max(0, dy1 - g.cell_h);
+        exp_y1 = .min(g.height, pad_top + grid_h + 2);
+    } else {
+        var sy0: int = pad_top;
+        var sy1: int = pad_top + copy_h;
+        var dy0: int = pad_top + shift_px;
+        var dy1: int = pad_top + grid_h;
+        gl::glBlitFramebuffer(0, to_i32(sy0), to_i32(g.width), to_i32(sy1), 0, to_i32(dy0), to_i32(g.width), to_i32(dy1), GL_COLOR_BUFFER_BIT, to_u32(0x2600));
+        exp_y0 = .max(0, pad_top - 2);
+        exp_y1 = .min(g.height, dy0 + g.cell_h);
+    };
+    gl::glBindFramebuffer(GL_FRAMEBUFFER, dst_fbo);
+    var r: flt = rgb_ch_flt(bg_rgb, 16) * a;
+    var gr: flt = rgb_ch_flt(bg_rgb, 8) * a;
+    var b: flt = rgb_ch_flt(bg_rgb, 0) * a;
+    gl::glEnable(GL_SCISSOR_TEST);
+    gl::glScissor(to_i32(0), to_i32(exp_y0), to_i32(g.width), to_i32(.max(1, exp_y1 - exp_y0)));
+    gl::glClearColor(to_f32(r), to_f32(gr), to_f32(b), to_f32(a));
+    gl::glClear(GL_COLOR_BUFFER_BIT);
+    g.ext.scroll_blits = g.ext.scroll_blits + 1;
+    g.ext.scroll_blit_rows_saved = g.ext.scroll_blit_rows_saved + (g.rows - abs_d);
+    return true;
+};
+
 pro[exp] end_frame_scissor(g[mut, bor]: GpuRenderer): non = {
     if (not g.ok) { return; } else {};
     gl::glDisable(GL_SCISSOR_TEST);
@@ -230,8 +303,62 @@ pro[exp] draw_cells_pass(
     } else {};
     gl::glBindVertexArray(g.cell_vao);
     gl::glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, to_i32(g.cols * g.rows));
+    if (pass == 1 or pass == 2 or pass == 4) {
+        draw_overflow_glyphs(g);
+    } else {};
     if (sc_clip) { gl::glDisable(GL_SCISSOR_TEST); } else {};
     if (pass == 0 or pass == 1) { gl::glDisable(GL_BLEND); } else {};
+    return;
+};
+
+pro draw_overflow_glyphs(g[mut, bor]: GpuRenderer): non = {
+    var nr: int = .len(g.ext.ov_by_row);
+    var[mut] total: int = 0;
+    var[mut] ri: int = 0;
+    loop (ri < nr) { total = total + .len(g.ext.ov_by_row[ri]); ri = ri + 1; };
+    g.ext.overflow_glyph_count = total;
+    if (total <= 0 or g.ext.layer_vao == 0 or g.ext.layer_vbo == 0) { return; } else {};
+    var[mut] staging: vec[u8] = {};
+    staging.reserve(total * 32);
+    ri = 0;
+    loop (ri < nr) {
+        var rn: int = .len(g.ext.ov_by_row[ri]);
+        var[mut] ci: int = 0;
+        loop (ci < rn) {
+            var ov: OverflowGlyph = g.ext.ov_by_row[ri][ci];
+            push_le32([mut, bor]staging, pack_atlas_xy(ov.col, ov.row));
+            push_le32([mut, bor]staging, pack_atlas_xy(ov.ax, ov.ay));
+            push_le32([mut, bor]staging, ov.fg_rgb);
+            push_le32([mut, bor]staging, ov.bg_rgb);
+            push_le32([mut, bor]staging, ov.flags);
+            push_le32([mut, bor]staging, 4294967295);
+            push_le32([mut, bor]staging, ov.has_glyph);
+            push_le32([mut, bor]staging, .bit_and(ov.ox_px, 65535));
+            ci = ci + 1;
+        };
+        ri = ri + 1;
+    };
+    var byte_len: int = total * 32;
+    gl::glBindBuffer(GL_ARRAY_BUFFER, g.ext.layer_vbo);
+    if (total > g.ext.layer_vbo_cap) {
+        var[mut] next_cap: int = .max(64, g.ext.layer_vbo_cap * 2);
+        loop (next_cap < total) { next_cap = next_cap * 2; };
+        g.ext.layer_vbo_cap = next_cap;
+        var empty_b: vec[u8] = zero_bytes(next_cap * 32);
+        gl::glBufferData(GL_ARRAY_BUFFER, next_cap * 32, [bor]empty_b, GL_DYNAMIC_DRAW);
+    } else {};
+    gl::glBufferSubData(GL_ARRAY_BUFFER, 0, byte_len, [bor]staging);
+    gl::glEnable(GL_BLEND);
+    if (g.ext.dual_src_active) {
+        gl::glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC1_COLOR_EXT);
+    } else {
+        gl::glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    };
+    gl::glUniform1i(g.u_pass, to_i32(6));
+    gl::glBindVertexArray(g.ext.layer_vao);
+    gl::glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, to_i32(total));
+    gl::glBindVertexArray(g.cell_vao);
+    gl::glDisable(GL_BLEND);
     return;
 };
 
@@ -669,6 +796,9 @@ pro[exp] draw_sized_text(
 pro[exp] end_frame(g[mut, bor]: GpuRenderer, slot: int): int = {
     if (not g.ok) { return 0 - 1; } else {};
     finish_post_shaders(g, slot);
+    g.ext.last_presented_slot = slot;
+    g.ext.last_blit_w = g.width;
+    g.ext.last_blit_h = g.height;
     if (g.is_kms) {
         gl::glFinish();
     } else {
