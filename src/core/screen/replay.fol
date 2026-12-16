@@ -1,0 +1,517 @@
+// Bounded LZ4-compressed viewport frame-delta ring for Instant Replay.
+
+con[exp] REPLAY_DEFAULT_BUDGET_BYTES: int = 16777216;
+con REPLAY_KEYFRAME_INTERVAL: int = 16;
+con REPLAY_THROTTLE_MS: int = 80;
+con REPLAY_CELL_BYTES: int = 28;
+
+typ[exp] ReplayFrame: rec = {
+    ts_ms: int,
+    cols: int,
+    rows: int,
+    cur_col: int,
+    cur_row: int,
+    in_alt: bol,
+    is_keyframe: bol,
+    hash: int,
+    raw_bytes: int,
+    lz4_blob: vec[u8],
+};
+
+typ[exp] ReplayRing: rec = {
+    enabled: bol,
+    max_bytes: int,
+    total_bytes: int,
+    frames: vec[ReplayFrame],
+    head: int,
+    count: int,
+    last_cap_ms: int,
+    last_hash: int,
+    last_raw_rows: vec[vec[u8]],
+    last_cols: int,
+    last_rows: int,
+    delta_run: int,
+    active: bol,
+    view_idx: int,
+    decoded_cols: int,
+    decoded_rows: int,
+    decoded_cur_col: int,
+    decoded_cur_row: int,
+    decoded_in_alt: bol,
+    decoded_ts_ms: int,
+    decoded_cells: vec[GridCell],
+};
+
+fun[exp] new_replay_ring(): ReplayRing = {
+    return {
+        enabled = true,
+        max_bytes = REPLAY_DEFAULT_BUDGET_BYTES,
+        total_bytes = 0,
+        frames = {},
+        head = 0,
+        count = 0,
+        last_cap_ms = 0,
+        last_hash = 0,
+        last_raw_rows = {},
+        last_cols = 0,
+        last_rows = 0,
+        delta_run = 0,
+        active = false,
+        view_idx = 0,
+        decoded_cols = 0,
+        decoded_rows = 0,
+        decoded_cur_col = 0,
+        decoded_cur_row = 0,
+        decoded_in_alt = false,
+        decoded_ts_ms = 0,
+        decoded_cells = {},
+    };
+};
+
+fun rp_u8(v: int): u8 = {
+    return .narrow(.bit_and(v, 255)) || 0;
+};
+
+pro rp_push_u16(out[mut, bor]: vec[u8], v: int): non = {
+    out.push(rp_u8(v));
+    out.push(rp_u8(.shr(v, 8)));
+    return;
+};
+
+pro rp_push_u32(out[mut, bor]: vec[u8], v: int): non = {
+    out.push(rp_u8(v));
+    out.push(rp_u8(.shr(v, 8)));
+    out.push(rp_u8(.shr(v, 16)));
+    out.push(rp_u8(.shr(v, 24)));
+    return;
+};
+
+fun rp_rd16(src[bor]: vec[u8], off: int): int = {
+    var b0: int = .widen(src[off]);
+    var b1: int = .widen(src[off + 1]);
+    return b0 + (b1 * 256);
+};
+
+fun rp_rd32(src[bor]: vec[u8], off: int): int = {
+    var b0: int = .widen(src[off]);
+    var b1: int = .widen(src[off + 1]);
+    var b2: int = .widen(src[off + 2]);
+    var b3: int = .widen(src[off + 3]);
+    return b0 + (b1 * 256) + (b2 * 65536) + (b3 * 16777216);
+};
+
+fun rp_rd_i32(src[bor]: vec[u8], off: int): int = {
+    var u: int = rp_rd32(src, off);
+    if (u >= 2147483648) { return u - 4294967296; } else {};
+    return u;
+};
+
+fun rp_bytes_eq(a[bor]: vec[u8], b[bor]: vec[u8]): bol = {
+    var n: int = .len(a);
+    if (n != .len(b)) { return false; } else {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (a[i] != b[i]) { return false; } else {};
+        i = i + 1;
+    };
+    return true;
+};
+
+pro rp_serialize_row(
+    cells[bor]: vec[GridCell],
+    base: int,
+    cols: int,
+    def_fg: int,
+    def_bg: int,
+): vec[u8] = {
+    var[mut] used: int = cols;
+    loop (used > 0) {
+        var gc: GridCell = cells[base + used - 1];
+        var cp: int = .widen(gc.cp);
+        var fg: int = .widen(gc.fg);
+        var bg: int = .widen(gc.bg);
+        var fl: int = .widen(gc.flags);
+        var ul: int = .widen(gc.ul_color);
+        var cid: int = .widen(gc.cluster_id);
+        var lid: int = .widen(gc.link_id);
+        if (cp == 32 and fg == def_fg and bg == def_bg and fl == 0 and ul < 0 and cid == 0 and lid == 0) {
+            used = used - 1;
+        } else {
+            break;
+        };
+    };
+    var[mut] out: vec[u8] = {};
+    out.reserve(2 + (used * REPLAY_CELL_BYTES));
+    rp_push_u16([mut, bor]out, used);
+    var[mut] c: int = 0;
+    loop (c < used) {
+        var gc: GridCell = cells[base + c];
+        var cp: int = .widen(gc.cp);
+        var fg: int = .widen(gc.fg);
+        var bg: int = .widen(gc.bg);
+        var fl: int = .widen(gc.flags);
+        var ul: int = .widen(gc.ul_color);
+        var cid: int = .widen(gc.cluster_id);
+        var lid: int = .widen(gc.link_id);
+        var cmeta: int = gc.color_meta;
+        rp_push_u32([mut, bor]out, cp);
+        rp_push_u32([mut, bor]out, fg);
+        rp_push_u32([mut, bor]out, bg);
+        rp_push_u32([mut, bor]out, fl);
+        rp_push_u32([mut, bor]out, ul);
+        rp_push_u32([mut, bor]out, cmeta);
+        rp_push_u16([mut, bor]out, cid);
+        rp_push_u16([mut, bor]out, lid);
+        c = c + 1;
+    };
+    return out;
+};
+
+fun rp_hash_rows(raw_rows[bor]: vec[vec[u8]], cols: int, rows: int, in_alt: bol): int = {
+    var[mut] h: int = 216613626;
+    h = .bit_and(.bit_xor(h, cols) * 16777619, 2147483647);
+    h = .bit_and(.bit_xor(h, rows) * 16777619, 2147483647);
+    if (in_alt) { h = .bit_and(.bit_xor(h, 1337) * 16777619, 2147483647); } else {};
+    var n: int = .len(raw_rows);
+    var[mut] r: int = 0;
+    loop (r < n) {
+        var rb: vec[u8] = raw_rows[r];
+        var rn: int = .len(rb);
+        h = .bit_and(.bit_xor(h, rn + (r * 31)) * 16777619, 2147483647);
+        var[mut] i: int = 0;
+        loop (i < rn) {
+            var bv: int = .widen(rb[i]);
+            h = .bit_and(.bit_xor(h, bv) * 16777619, 2147483647);
+            i = i + 1;
+        };
+        r = r + 1;
+    };
+    return h;
+};
+
+pro rp_apply_raw_payload(
+    grid_cells[mut, bor]: vec[GridCell],
+    cols: int,
+    rows: int,
+    raw[bor]: vec[u8],
+    def_fg: int,
+    def_bg: int,
+): non = {
+    var rlen: int = .len(raw);
+    if (rlen < 2) { return; } else {};
+    var def_meta: int = pack_color_meta(COLOR_TAG_DEFAULT, COLOR_TAG_DEFAULT);
+    var blank: GridCell = grid_blank_cell_meta(def_fg, def_bg, def_meta);
+    var n_entries: int = rp_rd16(raw, 0);
+    var[mut] off: int = 2;
+    var[mut] ei: int = 0;
+    loop (ei < n_entries and off + 6 <= rlen) {
+        var row_idx: int = rp_rd16(raw, off);
+        var byte_len: int = rp_rd32(raw, off + 2);
+        off = off + 6;
+        if (off + byte_len > rlen) { break; } else {};
+        if (row_idx >= 0 and row_idx < rows and byte_len >= 2) {
+            var used: int = .min(cols, rp_rd16(raw, off));
+            var base: int = row_idx * cols;
+            var[mut] c: int = 0;
+            var[mut] ro: int = off + 2;
+            loop (c < used and ro + REPLAY_CELL_BYTES <= off + byte_len) {
+                var cp: int = rp_rd32(raw, ro);
+                var fg: int = rp_rd32(raw, ro + 4);
+                var bg: int = rp_rd32(raw, ro + 8);
+                var fl: int = rp_rd32(raw, ro + 12);
+                var ul: int = rp_rd_i32(raw, ro + 16);
+                var cmeta: int = rp_rd32(raw, ro + 20);
+                var cid: int = rp_rd16(raw, ro + 24);
+                var lid: int = rp_rd16(raw, ro + 26);
+                var ul_i32: i32 = .narrow(ul) || -1;
+                grid_cells[base + c] = {
+                    cp = .narrow(cp) || 32,
+                    fg = .narrow(fg) || 0,
+                    bg = .narrow(bg) || 0,
+                    flags = .narrow(fl) || 0,
+                    ul_color = ul_i32,
+                    cluster_id = .narrow(cid) || 0,
+                    link_id = .narrow(lid) || 0,
+                    color_meta = cmeta,
+                };
+                ro = ro + REPLAY_CELL_BYTES;
+                c = c + 1;
+            };
+            loop (c < cols) {
+                grid_cells[base + c] = blank;
+                c = c + 1;
+            };
+        } else {};
+        off = off + byte_len;
+        ei = ei + 1;
+    };
+    return;
+};
+
+pro rp_compact_frames(ring[mut, bor]: ReplayRing): non = {
+    if (ring.head <= 0) { return; } else {};
+    var[mut] next_frames: vec[ReplayFrame] = {};
+    var h: int = ring.head;
+    var cnt: int = ring.count;
+    var[mut] i: int = 0;
+    loop (i < cnt and h + i < .len(ring.frames)) {
+        next_frames.push(ring.frames[h + i]);
+        i = i + 1;
+    };
+    ring.frames = next_frames;
+    ring.head = 0;
+    return;
+};
+
+pro rp_evict_gop(ring[mut, bor]: ReplayRing): bol = {
+    if (ring.count <= 1) { return false; } else {};
+    var h: int = ring.head;
+    var cnt: int = ring.count;
+    var[mut] drop_n: int = 1;
+    loop (drop_n < cnt) {
+        if (ring.frames[h + drop_n].is_keyframe) { break; } else {};
+        drop_n = drop_n + 1;
+    };
+    if (drop_n >= cnt) { return false; } else {};
+    var[mut] freed: int = 0;
+    var[mut] i: int = 0;
+    loop (i < drop_n) {
+        freed = freed + .len(ring.frames[h + i].lz4_blob);
+        i = i + 1;
+    };
+    ring.head = h + drop_n;
+    ring.count = cnt - drop_n;
+    ring.total_bytes = .max(0, ring.total_bytes - freed);
+    if (ring.active) {
+        ring.view_idx = .max(0, ring.view_idx - drop_n);
+    } else {};
+    if (ring.head >= 64) { rp_compact_frames(ring); } else {};
+    return true;
+};
+
+pro[exp] (Screen[mut, bor])set_replay_budget_mb(mb: int): non = {
+    if (mb <= 0) {
+        self.lifecycle.replay.enabled = false;
+        self.lifecycle.replay.max_bytes = 0;
+        self.lifecycle.replay.frames = {};
+        self.lifecycle.replay.head = 0;
+        self.lifecycle.replay.count = 0;
+        self.lifecycle.replay.total_bytes = 0;
+        self.lifecycle.replay.active = false;
+        return;
+    } else {};
+    self.lifecycle.replay.enabled = true;
+    self.lifecycle.replay.max_bytes = mb * 1048576;
+    loop (self.lifecycle.replay.total_bytes > self.lifecycle.replay.max_bytes) {
+        if (not rp_evict_gop([mut, bor]self.lifecycle.replay)) { break; } else {};
+    };
+    return;
+};
+
+pro[exp] (Screen[mut, bor])replay_capture(now_ms: int, force: bol): bol = {
+    if (not self.lifecycle.replay.enabled or self.lifecycle.replay.max_bytes <= 0) { return false; } else {};
+    if (self.cols <= 0 or self.rows <= 0) { return false; } else {};
+    if (not force and self.lifecycle.replay.count > 0 and (now_ms - self.lifecycle.replay.last_cap_ms) < REPLAY_THROTTLE_MS) {
+        return false;
+    } else {};
+
+    var cols: int = self.cols;
+    var rows: int = self.rows;
+    var def_fg: int = self.default_fg;
+    var def_bg: int = self.default_bg;
+    var in_alt: bol = self.in_alt;
+    var[mut] raw_rows: vec[vec[u8]] = {};
+    raw_rows.reserve(rows);
+    var[mut] r: int = 0;
+    loop (r < rows) {
+        var pr: int = self.phys_row(r);
+        var rb: vec[u8] = rp_serialize_row([bor]self.cells, pr * cols, cols, def_fg, def_bg);
+        raw_rows.push(rb);
+        r = r + 1;
+    };
+
+    var h: int = rp_hash_rows([bor]raw_rows, cols, rows, in_alt);
+    if (self.lifecycle.replay.count > 0 and h == self.lifecycle.replay.last_hash and cols == self.lifecycle.replay.last_cols and rows == self.lifecycle.replay.last_rows) {
+        self.lifecycle.replay.last_cap_ms = now_ms;
+        return false;
+    } else {};
+
+    var need_kf: bol = self.lifecycle.replay.count == 0
+        or cols != self.lifecycle.replay.last_cols
+        or rows != self.lifecycle.replay.last_rows
+        or self.lifecycle.replay.delta_run >= REPLAY_KEYFRAME_INTERVAL - 1
+        or .len(self.lifecycle.replay.last_raw_rows) != rows;
+
+    var[mut] changed_rows: vec[int] = {};
+    var[mut] ri: int = 0;
+    loop (ri < rows) {
+        if (need_kf) {
+            changed_rows.push(ri);
+        } else {
+            var cur_rb: vec[u8] = raw_rows[ri];
+            var prev_rb: vec[u8] = self.lifecycle.replay.last_raw_rows[ri];
+            if (not rp_bytes_eq([bor]cur_rb, [bor]prev_rb)) {
+                changed_rows.push(ri);
+            } else {};
+        };
+        ri = ri + 1;
+    };
+
+    var n_ch: int = .len(changed_rows);
+    if (n_ch == 0) {
+        self.lifecycle.replay.last_cap_ms = now_ms;
+        return false;
+    } else {};
+
+    var[mut] payload: vec[u8] = {};
+    rp_push_u16([mut, bor]payload, n_ch);
+    var[mut] ci: int = 0;
+    loop (ci < n_ch) {
+        var row_idx: int = changed_rows[ci];
+        var rb: vec[u8] = raw_rows[row_idx];
+        var rlen: int = .len(rb);
+        rp_push_u16([mut, bor]payload, row_idx);
+        rp_push_u32([mut, bor]payload, rlen);
+        var[mut] bi: int = 0;
+        loop (bi < rlen) { payload.push(rb[bi]); bi = bi + 1; };
+        ci = ci + 1;
+    };
+
+    var raw_len: int = .len(payload);
+    var comp: vec[u8] = lz4_compress_block([bor]payload);
+    var comp_len: int = .len(comp);
+
+    var frame: ReplayFrame = {
+        ts_ms = now_ms,
+        cols = cols,
+        rows = rows,
+        cur_col = self.cur_col,
+        cur_row = self.cur_row,
+        in_alt = in_alt,
+        is_keyframe = need_kf,
+        hash = h,
+        raw_bytes = raw_len,
+        lz4_blob = comp,
+    };
+
+    self.lifecycle.replay.frames.push(frame);
+    self.lifecycle.replay.count = self.lifecycle.replay.count + 1;
+    self.lifecycle.replay.total_bytes = self.lifecycle.replay.total_bytes + comp_len;
+    self.lifecycle.replay.last_cap_ms = now_ms;
+    self.lifecycle.replay.last_hash = h;
+    self.lifecycle.replay.last_raw_rows = raw_rows;
+    self.lifecycle.replay.last_cols = cols;
+    self.lifecycle.replay.last_rows = rows;
+    if (need_kf) { self.lifecycle.replay.delta_run = 0; } else { self.lifecycle.replay.delta_run = self.lifecycle.replay.delta_run + 1; };
+
+    loop (self.lifecycle.replay.total_bytes > self.lifecycle.replay.max_bytes) {
+        if (not rp_evict_gop([mut, bor]self.lifecycle.replay)) { break; } else {};
+    };
+    return true;
+};
+
+pro (Screen[mut, bor])replay_materialize(idx: int): bol = {
+    if (self.lifecycle.replay.count <= 0) { return false; } else {};
+    var[mut] clamped: int = idx;
+    if (clamped < 0) { clamped = 0; } else {};
+    if (clamped >= self.lifecycle.replay.count) { clamped = self.lifecycle.replay.count - 1; } else {};
+    var h: int = self.lifecycle.replay.head;
+    var[mut] kf: int = clamped;
+    loop (kf > 0) {
+        if (self.lifecycle.replay.frames[h + kf].is_keyframe) { break; } else {};
+        kf = kf - 1;
+    };
+    var base_f: ReplayFrame = self.lifecycle.replay.frames[h + kf];
+    var fcols: int = base_f.cols;
+    var frows: int = base_f.rows;
+    var def_fg: int = self.default_fg;
+    var def_bg: int = self.default_bg;
+    var[mut] grid_cells: vec[GridCell] = make_cells(fcols, frows, def_fg, def_bg);
+
+    var[mut] cur: int = kf;
+    loop (cur <= clamped) {
+        var f: ReplayFrame = self.lifecycle.replay.frames[h + cur];
+        var f_raw_len: int = f.raw_bytes;
+        var raw: vec[u8] = lz4_decompress_block([bor]f.lz4_blob, f_raw_len);
+        rp_apply_raw_payload([mut, bor]grid_cells, fcols, frows, [bor]raw, def_fg, def_bg);
+        cur = cur + 1;
+    };
+
+    var tf: ReplayFrame = self.lifecycle.replay.frames[h + clamped];
+    self.lifecycle.replay.view_idx = clamped;
+    self.lifecycle.replay.decoded_cols = fcols;
+    self.lifecycle.replay.decoded_rows = frows;
+    self.lifecycle.replay.decoded_cur_col = tf.cur_col;
+    self.lifecycle.replay.decoded_cur_row = tf.cur_row;
+    self.lifecycle.replay.decoded_in_alt = tf.in_alt;
+    self.lifecycle.replay.decoded_ts_ms = tf.ts_ms;
+    self.lifecycle.replay.decoded_cells = grid_cells;
+    self.mark_all_dirty();
+    return true;
+};
+
+pro[exp] (Screen[mut, bor])replay_enter(): bol = {
+    if (not self.lifecycle.replay.enabled) { return false; } else {};
+    var _cap: bol = self.replay_capture(std::time::now_ms(), true);
+    if (self.lifecycle.replay.count <= 0) { return false; } else {};
+    self.lifecycle.replay.active = true;
+    var target: int = .max(0, self.lifecycle.replay.count - 1);
+    return self.replay_materialize(target);
+};
+
+pro[exp] (Screen[mut, bor])replay_exit(): non = {
+    if (not self.lifecycle.replay.active) { return; } else {};
+    self.lifecycle.replay.active = false;
+    self.lifecycle.replay.decoded_cells = {};
+    self.mark_all_dirty();
+    return;
+};
+
+pro[exp] (Screen[mut, bor])replay_toggle(): bol = {
+    if (self.lifecycle.replay.active) {
+        self.replay_exit();
+        return false;
+    } else {};
+    return self.replay_enter();
+};
+
+pro[exp] (Screen[mut, bor])replay_step(delta: int): bol = {
+    if (not self.lifecycle.replay.active or self.lifecycle.replay.count <= 0) { return false; } else {};
+    return self.replay_materialize(self.lifecycle.replay.view_idx + delta);
+};
+
+pro[exp] (Screen[mut, bor])replay_jump(idx: int): bol = {
+    if (not self.lifecycle.replay.active or self.lifecycle.replay.count <= 0) { return false; } else {};
+    return self.replay_materialize(idx);
+};
+
+fun[exp] (Screen[bor])replay_cell_at(col: int, row: int): Cell = {
+    if (col < 0 or row < 0 or col >= self.lifecycle.replay.decoded_cols or row >= self.lifecycle.replay.decoded_rows) {
+        return blank_cell(self.default_fg, self.default_bg);
+    } else {};
+    var off: int = (row * self.lifecycle.replay.decoded_cols) + col;
+    if (off >= 0 and off < .len(self.lifecycle.replay.decoded_cells)) {
+        return grid_cell_unpack(self.lifecycle.replay.decoded_cells[off]);
+    } else {};
+    return blank_cell(self.default_fg, self.default_bg);
+};
+
+fun[exp] (Screen[bor])replay_status_text(): str = {
+    var cur: int = self.lifecycle.replay.view_idx + 1;
+    var tot: int = self.lifecycle.replay.count;
+    var kb: int = (self.lifecycle.replay.total_bytes + 512) / 1024;
+    var[mut] alt_tag: str = "MAIN";
+    if (self.lifecycle.replay.decoded_in_alt) { alt_tag = "ALT"; } else {};
+    var[mut] age_tag: str = "0ms";
+    if (tot > 0 and self.lifecycle.replay.head + tot - 1 < .len(self.lifecycle.replay.frames)) {
+        var latest_ts: int = self.lifecycle.replay.frames[self.lifecycle.replay.head + tot - 1].ts_ms;
+        var dt: int = .max(0, latest_ts - self.lifecycle.replay.decoded_ts_ms);
+        if (dt >= 1000) {
+            age_tag = "-" + std::fmt::int_to_str(dt / 1000) + "." + std::fmt::int_to_str((dt % 1000) / 100) + "s";
+        } else {
+            age_tag = "-" + std::fmt::int_to_str(dt) + "ms";
+        };
+    } else {};
+    return " REPLAY " + std::fmt::int_to_str(cur) + "/" + std::fmt::int_to_str(tot)
+        + " (" + age_tag + ") [" + alt_tag + "] [" + std::fmt::int_to_str(kb) + " KB LZ4]  Left/Right: step  Home/End: jump  Esc: live ";
+};

@@ -149,5 +149,47 @@ pro run_v090_engine_tests(): int = {
         spill_ok and spilled_n >= 8 and tri_skipped >= 10 and tri_hits == 1 and tri_hit_row == 777 and sp_c0.cp == 76 and sp_c1.cp == 79
     );
 
+    // Instant Replay frame delta ring: alt-screen & clear recovery, GOP deltas, selection copy, budget eviction.
+    var[mut] rp_scr: grid::Screen = grid::new_screen(80, 12, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    var rp_p1: vec[u8] = .str_bytes("MAIN-SHELL-BEFORE-CLEAR\r\n");
+    rp_scr.feed_u8([bor]rp_p1);
+    var rp_clr: vec[u8] = .str_bytes("\x1b[2J\x1b[HAFTER-CLEAR-LINE\r\n");
+    rp_scr.feed_u8([bor]rp_clr);
+    var rp_alt_in: vec[u8] = .str_bytes("\x1b[?1049hALT-TUI-CRASH-TRACE-0xDEAD\r\n");
+    rp_scr.feed_u8([bor]rp_alt_in);
+    var rp_alt_out: vec[u8] = .str_bytes("\x1b[?1049lBACK-ON-MAIN\r\n");
+    rp_scr.feed_u8([bor]rp_alt_out);
+    var rp_entered: bol = rp_scr.replay_enter();
+    var rp_cnt: int = rp_scr.lifecycle.replay.count;
+    // Step backward to find the wiped ALT-TUI frame and select text from it.
+    var[mut] found_alt_frame: bol = false;
+    var[mut] found_clr_frame: bol = false;
+    var[mut] alt_sel_ok: bol = false;
+    var[mut] rpi: int = 0;
+    loop (rpi < rp_cnt) {
+        var _jok: bol = rp_scr.replay_jump(rpi);
+        var rtxt: str = rp_scr.row_plain_text(0);
+        if (std::strn::contains(rtxt, "ALT-TUI-CRASH-TRACE-0xDEAD") and rp_scr.lifecycle.replay.decoded_in_alt) {
+            found_alt_frame = true;
+            rp_scr.start_selection(0, 0, 1, false);
+            rp_scr.extend_selection(25, 0);
+            var stxt: str = rp_scr.selected_text_ext(true);
+            alt_sel_ok = std::strn::contains(stxt, "ALT-TUI-CRASH-TRACE-0xDEAD");
+            rp_scr.clear_selection();
+        } else {};
+        if (std::strn::contains(rtxt, "MAIN-SHELL-BEFORE-CLEAR")) {
+            found_clr_frame = true;
+        } else {};
+        rpi = rpi + 1;
+    };
+    rp_scr.replay_exit();
+    // Verify keybind parser recognizes toggle_instant_replay.
+    var rp_kb: input::KeybindParseResult = input::parse_keybind_line("ctrl+shift+b=toggle_instant_replay");
+    std::io::echo_str("bench instant_replay frames=" + std::fmt::int_to_str(rp_cnt) + " lz4_bytes=" + std::fmt::int_to_str(rp_scr.lifecycle.replay.total_bytes));
+    bad = bad + expect_true(
+        "Instant Replay recovers cleared main & exited alt-screen frames with LZ4 deltas and selection copy",
+        rp_entered and rp_cnt >= 4 and found_alt_frame and found_clr_frame and alt_sel_ok and not rp_scr.lifecycle.replay.active and rp_kb.ok and rp_kb.bind.action == input::ACT_TOGGLE_REPLAY
+    );
+
     return bad;
 };

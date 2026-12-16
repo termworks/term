@@ -49,6 +49,7 @@ Full LHS syntax:
 | `ctrl+shift+left_bracket` / `right_bracket` / `backslash` | `decrease_opacity:5` / `increase_opacity:5` / `reset_opacity` |
 | `ctrl+shift+t` / `w` / `ctrl+tab` / `ctrl+shift+tab` | `new_tab` / `close_tab` / `next_tab` / `prev_tab` |
 | `ctrl+shift+i` / `ctrl+shift+p` | `toggle_inspector` / `toggle_command_palette` |
+| `ctrl+shift+b` | `toggle_instant_replay` |
 | `ctrl+shift+r` | `reload_config` |
 
 ## Complete Built-in Actions (47)
@@ -58,7 +59,7 @@ Full LHS syntax:
 - **Scrolling & prompts**: `scroll_page_up`, `scroll_page_down`, `scroll_page_lines:<N>`, `scroll_to_top`, `scroll_to_bottom`, `scroll_to_prompt[:prev|next|N]` (`jump_prompt`), `select_last_output`, `write_scrollback_file[:open|copy|paste|plain]`, `open_scrollback_pager[:output]` (`show_scrollback`), `show_last_command_output`
 - **Search, hints & markers**: `start_search[:regex]` (`open_search`), `search_next`, `search_prev`, `hints[:url|path|hash|ip|line|regex|<lua_src>[:open|copy|insert[:regex]]]`, `toggle_marker:<slot>:<pattern>`, `remove_marker[:slot]`, `scroll_to_mark[:prev|next]`
 - **Opacity & appearance**: `increase_opacity[:delta]`, `decrease_opacity[:delta]`, `reset_opacity`, `set_background_opacity:<0..100>`
-- **Tabs & window**: `new_tab`, `close_tab`, `next_tab`, `prev_tab`, `goto_tab:<1..N>`, `close_window` (`quit`), `clear_screen`, `reset`, `reload_config`, `toggle_inspector`, `toggle_command_palette`
+- **Tabs & window**: `new_tab`, `close_tab`, `next_tab`, `prev_tab`, `goto_tab:<1..N>`, `close_window` (`quit`), `clear_screen`, `reset`, `reload_config`, `toggle_inspector`, `toggle_command_palette`, `toggle_instant_replay` (`instant_replay`, `replay`)
 - **Key tables**: `activate_key_table:<name>`, `activate_key_table_once:<name>`, `deactivate_key_table`, `deactivate_all_key_tables` (stack depth 16)
 - **Raw PTY injection**: `text:<escaped>`, `csi:<escaped>`, `esc:<escaped>` (supports `\n`, `\r`, `\t`, `\e`, `\\`, `\xHH`)
 - **Extensibility**: `lua_action:<name>` (`action:<name>`, `lua_key`), `unbind` (`ignore`)

@@ -91,6 +91,22 @@ Each sealed page carries a 256-byte (2,048-bit) case-insensitive trigram Bloom f
 
 ![After: trigram Bloom search and encrypted VteSnake spill at 42.2 KB RAM](images/trigram-spill-after.png)
 
+## Instant Replay Frame Delta Ring
+
+`src/core/screen/replay.fol` records a bounded (default 16 MiB) ring of LZ4-compressed viewport keyframes and row-level delta frames — including alternate-screen TUIs (`htop`, `nvim`, `less`) and frames wiped by `clear` (`CSI 2 J`):
+
+- **Automatic capture**: captures immediately before `CSI 2 J` / `CSI 22 J` erasures and `CSI ?1049h` / `CSI ?1049l` alt-screen transitions, plus throttled periodic captures (~12 Hz) on dirty frames while deduplicating unchanged screen hashes.
+- **GOP delta compression**: emits a full LZ4 keyframe every 16 frames (or on dimension change) and compact LZ4 row deltas in between, evicting oldest GOPs cleanly when the ring exceeds budget.
+- **Non-blocking scrubber**: pressing `ctrl+shift+b` (`toggle_instant_replay`) or running `term @ replay enter` pauses live presentation while the PTY keeps recording in the background; `Left`/`Right`/`PgUp`/`PgDn`/`Home`/`End` scrub frames, normal mouse selection + `ctrl+shift+c` copy text straight from historical frames, and `Esc`/`q` returns to live output.
+
+**Before (alt-screen exit or `clear` wipes transient output permanently):**
+
+![Before: alt-screen TUI wiped permanently on exit or clear](images/instant-replay-before.png)
+
+**After (Instant Replay scrubs back into the wiped alt-screen TUI frame in full color at ~3 KB LZ4):**
+
+![After: live GPU Instant Replay recovering wiped alt-screen diagnostic TUI](images/instant-replay-after.png)
+
 ## Language & Dependencies
 
 `term` is written in **FOL** (`build.fol`) with `fol_model = "memo"`. Its sole external FOL package dependency is **`luna`** (`https://github.com/fol-libs/luna`), providing the embedded Lua 5.4 VM. All C library interop is declared cleanly in `binds.fol` using `pkg-config`.
