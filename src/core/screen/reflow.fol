@@ -93,6 +93,11 @@ fun phys_row_blank(
 };
 
 pro (Screen[mut, bor])reflow_resize(nc: int, nr: int): non = {
+    self.reflow_resize_ex(nc, nr, false);
+    return;
+};
+
+pro (Screen[mut, bor])reflow_resize_ex(nc: int, nr: int, defer_cold: bol): non = {
     self.clear_last_cell();
     self.normalize_live_ring();
     var old_cols: int = self.cols;
@@ -109,6 +114,14 @@ pro (Screen[mut, bor])reflow_resize(nc: int, nr: int): non = {
     var sb_cells: vec[GridCell] = self.sb_cells;
     var sb_wrap: vec[int] = self.sb_wrapped;
     var sb_cold: ColdScrollback = self.sb_cold;
+    var old_cold_n: int = sb_cold.count;
+    var[mut] cold_cols: int = old_sb_cols;
+    if (sb_cold.deferred_reflow and sb_cold.deferred_cols > 0) {
+        cold_cols = sb_cold.deferred_cols;
+    } else {};
+    var keep_cold: bol = defer_cold and old_cold_n > 0 and self.view_offset == 0 and not self.search_active;
+    var[mut] cold_skip: int = 0;
+    if (keep_cold) { cold_skip = old_cold_n; } else {};
     var sb_ring_n: int = .max(1, .len(sb_wrap));
     var old_marks: vec[int] = self.prompt_marks;
     var old_tabs: vec[int] = self.tab_stops;
@@ -145,19 +158,32 @@ pro (Screen[mut, bor])reflow_resize(nc: int, nr: int): non = {
     var[mut] raw_marks: vec[int] = {};
     var[mut] mark_idx: int = 0;
     var old_marks_len: int = .len(old_marks);
+    if (keep_cold) {
+        loop (mark_idx < old_marks_len and old_marks[mark_idx] < cold_skip) {
+            raw_marks.push(old_marks[mark_idx]);
+            mark_idx = mark_idx + 1;
+        };
+        var[mut] kst: int = 0;
+        loop (kst < .len(old_stretch_rows)) {
+            if (old_stretch_rows[kst].abs_row < cold_skip) {
+                raw_stretch.push(old_stretch_rows[kst]);
+            } else {};
+            kst = kst + 1;
+        };
+    } else {};
     var[mut] new_cur_abs_row: int = 0;
     var[mut] new_cur_col: int = 0;
     var[mut] new_wrap_next: bol = false;
     var[mut] cursor_placed: bol = false;
     var[mut] mapped_view_top: int = 0;
 
-    var[mut] line_start: int = 0;
+    var[mut] line_start: int = cold_skip;
     loop (line_start < active_rows) {
         var[mut] line_end: int = line_start;
         loop (line_end + 1 < active_rows and phys_wrap_at([bor]live_wrap, [bor]sb_wrap, [bor]sb_cold, old_sb_rows, old_sb_head, line_end) == 1) {
             line_end = line_end + 1;
         };
-        var log_start_out: int = out_rows;
+        var log_start_out: int = cold_skip + out_rows;
         loop (mark_idx < old_marks_len and old_marks[mark_idx] <= line_end) {
             var rm_len: int = .len(raw_marks);
             if (rm_len == 0 or raw_marks[rm_len - 1] != log_start_out) {
@@ -188,7 +214,7 @@ pro (Screen[mut, bor])reflow_resize(nc: int, nr: int): non = {
                 new_wrap_next = false;
                 cursor_placed = true;
             } else {};
-            raw_stretch.push({ abs_row = out_rows, items = sr_old.items });
+            raw_stretch.push({ abs_row = cold_skip + out_rows, items = sr_old.items });
             out_rows = out_rows + 1;
             line_start = line_end + 1;
         } else {
@@ -202,7 +228,7 @@ pro (Screen[mut, bor])reflow_resize(nc: int, nr: int): non = {
             var[mut] r_cols: int = old_cols;
             var[mut] base: int = (r - old_sb_rows) * old_cols;
             if (is_sb) {
-                r_cols = old_sb_cols;
+                if (r < old_cold_n) { r_cols = cold_cols; } else { r_cols = old_sb_cols; };
             } else {};
             var[mut] r_len: int = r_cols;
             if (r < line_end) {
@@ -349,7 +375,53 @@ pro (Screen[mut, bor])reflow_resize(nc: int, nr: int): non = {
     var[mut] new_sb_rows: int = 0;
     var[mut] new_hot_rows: int = 0;
     var[mut] new_cold: ColdScrollback = new_cold_scrollback();
-    if (out_rows <= nr) {
+    if (keep_cold) {
+        new_cold = sb_cold;
+        new_cold.deferred_reflow = (cold_cols != nc);
+        new_cold.deferred_cols = cold_cols;
+        if (out_rows <= nr) {
+            var extra_rows_k: int = nr - out_rows;
+            var extra_cells_k: int = extra_rows_k * nc;
+            var[mut] eck: int = 0;
+            loop (eck < extra_cells_k) { out_cells.push(def_blank); eck = eck + 1; };
+            var[mut] erk: int = 0;
+            loop (erk < extra_rows_k) { out_wrap.push(0); erk = erk + 1; };
+            self.cells = out_cells;
+            self.wrapped = out_wrap;
+            self.sb_cells = {};
+            self.sb_wrapped = {};
+            new_hot_rows = 0;
+            new_sb_rows = new_cold.count;
+            new_cold.line_attr = make_dirty(nr, 0);
+            new_cold.sb_line_attr = {};
+            self.sb_cold = new_cold;
+        } else {
+            raw_sb_rows = out_rows - nr;
+            new_hot_rows = raw_sb_rows;
+            new_sb_rows = new_cold.count + new_hot_rows;
+            var[mut] new_sb_cells_k: vec[GridCell] = {};
+            var[mut] new_sb_wrap_k: vec[int] = {};
+            var sb_cell_end_k: int = raw_sb_rows * nc;
+            var[mut] sik: int = 0;
+            loop (sik < sb_cell_end_k) { new_sb_cells_k.push(out_cells[sik]); sik = sik + 1; };
+            var[mut] srk: int = 0;
+            loop (srk < raw_sb_rows) { new_sb_wrap_k.push(out_wrap[srk]); srk = srk + 1; };
+            var[mut] new_live_cells_k: vec[GridCell] = {};
+            var[mut] new_live_wrap_k: vec[int] = {};
+            var live_cell_end_k: int = out_rows * nc;
+            var[mut] lik: int = sb_cell_end_k;
+            loop (lik < live_cell_end_k) { new_live_cells_k.push(out_cells[lik]); lik = lik + 1; };
+            var[mut] lrk: int = raw_sb_rows;
+            loop (lrk < out_rows) { new_live_wrap_k.push(out_wrap[lrk]); lrk = lrk + 1; };
+            self.cells = new_live_cells_k;
+            self.wrapped = new_live_wrap_k;
+            self.sb_cells = new_sb_cells_k;
+            self.sb_wrapped = new_sb_wrap_k;
+            new_cold.line_attr = make_dirty(nr, 0);
+            new_cold.sb_line_attr = make_dirty(.len(new_sb_wrap_k), 0);
+            self.sb_cold = new_cold;
+        };
+    } else if (out_rows <= nr) {
         var extra_rows: int = nr - out_rows;
         var extra_cells: int = extra_rows * nc;
         var[mut] ec: int = 0;

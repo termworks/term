@@ -43,6 +43,18 @@ Every backend runs a single-threaded, `poll()`-driven event loop with zero busy-
 - **D-Bus FD** — Portal dark/light theme changes, desktop notification actions/close signals, and custom `term.watch.dbus` signals
 - **IPC & RPC sockets** — `term @` remote control server, single-instance listener, and `term api` live Lua RPC server
 
+## Viewport-First Deferred Resize Reflow
+
+During interactive window drag-resizes (`Screen::resize_interactive` in `src/core/screen/reflow.fol`), `term` reflows **only** the hot scrollback ring (≤ 128 rows) and live viewport while keeping the cold scrollback archive untouched in O(1) at its recorded width (`deferred_cols`). Full cold reflow (`flush_deferred_reflow`) runs automatically once resize settles (120 ms idle), or immediately on demand if the user scrolls up into cold history, starts a search, or spills hot rows past `SB_HOT_CAP`.
+
+**Before (eager full-cold reflow on every resize tick):**
+
+![Before: eager full-cold reflow taking 16.42 ms on 3,000 lines](images/deferred-reflow-before.png)
+
+**After (viewport-first deferred cold reflow — 19.6× faster, O(1) in cold depth):**
+
+![After: viewport-first deferred reflow taking 0.84 ms on 3,000 lines](images/deferred-reflow-after.png)
+
 ## Language & Dependencies
 
 `term` is written in **FOL** (`build.fol`) with `fol_model = "memo"`. Its sole external FOL package dependency is **`luna`** (`https://github.com/fol-libs/luna`), providing the embedded Lua 5.4 VM. All C library interop is declared cleanly in `binds.fol` using `pkg-config`.
