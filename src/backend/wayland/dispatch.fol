@@ -106,6 +106,7 @@ typ InputState: rec = {
     slot1_dmg_y0: int,
     slot1_dmg_y1: int,
     gpu_caps_json: str,
+    toggle_info_req: bol,
     kb_state: input::KeybindState,
     touch: TouchState,
 };
@@ -178,6 +179,7 @@ fun new_input_state(focused: bol): InputState = {
         slot1_dmg_y0 = 0,
         slot1_dmg_y1 = 0,
         gpu_caps_json = "",
+        toggle_info_req = false,
         kb_state = input::new_keybind_state(),
         touch = new_touch_state(),
     };
@@ -248,6 +250,7 @@ pro (InputState[mut, bor])set_focused(f: bol): non = { self.prev_focused = f; re
 pro (InputState[mut, bor])set_cur(c: int, r: int): non = { self.prev_cur_col = c; self.prev_cur_row = r; return; };
 pro (InputState[mut, bor])set_zoom(z: int): non = { self.pending_zoom = z; return; };
 pro (InputState[mut, bor])set_pending_reload(v: bol): non = { self.pending_reload = v; return; };
+pro (InputState[mut, bor])set_toggle_info_req(v: bol): non = { self.toggle_info_req = v; return; };
 pro (InputState[mut, bor])set_pending_screenshot(p: str): non = { self.pending_screenshot = p; self.pending_screenshot_mode = 0; return; };
 pro (InputState[mut, bor])set_pending_screenshot_ex(p: str, mode: int): non = { self.pending_screenshot = p; self.pending_screenshot_mode = mode; return; };
 fun (InputState[bor])has_pending_screenshot(): bol = { return .len(self.pending_screenshot) > 0 or self.pending_screenshot_mode > 0; };
@@ -468,6 +471,121 @@ typ WaylandCtx: rec = {
     watchers: WatcherRunner,
 };
 
+pro (WaylandCtx[bor])build_info_overlay(cfg: app::Config, rpc_sock: str): lui::InfoOverlay = {
+    var self_pid: int = ipc::self_pid();
+    var win_id: int = self.tabs.active_id();
+    var tab_num: int = self.tabs.active_idx + 1;
+    var tab_cnt: int = self.tabs.count();
+    var[mut] shell_pid: int = 0;
+    if (self.tabs.active_idx >= 0 and self.tabs.active_idx < .len(self.tabs.metas)) {
+        shell_pid = self.tabs.metas[self.tabs.active_idx].child_pid;
+    } else {};
+    var[mut] title_s: str = self.st.raw_title;
+    if (.len(title_s) == 0) { title_s = self.screen.title; } else {};
+    if (.len(title_s) == 0) { title_s = cfg.title; } else {};
+    if (.len(title_s) == 0) { title_s = app::DEFAULT_TITLE; } else {};
+    var[mut] cls_s: str = cfg.app_class;
+    if (.len(cls_s) == 0) { cls_s = "term"; } else {};
+    var[mut] cwd_s: str = ipc::normalize_match_cwd(self.screen.cwd);
+    if (.len(cwd_s) == 0) { cwd_s = "(unknown)"; } else {};
+    var ipc_addr: str = self.ipc_srv.listen_addr;
+    var[mut] ipc_disp: str = ipc_addr;
+    if (.len(ipc_disp) == 0) { ipc_disp = "(disabled)"; } else {};
+    var[mut] rpc_disp: str = rpc_sock;
+    if (.len(rpc_disp) == 0) { rpc_disp = "(disabled)"; } else {};
+    var[mut] best_sock: str = ipc_addr;
+    if (.len(best_sock) == 0) { best_sock = rpc_sock; } else {};
+    var[mut] remote_cmd: str = "";
+    if (.len(ipc_addr) > 0) {
+        remote_cmd = "term @ --to " + ipc_addr + " --match id:" + std::fmt::int_to_str(win_id) + " ls";
+    } else if (.len(rpc_sock) > 0) {
+        remote_cmd = rpc_sock;
+    } else {};
+    var es120: int = self.client.effective_scale_120();
+    var sc_rem: int = ((es120 % 120) * 100) / 120;
+    var[mut] scale_s: str = std::fmt::int_to_str(es120 / 120);
+    if (sc_rem > 0) {
+        if (sc_rem < 10) {
+            scale_s = scale_s + ".0" + std::fmt::int_to_str(sc_rem);
+        } else {
+            scale_s = scale_s + "." + std::fmt::int_to_str(sc_rem);
+        };
+    } else {};
+    var size_s: str = std::fmt::int_to_str(self.screen.cols) + "x" + std::fmt::int_to_str(self.screen.rows)
+        + "  (" + std::fmt::int_to_str(self.client.width) + "x" + std::fmt::int_to_str(self.client.height)
+        + "px, " + scale_s + "x, cell " + std::fmt::int_to_str(cfg.cell_w) + "x" + std::fmt::int_to_str(cfg.cell_h) + ")";
+    var font_s: str = cfg.font_family + " " + std::fmt::int_to_str(cfg.font_size) + "px";
+    var hz: int = self.client.pres_refresh_hz();
+    var[mut] hz_s: str = "";
+    if (hz > 0) { hz_s = "  " + std::fmt::int_to_str(hz) + "Hz"; } else {};
+    var bk_s: str = "wayland / " + self.st.gpu_fb.backend_name(cfg.instance.gpu_contention_fallback)
+        + " / io:" + self.st.io_backend + hz_s;
+    var[mut] pid_s: str = std::fmt::int_to_str(self_pid);
+    if (shell_pid > 0) { pid_s = pid_s + "  (shell: " + std::fmt::int_to_str(shell_pid) + ")"; } else {};
+    var id_s: str = std::fmt::int_to_str(win_id) + "  (tab " + std::fmt::int_to_str(tab_num) + "/" + std::fmt::int_to_str(tab_cnt) + ")";
+    var[mut] labels: vec[str] = { "ID", "PID", "Title", "Class", "CWD", "IPC Socket", "Lua Socket", "Size", "Font", "Backend" };
+    var[mut] values: vec[str] = { id_s, pid_s, title_s, cls_s, cwd_s, ipc_disp, rpc_disp, size_s, font_s, bk_s };
+    if (.len(ipc_addr) > 0) {
+        labels.push("Remote");
+        values.push(remote_cmd);
+    } else {};
+    var[mut] foot: str = "[i] Copy ID   [p] Copy PID   [F12/Esc] Close";
+    if (.len(best_sock) > 0) {
+        foot = "[c] Copy socket   [i] Copy ID   [p] Copy PID   [r] Copy remote   [F12/Esc] Close";
+    } else {};
+    return {
+        active = true,
+        version = "v" + app::VERSION,
+        labels = labels,
+        values = values,
+        footer = foot,
+        status = "",
+        copy_socket = best_sock,
+        copy_id = std::fmt::int_to_str(win_id),
+        copy_pid = std::fmt::int_to_str(self_pid),
+        copy_remote = remote_cmd,
+    };
+};
+
+pro (WaylandCtx[mut, bor])handle_info_key(lua_live[mut, bor]: lrt::LuaLiveEngine, evdev: int, utf32: int): non = {
+    if (evdev == input::KEY_ESC or evdev == input::KEY_F12 or utf32 == 113 or utf32 == 81) {
+        lua_live.ui_st.close_info();
+        self.st.set_full_upload(true);
+        self.client.mark_dirty();
+        return;
+    } else {};
+    var inf: lui::InfoOverlay = lua_live.ui_st.info;
+    if ((utf32 == 99 or utf32 == 67) and .len(inf.copy_socket) > 0) {
+        self.client.set_clipboard(inf.copy_socket);
+        self.client.set_primary(inf.copy_socket);
+        lua_live.ui_st.set_info_status("Copied socket: " + inf.copy_socket);
+        self.client.mark_dirty();
+        return;
+    } else {};
+    if ((utf32 == 105 or utf32 == 73) and .len(inf.copy_id) > 0) {
+        self.client.set_clipboard(inf.copy_id);
+        self.client.set_primary(inf.copy_id);
+        lua_live.ui_st.set_info_status("Copied ID: " + inf.copy_id);
+        self.client.mark_dirty();
+        return;
+    } else {};
+    if ((utf32 == 112 or utf32 == 80) and .len(inf.copy_pid) > 0) {
+        self.client.set_clipboard(inf.copy_pid);
+        self.client.set_primary(inf.copy_pid);
+        lua_live.ui_st.set_info_status("Copied PID: " + inf.copy_pid);
+        self.client.mark_dirty();
+        return;
+    } else {};
+    if ((utf32 == 114 or utf32 == 82) and .len(inf.copy_remote) > 0) {
+        self.client.set_clipboard(inf.copy_remote);
+        self.client.set_primary(inf.copy_remote);
+        lua_live.ui_st.set_info_status("Copied: " + inf.copy_remote);
+        self.client.mark_dirty();
+        return;
+    } else {};
+    return;
+};
+
 pro (WaylandCtx[mut, bor])reload_input_tables(cfg: app::Config): non = {
     var kbs: vec[str] = cfg.keybind_specs;
     var als: vec[str] = cfg.beh.action_aliases;
@@ -566,6 +684,9 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                 var _mh: bol = lua_live.handle_modal_key_queue([mut, bor]self.watchers.lua_rt, a, mu32, mnow);
                 self.st.set_pending_lua_tx(true);
                 self.client.mark_dirty();
+            } else if (lua_live.ui_st.info.active) {
+                var iu32_ov: int = xkb.key_utf32(a, b);
+                self.handle_info_key(lua_live, a, iu32_ov);
             } else {
                 if (self.screen.banner_kind != app::BANNER_NONE) {
                     var bu32: int = xkb.key_utf32(a, b);
@@ -735,6 +856,17 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                     };
                 };
             };
+            if (self.st.toggle_info_req) {
+                self.st.set_toggle_info_req(false);
+                if (lua_live.ui_st.info.active) {
+                    lua_live.ui_st.close_info();
+                } else {
+                    var inf_ov: lui::InfoOverlay = self.build_info_overlay(cfg, lua_live.rpc_srv.sock_path);
+                    lua_live.ui_st.set_info(inf_ov);
+                };
+                self.st.set_full_upload(true);
+                self.client.mark_dirty();
+            } else {};
         } else {
             if (kind == wayland::EV_KEY_RELEASE) {
                 var rel_now: int = std::time::now_ms();
@@ -762,7 +894,7 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                 } else {};
                 if (grstep.consumed) { rel_cons = true; } else {};
                 lua_live.arm_next_timer(rel_now);
-                if (not rel_cons and self.screen.kitty_kbd_flags > 0 and not self.screen.search_active and not self.screen.hints.active and not self.screen.palette.active and not self.screen.osc_menu_active() and self.screen.banner_kind == app::BANNER_NONE) {
+                if (not rel_cons and self.screen.kitty_kbd_flags > 0 and not lua_live.ui_st.info.active and not self.screen.search_active and not self.screen.hints.active and not self.screen.palette.active and not self.screen.osc_menu_active() and self.screen.banner_kind == app::BANNER_NONE) {
                     var rel: vec[int] = encode_xkb_key(xkb, [bor]self.screen, a, b, input::KEY_EV_RELEASE);
                     if (.len(rel) > 0) { write_all_pty(master, [bor]rel); } else {};
                 } else {};
@@ -1221,7 +1353,7 @@ pro (WaylandCtx[mut, bor])dispatch_events(
 };
 
 pro (WaylandCtx[mut, bor])handle_repeat_tick(xkb[mut, bor]: xkb_mod::XkbMap, master: int, lua_live[bor]: lrt::LuaLiveEngine): non = {
-    if (self.st.repeat_key <= 0 or self.screen.search_active or self.screen.hints.active or self.screen.palette.active or self.screen.osc_menu_active() or self.screen.banner_kind != app::BANNER_NONE) { return; } else {};
+    if (self.st.repeat_key <= 0 or lua_live.ui_st.info.active or self.screen.search_active or self.screen.hints.active or self.screen.palette.active or self.screen.osc_menu_active() or self.screen.banner_kind != app::BANNER_NONE) { return; } else {};
     var[mut] rk: int = self.st.repeat_key;
     var[mut] rm: int = self.st.repeat_mods;
     if (self.watchers.lua_rt.active and lapi::has_extra_hooks([bor]self.watchers.lua_rt.vm, "key")) {
