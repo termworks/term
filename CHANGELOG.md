@@ -1,60 +1,96 @@
 # Changelog
 
-## [0.9.0] - 2026-12-16
-
-### <!-- 0 -->🚀 Features
-
-- Add `wp_presentation` (v1/v2) scanout-deadline frame pacing and live Wayland presentation telemetry
-- Add relocatable 64 KiB `TPG1` scrollback page arena, lazy LZ4 cold page compression, 256-byte trigram Bloom search index, and opt-in RFC 8439 ChaCha20 encrypted `VteSnake` disk spill
-- Add Instant Replay LZ4 GOP frame delta ring (`ctrl+shift+b` / `term @ replay`) preserving wiped and alt-screen TUI frames
-- Add variable font `fvar` axes and `COLRv1` vector color emoji support
-- Add opportunistic GLES 3.1/3.2 probing, SIMD diff-packed VBO uploads, dual-source LCD subpixel blending (`GL_EXT_blend_func_extended`), 4× subpixel horizontal glyph bins, overflow glyph quads, and GPU scroll-blit
-- Add GPU-shader analytical rendering for box drawing, Powerline, Legacy Computing sextants, Unicode 16 octants, blocks, shades, and Braille
-- Add 10/16-bit linear DMA-BUF framebuffers (`ABGR16161616F` / `ARGB2101010`), extended `wp_color_management_v1` (`scrgb` / `hdr_pq`), and FP16 post-processing FBOs
-- Add public-domain Slug GPU quadratic Bézier text engine (`RGBA32F` curve + `RG16UI` band winding) for `OSC 66` scaled text
-- Add Rio Glyph Protocol (`APC Gg=...`) PUA vector & multi-layer `COLRv1` glyph streaming
-- Add native DEC VT340 ReGIS (`DCS ... p`) and inline SVG (`OSC 44300;op=svg`) vector figures compiled into the unified GPU canvas
-- Add per-pixel kinetic scrollback physics (`KineticScroll`) and dynamic GPU-contention `wl_shm` CPU fallback (`term.wayland.gpu_contention_fallback`)
-- Add optional GLES 3.1 compute-shader cell grid fast path (`term.wayland.gpu_renderer = "auto" | "instanced" | "compute"`)
-
-### <!-- 4 -->⚡ Performance
-
-- Defer cold scrollback resize reflow behind a background frame budget
-- Add direct Linux `io_uring` PTY batch reader (`uring_sys.asm`, zero `liburing` dependency) with transparent `poll()` fallback, dirty-row `RenderStatePair` double-buffering, and keyboard-priority flood coalescing
+## [0.9.1] - 2026-12-16
 
 ### <!-- 1 -->🐛 Bug Fixes
 
-- Avoid signed 64-bit bitmask shift overflow for rows >= 63 in `RenderStatePair`
+- Eliminate typing flicker and font shift
+
+### <!-- 3 -->📚 Documentation
+
+- Add protocol and font animations
+- Add remote-control and protocol demos
+- Add Lua API showcases and animations
+- Add configuration showcases and demos
+- Add intro and getting-started demos
+
+## [0.9.0] - 2026-12-16
+
+### <!-- 0 -->⛰️  Features
+
+- GLES 3.1 compute shader cell grid
+- Kinetic scroll and shm fallback
+- Native DEC ReGIS and inline SVG
+- Rio Glyph Protocol APC streaming
+- Public-domain Slug Bezier text engine
+- 10/16-bit linear FBO and Wayland HDR
+- Analytical box powerline and octants
+- Overflow glyph quads and scroll-blit
+- Dual-source LCD blend and 4x subpx X
+- Add variable font axes and COLRv1
+- Add instant replay frame delta ring
+- Trigram search and chacha20 spill
+- Add lazy lz4 scrollback compression
+- Add relocatable TPG1 page arena
+- Opportunistic gles 3.1 and tight vbo
+- Add wp_presentation scanout pacing
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Avoid i64 bitmask shift overflow
+
+### <!-- 4 -->⚡ Performance
+
+- Io_uring reactor and flood coalescing
+- Defer cold scrollback resize reflow
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.9.0
 
 ## [0.8.6] - 2026-12-16
 
 ### <!-- 1 -->🐛 Bug Fixes
 
-- Track actual mouse idle time (`last_mouse_ms`) instead of `last_typing_ms` for Wayland pointer auto-hide, preventing cursor flicker and premature hiding over the terminal
+- Track mouse idle time for cursor
 
-## [0.8.5] - 2026-12-16
+### <!-- 7 -->⚙️ Miscellaneous Tasks
 
-### <!-- 4 -->⚡ Performance
+- Bump version to 0.8.6
 
-- Replace synchronous `glFinish()` explicit sync with async `EGL_ANDROID_native_fence_sync` + DRM syncobj transfer
-- Cull blank cells in vertex shader, flatten constant varyings, and remove dead shader math
-- Gate cursor-trail two-pass mode behind active/threshold jumps, skip blank rows in `ED 0/1`, and preserve per-row dirty tracking across DEC 2026 and typing
+## [0.8.5] - 2026-12-15
 
 ### <!-- 1 -->🐛 Bug Fixes
 
-- Wire SHM/KMS Lua UI text and modals, `send_key`, `text("all")`, plain `user_var`, `OP_WIN_CMD("title")` sync, and `STREAM_RECV` retry
+- Wire shm ui, send_key, and rpc retry
+
+### <!-- 4 -->⚡ Performance
+
+- Async syncobj, cell cull, fast type
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.8.5
 
 ## [0.8.4] - 2026-12-15
 
 ### <!-- 6 -->🧪 Testing
 
-- Accept `/tmp/<tool>-<uid>` fallback when `XDG_RUNTIME_DIR` is unset in Nix sandbox
+- Handle unset XDG_RUNTIME_DIR in nix
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.8.4
 
 ## [0.8.3] - 2026-12-15
 
 ### <!-- 1 -->🐛 Bug Fixes
 
-- Route `term.stream` and `term.live.{client,verbs}` natives inside live callbacks
+- Route stream natives in live hooks
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.8.3
 
 ## [0.8.2] - 2026-12-15
 
@@ -64,7 +100,11 @@
 
 ### <!-- 6 -->🧪 Testing
 
-- Add live oslo cross-process test and stream timeout hardening
+- Add live oslo cross-process test
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.8.2
 
 ## [0.8.1] - 2026-12-15
 
@@ -72,17 +112,29 @@
 
 - Harden live lua socket backend
 
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.8.1
+
 ## [0.8.0] - 2026-12-15
 
 ### <!-- 0 -->⛰️  Features
 
 - Add FOL 0.5.1 SIMD and 32B cells
 
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.8.0
+
 ## [0.7.9] - 2026-12-15
 
 ### <!-- 0 -->⛰️  Features
 
 - Wire configs, parity, paths, and +ssh
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.7.9
 
 ## [0.7.8] - 2026-12-15
 
