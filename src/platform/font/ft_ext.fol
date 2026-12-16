@@ -1,0 +1,494 @@
+// Extended FreeType2 rasterizer for variable-font axes (fvar + auto-opsz) and COLRv1 paint graphs.
+
+use ft2: pkg = {"ft2"};
+use colrv1: loc = {"../../core/colrv1"};
+
+con FT2_LOAD_NO_BITMAP: int = 8;
+con FT2_LOAD_TARGET_NORMAL: int = 0;
+con FT2_LOAD_TARGET_LIGHT: int = 65536;
+con FT2_LOAD_TARGET_MONO: int = 131072;
+con FT2_LOAD_TARGET_LCD: int = 196608;
+con FT2_RENDER_MODE_NORMAL: int = 0;
+con FT2_RENDER_MODE_LIGHT: int = 1;
+con FT2_RENDER_MODE_MONO: int = 2;
+con FT2_RENDER_MODE_LCD: int = 3;
+con FT2_PIXEL_MODE_MONO: int = 1;
+con FT2_PIXEL_MODE_GRAY: int = 2;
+con FT2_PIXEL_MODE_LCD: int = 5;
+
+typ FtExtEntry: rec = {
+    path: str,
+    face_index: int,
+    fvar_axes: vec[colrv1::FvarAxis],
+    has_var: bol,
+    has_opsz: bol,
+    colr_bytes: vec[u8],
+    colr_hdr: colrv1::ColrV1Header,
+    cpal: colrv1::CpalPalette,
+    has_colrv1: bol,
+    units_per_em: int,
+};
+
+typ FtExtStore: rec = {
+    lib: ft2::Ft2Library,
+    entries: vec[FtExtEntry],
+    faces: vec[ft2::Ft2Face],
+};
+
+pro ft_ext_open(): opt[FtExtStore] = {
+    var lib: ft2::Ft2Library = ft2::FT_Init_FreeType() || on(_e) { return nil; };
+    var _lf: i32 = ft2::FT_Library_SetLcdFilter([bor]lib, 2);
+    var st: FtExtStore = {
+        lib = [mov]lib,
+        entries = {},
+        faces = {},
+    };
+    return [mov]st;
+};
+
+pro ft_ext_close(st: FtExtStore): non = {
+    var[mut] faces: vec[ft2::Ft2Face] = [mov]st.faces;
+    loop (.len(faces) > 0) {
+        var fopt: opt[ft2::Ft2Face] = faces.pop();
+        when (fopt) { on (f) { var _df: i32 = ft2::FT_Done_Face([bor]f); } * {} };
+    };
+    var _dl: i32 = ft2::FT_Done_FreeType([bor]st.lib);
+    return;
+};
+
+pro ft2_take_face(faces[mut, bor]: vec[ft2::Ft2Face], id: int): opt[ft2::Ft2Face] = {
+    var last: int = .len(faces) - 1;
+    if (id < 0 or id > last) { return nil; } else {};
+    if (id != last) { faces.swap(id, last); } else {};
+    return faces.pop();
+};
+
+pro ft2_put_face(faces[mut, bor]: vec[ft2::Ft2Face], id: int, face: ft2::Ft2Face): non = {
+    var last: int = .len(faces);
+    faces.push([mov]face);
+    if (id != last) { faces.swap(id, last); } else {};
+    return;
+};
+
+pro ft_ext_ensure_face(st[mut, bor]: FtExtStore, path: str, face_index: int): int = {
+    var n: int = .len(st.entries);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (st.entries[i].path == path and st.entries[i].face_index == face_index) {
+            return i;
+        } else {};
+        i = i + 1;
+    };
+    var pcopy: str = [cln]path;
+    var face: ft2::Ft2Face = ft2::FT_New_Face([bor]st.lib, [bor]pcopy, face_index) || on(_e) {
+        return 0 - 1;
+    };
+    var upem: int = .max(1, .widen(ft2::Ft2Face_units_per_EM([bor]face)));
+    var[mut] fvar_axes: vec[colrv1::FvarAxis] = {};
+    var[mut] colr_bytes: vec[u8] = {};
+    var[mut] colr_hdr: colrv1::ColrV1Header = {
+        valid = false, version = 0, base_list_off = 0, layer_list_off = 0,
+        clip_list_off = 0, num_base_glyphs = 0, num_layers = 0,
+    };
+    var[mut] cpal: colrv1::CpalPalette = { valid = false, colors = {} };
+    if (.file_exists(path)) {
+        var fbytes: vec[u8] = .read_bytes(path);
+        var fvar_raw: vec[u8] = colrv1::sfnt_extract_table([bor]fbytes, face_index, colrv1::TAG_FVAR);
+        if (.len(fvar_raw) > 0) {
+            fvar_axes = colrv1::parse_fvar_table([bor]fvar_raw);
+        } else {};
+        var colr_raw: vec[u8] = colrv1::sfnt_extract_table([bor]fbytes, face_index, colrv1::TAG_COLR);
+        if (.len(colr_raw) > 0) {
+            colr_hdr = colrv1::parse_colr_v1_header([bor]colr_raw);
+            if (colr_hdr.valid) {
+                colr_bytes = colr_raw;
+                var cpal_raw: vec[u8] = colrv1::sfnt_extract_table([bor]fbytes, face_index, colrv1::TAG_CPAL);
+                if (.len(cpal_raw) > 0) {
+                    cpal = colrv1::parse_cpal_table([bor]cpal_raw, true);
+                } else {};
+            } else {};
+        } else {};
+    } else {};
+    var has_var: bol = .len(fvar_axes) > 0;
+    var has_opsz: bol = colrv1::fvar_has_axis([bor]fvar_axes, colrv1::TAG_OPSZ);
+    var has_colrv1: bol = colr_hdr.valid and cpal.valid;
+    var id: int = .len(st.entries);
+    st.entries.push({
+        path = path,
+        face_index = face_index,
+        fvar_axes = fvar_axes,
+        has_var = has_var,
+        has_opsz = has_opsz,
+        colr_bytes = colr_bytes,
+        colr_hdr = colr_hdr,
+        cpal = cpal,
+        has_colrv1 = has_colrv1,
+        units_per_em = upem,
+    });
+    st.faces.push([mov]face);
+    return id;
+};
+
+fun axes_to_user_reqs(axes[bor]: vec[bspec::VarAxis]): vec[colrv1::UserAxisReq] = {
+    var[mut] out: vec[colrv1::UserAxisReq] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(axes)) {
+        var t: int = colrv1::tag4(axes[i].tag);
+        if (t != 0) {
+            out.push({ tag = t, val_1616 = .flt_to_int(axes[i].value * 65536.0 + 0.5) });
+        } else {};
+        i = i + 1;
+    };
+    return out;
+};
+
+pro ft_ext_render_mono_mask(
+    face[bor]: ft2::Ft2Face,
+    gid: int,
+    px_size: int,
+    out_w: int,
+    out_h: int,
+    baseline: int,
+    dx_px: int,
+    dy_px: int,
+): vec[u8] = {
+    var total: int = out_w * out_h;
+    var[mut] mask: vec[u8] = {};
+    mask.reserve(total);
+    var[mut] zi: int = 0;
+    loop (zi < total) { mask.push(0); zi = zi + 1; };
+    var p_u32: u32 = .narrow(.max(1, px_size)) || 16;
+    var _sp: i32 = ft2::FT_Set_Pixel_Sizes(face, 0, p_u32);
+    var g_u32: u32 = .narrow(gid) || 0;
+    var fl: i32 = .narrow(.bit_or(FT2_LOAD_NO_BITMAP, FT2_LOAD_TARGET_LIGHT)) || 0;
+    var err: i32 = ft2::FT_Load_Glyph(face, g_u32, fl);
+    var err_i: int = .widen(err);
+    if (err_i != 0) { return mask; } else {};
+    var slot: ft2::Ft2GlyphSlot = ft2::Ft2Face_glyph(face);
+    var rerr: i32 = ft2::FT_Render_Glyph([bor]slot, .narrow(FT2_RENDER_MODE_NORMAL) || 0);
+    var rerr_i: int = .widen(rerr);
+    if (rerr_i != 0) { return mask; } else {};
+    var bmp: ft2::Ft2Bitmap = ft2::Ft2GlyphSlot_bitmap([bor]slot);
+    var bw: int = .widen(ft2::Ft2Bitmap_width([bor]bmp));
+    var bh: int = .widen(ft2::Ft2Bitmap_rows([bor]bmp));
+    var pitch: int = .widen(ft2::Ft2Bitmap_pitch([bor]bmp));
+    var bleft: int = .widen(ft2::Ft2GlyphSlot_bitmap_left([bor]slot));
+    var left: int = bleft + dx_px;
+    var top: int = .widen(ft2::Ft2GlyphSlot_bitmap_top([bor]slot));
+    if (bw <= 0 or bh <= 0) { return mask; } else {};
+    var[mut] abs_p: int = pitch;
+    if (abs_p < 0) { abs_p = 0 - abs_p; } else {};
+    var raw: vec[u8] = ft2::Ft2Bitmap_buffer([bor]bmp, abs_p * bh);
+    var dy0: int = baseline - top + dy_px;
+    var[mut] y: int = 0;
+    loop (y < bh) {
+        var ty: int = dy0 + y;
+        if (ty >= 0 and ty < out_h) {
+            var[mut] srow: int = y * abs_p;
+            if (pitch < 0) { srow = (bh - 1 - y) * abs_p; } else {};
+            var[mut] x: int = 0;
+            loop (x < bw) {
+                var tx: int = left + x;
+                if (tx >= 0 and tx < out_w and srow + x < .len(raw)) {
+                    mask[(ty * out_w) + tx] = raw[srow + x];
+                } else {};
+                x = x + 1;
+            };
+        } else {};
+        y = y + 1;
+    };
+    return mask;
+};
+
+pro ft_ext_eval_colr_paint(
+    face[bor]: ft2::Ft2Face,
+    colr[bor]: vec[u8],
+    hdr[bor]: colrv1::ColrV1Header,
+    pal[bor]: colrv1::CpalPalette,
+    upem: int,
+    px_size: int,
+    out_w: int,
+    out_h: int,
+    baseline: int,
+    paint_off: int,
+    xform: colrv1::Affine2x3,
+    dst[mut, bor]: vec[u8],
+    depth: int,
+): non = {
+    if (depth > 32 or paint_off < 0 or paint_off >= .len(colr)) { return; } else {};
+    var fmt: int = colrv1::colrv1_read_u8(colr, paint_off);
+    var scale_fu: flt = .int_to_flt(.max(1, px_size)) / .int_to_flt(.max(1, upem));
+
+    if (fmt == colrv1::PAINT_COLR_LAYERS) {
+        var n_lay: int = colrv1::colrv1_read_u8(colr, paint_off + 1);
+        var first_idx: int = colrv1::colrv1_read_u32(colr, paint_off + 2);
+        var[mut] i: int = 0;
+        loop (i < n_lay) {
+            var loff: int = colrv1::colrv1_layer_paint_off(colr, hdr, first_idx + i);
+            if (loff >= 0) {
+                ft_ext_eval_colr_paint(face, colr, hdr, pal, upem, px_size, out_w, out_h, baseline, loff, xform, dst, depth + 1);
+            } else {};
+            i = i + 1;
+        };
+        return;
+    } else {};
+
+    if (fmt == colrv1::PAINT_COLR_GLYPH) {
+        var gid: int = colrv1::colrv1_read_u16(colr, paint_off + 1);
+        var boff: int = colrv1::colrv1_find_base_paint(colr, hdr, gid);
+        if (boff >= 0) {
+            ft_ext_eval_colr_paint(face, colr, hdr, pal, upem, px_size, out_w, out_h, baseline, boff, xform, dst, depth + 1);
+        } else {};
+        return;
+    } else {};
+
+    if (fmt == colrv1::PAINT_GLYPH) {
+        var p_rel: int = colrv1::colrv1_read_u24(colr, paint_off + 1);
+        var gid: int = colrv1::colrv1_read_u16(colr, paint_off + 4);
+        var dx_px: int = .flt_to_int(xform.dx * scale_fu);
+        var dy_px: int = .flt_to_int((0.0 - xform.dy) * scale_fu);
+        var mask: vec[u8] = ft_ext_render_mono_mask(face, gid, px_size, out_w, out_h, baseline, dx_px, dy_px);
+        var inv_s: flt = .int_to_flt(.max(1, upem)) / .int_to_flt(.max(1, px_size));
+        var px_to_font: colrv1::Affine2x3 = colrv1::affine_mul(
+            colrv1::affine_invert(xform),
+            { xx = inv_s, yx = 0.0, xy = 0.0, yy = 0.0 - inv_s, dx = 0.0, dy = .int_to_flt(baseline) * inv_s },
+        );
+        colrv1::shade_paint_into_rgba(dst, [bor]mask, out_w, out_h, colr, paint_off + p_rel, pal, 0xffffff, px_to_font);
+        return;
+    } else {};
+
+    if (fmt == colrv1::PAINT_TRANSLATE or fmt == colrv1::PAINT_TRANSLATE + 1) {
+        var p_rel: int = colrv1::colrv1_read_u24(colr, paint_off + 1);
+        var tx: flt = .int_to_flt(colrv1::colrv1_read_i16(colr, paint_off + 4));
+        var ty: flt = .int_to_flt(colrv1::colrv1_read_i16(colr, paint_off + 6));
+        var m: colrv1::Affine2x3 = colrv1::affine_mul(xform, { xx = 1.0, yx = 0.0, xy = 0.0, yy = 1.0, dx = tx, dy = ty });
+        ft_ext_eval_colr_paint(face, colr, hdr, pal, upem, px_size, out_w, out_h, baseline, paint_off + p_rel, m, dst, depth + 1);
+        return;
+    } else {};
+
+    if (fmt == colrv1::PAINT_TRANSFORM or fmt == colrv1::PAINT_TRANSFORM + 1) {
+        var p_rel: int = colrv1::colrv1_read_u24(colr, paint_off + 1);
+        var t_rel: int = colrv1::colrv1_read_u24(colr, paint_off + 4);
+        var toff: int = paint_off + t_rel;
+        var lm: colrv1::Affine2x3 = {
+            xx = colrv1::colrv1_read_fixed(colr, toff),
+            yx = colrv1::colrv1_read_fixed(colr, toff + 4),
+            xy = colrv1::colrv1_read_fixed(colr, toff + 8),
+            yy = colrv1::colrv1_read_fixed(colr, toff + 12),
+            dx = colrv1::colrv1_read_fixed(colr, toff + 16),
+            dy = colrv1::colrv1_read_fixed(colr, toff + 20),
+        };
+        var m: colrv1::Affine2x3 = colrv1::affine_mul(xform, lm);
+        ft_ext_eval_colr_paint(face, colr, hdr, pal, upem, px_size, out_w, out_h, baseline, paint_off + p_rel, m, dst, depth + 1);
+        return;
+    } else {};
+
+    if (fmt == colrv1::PAINT_SCALE or fmt == colrv1::PAINT_SCALE + 1) {
+        var p_rel: int = colrv1::colrv1_read_u24(colr, paint_off + 1);
+        var sx: flt = colrv1::colrv1_read_f2dot14(colr, paint_off + 4);
+        var sy: flt = colrv1::colrv1_read_f2dot14(colr, paint_off + 6);
+        var m: colrv1::Affine2x3 = colrv1::affine_mul(xform, { xx = sx, yx = 0.0, xy = 0.0, yy = sy, dx = 0.0, dy = 0.0 });
+        ft_ext_eval_colr_paint(face, colr, hdr, pal, upem, px_size, out_w, out_h, baseline, paint_off + p_rel, m, dst, depth + 1);
+        return;
+    } else {};
+
+    if (fmt == colrv1::PAINT_SCALE_UNIFORM or fmt == colrv1::PAINT_SCALE_UNIFORM + 1) {
+        var p_rel: int = colrv1::colrv1_read_u24(colr, paint_off + 1);
+        var s: flt = colrv1::colrv1_read_f2dot14(colr, paint_off + 4);
+        var m: colrv1::Affine2x3 = colrv1::affine_mul(xform, { xx = s, yx = 0.0, xy = 0.0, yy = s, dx = 0.0, dy = 0.0 });
+        ft_ext_eval_colr_paint(face, colr, hdr, pal, upem, px_size, out_w, out_h, baseline, paint_off + p_rel, m, dst, depth + 1);
+        return;
+    } else {};
+
+    if (fmt == colrv1::PAINT_COMPOSITE) {
+        var src_rel: int = colrv1::colrv1_read_u24(colr, paint_off + 1);
+        var cmode: int = colrv1::colrv1_read_u8(colr, paint_off + 4);
+        var dst_rel: int = colrv1::colrv1_read_u24(colr, paint_off + 5);
+        var total4: int = out_w * out_h * 4;
+        var[mut] src_buf: vec[u8] = {};
+        var[mut] dst_buf: vec[u8] = {};
+        src_buf.reserve(total4);
+        dst_buf.reserve(total4);
+        var[mut] zi: int = 0;
+        loop (zi < total4) { src_buf.push(0); dst_buf.push(0); zi = zi + 1; };
+        ft_ext_eval_colr_paint(face, colr, hdr, pal, upem, px_size, out_w, out_h, baseline, paint_off + dst_rel, xform, [mut, bor]dst_buf, depth + 1);
+        ft_ext_eval_colr_paint(face, colr, hdr, pal, upem, px_size, out_w, out_h, baseline, paint_off + src_rel, xform, [mut, bor]src_buf, depth + 1);
+        colrv1::composite_rgba_buf([mut, bor]dst_buf, [bor]src_buf, out_w, out_h, cmode);
+        colrv1::composite_rgba_buf(dst, [bor]dst_buf, out_w, out_h, colrv1::COMP_SRC_OVER);
+        return;
+    } else {};
+    return;
+};
+
+pro ft_ext_try_rasterize(
+    st[mut, bor]: FtExtStore,
+    path: str,
+    face_index: int,
+    glyph_id: int,
+    px_size: int,
+    pt_size: flt,
+    style: int,
+    user_axes[bor]: vec[bspec::VarAxis],
+    rcfg[bor]: braster::RasterConfig,
+    out_w: int,
+    out_h: int,
+    baseline: int,
+    want_rgba: bol,
+    subpx_phase: int,
+): RasterResult = {
+    var empty: RasterResult = { kind = GLYPH_NONE, mono = {}, rgba = {} };
+    if (.len(path) == 0 or glyph_id <= 0) { return empty; } else {};
+    var id: int = ft_ext_ensure_face(st, path, face_index);
+    if (id < 0 or id >= .len(st.entries)) { return empty; } else {};
+    var has_colrv1: bol = st.entries[id].has_colrv1;
+    var has_var: bol = st.entries[id].has_var;
+    var has_opsz: bol = st.entries[id].has_opsz;
+    var need_var: bol = has_var and (.len(user_axes) > 0 or has_opsz);
+    if (not has_colrv1 and not need_var and subpx_phase == 0) {
+        return empty;
+    } else {};
+
+    var[mut] out: RasterResult = empty;
+    var fopt: opt[ft2::Ft2Face] = ft2_take_face([mut, bor]st.faces, id);
+    when (fopt) {
+        on (face) {
+            if (has_var) {
+                var ureqs: vec[colrv1::UserAxisReq] = axes_to_user_reqs(user_axes);
+                var[mut] coords: vec[int] = colrv1::resolve_var_coords([bor]st.entries[id].fvar_axes, [bor]ureqs, pt_size, style);
+                var n_coords: u32 = .narrow(.len(coords)) || 0;
+                if (n_coords > 0) {
+                    var _sv: i32 = ft2::FT_Set_Var_Design_Coordinates([bor]face, n_coords, [mut, bor]coords);
+                } else {};
+            } else {};
+
+            if (has_colrv1 and want_rgba) {
+                var paint_off: int = colrv1::colrv1_find_base_paint([bor]st.entries[id].colr_bytes, [bor]st.entries[id].colr_hdr, glyph_id);
+                if (paint_off >= 0) {
+                    var total4: int = out_w * out_h * 4;
+                    var[mut] canvas: vec[u8] = {};
+                    canvas.reserve(total4);
+                    var[mut] zi: int = 0;
+                    loop (zi < total4) { canvas.push(0); zi = zi + 1; };
+                    var upem: int = st.entries[id].units_per_em;
+                    ft_ext_eval_colr_paint(
+                        [bor]face, [bor]st.entries[id].colr_bytes, [bor]st.entries[id].colr_hdr,
+                        [bor]st.entries[id].cpal, upem, px_size, out_w, out_h, baseline,
+                        paint_off, colrv1::affine_identity(), [mut, bor]canvas, 0,
+                    );
+                    out = { kind = GLYPH_COLOR, mono = {}, rgba = canvas };
+                } else {};
+            } else {};
+
+            if (out.kind == GLYPH_NONE and (need_var or subpx_phase != 0)) {
+                var p_u32: u32 = .narrow(.max(1, px_size)) || 16;
+                var _sp: i32 = ft2::FT_Set_Pixel_Sizes([bor]face, 0, p_u32);
+                var[mut] lflags: int = FT2_LOAD_NO_BITMAP;
+                var[mut] rmode: int = FT2_RENDER_MODE_NORMAL;
+                var use_lcd: bol = rcfg.lcd_mode and want_rgba;
+                if (use_lcd) {
+                    lflags = .bit_or(lflags, FT2_LOAD_TARGET_LCD);
+                    rmode = FT2_RENDER_MODE_LCD;
+                } else if (rcfg.hint_mode == braster::HINT_LIGHT) {
+                    lflags = .bit_or(lflags, FT2_LOAD_TARGET_LIGHT);
+                    rmode = FT2_RENDER_MODE_LIGHT;
+                } else if (rcfg.hint_mode == braster::HINT_MONO) {
+                    lflags = .bit_or(lflags, FT2_LOAD_TARGET_MONO);
+                    rmode = FT2_RENDER_MODE_MONO;
+                } else {};
+                var g_u32: u32 = .narrow(glyph_id) || 0;
+                var err: i32 = ft2::FT_Load_Glyph([bor]face, g_u32, .narrow(lflags) || 0);
+                var err_i: int = .widen(err);
+                if (err_i == 0) {
+                    var slot: ft2::Ft2GlyphSlot = ft2::Ft2Face_glyph([bor]face);
+                    if (subpx_phase > 0 and subpx_phase < 4) {
+                        var outl: ft2::Ft2Outline = ft2::Ft2GlyphSlot_outline([bor]slot);
+                        ft2::FT_Outline_Translate([bor]outl, subpx_phase * 16, 0);
+                    } else {};
+                    var rerr: i32 = ft2::FT_Render_Glyph([bor]slot, .narrow(rmode) || 0);
+                    var rerr_i: int = .widen(rerr);
+                    if (rerr_i == 0) {
+                        var bmp: ft2::Ft2Bitmap = ft2::Ft2GlyphSlot_bitmap([bor]slot);
+                        var bw_raw: int = .widen(ft2::Ft2Bitmap_width([bor]bmp));
+                        var bh: int = .widen(ft2::Ft2Bitmap_rows([bor]bmp));
+                        var pitch: int = .widen(ft2::Ft2Bitmap_pitch([bor]bmp));
+                        var pmode: int = .widen(ft2::Ft2Bitmap_pixel_mode([bor]bmp));
+                        var left: int = .widen(ft2::Ft2GlyphSlot_bitmap_left([bor]slot));
+                        var top: int = .widen(ft2::Ft2GlyphSlot_bitmap_top([bor]slot));
+                        var[mut] abs_p: int = pitch;
+                        if (abs_p < 0) { abs_p = 0 - abs_p; } else {};
+                        if (bw_raw > 0 and bh > 0) {
+                            var raw: vec[u8] = ft2::Ft2Bitmap_buffer([bor]bmp, abs_p * bh);
+                            var dy0: int = baseline - top;
+                            if (pmode == FT2_PIXEL_MODE_LCD and bw_raw >= 3) {
+                                var bw: int = bw_raw / 3;
+                                var total4: int = out_w * out_h * 4;
+                                var[mut] rgba: vec[u8] = {};
+                                rgba.reserve(total4);
+                                var[mut] zi: int = 0;
+                                loop (zi < out_w * out_h) {
+                                    rgba.push(0); rgba.push(0); rgba.push(0); rgba.push(255);
+                                    zi = zi + 1;
+                                };
+                                var[mut] y: int = 0;
+                                loop (y < bh) {
+                                    var ty: int = dy0 + y;
+                                    if (ty >= 0 and ty < out_h) {
+                                        var[mut] srow: int = y * abs_p;
+                                        if (pitch < 0) { srow = (bh - 1 - y) * abs_p; } else {};
+                                        var[mut] x: int = 0;
+                                        loop (x < bw) {
+                                            var tx: int = left + x;
+                                            var si: int = srow + (x * 3);
+                                            if (tx >= 0 and tx < out_w and si + 2 < .len(raw)) {
+                                                var di: int = ((ty * out_w) + tx) * 4;
+                                                if (rcfg.lcd_bgr) {
+                                                    rgba[di] = raw[si + 2];
+                                                    rgba[di + 1] = raw[si + 1];
+                                                    rgba[di + 2] = raw[si];
+                                                } else {
+                                                    rgba[di] = raw[si];
+                                                    rgba[di + 1] = raw[si + 1];
+                                                    rgba[di + 2] = raw[si + 2];
+                                                };
+                                            } else {};
+                                            x = x + 1;
+                                        };
+                                    } else {};
+                                    y = y + 1;
+                                };
+                                out = { kind = GLYPH_LCD, mono = {}, rgba = rgba };
+                            } else {
+                                var total: int = out_w * out_h;
+                                var[mut] mono: vec[u8] = {};
+                                mono.reserve(total);
+                                var[mut] zi: int = 0;
+                                loop (zi < total) { mono.push(0); zi = zi + 1; };
+                                var[mut] y: int = 0;
+                                loop (y < bh) {
+                                    var ty: int = dy0 + y;
+                                    if (ty >= 0 and ty < out_h) {
+                                        var[mut] srow: int = y * abs_p;
+                                        if (pitch < 0) { srow = (bh - 1 - y) * abs_p; } else {};
+                                        var[mut] x: int = 0;
+                                        loop (x < bw_raw) {
+                                            var tx: int = left + x;
+                                            if (tx >= 0 and tx < out_w and srow + x < .len(raw)) {
+                                                mono[(ty * out_w) + tx] = raw[srow + x];
+                                            } else {};
+                                            x = x + 1;
+                                        };
+                                    } else {};
+                                    y = y + 1;
+                                };
+                                out = { kind = GLYPH_MONO, mono = mono, rgba = {} };
+                            };
+                        } else {};
+                    } else {};
+                } else {};
+            } else {};
+            ft2_put_face([mut, bor]st.faces, id, [mov]face);
+        }
+        * {}
+    };
+    return out;
+};

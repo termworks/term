@@ -37,6 +37,7 @@ typ[exp] FontFace: rec = {
     ok: bol,
     sys_box: vec[bfontdb::FontSystem],
     sh_box: vec[bshape::Shaper],
+    ext_box: vec[FtExtStore],
     rcfg: braster::RasterConfig,
     family: str,
     bold_font: str,
@@ -61,6 +62,7 @@ fun empty_font_face(): FontFace = {
         ok = false,
         sys_box = {},
         sh_box = {},
+        ext_box = {},
         rcfg = braster::default_config(),
         family = "",
         bold_font = "auto",
@@ -163,6 +165,8 @@ pro[exp] open(family: str, px_size: int): FontFace = {
     sync_face_metrics([mut, bor]f, [bor]sys);
     f.sys_box.push([mov]sys);
     f.sh_box.push([mov]sh);
+    var eopt: opt[FtExtStore] = ft_ext_open();
+    when (eopt) { on (est) { f.ext_box.push([mov]est); } * {} };
     return [mov]f;
 };
 
@@ -171,6 +175,8 @@ pro[exp] close(f[mut, bor]: FontFace): non = {
     when (s_opt) { on (sys) { bfontdb::close([mov]sys); } * {} };
     var sh_opt: opt[bshape::Shaper] = f.sh_box.pop();
     when (sh_opt) { on (sh) { bshape::close([mov]sh); } * {} };
+    var ext_opt: opt[FtExtStore] = f.ext_box.pop();
+    when (ext_opt) { on (est) { ft_ext_close([mov]est); } * {} };
     f.ok = false;
     return;
 };
@@ -562,6 +568,80 @@ fun convert_buzz_raster(res: braster::RasterResult, want_rgba: bol): RasterResul
     return { kind = GLYPH_MONO, mono = res.image.bytes, rgba = {} };
 };
 
+pro[exp] rasterize_cell_subpx(
+    f[mut, bor]: FontFace,
+    codepoint: int,
+    style: int,
+    out_w: int,
+    out_h: int,
+    want_rgba: bol,
+    pua_normalize: bol,
+    subpx_phase: int,
+): RasterResult = {
+    var empty: RasterResult = { kind = GLYPH_NONE, mono = {}, rgba = {} };
+    if (not f.ok or codepoint < 32 or out_w < 1 or out_h != f.cell_h) { return empty; } else {};
+    var[mut] out: RasterResult = empty;
+    var rcfg: braster::RasterConfig = f.rcfg;
+    var pt_sz: flt = f.pt_size;
+    var[mut] uaxes: vec[bspec::VarAxis] = {};
+    var[mut] uai: int = 0;
+    loop (uai < .len(f.axes)) {
+        uaxes.push({ tag = [cln]f.axes[uai].tag, value = f.axes[uai].value });
+        uai = uai + 1;
+    };
+    var s_opt: opt[bfontdb::FontSystem] = f.sys_box.pop();
+    when (s_opt) {
+        on (sys) {
+            var[mut] ms: bfontdb::FontSystem = [mov]sys;
+            var cat: int = bunicode::classify_category(codepoint);
+            var pref_col: bol = cat == bunicode::CAT_EMOJI;
+            var rg: bfontdb::ResolvedGlyph = bfontdb::resolve_glyph([mut, bor]ms, codepoint, style, pref_col, not want_rgba);
+            if (rg.found and (rg.is_sprite or rg.glyph_id != 0)) {
+                if (not rg.is_sprite and rg.face_id >= 0 and rg.face_id < .len(ms.table.metas)) {
+                    var fpath: str = [cln]ms.table.metas[rg.face_id].path;
+                    var fidx: int = ms.table.metas[rg.face_id].face_index;
+                    var cal_px: int = .max(1, ms.table.metas[rg.face_id].calib.calibrated_px);
+                    var base_y: int = ms.cell.baseline;
+                    var e_opt: opt[FtExtStore] = f.ext_box.pop();
+                    when (e_opt) {
+                        on (est) {
+                            var[mut] mest: FtExtStore = [mov]est;
+                            out = ft_ext_try_rasterize(
+                                [mut, bor]mest, fpath, fidx, rg.glyph_id, cal_px, pt_sz,
+                                style, [bor]uaxes, [bor]rcfg, out_w, out_h, base_y, want_rgba, subpx_phase,
+                            );
+                            f.ext_box.push([mov]mest);
+                        }
+                        * {}
+                    };
+                } else {};
+                if (out.kind == GLYPH_NONE) {
+                    var cw: int = .max(1, ms.cell.cell_w);
+                    var span: int = .max(1, (out_w + cw / 2) / cw);
+                    var req: braster::RasterRequest = {
+                        face_id = rg.face_id,
+                        glyph_id = rg.glyph_id,
+                        cp = codepoint,
+                        cell_span = span,
+                        target_w = out_w,
+                        target_h = out_h,
+                        baseline = ms.cell.baseline,
+                        optical_mid_y = ms.cell.optical_mid_y,
+                        synthetic_bold = rg.synthetic_bold,
+                        synthetic_italic = rg.synthetic_italic,
+                        is_sprite = rg.is_sprite,
+                    };
+                    var br: braster::RasterResult = braster::rasterize_glyph([mut, bor]ms, [bor]rcfg, [bor]req);
+                    out = convert_buzz_raster(br, want_rgba);
+                } else {};
+            } else {};
+            f.sys_box.push([mov]ms);
+        }
+        * {}
+    };
+    return out;
+};
+
 pro[exp] rasterize_cell(
     f[mut, bor]: FontFace,
     codepoint: int,
@@ -571,41 +651,7 @@ pro[exp] rasterize_cell(
     want_rgba: bol,
     pua_normalize: bol,
 ): RasterResult = {
-    var empty: RasterResult = { kind = GLYPH_NONE, mono = {}, rgba = {} };
-    if (not f.ok or codepoint < 32 or out_w < 1 or out_h != f.cell_h) { return empty; } else {};
-    var[mut] out: RasterResult = empty;
-    var rcfg: braster::RasterConfig = f.rcfg;
-    var s_opt: opt[bfontdb::FontSystem] = f.sys_box.pop();
-    when (s_opt) {
-        on (sys) {
-            var[mut] ms: bfontdb::FontSystem = [mov]sys;
-            var cat: int = bunicode::classify_category(codepoint);
-            var pref_col: bol = cat == bunicode::CAT_EMOJI;
-            var rg: bfontdb::ResolvedGlyph = bfontdb::resolve_glyph([mut, bor]ms, codepoint, style, pref_col, not want_rgba);
-            if (rg.found and (rg.is_sprite or rg.glyph_id != 0)) {
-                var cw: int = .max(1, ms.cell.cell_w);
-                var span: int = .max(1, (out_w + cw / 2) / cw);
-                var req: braster::RasterRequest = {
-                    face_id = rg.face_id,
-                    glyph_id = rg.glyph_id,
-                    cp = codepoint,
-                    cell_span = span,
-                    target_w = out_w,
-                    target_h = out_h,
-                    baseline = ms.cell.baseline,
-                    optical_mid_y = ms.cell.optical_mid_y,
-                    synthetic_bold = rg.synthetic_bold,
-                    synthetic_italic = rg.synthetic_italic,
-                    is_sprite = rg.is_sprite,
-                };
-                var br: braster::RasterResult = braster::rasterize_glyph([mut, bor]ms, [bor]rcfg, [bor]req);
-                out = convert_buzz_raster(br, want_rgba);
-            } else {};
-            f.sys_box.push([mov]ms);
-        }
-        * {}
-    };
-    return out;
+    return rasterize_cell_subpx(f, codepoint, style, out_w, out_h, want_rgba, pua_normalize, 0);
 };
 
 pro[exp] rasterize_u8(f[mut, bor]: FontFace, codepoint: int, style: int, out_w: int, out_h: int): vec[u8] = {
