@@ -484,13 +484,20 @@ pro wayland_gpu_loop(
         var gpu_anim: bol = pgpu::needs_anim(gpu) != 0 or scroll_anim_active;
         var needs_draw: bol = (ctx.client.dirty or ctx.client.configure_pending or ctx.screen.has_dirty() or gpu_anim or ctx.st.bell_flash_start_ms > 0 or ctx.st.resize_ov_start_ms > 0 or ctx.st.has_pending_screenshot()) and not ctx.screen.sync_output;
         var now_draw_chk: int = std::time::now_ms();
+        var now_draw_ns: int = std::time::mono_ns();
         var repaint_ok: bol = cfg.beh.sync_to_monitor or cfg.beh.repaint_delay_ms <= 0 or (now_draw_chk - last_draw_ms) >= cfg.beh.repaint_delay_ms;
         var typing_recent: bol = ctx.st.last_typing_ms > 0 and (now_draw_chk - ctx.st.last_typing_ms) < 50;
         var input_ok: bol = cfg.beh.input_delay_ms <= 0 or last_pty_in_ms == 0 or typing_recent or (now_draw_chk - last_pty_in_ms) >= cfg.beh.input_delay_ms or ctx.client.dirty or ctx.client.configure_pending;
-        if (not ctx.client.closed and needs_draw and repaint_ok and input_ok and (not ctx.client.frame_pending or ctx.client.configure_pending or not cfg.beh.sync_to_monitor)) {
+        var[mut] pres_wait_ms: int = 0;
+        if (cfg.beh.sync_to_monitor and not typing_recent and not ctx.client.configure_pending and not ctx.st.has_pending_screenshot()) {
+            pres_wait_ms = ctx.client.scanout_deadline_wait_ms(now_draw_ns);
+        } else {};
+        var pres_ok: bol = pres_wait_ms == 0;
+        if (not ctx.client.closed and needs_draw and repaint_ok and input_ok and pres_ok and (not ctx.client.frame_pending or ctx.client.configure_pending or not cfg.beh.sync_to_monitor)) {
             var slot: int = ctx.client.next_dmabuf_slot();
             if (slot >= 0) {
                 var draw_t0: int = std::time::now_ms();
+                var draw_t0_ns: int = std::time::mono_ns();
                 var dw: int = ctx.client.width;
                 var dh: int = ctx.client.height;
                 var dfoc: bol = ctx.client.focused;
@@ -547,10 +554,12 @@ pro wayland_gpu_loop(
                 } else {};
                 ctx.st.set_prev_dmg(dmg_y0, dmg_y1);
                 ctx.st.set_full_upload(false);
+                var draw_dt_ns: int = std::time::mono_ns() - draw_t0_ns;
+                ctx.client.record_render_duration_ns(draw_dt_ns);
                 last_draw_ms = std::time::now_ms();
                 last_pty_in_ms = 0;
                 if (cfg.beh.debug_rendering) {
-                    std::io::write_err("term[render]: dt=" + std::fmt::int_to_str(last_draw_ms - draw_t0) + "ms dmg=" + std::fmt::int_to_str(eff_y0) + ".." + std::fmt::int_to_str(eff_y1) + "\n");
+                    std::io::write_err("term[render]: dt=" + std::fmt::int_to_str(draw_dt_ns / 1000) + "us dmg=" + std::fmt::int_to_str(eff_y0) + ".." + std::fmt::int_to_str(eff_y1) + " pres_lat=" + std::fmt::int_to_str(ctx.client.pres_latency_ema_us()) + "us hz=" + std::fmt::int_to_str(ctx.client.pres_refresh_hz()) + "\n");
                 } else {};
                 if (not ctx.client.present_dmabuf_rect(slot, 0, eff_y0, dw, .max(1, eff_y1 - eff_y0))) {
                     code = 1;
@@ -667,6 +676,10 @@ pro wayland_gpu_loop(
             } else {};
             if (last_pty_in_ms > 0 and cfg.beh.input_delay_ms > 0) {
                 poll_ms = fold_timeout_ms(poll_ms, cfg.beh.input_delay_ms);
+            } else {};
+            if (primary_alive and not ctx.client.closed and ctx.screen.has_dirty() and not ctx.client.frame_pending and cfg.beh.sync_to_monitor) {
+                var pw_next: int = ctx.client.scanout_deadline_wait_ms(std::time::mono_ns());
+                if (pw_next > 0) { poll_ms = fold_timeout_ms(poll_ms, pw_next); } else {};
             } else {};
             if (ino_fd < 0 and cfg.beh.auto_reload_config_ms > 0) {
                 poll_ms = fold_timeout_ms(poll_ms, cfg.beh.auto_reload_config_ms);

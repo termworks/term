@@ -1,0 +1,196 @@
+// Wayland wp_presentation (v1/v2) hardware vblank feedback and scanout-deadline pacing.
+
+con[exp] WP_PRES_KIND_VSYNC: int = 1;
+con[exp] WP_PRES_KIND_HW_CLOCK: int = 2;
+con[exp] WP_PRES_KIND_HW_COMPLETION: int = 4;
+con[exp] WP_PRES_KIND_ZERO_COPY: int = 8;
+
+con WP_PRES_CLOCK_MONOTONIC: int = 1;
+con WP_PRES_MAX_PENDING: int = 8;
+
+pro[exp] encode_pres_feedback_body(surface_id: int, cb_id: int): vec[int] = {
+    var[mut] w: WireBuf = wire_buf();
+    w.u32(surface_id);
+    w.u32(cb_id);
+    return w.bytes;
+};
+
+// Computes nanoseconds to wait before starting a frame so commit lands just ahead of next vblank.
+fun[exp] compute_scanout_wait_ns(now_ns: int, last_present_ns: int, refresh_ns: int, render_ema_ns: int): int = {
+    if (refresh_ns <= 1000000 or refresh_ns > 200000000 or last_present_ns <= 0 or now_ns <= 0) {
+        return 0;
+    } else {};
+    var[mut] next_vblank: int = last_present_ns + refresh_ns;
+    if (next_vblank <= now_ns) {
+        var elapsed: int = now_ns - last_present_ns;
+        var steps: int = (elapsed / refresh_ns) + 1;
+        next_vblank = last_present_ns + (steps * refresh_ns);
+    } else {};
+    var margin: int = .max(500000, .min(2000000, refresh_ns / 8));
+    var est_render: int = .max(500000, .min(refresh_ns / 2, render_ema_ns));
+    var deadline: int = next_vblank - est_render - margin;
+    if (deadline <= now_ns) { return 0; } else {};
+    return .min(refresh_ns, deadline - now_ns);
+};
+
+fun[exp] refresh_ns_to_hz(refresh_ns: int): int = {
+    if (refresh_ns <= 0) { return 0; } else {};
+    return (1000000000 + (refresh_ns / 2)) / refresh_ns;
+};
+
+pro (Client[mut, bor])bind_presentation_global(name: int, iface: str, ver: int): bol = {
+    if (iface == "wp_presentation" and self.ext.pres_id == 0) {
+        var pv: int = .min(ver, 2);
+        self.ext.pres_id = self.send_bind(name, iface, pv);
+        self.ext.pres_ver = pv;
+        return true;
+    } else {};
+    return false;
+};
+
+pro (Client[mut, bor])request_presentation_feedback(commit_mono_ns: int): non = {
+    if (self.sock < 0 or self.ext.pres_id == 0 or self.surface_id == 0) { return; } else {};
+    if (.len(self.ext.pres_fb_ids) >= WP_PRES_MAX_PENDING) { return; } else {};
+    var fbid: int = self.alloc_id();
+    var body: vec[int] = encode_pres_feedback_body(self.surface_id, fbid);
+    if (send_msg(self.sock, self.ext.pres_id, 1, [bor]body) >= 0) {
+        self.ext.pres_fb_ids.push(fbid);
+        self.ext.pres_fb_commits.push(commit_mono_ns);
+    } else {};
+    return;
+};
+
+pro (Client[mut, bor])remove_pres_feedback_at(idx: int): non = {
+    var n: int = .len(self.ext.pres_fb_ids);
+    var[mut] nids: vec[int] = {};
+    var[mut] ncms: vec[int] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (i != idx) {
+            nids.push(self.ext.pres_fb_ids[i]);
+            if (i < .len(self.ext.pres_fb_commits)) {
+                ncms.push(self.ext.pres_fb_commits[i]);
+            } else {
+                ncms.push(0);
+            };
+        } else {};
+        i = i + 1;
+    };
+    self.ext.pres_fb_ids = nids;
+    self.ext.pres_fb_commits = ncms;
+    return;
+};
+
+pro (Client[mut, bor])handle_presentation_event(obj_id: int, opcode: int, body_off: int, body_len: int): bol = {
+    if (obj_id == self.ext.pres_id and self.ext.pres_id != 0) {
+        if (opcode == 0 and body_len >= 4) {
+            self.ext.pres_clock_id = read_u32([bor]self.rx, body_off);
+        } else {};
+        return true;
+    } else {};
+    var n: int = .len(self.ext.pres_fb_ids);
+    var[mut] idx: int = 0 - 1;
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (self.ext.pres_fb_ids[i] == obj_id) {
+            idx = i;
+            break;
+        } else {};
+        i = i + 1;
+    };
+    if (idx < 0) { return false; } else {};
+    if (opcode == 0) {
+        return true;
+    } else {};
+    var commit_ns: int = 0;
+    if (idx < .len(self.ext.pres_fb_commits)) { commit_ns = self.ext.pres_fb_commits[idx]; } else {};
+    if (opcode == 1 and body_len >= 28) {
+        var sec_hi: int = read_u32([bor]self.rx, body_off);
+        var sec_lo: int = read_u32([bor]self.rx, body_off + 4);
+        var nsec: int = read_u32([bor]self.rx, body_off + 8);
+        var refresh: int = read_u32([bor]self.rx, body_off + 12);
+        var flags: int = read_u32([bor]self.rx, body_off + 24);
+        var secs: int = (sec_hi * 4294967296) + sec_lo;
+        var pres_ns: int = (secs * 1000000000) + nsec;
+        var recv_mono_ns: int = std::time::mono_ns();
+        if (refresh > 0) { self.ext.pres_refresh_ns = refresh; } else {};
+        self.ext.pres_last_present_mono_ns = recv_mono_ns;
+        self.ext.pres_last_flags = flags;
+        self.ext.pres_presented_count = self.ext.pres_presented_count + 1;
+        if (.bit_and(flags, WP_PRES_KIND_ZERO_COPY) != 0) {
+            self.ext.pres_zero_copy_count = self.ext.pres_zero_copy_count + 1;
+        } else {};
+        if (commit_ns > 0) {
+            var[mut] lat_us: int = 0 - 1;
+            if (self.ext.pres_clock_id == WP_PRES_CLOCK_MONOTONIC and pres_ns >= commit_ns and (pres_ns - commit_ns) <= 250000000) {
+                lat_us = (pres_ns - commit_ns) / 1000;
+            } else {
+                if (recv_mono_ns >= commit_ns and (recv_mono_ns - commit_ns) <= 250000000) {
+                    lat_us = (recv_mono_ns - commit_ns) / 1000;
+                } else {};
+            };
+            if (lat_us >= 0) {
+                self.ext.pres_last_latency_us = lat_us;
+                if (self.ext.pres_latency_ema_us == 0) {
+                    self.ext.pres_latency_ema_us = lat_us;
+                } else {
+                    self.ext.pres_latency_ema_us = ((self.ext.pres_latency_ema_us * 3) + lat_us) / 4;
+                };
+            } else {};
+        } else {};
+        self.remove_pres_feedback_at(idx);
+        return true;
+    } else {};
+    if (opcode == 2) {
+        self.ext.pres_discarded_count = self.ext.pres_discarded_count + 1;
+        self.remove_pres_feedback_at(idx);
+        return true;
+    } else {};
+    return true;
+};
+
+pro[exp] (Client[mut, bor])record_render_duration_ns(dt_ns: int): non = {
+    if (dt_ns <= 0 or dt_ns > 100000000) { return; } else {};
+    if (self.ext.pres_render_ema_ns == 0) {
+        self.ext.pres_render_ema_ns = dt_ns;
+    } else {
+        self.ext.pres_render_ema_ns = ((self.ext.pres_render_ema_ns * 3) + dt_ns) / 4;
+    };
+    return;
+};
+
+fun[exp] (Client[bor])pres_refresh_ns(): int = {
+    if (self.ext.pres_refresh_ns > 0) { return self.ext.pres_refresh_ns; } else {};
+    return self.ext.pres_output_refresh_ns;
+};
+
+fun[exp] (Client[bor])scanout_deadline_wait_ms(now_ns: int): int = {
+    if (self.ext.pres_id == 0) { return 0; } else {};
+    var rns: int = self.pres_refresh_ns();
+    var wait_ns: int = compute_scanout_wait_ns(now_ns, self.ext.pres_last_present_mono_ns, rns, self.ext.pres_render_ema_ns);
+    if (wait_ns < 1000000) { return 0; } else {};
+    return wait_ns / 1000000;
+};
+
+pro (Client[mut, bor])presentation_close(): non = {
+    if (self.sock < 0) { return; } else {};
+    if (self.ext.pres_id != 0) {
+        var empty: vec[int] = {};
+        var _dp: int = send_msg(self.sock, self.ext.pres_id, 0, [bor]empty);
+        self.ext.pres_id = 0;
+    } else {};
+    self.ext.pres_fb_ids = {};
+    self.ext.pres_fb_commits = {};
+    return;
+};
+
+fun[exp] (Client[bor])has_presentation(): bol = { return self.ext.pres_id != 0; };
+fun[exp] (Client[bor])pres_clock_id(): int = { return self.ext.pres_clock_id; };
+fun[exp] (Client[bor])pres_refresh_hz(): int = { return refresh_ns_to_hz(self.pres_refresh_ns()); };
+fun[exp] (Client[bor])pres_presented_count(): int = { return self.ext.pres_presented_count; };
+fun[exp] (Client[bor])pres_discarded_count(): int = { return self.ext.pres_discarded_count; };
+fun[exp] (Client[bor])pres_zero_copy_count(): int = { return self.ext.pres_zero_copy_count; };
+fun[exp] (Client[bor])pres_last_flags(): int = { return self.ext.pres_last_flags; };
+fun[exp] (Client[bor])pres_render_ema_us(): int = { return self.ext.pres_render_ema_ns / 1000; };
+fun[exp] (Client[bor])pres_latency_ema_us(): int = { return self.ext.pres_latency_ema_us; };
+fun[exp] (Client[bor])pres_last_latency_us(): int = { return self.ext.pres_last_latency_us; };

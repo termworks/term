@@ -10,10 +10,24 @@
 |---|---|
 | **Core & Buffers** | `wl_compositor`, `wl_shm`, `wl_subcompositor`, `zwp_linux_dmabuf_v1` (v3+), `wp_single_pixel_buffer_manager_v1` |
 | **Window Management** | `xdg_wm_base` / `xdg_toplevel`, `zxdg_decoration_manager_v1` (SSD), `zwlr_layer_shell_v1` (`--quick-terminal` / `--panel`), `xdg_activation_v1`, `xdg_toplevel_icon_v1`, `xdg_toplevel_tag_v1`, `xdg_toplevel_drag_v1` |
-| **HiDPI & Outputs** | `wl_output`, `zxdg_output_manager_v1`, `wp_fractional_scale_manager_v1` (120-based scale), `wp_viewporter` |
+| **HiDPI & Outputs** | `wl_output`, `zxdg_output_manager_v1`, `wp_fractional_scale_manager_v1` (120-based scale), `wp_viewporter`, `wp_presentation` (v1/v2 hardware vblank feedback & scanout-deadline pacing) |
 | **Input & IME** | `wl_seat` (keyboard, pointer, touch), `wp_cursor_shape_manager_v1` (36 shapes for OSC 22), `zwp_text_input_manager_v3` (IME preedit & cursor rect), `zwp_pointer_gestures_v1` (pinch zoom & swipe scroll), `zwp_pointer_constraints_v1`, `zwp_relative_pointer_manager_v1`, `zwp_keyboard_shortcuts_inhibit_manager_v1` (`--grab-keyboard`), `zwp_tablet_manager_v2` |
 | **Clipboard & DnD** | `wl_data_device_manager` (multi-MIME clipboard & bidirectional drag-and-drop for OSC 52 / 5522 / 72), `zwp_primary_selection_device_manager_v1` |
 | **Desktop Polish** | `xdg_system_bell_v1`, `org_kde_kwin_blur_manager`, `ext_background_effect_manager_v1`, `zwp_idle_inhibit_manager_v1` |
+
+### Scanout-Deadline Frame Pacing (`wp_presentation`)
+
+`term` binds Wayland's `wp_presentation` (v1/v2) protocol (`src/backend/wayland/protocol/presentation.fol`) and requests `wp_presentation_feedback` on every DMA-BUF and SHM commit. Combined with `wl_output.mode` fallback on VRR compositors and an exponential moving average of GPU render time (`render_ema_us`), `term` schedules non-interactive frames to start just before the next vblank deadline (`next_vblank - render_ema - safety_margin`) so frames arrive fresh at scanout, while active typing (`< 50 ms`) bypasses waiting completely for minimum keystroke latency.
+
+Live presentation telemetry is exposed via `term @ ls` (and `debug_rendering`):
+
+**Before (`v0.8.6` — fixed `repaint_delay_ms`, no vblank feedback):**
+
+![Before wp_presentation: fixed repaint delay without hardware vblank telemetry](images/wp-presentation-before.png)
+
+**After (`wp_presentation` scanout-deadline pacing + live compositor telemetry):**
+
+![After wp_presentation: hardware vblank clock, 60 Hz refresh, 0.79 ms render EMA, and 3.4 ms commit-to-scanout latency](images/wp-presentation-after.png)
 
 ### Quick-Terminal & Panel Mode (`zwlr_layer_shell_v1`)
 
