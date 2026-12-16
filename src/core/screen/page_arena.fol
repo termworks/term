@@ -1,0 +1,215 @@
+// Self-contained relocatable flat page slab (TPG1) and O(1) Pin handles for ColdScrollback.
+
+con[exp] SLAB_MAGIC_TPG1: int = 0x31475054;
+con SLAB_HDR_BYTES: int = 32;
+con SLAB_ROW_STRIDE: int = 8;
+con SLAB_STYLE_STRIDE: int = 24;
+con SLAB_RUN_STRIDE: int = 12;
+
+typ[exp] PagePin: rec = {
+    page_id: int,
+    row_in_page: int,
+    col: int,
+};
+
+fun slab_u8(v: int): u8 = {
+    return .narrow(.bit_and(v, 255)) || 0;
+};
+
+pro slab_push_u16(buf[mut, bor]: vec[u8], v: int): non = {
+    buf.push(slab_u8(v));
+    buf.push(slab_u8(.shr(v, 8)));
+    return;
+};
+
+pro slab_push_u32(buf[mut, bor]: vec[u8], v: int): non = {
+    buf.push(slab_u8(v));
+    buf.push(slab_u8(.shr(v, 8)));
+    buf.push(slab_u8(.shr(v, 16)));
+    buf.push(slab_u8(.shr(v, 24)));
+    return;
+};
+
+fun slab_read_u16(buf[bor]: vec[u8], off: int): int = {
+    var b0: int = .widen(buf[off]);
+    var b1: int = .widen(buf[off + 1]);
+    return b0 + (b1 * 256);
+};
+
+fun slab_read_u32(buf[bor]: vec[u8], off: int): int = {
+    var b0: int = .widen(buf[off]);
+    var b1: int = .widen(buf[off + 1]);
+    var b2: int = .widen(buf[off + 2]);
+    var b3: int = .widen(buf[off + 3]);
+    return b0 + (b1 * 256) + (b2 * 65536) + (b3 * 16777216);
+};
+
+fun slab_read_i32(buf[bor]: vec[u8], off: int): int = {
+    var u: int = slab_read_u32(buf, off);
+    if (u >= 2147483648) { return u - 4294967296; } else {};
+    return u;
+};
+
+// Packs an open 256-row ColdChunk into a single offset-addressed relocatable byte slab.
+pro[exp] pack_chunk_to_slab(ch[bor]: ColdChunk): vec[u8] = {
+    var rc: int = ch.count;
+    var sc: int = .len(ch.styles);
+    var rnc: int = .len(ch.run_len);
+    var alen: int = .len(ch.ascii_bytes);
+    var styles_off: int = SLAB_HDR_BYTES + (rc * SLAB_ROW_STRIDE);
+    var runs_off: int = styles_off + (sc * SLAB_STYLE_STRIDE);
+    var ascii_off: int = runs_off + (rnc * SLAB_RUN_STRIDE);
+    var total: int = ascii_off + alen;
+
+    var[mut] out: vec[u8] = {};
+    out.reserve(total);
+    slab_push_u32([mut, bor]out, SLAB_MAGIC_TPG1);
+    slab_push_u32([mut, bor]out, rc);
+    slab_push_u32([mut, bor]out, styles_off);
+    slab_push_u32([mut, bor]out, sc);
+    slab_push_u32([mut, bor]out, runs_off);
+    slab_push_u32([mut, bor]out, rnc);
+    slab_push_u32([mut, bor]out, ascii_off);
+    slab_push_u32([mut, bor]out, alen);
+
+    var[mut] ri: int = 0;
+    loop (ri < rc) {
+        out.push(slab_u8(ch.row_wrapped[ri]));
+        out.push(slab_u8(ch.row_line_attr[ri]));
+        slab_push_u16([mut, bor]out, ch.row_run_cnt[ri]);
+        slab_push_u32([mut, bor]out, ch.row_run_off[ri]);
+        ri = ri + 1;
+    };
+
+    var[mut] si: int = 0;
+    loop (si < sc) {
+        var st: ColdStyle = ch.styles[si];
+        slab_push_u32([mut, bor]out, st.fg);
+        slab_push_u32([mut, bor]out, st.bg);
+        slab_push_u32([mut, bor]out, st.flags);
+        slab_push_u32([mut, bor]out, st.ul_color);
+        slab_push_u32([mut, bor]out, st.link_id);
+        slab_push_u32([mut, bor]out, st.color_meta);
+        si = si + 1;
+    };
+
+    var[mut] rni: int = 0;
+    loop (rni < rnc) {
+        slab_push_u16([mut, bor]out, ch.run_style[rni]);
+        slab_push_u16([mut, bor]out, ch.run_len[rni]);
+        slab_push_u32([mut, bor]out, ch.run_cp[rni]);
+        slab_push_u32([mut, bor]out, ch.run_extra[rni]);
+        rni = rni + 1;
+    };
+
+    var[mut] ai: int = 0;
+    loop (ai < alen) {
+        out.push(ch.ascii_bytes[ai]);
+        ai = ai + 1;
+    };
+    return out;
+};
+
+fun[exp] slab_valid(slab[bor]: vec[u8]): bol = {
+    if (.len(slab) < SLAB_HDR_BYTES) { return false; } else {};
+    return slab_read_u32(slab, 0) == SLAB_MAGIC_TPG1;
+};
+
+fun[exp] slab_wrapped_at(slab[bor]: vec[u8], row_i: int): int = {
+    if (row_i < 0 or .len(slab) < SLAB_HDR_BYTES) { return 0; } else {};
+    var rc: int = slab_read_u32(slab, 4);
+    if (row_i >= rc) { return 0; } else {};
+    var off: int = SLAB_HDR_BYTES + (row_i * SLAB_ROW_STRIDE);
+    if (off >= .len(slab)) { return 0; } else {};
+    return .widen(slab[off]);
+};
+
+fun[exp] slab_line_attr_at(slab[bor]: vec[u8], row_i: int): int = {
+    if (row_i < 0 or .len(slab) < SLAB_HDR_BYTES) { return 0; } else {};
+    var rc: int = slab_read_u32(slab, 4);
+    if (row_i >= rc) { return 0; } else {};
+    var off: int = SLAB_HDR_BYTES + (row_i * SLAB_ROW_STRIDE) + 1;
+    if (off >= .len(slab)) { return 0; } else {};
+    return .widen(slab[off]);
+};
+
+fun[exp] slab_row_is_blank(slab[bor]: vec[u8], row_i: int): bol = {
+    if (row_i < 0 or .len(slab) < SLAB_HDR_BYTES) { return true; } else {};
+    var rc: int = slab_read_u32(slab, 4);
+    if (row_i >= rc) { return true; } else {};
+    var off: int = SLAB_HDR_BYTES + (row_i * SLAB_ROW_STRIDE) + 2;
+    if (off + 2 > .len(slab)) { return true; } else {};
+    return slab_read_u16(slab, off) == 0;
+};
+
+fun[exp] slab_cell_at(slab[bor]: vec[u8], row_i: int, col: int, def_fg: int, def_bg: int): Cell = {
+    var slen: int = .len(slab);
+    if (col < 0 or row_i < 0 or slen < SLAB_HDR_BYTES) { return blank_cell(def_fg, def_bg); } else {};
+    var rc: int = slab_read_u32(slab, 4);
+    if (row_i >= rc) { return blank_cell(def_fg, def_bg); } else {};
+    var row_off: int = SLAB_HDR_BYTES + (row_i * SLAB_ROW_STRIDE);
+    var rcnt: int = slab_read_u16(slab, row_off + 2);
+    if (rcnt == 0) { return blank_cell(def_fg, def_bg); } else {};
+    var roff: int = slab_read_u32(slab, row_off + 4);
+    var styles_off: int = slab_read_u32(slab, 8);
+    var runs_off: int = slab_read_u32(slab, 16);
+    var ascii_off: int = slab_read_u32(slab, 24);
+    var ascii_len: int = slab_read_u32(slab, 28);
+
+    var[mut] pos: int = 0;
+    var[mut] i: int = 0;
+    loop (i < rcnt) {
+        var rbase: int = runs_off + ((roff + i) * SLAB_RUN_STRIDE);
+        if (rbase + SLAB_RUN_STRIDE > slen) { break; } else {};
+        var rlen: int = slab_read_u16(slab, rbase + 2);
+        if (col < pos + rlen) {
+            var sidx: int = slab_read_u16(slab, rbase);
+            var sbase: int = styles_off + (sidx * SLAB_STYLE_STRIDE);
+            if (sbase + SLAB_STYLE_STRIDE > slen) { return blank_cell(def_fg, def_bg); } else {};
+            var fg: int = slab_read_u32(slab, sbase);
+            var bg: int = slab_read_u32(slab, sbase + 4);
+            var flags: int = slab_read_u32(slab, sbase + 8);
+            var ul_color: int = slab_read_i32(slab, sbase + 12);
+            var link_id: int = slab_read_u32(slab, sbase + 16);
+            var color_meta: int = slab_read_u32(slab, sbase + 20);
+            var rcp: int = slab_read_i32(slab, rbase + 4);
+            var rextra: int = slab_read_u32(slab, rbase + 8);
+            if (rcp < 0) {
+                var aidx: int = rextra + (col - pos);
+                var[mut] cp: int = 32;
+                if (aidx >= 0 and aidx < ascii_len and ascii_off + aidx < slen) {
+                    cp = .widen(slab[ascii_off + aidx]);
+                } else {};
+                return {
+                    cp = cp, fg = fg, bg = bg, flags = flags,
+                    ul_color = ul_color, cluster_id = 0, link_id = link_id, color_meta = color_meta,
+                };
+            } else {};
+            return {
+                cp = rcp, fg = fg, bg = bg, flags = flags,
+                ul_color = ul_color, cluster_id = rextra, link_id = link_id, color_meta = color_meta,
+            };
+        } else {};
+        pos = pos + rlen;
+        i = i + 1;
+    };
+    return blank_cell(def_fg, def_bg);
+};
+
+// Seals a full ColdChunk into its flat relocatable slab and drops the 10 working vectors.
+pro seal_cold_chunk(ch[mut, bor]: ColdChunk): non = {
+    if (ch.sealed or ch.count <= 0) { return; } else {};
+    ch.slab = pack_chunk_to_slab([bor]ch);
+    ch.sealed = true;
+    ch.row_wrapped = {};
+    ch.row_line_attr = {};
+    ch.row_run_off = {};
+    ch.row_run_cnt = {};
+    ch.styles = {};
+    ch.run_style = {};
+    ch.run_len = {};
+    ch.run_cp = {};
+    ch.run_extra = {};
+    ch.ascii_bytes = {};
+    return;
+};

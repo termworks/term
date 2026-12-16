@@ -55,6 +55,18 @@ During interactive window drag-resizes (`Screen::resize_interactive` in `src/cor
 
 ![After: viewport-first deferred reflow taking 0.84 ms on 3,000 lines](images/deferred-reflow-after.png)
 
+## Self-Contained Relocatable Scrollback Arena (`PageList` / `TPG1`)
+
+Once a 256-row cold scrollback page fills (`src/core/screen/page_arena.fol`, `scrollback_cold.fol`), `seal_cold_chunk()` packs its 10 working vectors into a single offset-addressed, `memcpy`-relocatable `TPG1` byte slab (`Header | Rows | Interned Styles | Runs | ASCII`) and drops the working vectors immediately. Lookups read directly from byte offsets inside the slab with zero deserialization, O(1) `PagePin { page_id, row_in_page, col }` handles resolve against `head_page_id`, and hitting the scrollback limit recycles head slots directly to the tail in O(1).
+
+**Before (10 separate 64-bit heap vectors per 256-row chunk):**
+
+![Before: 10-vector heap ColdChunk per 256 rows](images/page-arena-before.png)
+
+**After (single flat relocatable `TPG1` slab per page + O(1) `Pin`s):**
+
+![After: relocatable TPG1 page arena at 70 bytes/row](images/page-arena-after.png)
+
 ## Language & Dependencies
 
 `term` is written in **FOL** (`build.fol`) with `fol_model = "memo"`. Its sole external FOL package dependency is **`luna`** (`https://github.com/fol-libs/luna`), providing the embedded Lua 5.4 VM. All C library interop is declared cleanly in `binds.fol` using `pkg-config`.

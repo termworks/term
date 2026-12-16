@@ -13,7 +13,10 @@ typ[exp] ColdStyle: rec = {
 };
 
 typ[exp] ColdChunk: rec = {
+    page_id: int,
     count: int,
+    sealed: bol,
+    slab: vec[u8],
     row_wrapped: vec[int],
     row_line_attr: vec[int],
     row_run_off: vec[int],
@@ -32,6 +35,9 @@ typ[exp] ColdScrollback: rec = {
     head_off: int,
     chunk_count: int,
     count: int,
+    next_page_id: int,
+    sealed_pages: int,
+    recycled_pages: int,
     live_used: vec[int],
     sb_used: vec[int],
     line_attr: vec[int],
@@ -43,7 +49,10 @@ typ[exp] ColdScrollback: rec = {
 
 fun new_cold_chunk(): ColdChunk = {
     return {
+        page_id = 0,
         count = 0,
+        sealed = false,
+        slab = {},
         row_wrapped = {},
         row_line_attr = {},
         row_run_off = {},
@@ -58,7 +67,7 @@ fun new_cold_chunk(): ColdChunk = {
 };
 
 fun[exp] new_cold_scrollback(): ColdScrollback = {
-    return { chunks = {}, head_chunk = 0, head_off = 0, chunk_count = 0, count = 0, live_used = {}, sb_used = {}, line_attr = {}, alt_line_attr = {}, sb_line_attr = {}, deferred_reflow = false, deferred_cols = 0 };
+    return { chunks = {}, head_chunk = 0, head_off = 0, chunk_count = 0, count = 0, next_page_id = 1, sealed_pages = 0, recycled_pages = 0, live_used = {}, sb_used = {}, line_attr = {}, alt_line_attr = {}, sb_line_attr = {}, deferred_reflow = false, deferred_cols = 0 };
 };
 
 fun (Screen[bor])cur_blank_is_default(): bol = {
@@ -364,6 +373,7 @@ pro (ColdScrollback[mut, bor])push_cells_row(
         if (self.chunk_count < cap) {
             tail_idx = (self.head_chunk + self.chunk_count) % cap;
             self.chunks[tail_idx] = new_cold_chunk();
+            self.recycled_pages = self.recycled_pages + 1;
         } else {
             if (self.head_chunk > 0 and cap > 0) {
                 var[mut] lin: vec[ColdChunk] = {};
@@ -382,10 +392,16 @@ pro (ColdScrollback[mut, bor])push_cells_row(
                 tail_idx = self.chunk_count;
             };
         };
+        self.chunks[tail_idx].page_id = self.next_page_id;
+        self.next_page_id = self.next_page_id + 1;
         self.chunk_count = self.chunk_count + 1;
     } else {};
 
     encode_row_into_chunk([mut, bor]self.chunks[tail_idx], cells, start, cols, wrapped, def_fg, def_bg);
+    if (self.chunks[tail_idx].count >= COLD_CHUNK_ROWS and not self.chunks[tail_idx].sealed) {
+        seal_cold_chunk([mut, bor]self.chunks[tail_idx]);
+        self.sealed_pages = self.sealed_pages + 1;
+    } else {};
     self.count = self.count + 1;
 
     if (self.count > max_cold) {
@@ -412,6 +428,9 @@ fun (ColdScrollback[bor])cell_at(idx: int, col: int, def_fg: int, def_bg: int): 
     var ri: int = abs_i % COLD_CHUNK_ROWS;
     if (ci >= self.chunk_count) { return blank_cell(def_fg, def_bg); } else {};
     var phys: int = (self.head_chunk + ci) % .len(self.chunks);
+    if (self.chunks[phys].sealed) {
+        return slab_cell_at([bor]self.chunks[phys].slab, ri, col, def_fg, def_bg);
+    } else {};
     return decode_chunk_cell([bor]self.chunks[phys], ri, col, def_fg, def_bg);
 };
 
@@ -422,6 +441,9 @@ fun (ColdScrollback[bor])wrapped_at(idx: int): int = {
     var ri: int = abs_i % COLD_CHUNK_ROWS;
     if (ci >= self.chunk_count) { return 0; } else {};
     var phys: int = (self.head_chunk + ci) % .len(self.chunks);
+    if (self.chunks[phys].sealed) {
+        return slab_wrapped_at([bor]self.chunks[phys].slab, ri);
+    } else {};
     if (ri < .len(self.chunks[phys].row_wrapped)) { return self.chunks[phys].row_wrapped[ri]; } else {};
     return 0;
 };
@@ -433,6 +455,9 @@ fun (ColdScrollback[bor])line_attr_at(idx: int): int = {
     var ri: int = abs_i % COLD_CHUNK_ROWS;
     if (ci >= self.chunk_count) { return 0; } else {};
     var phys: int = (self.head_chunk + ci) % .len(self.chunks);
+    if (self.chunks[phys].sealed) {
+        return slab_line_attr_at([bor]self.chunks[phys].slab, ri);
+    } else {};
     if (ri < .len(self.chunks[phys].row_line_attr)) { return self.chunks[phys].row_line_attr[ri]; } else {};
     return 0;
 };
@@ -444,8 +469,33 @@ fun (ColdScrollback[bor])row_is_blank(idx: int): bol = {
     var ri: int = abs_i % COLD_CHUNK_ROWS;
     if (ci >= self.chunk_count) { return true; } else {};
     var phys: int = (self.head_chunk + ci) % .len(self.chunks);
+    if (self.chunks[phys].sealed) {
+        return slab_row_is_blank([bor]self.chunks[phys].slab, ri);
+    } else {};
     if (ri < .len(self.chunks[phys].row_run_cnt)) { return self.chunks[phys].row_run_cnt[ri] == 0; } else {};
     return true;
+};
+
+fun[exp] (ColdScrollback[bor])pin_at(idx: int, col: int): PagePin = {
+    if (idx < 0 or idx >= self.count or self.chunk_count == 0 or .len(self.chunks) == 0) {
+        return { page_id = 0, row_in_page = 0, col = col };
+    } else {};
+    var abs_i: int = self.head_off + idx;
+    var ci: int = abs_i / COLD_CHUNK_ROWS;
+    var ri: int = abs_i % COLD_CHUNK_ROWS;
+    if (ci >= self.chunk_count) { return { page_id = 0, row_in_page = 0, col = col }; } else {};
+    var phys: int = (self.head_chunk + ci) % .len(self.chunks);
+    return { page_id = self.chunks[phys].page_id, row_in_page = ri, col = col };
+};
+
+fun[exp] (ColdScrollback[bor])resolve_pin(pin: PagePin): int = {
+    if (pin.page_id <= 0 or self.chunk_count == 0 or .len(self.chunks) == 0) { return 0 - 1; } else {};
+    var head_pid: int = self.chunks[self.head_chunk].page_id;
+    var ci: int = pin.page_id - head_pid;
+    if (ci < 0 or ci >= self.chunk_count) { return 0 - 1; } else {};
+    var idx: int = (ci * COLD_CHUNK_ROWS) + pin.row_in_page - self.head_off;
+    if (idx < 0 or idx >= self.count) { return 0 - 1; } else {};
+    return idx;
 };
 
 fun[exp] (ColdScrollback[bor])approx_bytes(): int = {
@@ -455,11 +505,15 @@ fun[exp] (ColdScrollback[bor])approx_bytes(): int = {
     var[mut] i: int = 0;
     loop (i < self.chunk_count) {
         var phys: int = (self.head_chunk + i) % clen;
-        total = total + .len(self.chunks[phys].ascii_bytes)
-            + (.len(self.chunks[phys].styles) * 48)
-            + (.len(self.chunks[phys].run_len) * 32)
-            + (self.chunks[phys].count * 24)
-            + 64;
+        if (self.chunks[phys].sealed) {
+            total = total + .len(self.chunks[phys].slab) + 32;
+        } else {
+            total = total + .len(self.chunks[phys].ascii_bytes)
+                + (.len(self.chunks[phys].styles) * 48)
+                + (.len(self.chunks[phys].run_len) * 32)
+                + (self.chunks[phys].count * 24)
+                + 64;
+        };
         i = i + 1;
     };
     return total;
@@ -480,6 +534,7 @@ pro (Screen[mut, bor])spill_hot_slot_to_cold(dst: int, used_lim: int, wrapped: i
         if (self.sb_cold.chunk_count < cap) {
             tail_idx = (self.sb_cold.head_chunk + self.sb_cold.chunk_count) % cap;
             self.sb_cold.chunks[tail_idx] = new_cold_chunk();
+            self.sb_cold.recycled_pages = self.sb_cold.recycled_pages + 1;
         } else {
             if (self.sb_cold.head_chunk > 0 and cap > 0) {
                 var[mut] lin: vec[ColdChunk] = {};
@@ -498,6 +553,8 @@ pro (Screen[mut, bor])spill_hot_slot_to_cold(dst: int, used_lim: int, wrapped: i
                 tail_idx = self.sb_cold.chunk_count;
             };
         };
+        self.sb_cold.chunks[tail_idx].page_id = self.sb_cold.next_page_id;
+        self.sb_cold.next_page_id = self.sb_cold.next_page_id + 1;
         self.sb_cold.chunk_count = self.sb_cold.chunk_count + 1;
     } else {};
 
@@ -605,6 +662,10 @@ pro (Screen[mut, bor])spill_hot_slot_to_cold(dst: int, used_lim: int, wrapped: i
         };
     };
 
+    if (self.sb_cold.chunks[tail_idx].count >= COLD_CHUNK_ROWS and not self.sb_cold.chunks[tail_idx].sealed) {
+        seal_cold_chunk([mut, bor]self.sb_cold.chunks[tail_idx]);
+        self.sb_cold.sealed_pages = self.sb_cold.sealed_pages + 1;
+    } else {};
     self.sb_cold.count = self.sb_cold.count + 1;
     if (self.sb_cold.count > cold_cap) {
         self.sb_cold.count = self.sb_cold.count - 1;
