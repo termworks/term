@@ -1,5 +1,7 @@
 # Installation & Building
 
+![Building and verifying term with Nix and oslo make](images/install-build.png)
+
 ## Building with Nix (Recommended)
 
 `term` ships a self-contained `flake.nix` that pins the FOL compiler, the `luna` Lua 5.4 FOL library, and all runtime C libraries, and patches `PT_INTERP` and `RUNPATH` to match `pkgs.glibc` and `/run/opengl-driver/lib`.

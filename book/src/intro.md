@@ -1,6 +1,10 @@
 # Introduction
 
-**`term`** (currently `v0.3.13`) is a GPU-accelerated Linux terminal emulator written in **FOL** (`fol_model = "memo"`), built for native Wayland and DRM/KMS consoles, with a deep embedded **Lua 5.4** configuration and live scripting runtime powered by **`luna`**.
+![term v0.9.0 GPU terminal hero showcase](images/intro-hero.png)
+
+![term v0.9.0 animated theme and live GPU vector telemetry tour](images/intro-showcase-anim.webp)
+
+**`term`** (currently `v0.9.0`) is a GPU-accelerated Linux terminal emulator written in **FOL** (`fol_model = "memo"`), built for native Wayland and DRM/KMS consoles, with a deep embedded **Lua 5.4** configuration and live scripting runtime powered by **`luna`**.
 
 ## Core Highlights
 

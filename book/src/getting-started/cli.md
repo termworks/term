@@ -1,5 +1,9 @@
 # CLI Flags & Subcommands
 
+![term +subcommands showing theme swatches, font face resolution, and CLI parity](images/cli-subcommands.png)
+
+![Animated tour of native CLI widgets: +menu, +notify, +popover, and +pill](images/cli-widgets-anim.webp)
+
 `term` supports standard terminal invocation flags, Kitty-compatible `-o`/`--override` and `--<option>` overrides, DRM/KMS and layer-shell modes, and `+` utility / `@` remote-control subcommands.
 
 ## Invocation Forms
@@ -19,7 +23,7 @@ Scanning for prescan flags stops at `-e`, `--command`, `--execute`, or `--`. Any
 | Flag | Description |
 |---|---|
 | `-h`, `--help` | Print usage help and exit `0` |
-| `-V`, `-v`, `--version` | Print `term 0.3.13` and exit `0` |
+| `-V`, `-v`, `--version` | Print `term 0.9.0` and exit `0` |
 | `-c PATH`, `--config PATH`, `--config=PATH` | Load config from `PATH` (`NONE`/`none` disables config & plugins) |
 | `--clean` | Skip `init.lua` and all plugins (`default_config()` only) |
 | `--noplugin` | Load `init.lua` but skip `pack/*/start/*`, `plugin/**`, and `after/plugin/**` |

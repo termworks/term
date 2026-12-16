@@ -1,5 +1,9 @@
 # Shell Integration & Terminfo
 
+![Shell integration with OSC 133 prompt markers, OSC 7 CWD, and OSC 9;4 progress bar](images/shell-integration.png)
+
+![Animated shell command lifecycle with OSC 133, OSC 9;4 progress, and completion toast](images/shell-integration-anim.webp)
+
 ## Terminfo (`xterm-term`)
 
 `term` bundles `share/terminfo/xterm-term.terminfo` (and precompiled `share/terminfo/x/xterm-term`), inheriting from `xterm-256color` and declaring:
@@ -15,7 +19,7 @@ When `term.term = "auto"` (the default) and `xterm-term` is found, `term` automa
 - `TERM=xterm-term` (falls back to `xterm-256color` if terminfo isn't present)
 - `COLORTERM=truecolor`
 - `TERM_PROGRAM=term`
-- `TERM_PROGRAM_VERSION=0.3.13`
+- `TERM_PROGRAM_VERSION=0.9.0`
 - `TERMINFO_DIRS` (pointing to the bundled terminfo directory)
 - `TERM_RESOURCES_DIR` and `TERM_SHELL_INTEGRATION`
 
