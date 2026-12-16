@@ -1,5 +1,9 @@
 # Lua Configuration & Live Reload
 
+![Animated live init.lua hot-reload via inotify](images/lua-config-reload-anim.webp)
+
+![Config validation and resolved option inspection via +validate-config and +show-config](images/lua-config-validate.png)
+
 `term` uses a **registration-style Lua 5.4 configuration API** (powered by `luna`): you `require("term")`, assign settings, register hooks/rules/keybinds, and return nothing.
 
 ```lua

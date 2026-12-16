@@ -1,5 +1,9 @@
 # Fonts, Shaping & Procedural Sprites
 
+![HarfBuzz ligatures, Slug Bézier scaled text, styles, variable fonts, and color emoji](images/fonts-typography.png)
+
+![Analytical GPU sprites: box drawing, rounded/dashed, blocks, shades, sextants, Braille, and Powerline](images/fonts-sprites-all.png)
+
 ## Font Engine (`src/platform/font/`)
 
 `term` combines **Fontconfig**, **FreeType2**, and **HarfBuzz** for crisp, subpixel-accurate typography:

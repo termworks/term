@@ -1,5 +1,7 @@
 # Mouse Maps & Selection
 
+![Linear selection, Alt+Drag rectangular column selection, and OSC 8 URL hover](images/mouse-selection-urls.png)
+
 ## Mouse Map Syntax
 
 Assign mouse bindings via `term.mouse_maps`:

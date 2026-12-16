@@ -1,5 +1,9 @@
 # Themes & Color Management
 
+![Animated gallery of built-in dark and light themes](images/themes-gallery-anim.webp)
+
+![Adaptive desktop dark/light switching, WCAG contrast enforcement, and HDR color spaces](images/themes-contrast.png)
+
 ## Built-in Themes
 
 `term` ships 15 built-in themes (inspect them with `term +list-themes`):

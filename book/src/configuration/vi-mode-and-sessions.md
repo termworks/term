@@ -1,5 +1,7 @@
 # Vi Copy Mode, Command Output & Sessions
 
+![Animated Vi copy mode, trigram scrollback search, visual selection, and Instant Replay](images/vi-mode-search-anim.webp)
+
 `term` includes built-in daily-driver navigation, semantic prompt capture, JSON session persistence, and compressed cold scrollback for long-lived terminal sessions.
 
 ## Built-In Vi Copy / Scrollback Mode

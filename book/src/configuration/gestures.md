@@ -1,5 +1,7 @@
 # Temporal Gesture Engine (Holds, Combos, Layers)
 
+![Animated temporal gesture states: tap, armed hold, simultaneous chord, and locked modal layer](images/gestures-timeline-anim.webp)
+
 `term` includes a full-featured, `timerfd`-driven temporal gesture engine (`src/core/input/gesture/`) with a 256-bit evdev watched-key fast path so unbound keys incur **0 ms** latency. All active gesture state resets cleanly on focus loss.
 
 ## String DSL (`term.keys[...]`)

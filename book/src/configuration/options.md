@@ -1,5 +1,7 @@
 # Configuration Options Reference
 
+![Visual showcase of cursor shapes, tab bar, scrollbar, progress bar, and Wayland GPU options](images/options-visuals.png)
+
 Every configuration field below is valid inside `init.lua` (`local term = require("term")`), and every scalar option also works on the CLI via `-o key=val` or `--<key>=<val>`.
 
 ## Root Fields

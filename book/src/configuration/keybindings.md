@@ -1,5 +1,7 @@
 # Keybindings & Built-in Actions
 
+![Animated Command Palette (Ctrl+Shift+P) and Keyboard Hints (Ctrl+Shift+O) overlays](images/keybindings-palette-anim.webp)
+
 ## Binding Syntax
 
 Assign bindings in `init.lua` via `term.keys`:

@@ -1,5 +1,11 @@
 # Custom GLSL Post-Processing Shaders
 
+![Live GPU CRT curvature, chromatic aberration, and scanline Shadertoy shader](images/shaders-crt-anim.webp)
+
+![Live GPU neon phosphor bloom Shadertoy post-processing shader](images/shaders-bloom-anim.webp)
+
+![Custom GLSL post-processing shader rendered on live Wayland GLES 3.2](images/shaders-overview.png)
+
 `term`'s GPU renderer supports chaining up to **8 Shadertoy-compatible GLSL fragment shaders** over the rendered terminal scene.
 
 ## Configuration
