@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.9.3] - 2026-12-16
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Restore smooth linear-light text AA
+
 ## [0.9.2] - 2026-12-16
 
 ### <!-- 0 -->⛰️  Features
@@ -10,6 +16,10 @@
 
 - Snap analytical sprites to int pixels
 - Prevent io_uring and syncobj hangs
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.9.2
 
 ## [0.9.1] - 2026-12-16
 
