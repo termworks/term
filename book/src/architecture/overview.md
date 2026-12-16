@@ -67,6 +67,18 @@ Once a 256-row cold scrollback page fills (`src/core/screen/page_arena.fol`, `sc
 
 ![After: relocatable TPG1 page arena at 70 bytes/row](images/page-arena-after.png)
 
+### Lazy LZ4 Scrollback Compression (`src/core/screen/page_lz4.fol`)
+
+Sealed `TPG1` pages beyond the 2-page warm tail are compressed in-memory using a zero-dependency pure-FOL LZ4 block encoder (`lz4_compress_block`), dropping their uncompressed slab immediately (`76.8%` additional RAM reduction on already-packed `TPG1` slabs). Scrolling back into cold history lazily decompresses only the visible pages (`warm_cold_window`), and leaving them drops the uncompressed copy in O(1) without re-compressing because `slab_lz4` stays immutable.
+
+**Before (uncompressed `TPG1` slabs in RAM):**
+
+![Before: 108.6 KB uncompressed TPG1 slabs across 7 pages](images/page-lz4-before.png)
+
+**After (lazy LZ4 warm compression — 76.8% RAM drop):**
+
+![After: 24.6 KB LZ4 compressed TPG1 slabs](images/page-lz4-after.png)
+
 ## Language & Dependencies
 
 `term` is written in **FOL** (`build.fol`) with `fol_model = "memo"`. Its sole external FOL package dependency is **`luna`** (`https://github.com/fol-libs/luna`), providing the embedded Lua 5.4 VM. All C library interop is declared cleanly in `binds.fol` using `pkg-config`.

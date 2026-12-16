@@ -1,0 +1,159 @@
+// Pure-FOL LZ4 raw block encoder/decoder for lazy ColdScrollback page compression.
+
+con LZ4_HASH_BITS: int = 12;
+con LZ4_HASH_SIZE: int = 4096;
+con LZ4_HASH_MASK: int = 4095;
+con LZ4_MIN_MATCH: int = 4;
+con LZ4_MAX_DIST: int = 65535;
+con LZ4_LAST_LITS: int = 5;
+con LZ4_MF_LIMIT: int = 12;
+
+fun lz4_u8(v: int): u8 = {
+    return .narrow(.bit_and(v, 255)) || 0;
+};
+
+fun lz4_read32(src[bor]: vec[u8], off: int): int = {
+    var b0: int = .widen(src[off]);
+    var b1: int = .widen(src[off + 1]);
+    var b2: int = .widen(src[off + 2]);
+    var b3: int = .widen(src[off + 3]);
+    return b0 + (b1 * 256) + (b2 * 65536) + (b3 * 16777216);
+};
+
+fun lz4_hash4(v: int): int = {
+    var lo: int = .bit_and(v, 65535);
+    var hi: int = .bit_and(.shr(v, 16), 65535);
+    var mix: int = .bit_xor(lo * 40503, hi * 2654435);
+    return .bit_and(.bit_xor(mix, .shr(mix, 12)), LZ4_HASH_MASK);
+};
+
+pro lz4_emit_ext_len(out[mut, bor]: vec[u8], extra: int): non = {
+    var[mut] rem: int = extra;
+    loop (rem >= 255) {
+        out.push(255);
+        rem = rem - 255;
+    };
+    out.push(lz4_u8(rem));
+    return;
+};
+
+pro[exp] lz4_compress_block(src[bor]: vec[u8]): vec[u8] = {
+    var slen: int = .len(src);
+    var[mut] out: vec[u8] = {};
+    if (slen == 0) { return out; } else {};
+    out.reserve(slen + (slen / 255) + 16);
+
+    if (slen < LZ4_MF_LIMIT) {
+        var[mut] tok0: int = slen;
+        if (tok0 >= 15) { tok0 = 15; } else {};
+        out.push(lz4_u8(.shl(tok0, 4)));
+        if (slen >= 15) { lz4_emit_ext_len([mut, bor]out, slen - 15); } else {};
+        var[mut] k0: int = 0;
+        loop (k0 < slen) { out.push(src[k0]); k0 = k0 + 1; };
+        return out;
+    } else {};
+
+    var[mut] htab: vec[int] = {};
+    htab.reserve(LZ4_HASH_SIZE);
+    var[mut] hi: int = 0;
+    loop (hi < LZ4_HASH_SIZE) { htab.push(0 - 1); hi = hi + 1; };
+
+    var mflimit: int = slen - LZ4_MF_LIMIT;
+    var matchlimit: int = slen - LZ4_LAST_LITS;
+    var[mut] anchor: int = 0;
+    var[mut] ip: int = 1;
+    htab[lz4_hash4(lz4_read32(src, 0))] = 0;
+
+    loop (ip <= mflimit) {
+        var v: int = lz4_read32(src, ip);
+        var h: int = lz4_hash4(v);
+        var cand: int = htab[h];
+        htab[h] = ip;
+        var dist: int = ip - cand;
+        if (cand >= 0 and dist > 0 and dist <= LZ4_MAX_DIST and lz4_read32(src, cand) == v) {
+            var[mut] mlen: int = LZ4_MIN_MATCH;
+            loop (ip + mlen < matchlimit and src[cand + mlen] == src[ip + mlen]) {
+                mlen = mlen + 1;
+            };
+            var lit_len: int = ip - anchor;
+            var ml_code: int = mlen - LZ4_MIN_MATCH;
+            var[mut] tok_hi: int = lit_len;
+            if (tok_hi >= 15) { tok_hi = 15; } else {};
+            var[mut] tok_lo: int = ml_code;
+            if (tok_lo >= 15) { tok_lo = 15; } else {};
+            out.push(lz4_u8(.bit_or(.shl(tok_hi, 4), tok_lo)));
+            if (lit_len >= 15) { lz4_emit_ext_len([mut, bor]out, lit_len - 15); } else {};
+            var[mut] li: int = anchor;
+            loop (li < ip) { out.push(src[li]); li = li + 1; };
+            out.push(lz4_u8(dist));
+            out.push(lz4_u8(.shr(dist, 8)));
+            if (ml_code >= 15) { lz4_emit_ext_len([mut, bor]out, ml_code - 15); } else {};
+            ip = ip + mlen;
+            anchor = ip;
+            if (ip > mflimit) { break; } else {};
+            htab[lz4_hash4(lz4_read32(src, ip - 2))] = ip - 2;
+        } else {
+            ip = ip + 1;
+        };
+    };
+
+    var rem_lit: int = slen - anchor;
+    var[mut] end_hi: int = rem_lit;
+    if (end_hi >= 15) { end_hi = 15; } else {};
+    out.push(lz4_u8(.shl(end_hi, 4)));
+    if (rem_lit >= 15) { lz4_emit_ext_len([mut, bor]out, rem_lit - 15); } else {};
+    var[mut] ei: int = anchor;
+    loop (ei < slen) { out.push(src[ei]); ei = ei + 1; };
+    return out;
+};
+
+fun[exp] lz4_decompress_block(src[bor]: vec[u8], raw_len: int): vec[u8] = {
+    var slen: int = .len(src);
+    var[mut] out: vec[u8] = {};
+    if (slen == 0 or raw_len <= 0) { return out; } else {};
+    out.reserve(raw_len);
+    var[mut] ip: int = 0;
+    loop (ip < slen) {
+        var tok: int = .widen(src[ip]);
+        ip = ip + 1;
+        var[mut] lit_len: int = .shr(tok, 4);
+        if (lit_len == 15) {
+            loop (ip < slen) {
+                var lb: int = .widen(src[ip]);
+                ip = ip + 1;
+                lit_len = lit_len + lb;
+                if (lb != 255) { break; } else {};
+            };
+        } else {};
+        if (ip + lit_len > slen) { break; } else {};
+        var[mut] li: int = 0;
+        loop (li < lit_len) {
+            out.push(src[ip + li]);
+            li = li + 1;
+        };
+        ip = ip + lit_len;
+        if (ip >= slen) { break; } else {};
+        if (ip + 2 > slen) { break; } else {};
+        var d0: int = .widen(src[ip]);
+        var d1: int = .widen(src[ip + 1]);
+        var dist: int = d0 + (d1 * 256);
+        ip = ip + 2;
+        if (dist <= 0 or dist > .len(out)) { break; } else {};
+        var[mut] mlen: int = .bit_and(tok, 15) + LZ4_MIN_MATCH;
+        if (.bit_and(tok, 15) == 15) {
+            loop (ip < slen) {
+                var mb: int = .widen(src[ip]);
+                ip = ip + 1;
+                mlen = mlen + mb;
+                if (mb != 255) { break; } else {};
+            };
+        } else {};
+        var[mut] mi: int = 0;
+        loop (mi < mlen and .len(out) < raw_len) {
+            var ref_idx: int = .len(out) - dist;
+            out.push(out[ref_idx]);
+            mi = mi + 1;
+        };
+    };
+    return out;
+};
