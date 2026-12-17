@@ -1,10 +1,20 @@
 # Changelog
 
+## [0.9.4] - 2026-12-17
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Retry PTY writes on EINTR
+
 ## [0.9.3] - 2026-12-16
 
 ### <!-- 1 -->🐛 Bug Fixes
 
 - Restore smooth linear-light text AA
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.9.3
 
 ## [0.9.2] - 2026-12-16
 
