@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.9.8] - 2026-12-18
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Polish float glass, blur, and focus states
+
 ## [0.9.7] - 2026-12-18
 
 ### <!-- 0 -->⛰️  Features
