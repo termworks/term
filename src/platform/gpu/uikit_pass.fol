@@ -1,0 +1,486 @@
+// GPU SDF pass & theme decorators for OSC 44600 UI Kit and unified UiTheme (Pixel, Tsugumori, Material).
+
+con[exp] UK_MASK_NONE: int = 0;
+con[exp] UK_MASK_PIXEL_FORM: int = 1;
+con[exp] UK_MASK_SEG_BAR: int = 2;
+con[exp] UK_MASK_HATCH_55: int = 3;
+con[exp] UK_MASK_CHECKER: int = 4;
+con[exp] UK_MASK_AMBIENT_GLOW: int = 5;
+con[exp] UK_MASK_GLINT: int = 6;
+con[exp] UK_MASK_SCAN: int = 7;
+
+fun uikit_fs_src(): str = {
+    var[mut] s: str = "#version 300 es\nprecision highp float;\nin vec2 v_px;\n";
+    s = s + "uniform vec4 u_uk_geom;\n";
+    s = s + "uniform vec4 u_uk_fill;\n";
+    s = s + "uniform vec4 u_uk_fill2;\n";
+    s = s + "uniform vec4 u_uk_stroke;\n";
+    s = s + "uniform vec4 u_uk_shadow;\n";
+    s = s + "uniform vec4 u_uk_accent;\n";
+    s = s + "uniform vec4 u_uk_params;\n";    // x=corner_kind(0:sharp,1:circ,2:squircle), y=rad, z=border_w, w=grad_mode
+    s = s + "uniform vec4 u_uk_shadow_p;\n";  // x=sblur, y=sdx, z=sdy, w=pinch(0..1)
+    s = s + "uniform vec4 u_uk_shadow2;\n";   // x=s2blur, y=s2dy, z=s2a, w=seg_on_px
+    s = s + "uniform vec4 u_uk_fx;\n";        // x=mask_mode, y=fx_t(0..1), z=fx_p1, w=fx_p2
+    s = s + "uniform vec4 u_uk_ripple;\n";    // x=cx, y=cy, z=r_px, w=alpha
+    s = s + "out vec4 o_color;\n";
+    s = s + "float sd_box_kind(vec2 p, vec2 b, float r, int ckind, float pinch) {\n";
+    s = s + "  vec2 eb = b;\n";
+    s = s + "  if (pinch > 0.001) {\n";
+    s = s + "    float nx = clamp(p.x / max(b.x, 1.0), -1.0, 1.0);\n";
+    s = s + "    eb.y = max(1.0, b.y * (1.0 - pinch * 0.28 * cos(nx * 1.5707963)));\n";
+    s = s + "  }\n";
+    s = s + "  if (ckind == 0 || r <= 0.25) {\n";
+    s = s + "    vec2 d = abs(p) - eb;\n";
+    s = s + "    return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0);\n";
+    s = s + "  }\n";
+    s = s + "  float er = min(r, min(eb.x, eb.y));\n";
+    s = s + "  vec2 q = abs(p) - eb + vec2(er);\n";
+    s = s + "  if (ckind == 2) {\n";
+    s = s + "    vec2 qp = max(q, 0.0);\n";
+    s = s + "    float sq = pow(pow(qp.x, 2.7) + pow(qp.y, 2.7), 0.37037037);\n";
+    s = s + "    return min(max(q.x, q.y), 0.0) + sq - er;\n";
+    s = s + "  }\n";
+    s = s + "  return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - er;\n";
+    s = s + "}\n";
+    s = s + "vec4 over_pm(vec4 src, vec4 dst) { return src + dst * (1.0 - src.a); }\n";
+    s = s + "float px_matrix_bit(int col, int row) {\n";
+    s = s + "  int h = 5;\n";
+    s = s + "  if (col == 1) h = 2; else if (col == 2) h = 7; else if (col == 3) h = 4;\n";
+    s = s + "  else if (col == 4) h = 3; else if (col == 5) h = 6; else if (col == 6) h = 1;\n";
+    s = s + "  if (row < h) return 1.0;\n";
+    s = s + "  if (col == 0 && (row == 6 || row == 9)) return 1.0;\n";
+    s = s + "  if (col == 1 && row == 3) return 1.0;\n";
+    s = s + "  if (col == 2 && row == 8) return 1.0;\n";
+    s = s + "  if (col == 3 && (row == 5 || row == 10)) return 1.0;\n";
+    s = s + "  if (col == 4 && (row == 4 || row == 7)) return 1.0;\n";
+    s = s + "  if (col == 5 && (row == 8 || row == 11)) return 1.0;\n";
+    s = s + "  if (col == 6 && (row == 2 || row == 3)) return 1.0;\n";
+    s = s + "  if (col == 7 && (row == 6 || row == 7)) return 1.0;\n";
+    s = s + "  return 0.0;\n";
+    s = s + "}\n";
+    s = s + "void main() {\n";
+    s = s + "  int ckind = int(u_uk_params.x + 0.5);\n";
+    s = s + "  float rad = u_uk_params.y;\n";
+    s = s + "  float bw = u_uk_params.z;\n";
+    s = s + "  int gmode = int(u_uk_params.w + 0.5);\n";
+    s = s + "  float pinch = u_uk_shadow_p.w;\n";
+    s = s + "  vec2 half_sz = u_uk_geom.zw * 0.5;\n";
+    s = s + "  vec2 ctr = u_uk_geom.xy + half_sz;\n";
+    s = s + "  vec2 lp = v_px - u_uk_geom.xy;\n";
+    s = s + "  float d = sd_box_kind(v_px - ctr, half_sz, rad, ckind, pinch);\n";
+    s = s + "  vec4 out_c = vec4(0.0);\n";
+    s = s + "  int mmode = int(u_uk_fx.x + 0.5);\n";
+    s = s + "  float fx_t = u_uk_fx.y;\n";
+    s = s + "  float curtain_m = 1.0;\n";
+    s = s + "  float edge_glow = 0.0;\n";
+    s = s + "  if (mmode == 1 && fx_t < 0.999) {\n";
+    s = s + "    float wave = max(24.0, u_uk_fx.z);\n";
+    s = s + "    float front = -wave + fx_t * (u_uk_geom.w + wave * 2.0);\n";
+    s = s + "    float rel_y = lp.y - (front - wave);\n";
+    s = s + "    if (rel_y > wave) { curtain_m = 0.0; }\n";
+    s = s + "    else if (rel_y > 0.0) {\n";
+    s = s + "      int mc = int(mod(floor(lp.x / 4.0), 8.0));\n";
+    s = s + "      int mr = int(clamp(floor((rel_y / wave) * 12.0), 0.0, 11.0));\n";
+    s = s + "      curtain_m = px_matrix_bit(mc, mr);\n";
+    s = s + "      edge_glow = curtain_m * smoothstep(0.0, wave, rel_y) * 0.55;\n";
+    s = s + "    }\n";
+    s = s + "  }\n";
+    s = s + "  if (curtain_m <= 0.001) discard;\n";
+    s = s + "  float sblur = u_uk_shadow_p.x;\n";
+    s = s + "  if (u_uk_shadow.a > 0.001 && (sblur > 0.5 || abs(u_uk_shadow_p.y) > 0.1 || abs(u_uk_shadow_p.z) > 0.1)) {\n";
+    s = s + "    float sd = sd_box_kind(v_px - (ctr + u_uk_shadow_p.yz), half_sz, rad, ckind, pinch);\n";
+    s = s + "    float sha = (sblur > 0.5 ? smoothstep(sblur, -sblur * 0.35, sd) : step(sd, 0.0)) * u_uk_shadow.a * curtain_m;\n";
+    s = s + "    out_c = vec4(u_uk_shadow.rgb * sha, sha);\n";
+    s = s + "  }\n";
+    s = s + "  if (u_uk_shadow2.z > 0.001 && u_uk_shadow2.x > 0.5) {\n";
+    s = s + "    float sd2 = sd_box_kind(v_px - (ctr + vec2(0.0, u_uk_shadow2.y)), half_sz, rad, ckind, pinch);\n";
+    s = s + "    float sha2 = smoothstep(u_uk_shadow2.x, -u_uk_shadow2.x * 0.35, sd2) * u_uk_shadow2.z * curtain_m;\n";
+    s = s + "    out_c = over_pm(vec4(u_uk_shadow.rgb * sha2, sha2), out_c);\n";
+    s = s + "  }\n";
+    s = s + "  float fmask = (ckind == 0) ? step(d, 0.0) : smoothstep(0.55, -0.55, d);\n";
+    s = s + "  fmask *= curtain_m;\n";
+    s = s + "  if (fmask > 0.001) {\n";
+    s = s + "    float pat = 1.0;\n";
+    s = s + "    if (mmode == 2) {\n";
+    s = s + "      float on_px = max(2.0, u_uk_shadow2.w);\n";
+    s = s + "      float gap_px = max(1.0, u_uk_fx.z);\n";
+    s = s + "      pat = step(mod(lp.x, on_px + gap_px), on_px);\n";
+    s = s + "    } else if (mmode == 3) {\n";
+    s = s + "      float per = max(3.0, u_uk_fx.z + u_uk_fx.w);\n";
+    s = s + "      float coord = lp.x * 0.81915 + lp.y * 0.57358;\n";
+    s = s + "      pat = step(mod(coord + 4096.0, per), max(1.0, u_uk_fx.z));\n";
+    s = s + "    } else if (mmode == 4) {\n";
+    s = s + "      float cell = max(4.0, u_uk_fx.z);\n";
+    s = s + "      vec2 ci = floor(lp / cell);\n";
+    s = s + "      pat = mod(ci.x + ci.y, 2.0);\n";
+    s = s + "    }\n";
+    s = s + "    vec4 fc = u_uk_fill;\n";
+    s = s + "    if (gmode == 1) {\n";
+    s = s + "      float t = clamp(lp.y / max(u_uk_geom.w, 1.0), 0.0, 1.0);\n";
+    s = s + "      fc = mix(u_uk_fill, u_uk_fill2, t);\n";
+    s = s + "    } else if (gmode == 2) {\n";
+    s = s + "      float t = clamp(lp.x / max(u_uk_geom.z, 1.0), 0.0, 1.0);\n";
+    s = s + "      fc = mix(u_uk_fill, u_uk_fill2, t);\n";
+    s = s + "    }\n";
+    s = s + "    if (fc.a > 0.001 && pat > 0.001) {\n";
+    s = s + "      float fa = fmask * fc.a * pat;\n";
+    s = s + "      out_c = over_pm(vec4(fc.rgb * fa, fa), out_c);\n";
+    s = s + "    }\n";
+    s = s + "    if (mmode == 5 && u_uk_accent.a > 0.001) {\n";
+    s = s + "      float g1 = max(0.0, 1.0 - length(lp / vec2(max(u_uk_geom.z * 0.65, 1.0), max(u_uk_geom.w * 0.65, 1.0))));\n";
+    s = s + "      float ga1 = g1 * g1 * 0.10 * fmask;\n";
+    s = s + "      out_c = over_pm(vec4(u_uk_accent.rgb * ga1, ga1), out_c);\n";
+    s = s + "      vec2 br = vec2(u_uk_geom.z, u_uk_geom.w) - lp;\n";
+    s = s + "      float g2 = max(0.0, 1.0 - length(br / vec2(max(u_uk_geom.z * 0.75, 1.0), max(u_uk_geom.w * 0.75, 1.0))));\n";
+    s = s + "      float ga2 = g2 * g2 * 0.08 * fmask;\n";
+    s = s + "      out_c = over_pm(vec4(u_uk_fill2.rgb * ga2, ga2), out_c);\n";
+    s = s + "    }\n";
+    s = s + "    if (mmode == 6 && u_uk_accent.a > 0.001) {\n";
+    s = s + "      float gx = -36.0 + fx_t * (u_uk_geom.z + 100.0);\n";
+    s = s + "      float dist = abs((lp.x - gx) - lp.y * 0.45);\n";
+    s = s + "      float ga = smoothstep(14.0, 3.0, dist) * u_uk_accent.a * fmask;\n";
+    s = s + "      out_c = over_pm(vec4(u_uk_accent.rgb * ga, ga), out_c);\n";
+    s = s + "    }\n";
+    s = s + "    if (mmode == 7 && u_uk_accent.a > 0.001) {\n";
+    s = s + "      float sx = -16.0 + fx_t * (u_uk_geom.z + 32.0);\n";
+    s = s + "      float rel = lp.x - sx;\n";
+    s = s + "      if (rel >= 0.0 && rel <= 16.0) {\n";
+    s = s + "        float sa = (rel / 16.0) * u_uk_accent.a * fmask;\n";
+    s = s + "        out_c = over_pm(vec4(u_uk_accent.rgb * sa, sa), out_c);\n";
+    s = s + "      }\n";
+    s = s + "    }\n";
+    s = s + "    if (edge_glow > 0.001 && u_uk_accent.a > 0.001) {\n";
+    s = s + "      float ea = edge_glow * u_uk_accent.a;\n";
+    s = s + "      out_c = over_pm(vec4(u_uk_accent.rgb * ea, ea), out_c);\n";
+    s = s + "    }\n";
+    s = s + "    if (u_uk_ripple.w > 0.001 && u_uk_ripple.z > 0.5) {\n";
+    s = s + "      float rdist = length(lp - u_uk_ripple.xy);\n";
+    s = s + "      float rm = smoothstep(u_uk_ripple.z + 1.5, u_uk_ripple.z - 2.5, rdist) * fmask;\n";
+    s = s + "      float ra = rm * u_uk_ripple.w;\n";
+    s = s + "      out_c = over_pm(vec4(u_uk_accent.rgb * ra, ra), out_c);\n";
+    s = s + "    }\n";
+    s = s + "    if (bw > 0.0 && u_uk_stroke.a > 0.001) {\n";
+    s = s + "      float smask = fmask * ((ckind == 0) ? step(-bw, d) : smoothstep(-bw - 0.55, -bw + 0.55, d));\n";
+    s = s + "      float sa = smask * u_uk_stroke.a;\n";
+    s = s + "      out_c = over_pm(vec4(u_uk_stroke.rgb * sa, sa), out_c);\n";
+    s = s + "    }\n";
+    s = s + "  }\n";
+    s = s + "  if (out_c.a <= 0.001) discard;\n";
+    s = s + "  o_color = out_c;\n";
+    s = s + "}\n";
+    return s;
+};
+
+pro ensure_uikit_prog(g[mut, bor]: GpuRenderer): bol = {
+    if (g.ext.uikit_prog != 0) { return true; } else {};
+    g.ext.uikit_prog = build_program(vec_vs_src(), uikit_fs_src(), "uikit_sdf");
+    if (g.ext.uikit_prog == 0) { return false; } else {};
+    var p: u32 = g.ext.uikit_prog;
+    g.ext.u_uk_bounds = get_uloc(p, "u_vec_bounds");
+    g.ext.u_uk_fb = get_uloc(p, "u_vec_fb");
+    g.ext.u_uk_flip = get_uloc(p, "u_vec_flip");
+    g.ext.u_uk_geom = get_uloc(p, "u_uk_geom");
+    g.ext.u_uk_fill = get_uloc(p, "u_uk_fill");
+    g.ext.u_uk_fill2 = get_uloc(p, "u_uk_fill2");
+    g.ext.u_uk_stroke = get_uloc(p, "u_uk_stroke");
+    g.ext.u_uk_shadow = get_uloc(p, "u_uk_shadow");
+    g.ext.u_uk_accent = get_uloc(p, "u_uk_accent");
+    g.ext.u_uk_params = get_uloc(p, "u_uk_params");
+    g.ext.u_uk_shadow_p = get_uloc(p, "u_uk_shadow_p");
+    g.ext.u_uk_shadow2 = get_uloc(p, "u_uk_shadow2");
+    g.ext.u_uk_fx = get_uloc(p, "u_uk_fx");
+    g.ext.u_uk_ripple = get_uloc(p, "u_uk_ripple");
+    return true;
+};
+
+fun uk_abs(v: int): int = {
+    if (v < 0) { return 0 - v; } else {};
+    return v;
+};
+
+pro[exp] draw_uikit_box(
+    g[mut, bor]: GpuRenderer,
+    px_x: int,
+    px_y: int,
+    px_w: int,
+    px_h: int,
+    corner_kind: int,
+    radius: int,
+    fill_rgb: int,
+    fill_a_u8: int,
+    fill2_rgb: int,
+    grad_mode: int,
+    border_rgb: int,
+    border_a_u8: int,
+    border_w: int,
+    accent_rgb: int,
+    accent_a_u8: int,
+    shadow_blur: int,
+    shadow_rgb: int,
+    shadow_a_u8: int,
+    shadow_dx: int,
+    shadow_dy: int,
+    shadow2_blur: int,
+    shadow2_dy: int,
+    shadow2_a_u8: int,
+    pinch: flt,
+    mask_mode: int,
+    fx_t: flt,
+    fx_p1: flt,
+    fx_p2: flt,
+    seg_on_px: int,
+    rip_cx: flt,
+    rip_cy: flt,
+    rip_r: flt,
+    rip_a: flt,
+): non = {
+    if (not g.ok or px_w < 1 or px_h < 1) { return; } else {};
+    if (not ensure_uikit_prog(g)) { return; } else {};
+    var pad_s: int = .max(shadow_blur, shadow2_blur) + .max(uk_abs(shadow_dx), .max(uk_abs(shadow_dy), uk_abs(shadow2_dy))) + 4;
+    var bx0: int = px_x - pad_s;
+    var by0: int = px_y - pad_s;
+    var bw: int = px_w + (pad_s * 2);
+    var bh: int = px_h + (pad_s * 2);
+    gl::glEnable(GL_BLEND);
+    gl::glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    gl::glUseProgram(g.ext.uikit_prog);
+    gl::glUniform4f(g.ext.u_uk_bounds, i_to_f32(bx0), i_to_f32(by0), i_to_f32(bw), i_to_f32(bh));
+    gl::glUniform2f(g.ext.u_uk_fb, i_to_f32(g.width), i_to_f32(g.height));
+    gl::glUniform1f(g.ext.u_uk_flip, effective_flip_y(g));
+    gl::glUniform4f(g.ext.u_uk_geom, i_to_f32(px_x), i_to_f32(px_y), i_to_f32(px_w), i_to_f32(px_h));
+    gl::glUniform4f(g.ext.u_uk_fill, rgb_ch_f32(fill_rgb, 16), rgb_ch_f32(fill_rgb, 8), rgb_ch_f32(fill_rgb, 0), to_f32(.int_to_flt(clamp_i(fill_a_u8, 0, 255)) / 255.0));
+    gl::glUniform4f(g.ext.u_uk_fill2, rgb_ch_f32(fill2_rgb, 16), rgb_ch_f32(fill2_rgb, 8), rgb_ch_f32(fill2_rgb, 0), to_f32(.int_to_flt(clamp_i(fill_a_u8, 0, 255)) / 255.0));
+    gl::glUniform4f(g.ext.u_uk_stroke, rgb_ch_f32(border_rgb, 16), rgb_ch_f32(border_rgb, 8), rgb_ch_f32(border_rgb, 0), to_f32(.int_to_flt(clamp_i(border_a_u8, 0, 255)) / 255.0));
+    gl::glUniform4f(g.ext.u_uk_shadow, rgb_ch_f32(shadow_rgb, 16), rgb_ch_f32(shadow_rgb, 8), rgb_ch_f32(shadow_rgb, 0), to_f32(.int_to_flt(clamp_i(shadow_a_u8, 0, 255)) / 255.0));
+    gl::glUniform4f(g.ext.u_uk_accent, rgb_ch_f32(accent_rgb, 16), rgb_ch_f32(accent_rgb, 8), rgb_ch_f32(accent_rgb, 0), to_f32(.int_to_flt(clamp_i(accent_a_u8, 0, 255)) / 255.0));
+    gl::glUniform4f(g.ext.u_uk_params, i_to_f32(corner_kind), i_to_f32(radius), i_to_f32(border_w), i_to_f32(grad_mode));
+    gl::glUniform4f(g.ext.u_uk_shadow_p, i_to_f32(shadow_blur), i_to_f32(shadow_dx), i_to_f32(shadow_dy), to_f32(pinch));
+    gl::glUniform4f(g.ext.u_uk_shadow2, i_to_f32(shadow2_blur), i_to_f32(shadow2_dy), to_f32(.int_to_flt(clamp_i(shadow2_a_u8, 0, 255)) / 255.0), i_to_f32(seg_on_px));
+    gl::glUniform4f(g.ext.u_uk_fx, i_to_f32(mask_mode), to_f32(fx_t), to_f32(fx_p1), to_f32(fx_p2));
+    gl::glUniform4f(g.ext.u_uk_ripple, to_f32(rip_cx), to_f32(rip_cy), to_f32(rip_r), to_f32(rip_a));
+    gl::glBindVertexArray(g.img_vao);
+    gl::glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    gl::glDisable(GL_BLEND);
+    return;
+};
+
+// Draw Tsugumori 8-stroke L-shaped corner registration ticks at `inset_px` offset from box edges.
+pro[exp] draw_uikit_corner_ticks(
+    g[mut, bor]: GpuRenderer,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    leg: int,
+    thick: int,
+    inset_px: int,
+    rgb: int,
+    alpha_u8: int,
+): non = {
+    if (not g.ok or w < 4 or h < 4 or alpha_u8 <= 0) { return; } else {};
+    var x0: int = x + inset_px;
+    var y0: int = y + inset_px;
+    var x1: int = (x + w) - inset_px;
+    var y1: int = (y + h) - inset_px;
+    var l: int = .max(2, .min(leg, .min((x1 - x0) / 3, (y1 - y0) / 3)));
+    var th: int = .max(1, thick);
+    draw_rect_blend(g, x0, y0, l, th, rgb, alpha_u8);
+    draw_rect_blend(g, x0, y0, th, l, rgb, alpha_u8);
+    draw_rect_blend(g, x1 - l, y0, l, th, rgb, alpha_u8);
+    draw_rect_blend(g, x1 - th, y0, th, l, rgb, alpha_u8);
+    draw_rect_blend(g, x0, y1 - th, l, th, rgb, alpha_u8);
+    draw_rect_blend(g, x0, y1 - l, th, l, rgb, alpha_u8);
+    draw_rect_blend(g, x1 - l, y1 - th, l, th, rgb, alpha_u8);
+    draw_rect_blend(g, x1 - th, y1 - l, th, l, rgb, alpha_u8);
+    return;
+};
+
+// Draw all enabled Halo theme decorators (corner ticks, pixel cluster, hatches, ruler, rail, wave, KPI emblem).
+pro[exp] draw_uikit_decor(
+    g[mut, bor]: GpuRenderer,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    decor: int,
+    accent_rgb: int,
+    tertiary_rgb: int,
+    line_rgb: int,
+    hovered: bol,
+    enter_t: flt,
+    kpi_idx: int,
+): non = {
+    if (not g.ok or decor == 0 or w < 6 or h < 6) { return; } else {};
+    // Tsugumori corner registration ticks with ts-engage inset snap (-10px -> +2px -> 0px).
+    if (.bit_and(decor, 1) != 0) {
+        var[mut] ins: int = 0;
+        if (enter_t < 1.0) {
+            ins = .flt_to_int((0.0 - 10.0) * (1.0 - enter_t));
+        } else {};
+        var[mut] et: flt = enter_t * 1.4;
+        if (et < 0.0) { et = 0.0; } else {};
+        if (et > 1.0) { et = 1.0; } else {};
+        var ta: int = .min(255, .flt_to_int(145.0 * et));
+        if (hovered) { draw_uikit_corner_ticks(g, x, y, w, h, 9, 1, ins, accent_rgb, 220); }
+        else { draw_uikit_corner_ticks(g, x, y, w, h, 9, 1, ins, accent_rgb, ta); };
+    } else {};
+    // Pixel top-right 4-block pixel cluster cascading downward on hover.
+    if (.bit_and(decor, 2) != 0 and w >= 28 and h >= 22) {
+        var[mut] dy1: int = 5;
+        var[mut] dy2: int = 5;
+        var[mut] dy3: int = 13;
+        var[mut] dy4: int = 13;
+        var[mut] ca: int = 92;
+        if (hovered) { dy1 = 9; dy2 = 15; dy3 = 20; dy4 = 24; ca = 235; } else {};
+        draw_rect_blend(g, x + w - 9, y + dy1, 4, 4, accent_rgb, ca);
+        draw_rect_blend(g, x + w - 15, y + dy2, 2, 2, accent_rgb, ca);
+        draw_rect_blend(g, x + w - 7, y + dy3, 2, 2, accent_rgb, ca);
+        if (y + dy4 + 2 <= y + h) {
+            draw_rect_blend(g, x + w - 19, y + dy4, 2, 2, accent_rgb, ca);
+        } else {};
+    } else {};
+    // Tsugumori top-right -55deg diagonal caution strip (23x3px, widens on hover).
+    if (.bit_and(decor, 4) != 0 and w >= 48) {
+        var[mut] cw: int = 23;
+        if (hovered) { cw = 36; } else {};
+        draw_uikit_box(
+            g, x + w - 16 - cw, y, cw, 3, 0, 0,
+            accent_rgb, 235, accent_rgb, 0, 0, 0, 0, accent_rgb, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0.0,
+            UK_MASK_HATCH_55, 1.0, 3.0, 2.0, 0, 0.0, 0.0, 0.0, 0.0,
+        );
+    } else {};
+    // Tsugumori left -55deg diagonal hazard / footer hatch strip (5px wide).
+    if (.bit_and(decor, 8) != 0 and h >= 8) {
+        draw_uikit_box(
+            g, x, y, 5, h, 0, 0,
+            accent_rgb, 210, accent_rgb, 0, 0, 0, 0, accent_rgb, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0.0,
+            UK_MASK_HATCH_55, 1.0, 2.0, 3.0, 0, 0.0, 0.0, 0.0, 0.0,
+        );
+    } else {};
+    // Tsugumori top ruler ticks (major 7px every 100px, minor 3px every 10px).
+    if (.bit_and(decor, 16) != 0 and w >= 20) {
+        var[mut] rx: int = 0;
+        loop (rx < w) {
+            if ((rx % 100) == 0) {
+                draw_rect_blend(g, x + rx, y, 1, .min(7, h), accent_rgb, 110);
+            } else {
+                draw_rect_blend(g, x + rx, y, 1, .min(3, h), line_rgb, 75);
+            };
+            rx = rx + 10;
+        };
+    } else {};
+    // Material ambient dual-hue glow (top-left primary + bottom-right tertiary).
+    if (.bit_and(decor, 32) != 0 and w >= 32 and h >= 20) {
+        draw_uikit_box(
+            g, x, y, w, h, 2, 14,
+            0, 0, tertiary_rgb, 0, 0, 0, 0, accent_rgb, 255,
+            0, 0, 0, 0, 0, 0, 0, 0, 0.0,
+            UK_MASK_AMBIENT_GLOW, 1.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0,
+        );
+    } else {};
+    // Material wave signal accent along bottom-right of bar.
+    if (.bit_and(decor, 64) != 0 and w >= 96 and h >= 14) {
+        var ww: int = .min(w / 2, 240);
+        draw_uikit_box(
+            g, x + w - ww - 8, y + h - 4, ww, 3, 2, 2,
+            tertiary_rgb, 56, accent_rgb, 2, 0, 0, 0, accent_rgb, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0.0,
+            0, 1.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0,
+        );
+    } else {};
+    // Active left rail (3px accent bar centered vertically).
+    if (.bit_and(decor, 128) != 0 and h >= 8) {
+        var rh: int = .min(h, 22);
+        var ry: int = y + ((h - rh) / 2);
+        draw_rect_blend(g, x, ry, 3, rh, accent_rgb, 235);
+    } else {};
+    // Material 3-way cycling KPI watermark emblem at bottom-right.
+    if (.bit_and(decor, 256) != 0 and w >= 60 and h >= 36) {
+        var esz: int = .max(18, .min(h / 2, w / 4));
+        var ex: int = x + w - esz - 10;
+        var ey: int = y + h - esz - 8;
+        var m3: int = kpi_idx % 3;
+        var[mut] ec: int = accent_rgb;
+        var[mut] erad: int = esz / 2;
+        if (m3 == 1) { erad = esz / 4; }
+        else if (m3 == 2) { ec = tertiary_rgb; erad = (esz * 2) / 5; } else {};
+        draw_uikit_box(
+            g, ex, ey, esz, esz, 2, erad,
+            ec, 28, ec, 0, 0, 0, 0, ec, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0.0,
+            0, 1.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0,
+        );
+    } else {};
+    return;
+};
+
+// Draw Tsugumori EVA covered panel curtain (opaque accent cover + inner brackets + 4px bright edge).
+pro[exp] draw_uikit_curtain(
+    g[mut, bor]: GpuRenderer,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    uncover_t: flt,
+    bg_rgb: int,
+    ink_rgb: int,
+    edge_rgb: int,
+): non = {
+    if (not g.ok or w < 4 or h < 4 or uncover_t >= 1.0) { return; } else {};
+    var[mut] ut: flt = uncover_t;
+    if (ut < 0.0) { ut = 0.0; } else {};
+    var cut_x: int = .flt_to_int(.int_to_flt(w) * ut);
+    var rem_w: int = w - cut_x;
+    if (rem_w <= 0) { return; } else {};
+    draw_rect_blend(g, x + cut_x, y, rem_w, h, bg_rgb, 245);
+    if (rem_w >= 28 and h >= 24) {
+        draw_uikit_corner_ticks(g, x + cut_x, y, rem_w, h, 10, 2, 8, ink_rgb, 220);
+    } else {};
+    if (uncover_t > 0.0 and cut_x < w) {
+        draw_rect_blend(g, x + cut_x, y, .min(4, rem_w), h, edge_rgb, 240);
+    } else {};
+    return;
+};
+
+// Draw Tsugumori lock-on reticle (4 glowing L-brackets closing in around target) or Pixel pointer sparks.
+pro[exp] draw_uikit_reticle(
+    g[mut, bor]: GpuRenderer,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    theme: int,
+    lock_t: flt,
+    accent_rgb: int,
+    alpha_u8: int,
+): non = {
+    if (not g.ok or w < 6 or h < 6 or alpha_u8 <= 0) { return; } else {};
+    if (theme == 2) {
+        // Tsugumori ts-close: inset -12px -> +1px -> -2px around target box.
+        var[mut] t: flt = lock_t;
+        if (t < 0.0) { t = 0.0; } else {};
+        if (t > 1.0) { t = 1.0; } else {};
+        var[mut] ins: int = 0 - 2;
+        if (t < 0.6) {
+            var p: flt = t / 0.6;
+            ins = .flt_to_int((0.0 - 12.0) + (13.0 * p));
+        } else {
+            var p2: flt = (t - 0.6) / 0.4;
+            ins = .flt_to_int(1.0 - (3.0 * p2));
+        };
+        draw_uikit_corner_ticks(g, x, y, w, h, 8, 2, ins, accent_rgb, alpha_u8);
+        return;
+    } else {};
+    if (theme == 1) {
+        // Pixel hover: crisp 2px accent top spark + 3 micro specks above right edge.
+        var sw: int = .max(6, .min(w / 3, 28));
+        draw_rect_blend(g, x + 4, y - 2, sw, 2, accent_rgb, alpha_u8);
+        draw_rect_blend(g, x + w - 12, y - 3, 2, 2, accent_rgb, alpha_u8);
+        draw_rect_blend(g, x + w - 7, y - 4, 2, 2, accent_rgb, (alpha_u8 * 3) / 4);
+        draw_rect_blend(g, x + w - 3, y - 2, 2, 2, accent_rgb, alpha_u8 / 2);
+        return;
+    } else {};
+    return;
+};

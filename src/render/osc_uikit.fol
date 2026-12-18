@@ -1,0 +1,694 @@
+// GPU and CPU/SHM/KMS renderers for OSC 44600 Themed UI Kit (Pixel, Tsugumori, Material).
+
+fun uikit_sorted_indices(elems[bor]: vec[grid::OscUiKitElem]): vec[int] = {
+    var n: int = .len(elems);
+    var[mut] idxs: vec[int] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        idxs.push(i);
+        var[mut] k: int = i;
+        loop (k > 0 and elems[idxs[k]].z < elems[idxs[k - 1]].z) {
+            var tmp: int = idxs[k];
+            idxs[k] = idxs[k - 1];
+            idxs[k - 1] = tmp;
+            k = k - 1;
+        };
+        i = i + 1;
+    };
+    return idxs;
+};
+
+fun uikit_glide_rect(gl[bor]: grid::OscUiKitGlide, pad_l: int, pad_t: int, cw: int, ch: int, now_ms: int, preset: int): vec[int] = {
+    var safe_cw: int = .max(6, cw);
+    var safe_ch: int = .max(10, ch);
+    var[mut] fx: int = gl.from_x;
+    var[mut] fy: int = gl.from_y;
+    var[mut] fw: int = gl.from_w;
+    var[mut] fh: int = gl.from_h;
+    var[mut] tx: int = gl.to_x;
+    var[mut] ty: int = gl.to_y;
+    var[mut] tw: int = gl.to_w;
+    var[mut] th: int = gl.to_h;
+    if (not gl.in_px) {
+        fx = pad_l + (fx * safe_cw);
+        fy = pad_t + (fy * safe_ch);
+        fw = fw * safe_cw;
+        fh = fh * safe_ch;
+        tx = pad_l + (tx * safe_cw);
+        ty = pad_t + (ty * safe_ch);
+        tw = tw * safe_cw;
+        th = th * safe_ch;
+    } else {};
+    var dur: int = .max(1, gl.dur_ms);
+    var[mut] raw_t: flt = .int_to_flt(now_ms - gl.start_ms) / .int_to_flt(dur);
+    if (raw_t < 0.0) { raw_t = 0.0; } else {};
+    if (raw_t > 1.0) { raw_t = 1.0; } else {};
+    var[mut] t: flt = raw_t;
+    if (preset == app::UI_THEME_MATERIAL) {
+        t = app::eval_easing(app::parse_easing("m3-spatial"), raw_t);
+    } else if (preset == app::UI_THEME_TSUGUMORI) {
+        t = app::eval_easing(app::parse_easing("ts-snap"), raw_t);
+    } else {
+        var stp: int = .flt_to_int(raw_t * 6.0);
+        t = .int_to_flt(stp) / 6.0;
+    };
+    var rx: int = fx + .flt_to_int(.int_to_flt(tx - fx) * t);
+    var ry: int = fy + .flt_to_int(.int_to_flt(ty - fy) * t);
+    var rw: int = fw + .flt_to_int(.int_to_flt(tw - fw) * t);
+    var rh: int = fh + .flt_to_int(.int_to_flt(th - fh) * t);
+    var pinch_i: int = .flt_to_int(.sin(raw_t * 3.14159265) * 100.0);
+    return { rx, ry, rw, rh, pinch_i };
+};
+
+// Render all OSC 44600 UI Kit elements, glides, exit ghosts, and particles on GPU.
+pro[exp] draw_osc_uikit_gpu(
+    gpu[mut, bor]: pgpu::GpuRenderer,
+    face[mut, bor]: pfont::FontFace,
+    slot: int,
+    fb_w: int,
+    fb_h: int,
+    pad_l: int,
+    pad_t: int,
+    cw: int,
+    ch: int,
+    cfg: app::Config,
+    screen[bor]: grid::Screen,
+): non = {
+    if (not screen.osc_uikit_active()) { return; } else {};
+    var pal: app::UiPalette = app::resolve_ui_palette(cfg);
+    var uc: app::UiThemeConfig = cfg.instance.ui_theme;
+    var now_ms: int = std::time::now_ms();
+    var safe_cw: int = .max(6, cw);
+    var safe_ch: int = .max(10, ch);
+
+    // 1. Render animated tab_group / seg_group glide pills underneath active labels.
+    var gn: int = .len(screen.palette.uikit.glides);
+    var[mut] gi: int = 0;
+    loop (gi < gn) {
+        var gl: grid::OscUiKitGlide = screen.palette.uikit.glides[gi];
+        if (gl.active and (now_ms - gl.start_ms) < gl.dur_ms) {
+            var gr: vec[int] = uikit_glide_rect([bor]gl, pad_l, pad_t, safe_cw, safe_ch, now_ms, pal.preset);
+            var st_g: app::ResolvedUiStyle = app::resolve_ui_role_style(
+                cfg, pal, app::UI_ROLE_TAB, app::UI_STATE_ACTIVE, app::UI_INTENT_PRIMARY, app::UI_VARIANT_SOLID,
+            );
+            var[mut] pinch_f: flt = 0.0;
+            if (pal.preset == app::UI_THEME_MATERIAL and uc.m3_glide) {
+                pinch_f = .int_to_flt(gr[4]) / 100.0;
+            } else {};
+            var[mut] grad: int = st_g.radius;
+            if (pal.preset == app::UI_THEME_MATERIAL) { grad = gr[3] / 2; } else {};
+            pgpu::draw_uikit_box(
+                gpu, gr[0], gr[1], gr[2], gr[3],
+                st_g.corner_kind, grad,
+                pal.primary_container, 235, pal.primary_container, 0,
+                pal.primary, 180, .min(1, st_g.border_w),
+                pal.primary, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, pinch_f,
+                0, 1.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0,
+            );
+        } else {};
+        gi = gi + 1;
+    };
+
+    // 2. Render Z-ordered standalone OSC 44600 elements (layer-bound frames render inside draw_layer_band_gpu).
+    var order: vec[int] = uikit_sorted_indices([bor]screen.palette.uikit.elems);
+    var en: int = .len(order);
+    var[mut] oi: int = 0;
+    loop (oi < en) {
+        var el: grid::OscUiKitElem = screen.palette.uikit.elems[order[oi]];
+        var is_bound_only: bol = .len(el.layer_name) > 0 and el.w <= 0 and el.h <= 0;
+        var rect: vec[int] = screen.uikit_elem_px_rect([bor]el, pad_l, pad_t, safe_cw, safe_ch);
+        var rx0: int = rect[0];
+        var ry0: int = rect[1];
+        var rw0: int = rect[2];
+        var rh0: int = rect[3];
+        if (not is_bound_only and rw0 > 0 and rh0 > 0) {
+            var[mut] st: app::ResolvedUiStyle = app::resolve_ui_role_style(cfg, pal, el.role, el.state, el.intent, el.variant);
+            if (el.bg_rgb >= 0) { st.bg = el.bg_rgb; st.bg2 = el.bg_rgb; st.grad_mode = 0; } else {};
+            if (el.accent_rgb >= 0) { st.accent = el.accent_rgb; } else {};
+            if (el.has_blur) { st.blur = el.blur_px; } else {};
+            if (el.has_decor) { st.decor = el.decor_override; } else {};
+
+            var is_hover: bol = .bit_and(el.state, app::UI_STATE_HOVER) != 0;
+            var is_press: bol = .bit_and(el.state, app::UI_STATE_PRESSED) != 0;
+            var is_active: bol = .bit_and(el.state, app::UI_STATE_ACTIVE) != 0;
+
+            // Theme-specific press / hover geometry morphs.
+            var[mut] ex: int = rx0;
+            var[mut] ey: int = ry0;
+            var[mut] ew: int = rw0;
+            var[mut] eh: int = rh0;
+            if (is_press) {
+                ey = ey + st.press_dy;
+                if (st.press_scale_pct > 0 and st.press_scale_pct < 100) {
+                    var nw: int = .max(4, (ew * st.press_scale_pct) / 100);
+                    var nh: int = .max(4, (eh * st.press_scale_pct) / 100);
+                    ex = ex + ((ew - nw) / 2);
+                    ey = ey + ((eh - nh) / 2);
+                    ew = nw;
+                    eh = nh;
+                } else {};
+                if (pal.preset == app::UI_THEME_MATERIAL and st.press_radius >= 0) {
+                    st.radius = st.press_radius;
+                } else {};
+            } else if (is_hover and pal.preset == app::UI_THEME_MATERIAL and (el.role == app::UI_ROLE_BUTTON or el.role == app::UI_ROLE_CARD)) {
+                ey = ey - 1;
+                if (el.role == app::UI_ROLE_BUTTON) { st.radius = .min(eh / 2, st.radius + 6); } else {};
+            } else {};
+            if (pal.preset == app::UI_THEME_MATERIAL and (el.role == app::UI_ROLE_PILL or el.role == app::UI_ROLE_CHIP or el.role == app::UI_ROLE_BADGE)) {
+                st.radius = eh / 2;
+            } else {};
+
+            // Special lightweight roles: divider and status_dot.
+            if (el.role == app::UI_ROLE_DIVIDER) {
+                if (rw0 >= rh0) {
+                    pgpu::draw_rect_blend(gpu, ex, ey + (eh / 2), ew, .max(1, st.border_w), pal.line_strong, 190);
+                } else {
+                    pgpu::draw_rect_blend(gpu, ex + (ew / 2), ey, .max(1, st.border_w), eh, pal.line_strong, 190);
+                };
+            } else if (el.role == app::UI_ROLE_STATUS_DOT) {
+                var dsz: int = .max(6, .min(ew, eh));
+                var dr: int = 0;
+                var[mut] dr_eff: int = dr;
+                if (pal.preset == app::UI_THEME_MATERIAL) { dr_eff = dsz / 2; }
+                else if (pal.preset == app::UI_THEME_PIXEL) { dr_eff = 1; } else {};
+                pgpu::draw_uikit_box(
+                    gpu, ex + ((ew - dsz) / 2), ey + ((eh - dsz) / 2), dsz, dsz,
+                    st.corner_kind, dr_eff,
+                    st.accent, 255, st.accent, 0,
+                    0, 0, 0, st.accent, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0, 1.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0,
+                );
+            } else if (el.role == app::UI_ROLE_PROGRESS) {
+                var pv: int = .max(0, .min(100, el.val));
+                var bar_h: int = .max(6, .min(eh, 14));
+                var bar_y: int = ey + ((eh - bar_h) / 2);
+                draw_ui_themed_bar_gpu(gpu, pal, st, ex, bar_y, ew, bar_h, pv, st.accent);
+                if (.len(el.title) > 0 and eh >= safe_ch + bar_h + 4) {
+                    pgpu::draw_sized_text(gpu, face, ex, ey, ew, safe_ch, 1, 0, 0, 1, 0, st.fg_dim, grid::FLAG_BOLD, el.title);
+                } else {};
+            } else {
+                // Material held radial ink ripple evaluation.
+                var[mut] rip_cx: flt = 0.0;
+                var[mut] rip_cy: flt = 0.0;
+                var[mut] rip_r: flt = 0.0;
+                var[mut] rip_a: flt = 0.0;
+                if (el.rip_active and pal.preset == app::UI_THEME_MATERIAL and uc.m3_ripple and uc.motion != app::UI_MOTION_NONE) {
+                    var max_r: flt = .int_to_flt(.max(ew, eh)) * 1.15;
+                    var grow_t: flt = .int_to_flt(.max(0, now_ms - el.press_ms)) / 450.0;
+                    var[mut] gt: flt = grow_t;
+                    if (gt > 1.0) { gt = 1.0; } else {};
+                    rip_cx = el.rip_lx;
+                    rip_cy = el.rip_ly;
+                    rip_r = max_r * app::eval_easing(app::parse_easing("m3-out"), gt);
+                    rip_a = 0.24;
+                    if (el.release_ms > 0) {
+                        var ft: flt = .int_to_flt(.max(0, now_ms - el.release_ms)) / 420.0;
+                        if (ft >= 1.0) { rip_a = 0.0; } else { rip_a = 0.24 * (1.0 - ft); };
+                    } else {};
+                } else {};
+
+                var[mut] age_e: int = 9999;
+                if (el.created_ms > 0 and now_ms >= el.created_ms) { age_e = now_ms - el.created_ms; } else {};
+                var af: UiAnimFrame = draw_ui_themed_panel_gpu(
+                    gpu, slot, cfg, pal, st, ex, ey, ew, eh,
+                    0 - 1, el.accent_rgb, is_hover or is_active, age_e, el.kpi_idx,
+                    rip_cx, rip_cy, rip_r, rip_a,
+                );
+                var draw_y: int = ey + af.dy_px;
+
+                // Tsugumori hover diagonal glint (28px, 340ms) and click scanline (16px, 300ms).
+                if (pal.preset == app::UI_THEME_TSUGUMORI and uc.motion == app::UI_MOTION_FULL) {
+                    if (is_hover and el.hover_ms > 0 and (now_ms - el.hover_ms) < 340) {
+                        var gl_t: flt = .int_to_flt(now_ms - el.hover_ms) / 340.0;
+                        pgpu::draw_uikit_box(
+                            gpu, ex, draw_y, ew, eh, 0, 0,
+                            0, 0, 0, 0, 0, 0, 0, st.accent, 110,
+                            0, 0, 0, 0, 0, 0, 0, 0, 0.0,
+                            pgpu::UK_MASK_GLINT, gl_t, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0,
+                        );
+                    } else {};
+                    if (el.scan_ms > 0 and (now_ms - el.scan_ms) < 300) {
+                        var sc_t: flt = .int_to_flt(now_ms - el.scan_ms) / 300.0;
+                        pgpu::draw_uikit_box(
+                            gpu, ex, draw_y, ew, eh, 0, 0,
+                            0, 0, 0, 0, 0, 0, 0, st.accent, 165,
+                            0, 0, 0, 0, 0, 0, 0, 0, 0.0,
+                            pgpu::UK_MASK_SCAN, sc_t, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0,
+                        );
+                    } else {};
+                } else {};
+
+                // Hover reticle (Tsugumori 4-corner lock-on, Pixel top spark + specks).
+                if (is_hover and el.clickable and uc.motion != app::UI_MOTION_NONE) {
+                    var lock_t: flt = .int_to_flt(.max(0, now_ms - el.hover_ms)) / 240.0;
+                    if (pal.preset == app::UI_THEME_TSUGUMORI and uc.ts_reticle) {
+                        pgpu::draw_uikit_reticle(gpu, ex, draw_y, ew, eh, 2, lock_t, st.accent, 220);
+                    } else if (pal.preset == app::UI_THEME_PIXEL) {
+                        pgpu::draw_uikit_reticle(gpu, ex, draw_y, ew, eh, 1, 1.0, st.accent, 230);
+                    } else {};
+                } else {};
+
+                // Content rendering (title, badge, icon, body text, KPI figure, toggle knob).
+                var px_in: int = .max(6, st.pad_x);
+                var py_in: int = .max(4, st.pad_y);
+                var inner_x: int = ex + px_in;
+                var inner_w: int = .max(safe_cw, ew - (px_in * 2));
+                var max_ch: int = .max(2, inner_w / safe_cw);
+                var[mut] disp_txt: str = el.text;
+                var[mut] do_split: bol = false;
+                if (el.decode_ms > 0 and pal.preset == app::UI_THEME_TSUGUMORI and uc.ts_decode and uc.motion == app::UI_MOTION_FULL) {
+                    var dec_age: int = now_ms - el.decode_ms;
+                    if (dec_age < 320) {
+                        disp_txt = grid::uikit_decode_text(el.text, dec_age, 320);
+                    } else {};
+                    if (dec_age < 140) { do_split = true; } else {};
+                } else {};
+
+                if (el.role == app::UI_ROLE_KPI) {
+                    if (.len(el.title) > 0) {
+                        pgpu::draw_sized_text(gpu, face, inner_x, draw_y + py_in, inner_w, safe_ch, 1, 0, 0, 1, 0, st.fg_dim, grid::FLAG_BOLD, osc_menu_trunc(el.title, max_ch));
+                    } else {};
+                    var val_y: int = draw_y + py_in + safe_ch + 4;
+                    if (.len(disp_txt) > 0 and (val_y + safe_ch) <= (draw_y + eh)) {
+                        var sc_k: int = 1;
+                        var[mut] sc_eff: int = sc_k;
+                        if (eh >= (safe_ch * 4)) { sc_eff = 2; } else {};
+                        if (do_split) {
+                            pgpu::draw_sized_text(gpu, face, inner_x - 2, val_y, inner_w, safe_ch * sc_eff, sc_eff, 0, 0, 1, 0, pal.bad, grid::FLAG_BOLD, osc_menu_trunc(disp_txt, max_ch / sc_eff));
+                            pgpu::draw_sized_text(gpu, face, inner_x + 2, val_y, inner_w, safe_ch * sc_eff, sc_eff, 0, 0, 1, 0, pal.tertiary, grid::FLAG_BOLD, osc_menu_trunc(disp_txt, max_ch / sc_eff));
+                        } else {};
+                        pgpu::draw_sized_text(gpu, face, inner_x, val_y, inner_w, safe_ch * sc_eff, sc_eff, 0, 0, 1, 0, st.accent, grid::FLAG_BOLD, osc_menu_trunc(disp_txt, max_ch / sc_eff));
+                    } else {};
+                    if (.len(el.badge) > 0) {
+                        var bw_k: int = (osc_menu_utf8_cells(el.badge) * safe_cw) + 10;
+                        pgpu::draw_sized_text(gpu, face, (ex + ew) - px_in - bw_k, draw_y + py_in, bw_k, safe_ch, 1, 0, 0, 1, 0, st.accent, grid::FLAG_BOLD, el.badge);
+                    } else {};
+                } else if (el.role == app::UI_ROLE_TOGGLE) {
+                    var ty_c: int = draw_y + ((eh - safe_ch) / 2);
+                    var knob_w: int = .max(12, .min(eh - 6, 18));
+                    var track_w: int = knob_w * 2 + 6;
+                    var track_h: int = knob_w + 4;
+                    var tr_x: int = (ex + ew) - px_in - track_w;
+                    var tr_y: int = draw_y + ((eh - track_h) / 2);
+                    var[mut] tr_bg: int = pal.surface_highest;
+                    var[mut] kn_x: int = tr_x + 2;
+                    if (is_active) { tr_bg = st.accent; kn_x = tr_x + track_w - knob_w - 2; } else {};
+                    var[mut] tr_r: int = track_h / 2;
+                    if (pal.preset == app::UI_THEME_TSUGUMORI) { tr_r = 0; }
+                    else if (pal.preset == app::UI_THEME_PIXEL) { tr_r = 2; } else {};
+                    pgpu::draw_uikit_box(
+                        gpu, tr_x, tr_y, track_w, track_h, st.corner_kind, tr_r,
+                        tr_bg, 240, tr_bg, 0, pal.line_strong, 180, 1, st.accent, 0,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0, 1.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0,
+                    );
+                    pgpu::draw_uikit_box(
+                        gpu, kn_x, tr_y + 2, knob_w, knob_w, st.corner_kind, tr_r,
+                        pal.on_primary, 255, pal.on_primary, 0, 0, 0, 0, st.accent, 0,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0, 1.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0,
+                    );
+                    var lbl_t: str = disp_txt;
+                    if (.len(lbl_t) == 0) { lbl_t = el.title; } else {};
+                    if (.len(lbl_t) > 0) {
+                        pgpu::draw_sized_text(gpu, face, inner_x, ty_c, .max(safe_cw, tr_x - inner_x - 8), safe_ch, 1, 0, 0, 1, 0, st.fg, grid::FLAG_BOLD, osc_menu_trunc(lbl_t, .max(2, (tr_x - inner_x - 8) / safe_cw)));
+                    } else {};
+                } else if (el.role == app::UI_ROLE_BUTTON or el.role == app::UI_ROLE_ICON_BTN or el.role == app::UI_ROLE_TAB or el.role == app::UI_ROLE_SEG or el.role == app::UI_ROLE_PILL or el.role == app::UI_ROLE_BADGE or el.role == app::UI_ROLE_CHIP) {
+                    var[mut] full_s: str = disp_txt;
+                    if (.len(full_s) == 0) { full_s = el.title; } else {};
+                    if (.len(el.icon) > 0) {
+                        if (.len(full_s) > 0) { full_s = el.icon + " " + full_s; } else { full_s = el.icon; };
+                    } else {};
+                    if (.len(full_s) > 0) {
+                        var shown_s: str = osc_menu_trunc(full_s, max_ch);
+                        var tw_s: int = osc_menu_utf8_cells(shown_s) * safe_cw;
+                        var tx_c: int = ex + .max(px_in, (ew - tw_s) / 2);
+                        var ty_c: int = draw_y + ((eh - safe_ch) / 2);
+                        if (do_split) {
+                            pgpu::draw_sized_text(gpu, face, tx_c - 2, ty_c, inner_w, safe_ch, 1, 0, 0, 1, 0, pal.bad, grid::FLAG_BOLD, shown_s);
+                            pgpu::draw_sized_text(gpu, face, tx_c + 2, ty_c, inner_w, safe_ch, 1, 0, 0, 1, 0, pal.tertiary, grid::FLAG_BOLD, shown_s);
+                        } else {};
+                        pgpu::draw_sized_text(gpu, face, tx_c, ty_c, inner_w, safe_ch, 1, 0, 0, 1, 0, st.fg, grid::FLAG_BOLD, shown_s);
+                    } else {};
+                } else {
+                    // Container / Card / Panel / Float / Modal / Bar / Prompt / Input.
+                    var[mut] cy: int = draw_y + py_in;
+                    if (.len(el.title) > 0) {
+                        var[mut] hdr_s: str = el.title;
+                        if (.len(el.icon) > 0) { hdr_s = el.icon + " " + hdr_s; } else {};
+                        pgpu::draw_sized_text(gpu, face, inner_x, cy, inner_w, safe_ch, 1, 0, 0, 1, 0, st.accent, grid::FLAG_BOLD, osc_menu_trunc(hdr_s, max_ch));
+                        if (.len(el.badge) > 0) {
+                            var bw_b: int = (osc_menu_utf8_cells(el.badge) * safe_cw) + 10;
+                            pgpu::draw_sized_text(gpu, face, (ex + ew) - px_in - bw_b, cy, bw_b, safe_ch, 1, 0, 0, 1, 0, st.fg_dim, grid::FLAG_BOLD, el.badge);
+                        } else {};
+                        cy = cy + safe_ch + 6;
+                    } else {};
+                    if (.len(disp_txt) > 0) {
+                        var lines: vec[str] = osc::split_by(disp_txt, "\n");
+                        var[mut] li: int = 0;
+                        loop (li < .len(lines) and (cy + safe_ch) <= (draw_y + eh - py_in + 4)) {
+                            var ln: str = osc_menu_trunc(lines[li], max_ch);
+                            if (do_split and li == 0) {
+                                pgpu::draw_sized_text(gpu, face, inner_x - 2, cy, inner_w, safe_ch, 1, 0, 0, 1, 0, pal.bad, 0, ln);
+                                pgpu::draw_sized_text(gpu, face, inner_x + 2, cy, inner_w, safe_ch, 1, 0, 0, 1, 0, pal.tertiary, 0, ln);
+                            } else {};
+                            pgpu::draw_sized_text(gpu, face, inner_x, cy, inner_w, safe_ch, 1, 0, 0, 1, 0, st.fg, 0, ln);
+                            cy = cy + safe_ch + 3;
+                            li = li + 1;
+                        };
+                    } else {};
+                };
+
+                // Tsugumori EVA uncover curtain OVER element content.
+                draw_ui_themed_curtain_gpu(gpu, pal, af, ex, ey, ew, eh, el.accent_rgb);
+            };
+        } else {};
+        oi = oi + 1;
+    };
+
+    // 3. Render exiting element ghosts (Pixel 16x16 checkerboard, Tsugumori closing curtain, Material squish dismiss).
+    var ghn: int = .len(screen.palette.uikit.ghosts);
+    var[mut] ghi: int = 0;
+    loop (ghi < ghn) {
+        var gh: grid::OscUiKitGhost = screen.palette.uikit.ghosts[ghi];
+        var age_g: int = now_ms - gh.exit_ms;
+        if (age_g >= 0 and age_g < gh.dur_ms and uc.motion != app::UI_MOTION_NONE) {
+            var gt: flt = .int_to_flt(age_g) / .int_to_flt(.max(1, gh.dur_ms));
+            var[mut] gx: int = gh.x;
+            var[mut] gy: int = gh.y;
+            var[mut] gw: int = gh.w;
+            var[mut] gh_h: int = gh.h;
+            if (not gh.in_px) {
+                gx = pad_l + (gx * safe_cw);
+                gy = pad_t + (gy * safe_ch);
+                gw = gw * safe_cw;
+                gh_h = gh_h * safe_ch;
+            } else {};
+            var st_gh: app::ResolvedUiStyle = app::resolve_ui_role_style(cfg, pal, gh.role, app::UI_STATE_NORMAL, gh.intent, gh.variant);
+            var ga: int = .flt_to_int(.int_to_flt(ui_pct_u8(st_gh.alpha)) * (1.0 - gt));
+            if (pal.preset == app::UI_THEME_PIXEL) {
+                pgpu::draw_uikit_box(
+                    gpu, gx, gy, gw, gh_h, st_gh.corner_kind, st_gh.radius,
+                    st_gh.bg, ga, st_gh.bg, 0, st_gh.border_rgb, ga, st_gh.border_w,
+                    st_gh.accent, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0,
+                    pgpu::UK_MASK_CHECKER, gt, 16.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0,
+                );
+            } else if (pal.preset == app::UI_THEME_TSUGUMORI) {
+                pgpu::draw_uikit_curtain(gpu, gx, gy, gw, gh_h, 1.0 - gt, pal.primary, pal.on_primary, pal.fg);
+            } else {
+                var mr: int = st_gh.radius + .flt_to_int(26.0 * gt);
+                var shrink: int = .flt_to_int(14.0 * gt);
+                pgpu::draw_uikit_box(
+                    gpu, gx + shrink, gy + shrink, .max(4, gw - (shrink * 2)), .max(4, gh_h - (shrink * 2)),
+                    app::UI_CORNER_SQUIRCLE, mr,
+                    st_gh.bg, ga, st_gh.bg, 0, 0, 0, 0, st_gh.accent, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0, 1.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0,
+                );
+            };
+        } else {};
+        ghi = ghi + 1;
+    };
+
+    // 4. Render Pixel 5-drop falling 3x3px click particles (350ms steps(7)).
+    var pn: int = .len(screen.palette.uikit.particles);
+    var[mut] pi: int = 0;
+    loop (pi < pn) {
+        var pt: grid::OscUiKitParticle = screen.palette.uikit.particles[pi];
+        var age_p: int = now_ms - pt.born_ms;
+        if (age_p >= 0 and age_p < pt.life_ms) {
+            var raw_p: flt = .int_to_flt(age_p) / .int_to_flt(.max(1, pt.life_ms));
+            var stp_p: int = .flt_to_int(raw_p * 7.0);
+            var qt_p: flt = .int_to_flt(stp_p) / 7.0;
+            var px_p: int = .flt_to_int(pt.x + (pt.vx * qt_p));
+            var py_p: int = .flt_to_int(pt.y + (pt.vy * qt_p) + (48.0 * qt_p * qt_p));
+            var pa: int = .max(0, .min(255, .flt_to_int(255.0 * (1.0 - qt_p))));
+            pgpu::draw_rect_blend(gpu, px_p, py_p, 3, 3, pt.rgb, pa);
+        } else {};
+        pi = pi + 1;
+    };
+    return;
+};
+
+// Render an OSC 44600 themed chrome frame bound to a 44200 layer (drawn UNDER the layer's live cells).
+pro[exp] draw_uikit_layer_chrome_gpu(
+    gpu[mut, bor]: pgpu::GpuRenderer,
+    slot: int,
+    cfg: app::Config,
+    screen[bor]: grid::Screen,
+    layer_idx: int,
+    px: int,
+    py: int,
+    pw: int,
+    ph: int,
+): bol = {
+    if (.len(screen.palette.uikit.elems) == 0 or pw < 2 or ph < 2 or layer_idx <= 0 or layer_idx >= grid::MAX_LAYERS) {
+        return false;
+    } else {};
+    var[mut] lname: str = screen.layers_main.meta[layer_idx].name;
+    if (screen.in_alt) { lname = screen.layers_alt.meta[layer_idx].name; } else {};
+    if (.len(lname) == 0) { return false; } else {};
+    var en: int = .len(screen.palette.uikit.elems);
+    var[mut] i: int = 0;
+    var[mut] drew: bol = false;
+    loop (i < en) {
+        var el: grid::OscUiKitElem = screen.palette.uikit.elems[i];
+        if (el.layer_name == lname) {
+            var pal: app::UiPalette = app::resolve_ui_palette(cfg);
+            var[mut] st: app::ResolvedUiStyle = app::resolve_ui_role_style(cfg, pal, el.role, el.state, el.intent, el.variant);
+            if (el.bg_rgb >= 0) { st.bg = el.bg_rgb; st.bg2 = el.bg_rgb; st.grad_mode = 0; } else {};
+            if (el.accent_rgb >= 0) { st.accent = el.accent_rgb; } else {};
+            if (el.has_blur) { st.blur = el.blur_px; } else {};
+            if (el.has_decor) { st.decor = el.decor_override; } else {};
+            var now_ms: int = std::time::now_ms();
+            var[mut] age_e: int = 9999;
+            if (el.created_ms > 0 and now_ms >= el.created_ms) { age_e = now_ms - el.created_ms; } else {};
+            var is_hi: bol = .bit_and(el.state, app::UI_STATE_HOVER) != 0 or .bit_and(el.state, app::UI_STATE_ACTIVE) != 0;
+            var _af: UiAnimFrame = draw_ui_themed_panel_gpu(
+                gpu, slot, cfg, pal, st, px, py, pw, ph,
+                0 - 1, el.accent_rgb, is_hi, age_e, el.kpi_idx,
+                0.0, 0.0, 0.0, 0.0,
+            );
+            drew = true;
+        } else {};
+        i = i + 1;
+    };
+    return drew;
+};
+
+// Render Tsugumori EVA uncover curtain OVER a layer's cells if bound to an OSC 44600 element.
+pro[exp] draw_uikit_layer_curtain_gpu(
+    gpu[mut, bor]: pgpu::GpuRenderer,
+    cfg: app::Config,
+    screen[bor]: grid::Screen,
+    layer_idx: int,
+    px: int,
+    py: int,
+    pw: int,
+    ph: int,
+): non = {
+    if (.len(screen.palette.uikit.elems) == 0 or pw < 4 or ph < 4 or layer_idx <= 0 or layer_idx >= grid::MAX_LAYERS) {
+        return;
+    } else {};
+    var[mut] lname: str = screen.layers_main.meta[layer_idx].name;
+    if (screen.in_alt) { lname = screen.layers_alt.meta[layer_idx].name; } else {};
+    if (.len(lname) == 0) { return; } else {};
+    var en: int = .len(screen.palette.uikit.elems);
+    var[mut] i: int = 0;
+    loop (i < en) {
+        var el: grid::OscUiKitElem = screen.palette.uikit.elems[i];
+        if (el.layer_name == lname and el.created_ms > 0) {
+            var now_ms: int = std::time::now_ms();
+            var age_e: int = now_ms - el.created_ms;
+            if (age_e >= 0 and age_e < 480) {
+                var pal: app::UiPalette = app::resolve_ui_palette(cfg);
+                var st: app::ResolvedUiStyle = app::resolve_ui_role_style(cfg, pal, el.role, el.state, el.intent, el.variant);
+                var af: UiAnimFrame = eval_ui_enter_frame(cfg, st, age_e);
+                draw_ui_themed_curtain_gpu(gpu, pal, af, px, py, pw, ph, el.accent_rgb);
+            } else {};
+        } else {};
+        i = i + 1;
+    };
+    return;
+};
+
+// Pure-CPU RGBA8 renderer for OSC 44600 UI Kit (headless `term +screenshot`, SHM, KMS).
+pro[exp] draw_osc_uikit_rgba(
+    buf[mut, bor]: vec[u8],
+    fb_w: int,
+    fb_h: int,
+    face[mut, bor]: pfont::FontFace,
+    has_face: bol,
+    pad_l: int,
+    pad_t: int,
+    cw: int,
+    ch: int,
+    cfg: app::Config,
+    screen[bor]: grid::Screen,
+): non = {
+    if (not screen.osc_uikit_active()) { return; } else {};
+    var pal: app::UiPalette = app::resolve_ui_palette(cfg);
+    var bm: font::BitmapFont = font::new_bitmap_font();
+    var safe_cw: int = .max(6, cw);
+    var safe_ch: int = .max(10, ch);
+    var order: vec[int] = uikit_sorted_indices([bor]screen.palette.uikit.elems);
+    var en: int = .len(order);
+    var[mut] oi: int = 0;
+    loop (oi < en) {
+        var el: grid::OscUiKitElem = screen.palette.uikit.elems[order[oi]];
+        var rect: vec[int] = screen.uikit_elem_px_rect([bor]el, pad_l, pad_t, safe_cw, safe_ch);
+        var ex: int = rect[0];
+        var ey: int = rect[1];
+        var ew: int = rect[2];
+        var eh: int = rect[3];
+        if (ew > 0 and eh > 0) {
+            var[mut] st: app::ResolvedUiStyle = app::resolve_ui_role_style(cfg, pal, el.role, el.state, el.intent, el.variant);
+            if (el.bg_rgb >= 0) { st.bg = el.bg_rgb; st.bg2 = el.bg_rgb; } else {};
+            if (el.accent_rgb >= 0) { st.accent = el.accent_rgb; } else {};
+            if (el.has_decor) { st.decor = el.decor_override; } else {};
+            var is_hover: bol = .bit_and(el.state, app::UI_STATE_HOVER) != 0;
+            var is_active: bol = .bit_and(el.state, app::UI_STATE_ACTIVE) != 0;
+            if (pal.preset == app::UI_THEME_MATERIAL and (el.role == app::UI_ROLE_PILL or el.role == app::UI_ROLE_CHIP or el.role == app::UI_ROLE_BADGE)) {
+                st.radius = eh / 2;
+            } else {};
+            if (el.role == app::UI_ROLE_DIVIDER) {
+                cpu_uikit_fill_rect(buf, fb_w, fb_h, ex, ey + (eh / 2), ew, .max(1, st.border_w), pal.line_strong, 190);
+            } else if (el.role == app::UI_ROLE_STATUS_DOT) {
+                var dsz: int = .max(6, .min(ew, eh));
+                var[mut] dr: int = 0;
+                if (pal.preset == app::UI_THEME_MATERIAL) { dr = dsz / 2; } else {};
+                cpu_menu_rounded_rect(buf, fb_w, fb_h, ex + ((ew - dsz) / 2), ey + ((eh - dsz) / 2), dsz, dsz, dr, st.accent, st.accent, 255, 0, 0, 0);
+            } else if (el.role == app::UI_ROLE_PROGRESS) {
+                var pv: int = .max(0, .min(100, el.val));
+                var bar_h: int = .max(6, .min(eh, 14));
+                var bar_y: int = ey + ((eh - bar_h) / 2);
+                var[mut] tr_r: int = st.radius;
+                if (pal.preset == app::UI_THEME_TSUGUMORI) { tr_r = 0; }
+                else if (pal.preset == app::UI_THEME_MATERIAL) { tr_r = bar_h / 2; }
+                else { tr_r = .min(2, bar_h / 2); };
+                cpu_menu_rounded_rect(buf, fb_w, fb_h, ex, bar_y, ew, bar_h, tr_r, pal.surface_high, pal.surface_high, 240, pal.line, 140, 1);
+                var fw: int = (ew * pv) / 100;
+                if (fw > 0) {
+                    if (.bit_and(st.decor, app::UI_DECOR_SEG_MASK) != 0 and st.seg_on_px > 0) {
+                        var step_s: int = st.seg_on_px + .max(1, st.seg_gap_px);
+                        var[mut] sx: int = 0;
+                        loop (sx < fw) {
+                            var sw: int = .min(st.seg_on_px, fw - sx);
+                            if (sw > 0) {
+                                cpu_uikit_fill_rect(buf, fb_w, fb_h, ex + sx, bar_y + 1, sw, .max(2, bar_h - 2), st.accent, 255);
+                            } else {};
+                            sx = sx + step_s;
+                        };
+                    } else {
+                        cpu_menu_rounded_rect(buf, fb_w, fb_h, ex, bar_y, .max(4, fw), bar_h, tr_r, st.accent, st.accent, 255, 0, 0, 0);
+                    };
+                } else {};
+            } else {
+                draw_ui_themed_panel_cpu(buf, fb_w, fb_h, pal, st, ex, ey, ew, eh, el.accent_rgb, is_hover or is_active);
+                var px_in: int = .max(6, st.pad_x);
+                var py_in: int = .max(4, st.pad_y);
+                var inner_x: int = ex + px_in;
+                var inner_w: int = .max(safe_cw, ew - (px_in * 2));
+                var max_ch: int = .max(2, inner_w / safe_cw);
+                if (el.role == app::UI_ROLE_TOGGLE) {
+                    var ty_c: int = ey + ((eh - safe_ch) / 2);
+                    var knob_w: int = .max(10, .min(eh - 8, 16));
+                    var track_w: int = (knob_w * 2) + 6;
+                    var track_h: int = knob_w + 4;
+                    var tr_x: int = (ex + ew) - px_in - track_w;
+                    var tr_y: int = ey + ((eh - track_h) / 2);
+                    var[mut] tr_bg: int = pal.surface_highest;
+                    var[mut] kn_x: int = tr_x + 2;
+                    if (is_active) { tr_bg = st.accent; kn_x = tr_x + track_w - knob_w - 2; } else {};
+                    var[mut] tr_r: int = track_h / 2;
+                    if (pal.preset == app::UI_THEME_TSUGUMORI) { tr_r = 0; }
+                    else if (pal.preset == app::UI_THEME_PIXEL) { tr_r = 2; } else {};
+                    cpu_menu_rounded_rect(buf, fb_w, fb_h, tr_x, tr_y, track_w, track_h, tr_r, tr_bg, tr_bg, 240, pal.line_strong, 180, 1);
+                    cpu_menu_rounded_rect(buf, fb_w, fb_h, kn_x, tr_y + 2, knob_w, knob_w, tr_r, pal.on_primary, pal.on_primary, 255, 0, 0, 0);
+                    var[mut] lbl_t: str = el.text;
+                    if (.len(lbl_t) == 0) { lbl_t = el.title; } else {};
+                    if (.len(lbl_t) > 0) {
+                        var lw_t: int = .max(safe_cw, tr_x - inner_x - 8);
+                        cpu_menu_draw_text(buf, fb_w, fb_h, face, has_face, [bor]bm, inner_x, ty_c, lw_t, safe_cw, safe_ch, st.fg, true, osc_menu_trunc(lbl_t, .max(2, lw_t / safe_cw)));
+                    } else {};
+                } else if (el.role == app::UI_ROLE_BUTTON or el.role == app::UI_ROLE_ICON_BTN or el.role == app::UI_ROLE_TAB or el.role == app::UI_ROLE_SEG or el.role == app::UI_ROLE_PILL or el.role == app::UI_ROLE_BADGE or el.role == app::UI_ROLE_CHIP) {
+                    var[mut] full_s: str = el.text;
+                    if (.len(full_s) == 0) { full_s = el.title; } else {};
+                    if (.len(el.icon) > 0) {
+                        if (.len(full_s) > 0) { full_s = el.icon + " " + full_s; } else { full_s = el.icon; };
+                    } else {};
+                    if (.len(full_s) > 0) {
+                        var shown_s: str = osc_menu_trunc(full_s, max_ch);
+                        var tw_s: int = osc_menu_utf8_cells(shown_s) * safe_cw;
+                        var tx_c: int = ex + .max(px_in, (ew - tw_s) / 2);
+                        var ty_c: int = ey + ((eh - safe_ch) / 2);
+                        cpu_menu_draw_text(buf, fb_w, fb_h, face, has_face, [bor]bm, tx_c, ty_c, inner_w, safe_cw, safe_ch, st.fg, true, shown_s);
+                    } else {};
+                } else {
+                    var[mut] cy: int = ey + py_in;
+                    if (.len(el.title) > 0) {
+                        cpu_menu_draw_text(buf, fb_w, fb_h, face, has_face, [bor]bm, inner_x, cy, inner_w, safe_cw, safe_ch, st.accent, true, osc_menu_trunc(el.title, max_ch));
+                        if (.len(el.badge) > 0) {
+                            var bw_b: int = osc_menu_utf8_cells(el.badge) * safe_cw;
+                            cpu_menu_draw_text(buf, fb_w, fb_h, face, has_face, [bor]bm, (ex + ew) - px_in - bw_b, cy, bw_b + safe_cw, safe_cw, safe_ch, st.fg_dim, true, el.badge);
+                        } else {};
+                        cy = cy + safe_ch + 6;
+                    } else {};
+                    if (.len(el.text) > 0) {
+                        var lines: vec[str] = osc::split_by(el.text, "\n");
+                        var[mut] li: int = 0;
+                        loop (li < .len(lines) and (cy + safe_ch) <= (ey + eh - py_in + 4)) {
+                            cpu_menu_draw_text(buf, fb_w, fb_h, face, has_face, [bor]bm, inner_x, cy, inner_w, safe_cw, safe_ch, st.fg, el.role == app::UI_ROLE_KPI, osc_menu_trunc(lines[li], max_ch));
+                            cy = cy + safe_ch + 3;
+                            li = li + 1;
+                        };
+                    } else {};
+                };
+            };
+        } else {};
+        oi = oi + 1;
+    };
+    return;
+};
+
+pro[exp] draw_osc_uikit_mmap(
+    map: int,
+    stride: int,
+    fb_w: int,
+    fb_h: int,
+    face[mut, bor]: pfont::FontFace,
+    has_face: bol,
+    pad_l: int,
+    pad_t: int,
+    cw: int,
+    ch: int,
+    cfg: app::Config,
+    screen[bor]: grid::Screen,
+): non = {
+    if (map <= 0 or not screen.osc_uikit_active()) { return; } else {};
+    var[mut] pbuf: vec[u8] = {};
+    var total: int = fb_w * fb_h * 4;
+    pbuf.reserve(total);
+    var[mut] z: int = 0;
+    loop (z < total) { pbuf.push(0); z = z + 1; };
+    draw_osc_uikit_rgba([mut, bor]pbuf, fb_w, fb_h, face, has_face, pad_l, pad_t, cw, ch, cfg, screen);
+    mmap_blit_rgba_over(map, stride, fb_w, fb_h, 0, 0, fb_w, fb_h, [bor]pbuf);
+    return;
+};
+
+pro[exp] draw_osc_uikit_kms(
+    kms[mut, bor]: pkms::KmsSession,
+    face[mut, bor]: pfont::FontFace,
+    has_face: bol,
+    pad_l: int,
+    pad_t: int,
+    cw: int,
+    ch: int,
+    cfg: app::Config,
+    screen[bor]: grid::Screen,
+): non = {
+    if (not screen.osc_uikit_active()) { return; } else {};
+    var[mut] map: int = kms.fb0.map;
+    if (kms.front == 0) { map = kms.fb1.map; } else {};
+    if (map <= 0 or kms.stride_px <= 0) { return; } else {};
+    draw_osc_uikit_mmap(map, kms.stride_px, kms.width, kms.height, face, has_face, pad_l, pad_t, cw, ch, cfg, screen);
+    return;
+};

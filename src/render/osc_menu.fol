@@ -155,16 +155,26 @@ pro[exp] draw_osc_menu_gpu(
     var sn: int = .len(screen.palette.menu.stack);
     var s: grid::OscMenuSession = screen.palette.menu.stack[sn - 1];
     var ms: app::MenuStyleConfig = cfg.instance.menu_style;
+    var pal: app::UiPalette = app::resolve_ui_palette(cfg);
+    var[mut] m_intent: int = app::UI_INTENT_PRIMARY;
+    if (s.danger) { m_intent = app::UI_INTENT_DANGER; } else {};
+    var[mut] m_role: int = app::UI_ROLE_MODAL;
+    if (s.kind == osc::MENU_KIND_CONTEXT) { m_role = app::UI_ROLE_POPOVER; } else {};
+    var st_m: app::ResolvedUiStyle = app::resolve_ui_role_style(cfg, pal, m_role, app::UI_STATE_FOCUSED, m_intent, app::UI_VARIANT_DEFAULT);
+    var st_bar: app::ResolvedUiStyle = app::resolve_ui_role_style(cfg, pal, app::UI_ROLE_PROGRESS, app::UI_STATE_NORMAL, m_intent, app::UI_VARIANT_DEFAULT);
+    var now_ms_m: int = std::time::now_ms();
+    var[mut] age_ms_m: int = 9999;
+    if (s.open_ms > 0 and now_ms_m >= s.open_ms) { age_ms_m = now_ms_m - s.open_ms; } else {};
 
-    var[mut] accent: int = cfg.instance.menu_accent_rgb;
+    var[mut] accent: int = st_m.accent;
     if (s.accent_rgb >= 0) { accent = s.accent_rgb; } else {};
-    if (s.danger) { accent = ms.danger_rgb; } else {};
-    var[mut] border_c: int = accent;
-    if (ms.border_rgb >= 0 and not s.danger) { border_c = ms.border_rgb; } else {};
-    var rad: int = .max(0, .min(32, cfg.instance.menu_radius));
-    var[mut] blur_px: int = cfg.instance.menu_blur;
+    if (s.danger) { accent = pal.bad; } else {};
+    var[mut] border_c: int = st_m.border_rgb;
+    if (s.danger) { border_c = pal.bad; } else {};
+    var rad: int = st_m.radius;
+    var[mut] blur_px: int = st_m.blur;
     if (s.has_blur) { blur_px = s.blur_px; } else {};
-    var alpha1: int = .max(0, .min(255, (ms.opacity * 255) / 100));
+    var alpha1: int = ui_pct_u8(st_m.alpha);
     var alpha2: int = .min(255, alpha1 + 8);
 
     // Special full-viewport overlay: kind=hints (pane-select jump badges).
@@ -274,16 +284,11 @@ pro[exp] draw_osc_menu_gpu(
         };
     } else {};
 
-    // 2. Frosted glass backdrop blur + SDF rounded shadow panel.
-    if (blur_px > 0) {
-        pgpu::draw_layer_backdrop_blur(gpu, slot, g.px, g.py, g.pw, g.ph, blur_px, rad, 100);
-    } else {};
-    pgpu::draw_vector_shape(
-        gpu, 1, g.px, g.py, g.pw, g.ph,
-        ms.bg_rgb, alpha1, ms.bg_alt_rgb, alpha2, 1,
-        border_c, 155, ms.border_width, rad,
-        24, 0x000000, 155, 0, 8,
-        100, 0, true,
+    // 2. Themed UiTheme backdrop blur + SDF panel + Halo decorators.
+    var af_m: UiAnimFrame = draw_ui_themed_panel_gpu(
+        gpu, slot, cfg, pal, st_m, g.px, g.py, g.pw, g.ph,
+        blur_px, accent, false, age_ms_m, 0,
+        0.0, 0.0, 0.0, 0.0,
     );
 
     var inner_x: int = g.px + g.pad;
@@ -381,19 +386,21 @@ pro[exp] draw_osc_menu_gpu(
             mi = mi + 1;
         };
         var bar_y: int = g.list_y + 6;
-        pgpu::draw_rect_rounded_blend(gpu, inner_x, bar_y, inner_w, 10, 0x242a40, 245, 5.0);
         if (s.progress >= 0) {
-            var fw: int = (inner_w * .min(100, s.progress)) / 100;
-            if (fw > 0) {
-                pgpu::draw_rect_rounded_blend(gpu, inner_x, bar_y, .max(8, fw), 10, accent, 255, 5.0);
-            } else {};
+            draw_ui_themed_bar_gpu(gpu, pal, st_bar, inner_x, bar_y, inner_w, 10, s.progress, accent);
         } else {
+            draw_ui_themed_bar_gpu(gpu, pal, st_bar, inner_x, bar_y, inner_w, 10, 0, accent);
             var seg_w: int = .max(48, inner_w / 4);
             var span: int = .max(1, inner_w - seg_w);
             var phase: int = (std::time::now_ms() / 16) % (span * 2);
             var[mut] off: int = phase;
             if (off > span) { off = (span * 2) - off; } else {};
-            pgpu::draw_rect_rounded_blend(gpu, inner_x + off, bar_y, seg_w, 10, accent, 255, 5.0);
+            pgpu::draw_uikit_box(
+                gpu, inner_x + off, bar_y, seg_w, 10,
+                st_bar.corner_kind, .min(5, st_bar.radius),
+                accent, 255, accent, 0, 0, 0, 0, accent, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0, 1.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0,
+            );
         };
     } else if (s.kind == osc::MENU_KIND_CONFIRM) {
         var msg_y: int = g.search_y + g.search_h + 4;
@@ -646,8 +653,18 @@ pro[exp] draw_osc_menu_gpu(
                     var is_sel: bol = fi == s.selected;
                     var rty: int = ry + ((g.row_h - ch) / 2);
                     if (is_sel) {
-                        pgpu::draw_rect_rounded_blend(gpu, g.list_x, ry + 2, g.list_w, g.row_h - 4, ms.selection_bg_rgb, 238, 7.0);
-                        pgpu::draw_rect_rounded_blend(gpu, g.list_x, ry + 6, 3, g.row_h - 12, accent, 255, 2.0);
+                        var sel_r: int = .min(8, st_m.radius);
+                        pgpu::draw_uikit_box(
+                            gpu, g.list_x, ry + 2, g.list_w, g.row_h - 4,
+                            st_m.corner_kind, sel_r,
+                            pal.select_bg, 238, pal.select_bg, 0,
+                            accent, 140, .min(1, st_m.border_w), accent, 0,
+                            0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0, 1.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0,
+                        );
+                        pgpu::draw_rect_blend(gpu, g.list_x, ry + 6, 3, g.row_h - 12, accent, 255);
+                        if (pal.preset == app::UI_THEME_TSUGUMORI and cfg.instance.ui_theme.ts_reticle) {
+                            pgpu::draw_uikit_reticle(gpu, g.list_x, ry + 2, g.list_w, g.row_h - 4, 2, 1.0, accent, 210);
+                        } else {};
                     } else {};
                     var[mut] rx: int = g.list_x + 14;
                     if (s.kind == osc::MENU_KIND_TREE and it.depth > 0) {
@@ -830,5 +847,6 @@ pro[exp] draw_osc_menu_gpu(
             pgpu::draw_rect_blend(gpu, g.px + rad, g.py + g.ph - 3, bar_w, 3, accent, 210);
         } else {};
     } else {};
+    draw_ui_themed_curtain_gpu(gpu, pal, af_m, g.px, g.py, g.pw, g.ph, accent);
     return;
 };

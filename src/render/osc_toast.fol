@@ -30,36 +30,42 @@ pro[exp] draw_osc_toasts_gpu(
 ): non = {
     if (not cfg.instance.toast_enabled or not screen.osc_toasts_active()) { return; } else {};
     var ts: app::ToastStyleConfig = cfg.instance.toast_style;
+    var pal: app::UiPalette = app::resolve_ui_palette(cfg);
+    var now_ms_t: int = std::time::now_ms();
     var rects: vec[grid::OscToastRect] = grid::compute_osc_toast_rects_ex(
         [bor]screen.palette.toasts.items, fb_w, fb_h, cfg.padding, cfg.padding, cw, ch,
         cfg.instance.toast_anchor, cfg.instance.toast_max_visible, ts.padding,
     );
     if (.len(rects) == 0) { return; } else {};
-    var blur_px: int = .max(0, .min(48, cfg.instance.toast_blur));
-    var rad: int = .max(0, .min(32, ts.radius));
-    var alpha1: int = .max(0, .min(255, (ts.opacity * 255) / 100));
-    var alpha2: int = .min(255, alpha1 + 8);
     var ps: int = .max(50, .min(200, ts.padding));
     var[mut] i: int = 0;
     loop (i < .len(rects)) {
         var r: grid::OscToastRect = rects[i];
         var it: grid::OscToastItem = screen.palette.toasts.items[r.item_idx];
-        var accent: int = osc_toast_accent_rgb([bor]it, ts);
+        var[mut] tint: int = app::UI_INTENT_PRIMARY;
+        if (it.level == osc::TOAST_LVL_OK) { tint = app::UI_INTENT_OK; }
+        else if (it.level == osc::TOAST_LVL_WARN) { tint = app::UI_INTENT_WARN; }
+        else if (it.level == osc::TOAST_LVL_ERROR) { tint = app::UI_INTENT_DANGER; } else {};
         var hovered: bol = r.item_idx == screen.palette.toasts.hover_idx;
-        var[mut] bd_a: int = 140;
-        var[mut] bd_w: int = ts.border_width;
-        if (hovered) { bd_a = 230; bd_w = .max(2, ts.border_width); } else {};
-        if (blur_px > 0) {
-            pgpu::draw_layer_backdrop_blur(gpu, slot, r.x, r.y, r.w, r.h, blur_px, rad, 100);
-        } else {};
-        pgpu::draw_vector_shape(
-            gpu, 1, r.x, r.y, r.w, r.h,
-            ts.bg_rgb, alpha1, ts.bg_alt_rgb, alpha2, 1,
-            accent, bd_a, bd_w, rad,
-            18, 0x000000, 145, 0, 6,
-            100, 0, true,
+        var[mut] tstate: int = app::UI_STATE_NORMAL;
+        if (hovered) { tstate = app::UI_STATE_HOVER; } else {};
+        var st_t: app::ResolvedUiStyle = app::resolve_ui_role_style(cfg, pal, app::UI_ROLE_TOAST, tstate, tint, app::UI_VARIANT_DEFAULT);
+        var st_bar: app::ResolvedUiStyle = app::resolve_ui_role_style(cfg, pal, app::UI_ROLE_PROGRESS, app::UI_STATE_NORMAL, tint, app::UI_VARIANT_DEFAULT);
+        var[mut] accent: int = st_t.accent;
+        if (it.accent_rgb >= 0) { accent = it.accent_rgb; } else {};
+        var[mut] age_t: int = 9999;
+        if (it.created_ms > 0 and now_ms_t >= it.created_ms) { age_t = now_ms_t - it.created_ms; } else {};
+        var af_t: UiAnimFrame = draw_ui_themed_panel_gpu(
+            gpu, slot, cfg, pal, st_t, r.x, r.y, r.w, r.h,
+            0 - 1, accent, hovered, age_t, i,
+            0.0, 0.0, 0.0, 0.0,
         );
-        pgpu::draw_rect_rounded_blend(gpu, r.x + 1, r.y + 6, 4, .max(8, r.h - 12), accent, 255, 2.0);
+        if (pal.preset != app::UI_THEME_TSUGUMORI) {
+            pgpu::draw_rect_blend(gpu, r.x + 1, r.y + af_t.dy_px + 6, 3, .max(8, r.h - 12), accent, 255);
+        } else {};
+        if (hovered and pal.preset == app::UI_THEME_TSUGUMORI and cfg.instance.ui_theme.ts_reticle) {
+            pgpu::draw_uikit_reticle(gpu, r.x, r.y + af_t.dy_px, r.w, r.h, 2, 1.0, accent, 220);
+        } else {};
 
         var pad_x: int = .max(12, (.max(22, (ch * 8) / 10) * ps) / 100);
         var pad_v: int = .max(10, (.max(16, (ch * 6) / 10) * ps) / 100);
@@ -95,11 +101,7 @@ pro[exp] draw_osc_toasts_gpu(
         if (it.progress >= 0) {
             var py: int = cy + 4;
             var bh_p: int = .max(8, ch / 4);
-            pgpu::draw_rect_rounded_blend(gpu, tx, py, tw, bh_p, 0x242a40, 240, .int_to_flt(bh_p / 2));
-            var fw: int = (tw * .min(100, it.progress)) / 100;
-            if (fw > 0) {
-                pgpu::draw_rect_rounded_blend(gpu, tx, py, .max(8, fw), bh_p, accent, 255, .int_to_flt(bh_p / 2));
-            } else {};
+            draw_ui_themed_bar_gpu(gpu, pal, st_bar, tx, py, tw, bh_p, it.progress, accent);
             cy = cy + bh_p + .max(12, ch / 2);
         } else {};
 
@@ -119,6 +121,7 @@ pro[exp] draw_osc_toasts_gpu(
                 pgpu::draw_rect_blend(gpu, r.x + 10, r.y + r.h - 3, bar_w, 2, accent, 180);
             } else {};
         } else {};
+        draw_ui_themed_curtain_gpu(gpu, pal, af_t, r.x, r.y, r.w, r.h, accent);
         i = i + 1;
     };
     return;
@@ -142,18 +145,23 @@ pro draw_osc_toast_card_rgba(
     hovered: bol,
 ): non = {
     var ts: app::ToastStyleConfig = cfg.instance.toast_style;
-    var accent: int = osc_toast_accent_rgb(it, ts);
+    var pal: app::UiPalette = app::resolve_ui_palette(cfg);
+    var[mut] tint: int = app::UI_INTENT_PRIMARY;
+    if (it.level == osc::TOAST_LVL_OK) { tint = app::UI_INTENT_OK; }
+    else if (it.level == osc::TOAST_LVL_WARN) { tint = app::UI_INTENT_WARN; }
+    else if (it.level == osc::TOAST_LVL_ERROR) { tint = app::UI_INTENT_DANGER; } else {};
+    var[mut] tstate: int = app::UI_STATE_NORMAL;
+    if (hovered) { tstate = app::UI_STATE_HOVER; } else {};
+    var st_t: app::ResolvedUiStyle = app::resolve_ui_role_style(cfg, pal, app::UI_ROLE_TOAST, tstate, tint, app::UI_VARIANT_DEFAULT);
+    var[mut] accent: int = st_t.accent;
+    if (it.accent_rgb >= 0) { accent = it.accent_rgb; } else {};
     var rx: int = r.x - ox;
     var ry: int = r.y - oy;
-    var rad: int = .max(0, .min(32, ts.radius));
-    var alpha: int = .max(0, .min(255, (ts.opacity * 255) / 100));
     var ps: int = .max(50, .min(200, ts.padding));
-    var[mut] bd_a: int = 155;
-    var[mut] bd_w: int = ts.border_width;
-    if (hovered) { bd_a = 235; bd_w = .max(2, ts.border_width); } else {};
-    cpu_menu_rounded_rect(buf, bw, bh, rx + 2, ry + 5, r.w, r.h, rad + 1, 0x000000, 0x000000, 105, 0, 0, 0);
-    cpu_menu_rounded_rect(buf, bw, bh, rx, ry, r.w, r.h, rad, ts.bg_rgb, ts.bg_alt_rgb, alpha, accent, bd_a, bd_w);
-    cpu_menu_rounded_rect(buf, bw, bh, rx + 1, ry + 6, 4, .max(8, r.h - 12), 2, accent, accent, 255, 0, 0, 0);
+    draw_ui_themed_panel_cpu(buf, bw, bh, pal, st_t, rx, ry, r.w, r.h, accent, hovered);
+    if (pal.preset != app::UI_THEME_TSUGUMORI) {
+        cpu_uikit_fill_rect(buf, bw, bh, rx + 1, ry + 6, 3, .max(8, r.h - 12), accent, 255);
+    } else {};
 
     var pad_x: int = .max(12, (.max(22, (ch * 8) / 10) * ps) / 100);
     var pad_v: int = .max(10, (.max(16, (ch * 6) / 10) * ps) / 100);

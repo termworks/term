@@ -1,0 +1,265 @@
+// Shared UiTheme skinning and enter/curtain/bar drawing helpers for OSC 44500-44503 and OSC 44600.
+
+typ[exp] UiAnimFrame: rec = {
+    enter_t: flt,
+    mask_mode: int,
+    fx_t: flt,
+    curtain_t: flt,
+    show_curtain: bol,
+    eff_rad: int,
+    eff_alpha_u8: int,
+    dy_px: int,
+};
+
+fun[exp] ui_pct_u8(pct: int): int = {
+    var p: int = .max(0, .min(100, pct));
+    return ((p * 255) + 50) / 100;
+};
+
+// Evaluate enter-animation state for any themed panel from its age in milliseconds.
+fun[exp] eval_ui_enter_frame(
+    cfg: app::Config,
+    st: app::ResolvedUiStyle,
+    elapsed_ms: int,
+): UiAnimFrame = {
+    var uc: app::UiThemeConfig = cfg.instance.ui_theme;
+    var base_a: int = ui_pct_u8(st.alpha);
+    if (uc.motion == app::UI_MOTION_NONE or st.anim_enter == app::UI_ANIM_NONE or st.anim_dur_ms <= 0 or elapsed_ms < 0) {
+        return {
+            enter_t = 1.0, mask_mode = 0, fx_t = 1.0, curtain_t = 1.0,
+            show_curtain = false, eff_rad = st.radius, eff_alpha_u8 = base_a, dy_px = 0,
+        };
+    } else {};
+    var dur: int = .max(1, st.anim_dur_ms);
+    var[mut] raw_t: flt = .int_to_flt(elapsed_ms) / .int_to_flt(dur);
+    if (raw_t < 0.0) { raw_t = 0.0; } else {};
+    if (raw_t > 1.0) { raw_t = 1.0; } else {};
+
+    if (st.anim_enter == app::UI_ANIM_PIXEL_FORM) {
+        if (raw_t >= 1.0) {
+            return {
+                enter_t = 1.0, mask_mode = 0, fx_t = 1.0, curtain_t = 1.0,
+                show_curtain = false, eff_rad = st.radius, eff_alpha_u8 = base_a, dy_px = 0,
+            };
+        } else {};
+        // 15 discrete pixel steps matching Halo pixel-form.
+        var step_i: int = .flt_to_int(raw_t * 15.0);
+        var qt: flt = .int_to_flt(step_i) / 15.0;
+        return {
+            enter_t = qt, mask_mode = pgpu::UK_MASK_PIXEL_FORM, fx_t = qt, curtain_t = 1.0,
+            show_curtain = false, eff_rad = st.radius, eff_alpha_u8 = base_a, dy_px = 0,
+        };
+    } else {};
+
+    if (st.anim_enter == app::UI_ANIM_TS_CURTAIN and uc.ts_curtain) {
+        var hold: int = .max(40, uc.ts_curtain_hold_ms);
+        var uncover: int = 220;
+        var total_ts: int = hold + uncover;
+        if (elapsed_ms >= total_ts) {
+            return {
+                enter_t = 1.0, mask_mode = 0, fx_t = 1.0, curtain_t = 1.0,
+                show_curtain = false, eff_rad = st.radius, eff_alpha_u8 = base_a, dy_px = 0,
+            };
+        } else {};
+        var[mut] ct: flt = 0.0;
+        if (elapsed_ms > hold) {
+            var ur: flt = .int_to_flt(elapsed_ms - hold) / .int_to_flt(uncover);
+            ct = app::eval_easing(app::parse_easing("ts-uncover"), ur);
+        } else {};
+        var et_ts: flt = app::eval_easing(app::parse_easing("ts-snap"), raw_t);
+        return {
+            enter_t = et_ts, mask_mode = 0, fx_t = 1.0, curtain_t = ct,
+            show_curtain = true, eff_rad = st.radius, eff_alpha_u8 = base_a, dy_px = 0,
+        };
+    } else {};
+
+    if (st.anim_enter == app::UI_ANIM_M3_ENTER or st.anim_enter == app::UI_ANIM_M3_DRAWER) {
+        var et_m3: flt = app::eval_easing(app::parse_easing("m3-spatial"), raw_t);
+        if (raw_t >= 1.0) {
+            return {
+                enter_t = 1.0, mask_mode = 0, fx_t = 1.0, curtain_t = 1.0,
+                show_curtain = false, eff_rad = st.radius, eff_alpha_u8 = base_a, dy_px = 0,
+            };
+        } else {};
+        var[mut] rad_m3: int = st.radius + .flt_to_int(14.0 * (1.0 - et_m3));
+        if (rad_m3 < 0) { rad_m3 = 0; } else {};
+        var dy_m3: int = .flt_to_int(10.0 * (1.0 - et_m3));
+        var a_pct: int = .min(100, .max(15, .flt_to_int(raw_t * 140.0)));
+        var a_m3: int = .min(base_a, (base_a * a_pct) / 100);
+        return {
+            enter_t = et_m3, mask_mode = 0, fx_t = 1.0, curtain_t = 1.0,
+            show_curtain = false, eff_rad = rad_m3, eff_alpha_u8 = a_m3, dy_px = dy_m3,
+        };
+    } else {};
+
+    // Reduced motion or generic fade.
+    var et: flt = app::eval_easing(app::parse_easing(st.anim_ease), raw_t);
+    var fa: int = .flt_to_int(.int_to_flt(base_a) * et);
+    return {
+        enter_t = et, mask_mode = 0, fx_t = 1.0, curtain_t = 1.0,
+        show_curtain = false, eff_rad = st.radius, eff_alpha_u8 = fa, dy_px = 0,
+    };
+};
+
+// Draw a themed panel background (backdrop blur + SDF box + Halo decorators) on GPU.
+pro[exp] draw_ui_themed_panel_gpu(
+    gpu[mut, bor]: pgpu::GpuRenderer,
+    slot: int,
+    cfg: app::Config,
+    pal: app::UiPalette,
+    st: app::ResolvedUiStyle,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    blur_override: int,
+    accent_override: int,
+    hovered: bol,
+    elapsed_ms: int,
+    kpi_idx: int,
+    rip_cx: flt,
+    rip_cy: flt,
+    rip_r: flt,
+    rip_a: flt,
+): UiAnimFrame = {
+    var af: UiAnimFrame = eval_ui_enter_frame(cfg, st, elapsed_ms);
+    var dy: int = af.dy_px;
+    var acc: int = st.accent;
+    var[mut] eff_acc: int = acc;
+    if (accent_override >= 0) { eff_acc = accent_override; } else {};
+    var[mut] eff_blur: int = st.blur;
+    if (blur_override >= 0) { eff_blur = blur_override; } else {};
+    var[mut] bdr_c: int = st.border_rgb;
+    if (accent_override >= 0 and (hovered or pal.preset != app::UI_THEME_MATERIAL)) {
+        bdr_c = eff_acc;
+    } else {};
+    var[mut] bdr_a: int = ui_pct_u8(st.border_a);
+    if (hovered and bdr_a > 0) { bdr_a = .min(255, bdr_a + 55); } else {};
+    if (eff_blur > 0 and af.mask_mode == 0) {
+        pgpu::draw_layer_backdrop_blur(gpu, slot, x, y + dy, w, h, eff_blur, af.eff_rad, 100);
+    } else {};
+    var sh_a: int = ui_pct_u8(st.shadow_a);
+    var sh2_a: int = ui_pct_u8(st.shadow2_a);
+    pgpu::draw_uikit_box(
+        gpu, x, y + dy, w, h,
+        st.corner_kind, af.eff_rad,
+        st.bg, af.eff_alpha_u8, st.bg2, st.grad_mode,
+        bdr_c, bdr_a, st.border_w,
+        eff_acc, 220,
+        st.shadow_blur, pal.shadow_rgb, sh_a, 0, st.shadow_dy,
+        st.shadow2_blur, st.shadow2_dy, sh2_a,
+        0.0, af.mask_mode, af.fx_t, 44.0, 0.0,
+        st.seg_on_px, rip_cx, rip_cy, rip_r, rip_a,
+    );
+    if (st.decor != 0) {
+        pgpu::draw_uikit_decor(
+            gpu, x, y + dy, w, h,
+            st.decor, eff_acc, pal.tertiary, pal.line_strong,
+            hovered, af.enter_t, kpi_idx,
+        );
+    } else {};
+    return af;
+};
+
+// Draw Tsugumori EVA uncover curtain OVER panel content when active.
+pro[exp] draw_ui_themed_curtain_gpu(
+    gpu[mut, bor]: pgpu::GpuRenderer,
+    pal: app::UiPalette,
+    af: UiAnimFrame,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    accent_override: int,
+): non = {
+    if (not af.show_curtain or af.curtain_t >= 1.0) { return; } else {};
+    var[mut] bg_c: int = pal.primary;
+    if (accent_override >= 0) { bg_c = accent_override; } else {};
+    pgpu::draw_uikit_curtain(gpu, x, y + af.dy_px, w, h, af.curtain_t, bg_c, pal.on_primary, pal.fg);
+    return;
+};
+
+// Draw a themed progress / meter bar (segmented in Pixel/Tsugumori, squircle pill in Material).
+pro[exp] draw_ui_themed_bar_gpu(
+    gpu[mut, bor]: pgpu::GpuRenderer,
+    pal: app::UiPalette,
+    st: app::ResolvedUiStyle,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    pct: int,
+    accent_rgb: int,
+): non = {
+    if (w < 2 or h < 2) { return; } else {};
+    var rad: int = st.radius;
+    var[mut] track_r: int = rad;
+    if (pal.preset == app::UI_THEME_TSUGUMORI) { track_r = 0; }
+    else if (pal.preset == app::UI_THEME_MATERIAL) { track_r = h / 2; }
+    else { track_r = .min(2, h / 2); };
+    pgpu::draw_uikit_box(
+        gpu, x, y, w, h,
+        st.corner_kind, track_r,
+        pal.surface_high, 240, pal.surface_high, 0,
+        pal.line, 140, .min(1, st.border_w),
+        accent_rgb, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0.0,
+        0, 1.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0,
+    );
+    var p: int = .max(0, .min(100, pct));
+    var fw: int = (w * p) / 100;
+    if (fw <= 0) { return; } else {};
+    var[mut] mmode: int = 0;
+    var[mut] on_px: int = 0;
+    var[mut] gap_f: flt = 0.0;
+    if (.bit_and(st.decor, app::UI_DECOR_SEG_MASK) != 0 and st.seg_on_px > 0) {
+        mmode = pgpu::UK_MASK_SEG_BAR;
+        on_px = st.seg_on_px;
+        gap_f = .int_to_flt(.max(1, st.seg_gap_px));
+    } else {};
+    pgpu::draw_uikit_box(
+        gpu, x, y, .max(4, fw), h,
+        st.corner_kind, track_r,
+        accent_rgb, 255, accent_rgb, 0,
+        0, 0, 0,
+        accent_rgb, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0.0,
+        mmode, 1.0, gap_f, 0.0, on_px, 0.0, 0.0, 0.0, 0.0,
+    );
+    return;
+};
+
+// Draw a themed panel on CPU/SHM/KMS buffers.
+pro[exp] draw_ui_themed_panel_cpu(
+    buf[mut, bor]: vec[u8],
+    bw: int,
+    bh: int,
+    pal: app::UiPalette,
+    st: app::ResolvedUiStyle,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    accent_override: int,
+    hovered: bol,
+): non = {
+    var[mut] eff_acc: int = st.accent;
+    if (accent_override >= 0) { eff_acc = accent_override; } else {};
+    var[mut] bdr_c: int = st.border_rgb;
+    if (accent_override >= 0 and (hovered or pal.preset != app::UI_THEME_MATERIAL)) {
+        bdr_c = eff_acc;
+    } else {};
+    var[mut] bdr_a: int = ui_pct_u8(st.border_a);
+    if (hovered and bdr_a > 0) { bdr_a = .min(255, bdr_a + 55); } else {};
+    var fill_a: int = ui_pct_u8(st.alpha);
+    var sh_a: int = ui_pct_u8(st.shadow_a);
+    cpu_uikit_box(
+        buf, bw, bh, x, y, w, h,
+        st.corner_kind, st.radius,
+        st.bg, fill_a,
+        bdr_c, bdr_a, st.border_w,
+        pal.shadow_rgb, sh_a, 0, st.shadow_dy,
+        st.decor, eff_acc, pal.line_strong, hovered,
+    );
+    return;
+};

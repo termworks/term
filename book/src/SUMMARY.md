@@ -110,4 +110,5 @@
   - [OSC 44501 — Native Frosted-Glass Toasts & Notifications](osc/osc-44501.md)
   - [OSC 44502 — Floating Markdown Popovers](osc/osc-44502.md)
   - [OSC 44503 — Floating HUD Pills](osc/osc-44503.md)
+  - [OSC 44600 — Themed UI Kit & Unified UI Themes](osc/osc-44600.md)
   - [Custom & Unknown OSC Sequences (44900–44999)](osc/custom-osc.md)

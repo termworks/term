@@ -1,0 +1,720 @@
+// OSC 44600 Themed UI Kit element store, exit ghosts, particles, glides, glyph decode, and pointer routing.
+
+con[exp] OSC_UIKIT_MAX_ELEMS: int = 128;
+con[exp] OSC_UIKIT_MAX_GHOSTS: int = 16;
+con[exp] OSC_UIKIT_MAX_PARTICLES: int = 32;
+con[exp] OSC_UIKIT_MAX_GLIDES: int = 16;
+
+typ[exp] OscUiKitElem: rec = {
+    id: str,
+    role: int,
+    layer_name: str,
+    parent_id: str,
+    group_id: str,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    in_px: bol,
+    z: int,
+    state: int,
+    intent: int,
+    variant: int,
+    title: str,
+    text: str,
+    prev_text: str,
+    icon: str,
+    badge: str,
+    val: int,
+    accent_rgb: int,
+    bg_rgb: int,
+    blur_px: int,
+    has_blur: bol,
+    decor_override: int,
+    has_decor: bol,
+    clickable: bol,
+    kpi_idx: int,
+    created_ms: int,
+    hover_ms: int,
+    press_ms: int,
+    release_ms: int,
+    rip_lx: flt,
+    rip_ly: flt,
+    rip_active: bol,
+    scan_ms: int,
+    decode_ms: int,
+    use_bel: bol,
+};
+
+typ[exp] OscUiKitGhost: rec = {
+    role: int,
+    intent: int,
+    variant: int,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    in_px: bol,
+    z: int,
+    accent_rgb: int,
+    bg_rgb: int,
+    exit_ms: int,
+    dur_ms: int,
+};
+
+typ[exp] OscUiKitParticle: rec = {
+    x: flt,
+    y: flt,
+    vx: flt,
+    vy: flt,
+    rgb: int,
+    born_ms: int,
+    life_ms: int,
+};
+
+typ[exp] OscUiKitGlide: rec = {
+    group_id: str,
+    from_x: int,
+    from_y: int,
+    from_w: int,
+    from_h: int,
+    to_x: int,
+    to_y: int,
+    to_w: int,
+    to_h: int,
+    in_px: bol,
+    z: int,
+    start_ms: int,
+    dur_ms: int,
+    active: bol,
+};
+
+typ[exp] OscUiKitState: rec = {
+    elems: vec[OscUiKitElem],
+    ghosts: vec[OscUiKitGhost],
+    particles: vec[OscUiKitParticle],
+    glides: vec[OscUiKitGlide],
+    hover_id: str,
+    pressed_id: str,
+    watch_theme: bol,
+    watch_bel: bol,
+    theme_name: str,
+    theme_glass: bol,
+    theme_motion: str,
+    next_seq: int,
+};
+
+fun[exp] new_osc_uikit_state(): OscUiKitState = {
+    return {
+        elems = {},
+        ghosts = {},
+        particles = {},
+        glides = {},
+        hover_id = "",
+        pressed_id = "",
+        watch_theme = false,
+        watch_bel = false,
+        theme_name = "material",
+        theme_glass = true,
+        theme_motion = "full",
+        next_seq = 1,
+    };
+};
+
+fun[exp] (Screen[bor])osc_uikit_active(): bol = {
+    return .len(self.palette.uikit.elems) > 0
+        or .len(self.palette.uikit.ghosts) > 0
+        or .len(self.palette.uikit.particles) > 0;
+};
+
+// Keep Screen's reported UI theme metadata in sync with active Config and notify watching apps.
+pro[exp] (Screen[mut, bor])sync_uikit_theme(theme_name: str, glass: bol, motion: int): non = {
+    var[mut] mstr: str = "full";
+    if (motion == app::UI_MOTION_REDUCED) { mstr = "reduced"; }
+    else if (motion == app::UI_MOTION_NONE) { mstr = "none"; } else {};
+    var changed: bol = self.palette.uikit.theme_name != theme_name
+        or self.palette.uikit.theme_glass != glass
+        or self.palette.uikit.theme_motion != mstr;
+    self.palette.uikit.theme_name = theme_name;
+    self.palette.uikit.theme_glass = glass;
+    self.palette.uikit.theme_motion = mstr;
+    if (changed and self.palette.uikit.watch_theme) {
+        var[mut] gs: str = "0";
+        if (glass) { gs = "1"; } else {};
+        self.push_reply(osc::format_osc44600_ev(
+            "_theme", "theme", "theme=" + theme_name + ";glass=" + gs + ";motion=" + mstr,
+            self.palette.uikit.watch_bel,
+        ));
+    } else {};
+    return;
+};
+
+fun uikit_find_idx(elems[bor]: vec[OscUiKitElem], id: str): int = {
+    var n: int = .len(elems);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (elems[i].id == id) { return i; } else {};
+        i = i + 1;
+    };
+    return 0 - 1;
+};
+
+fun uikit_role_default_clickable(role: int): bol = {
+    return role == app::UI_ROLE_BUTTON
+        or role == app::UI_ROLE_ICON_BTN
+        or role == app::UI_ROLE_TOGGLE
+        or role == app::UI_ROLE_TAB
+        or role == app::UI_ROLE_SEG
+        or role == app::UI_ROLE_CHIP;
+};
+
+// Compute pixel rect [x, y, w, h] of an OSC 44600 element (resolving bound layer if coords omitted).
+fun[exp] (Screen[bor])uikit_elem_px_rect(
+    el[bor]: OscUiKitElem,
+    pad_l: int,
+    pad_t: int,
+    cw: int,
+    ch: int,
+): vec[int] = {
+    var safe_cw: int = .max(6, cw);
+    var safe_ch: int = .max(10, ch);
+    if (el.w > 0 and el.h > 0) {
+        if (el.in_px) {
+            return { el.x, el.y, el.w, el.h };
+        } else {
+            return { pad_l + (el.x * safe_cw), pad_t + (el.y * safe_ch), el.w * safe_cw, el.h * safe_ch };
+        };
+    } else {};
+    if (.len(el.layer_name) > 0) {
+        var cw_f: flt = .int_to_flt(safe_cw);
+        var ch_f: flt = .int_to_flt(safe_ch);
+        var vp_w: flt = .int_to_flt(self.cols * safe_cw);
+        var vp_h: flt = .int_to_flt(self.rows * safe_ch);
+        var[mut] li: int = 1;
+        loop (li < MAX_LAYERS) {
+            var m: LayerMeta = self.layers_main.meta[li];
+            if (self.in_alt) { m = self.layers_alt.meta[li]; } else {};
+            if (m.allocated and m.visible and m.name == el.layer_name and m.has_region) {
+                var rx: int = pad_l + .flt_to_int(eval_length_px_xy(m.rx, cw_f, ch_f, vp_w, vp_h, vp_w, vp_h, false, 120));
+                var ry: int = pad_t + .flt_to_int(eval_length_px_xy(m.ry, cw_f, ch_f, vp_w, vp_h, vp_w, vp_h, true, 120));
+                var rw: int = .max(safe_cw, .flt_to_int(eval_length_px_xy(m.rw, cw_f, ch_f, vp_w, vp_h, vp_w, vp_h, false, 120)));
+                var rh: int = .max(safe_ch, .flt_to_int(eval_length_px_xy(m.rh, cw_f, ch_f, vp_w, vp_h, vp_w, vp_h, true, 120)));
+                return { rx, ry, rw, rh };
+            } else {};
+            li = li + 1;
+        };
+    } else {};
+    return { 0, 0, 0, 0 };
+};
+
+// Produce Tsugumori 40ms glyph-scramble/decode display string during active decode window.
+fun[exp] uikit_decode_text(target: str, elapsed_ms: int, dur_ms: int): str = {
+    if (elapsed_ms < 0 or elapsed_ms >= dur_ms or .len(target) == 0) { return target; } else {};
+    var bs: vec[u8] = .str_bytes(target);
+    var n: int = .len(bs);
+    var glyphs: vec[u8] = .str_bytes("!<>-_/[]{}=+*^?#");
+    var gn: int = .len(glyphs);
+    var step: int = elapsed_ms / 40;
+    var reveal: int = (n * elapsed_ms) / .max(1, dur_ms);
+    var[mut] out: vec[u8] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var b: int = .widen(bs[i]);
+        if (i < reveal or b <= 32 or b >= 127) {
+            out.push(bs[i]);
+        } else {
+            var gi: int = ((i * 7) + (step * 5) + 3) % gn;
+            out.push(glyphs[gi]);
+        };
+        i = i + 1;
+    };
+    return .str_from_bytes(out);
+};
+
+pro (Screen[mut, bor])uikit_spawn_ghost(el: OscUiKitElem, now_ms: int): non = {
+    if (.len(self.palette.uikit.ghosts) >= OSC_UIKIT_MAX_GHOSTS) {
+        var[mut] trimmed: vec[OscUiKitGhost] = {};
+        var[mut] k: int = 1;
+        loop (k < .len(self.palette.uikit.ghosts)) {
+            trimmed.push(self.palette.uikit.ghosts[k]);
+            k = k + 1;
+        };
+        self.palette.uikit.ghosts = trimmed;
+    } else {};
+    self.palette.uikit.ghosts.push({
+        role = el.role, intent = el.intent, variant = el.variant,
+        x = el.x, y = el.y, w = el.w, h = el.h, in_px = el.in_px, z = el.z,
+        accent_rgb = el.accent_rgb, bg_rgb = el.bg_rgb,
+        exit_ms = now_ms, dur_ms = 260,
+    });
+    return;
+};
+
+pro (Screen[mut, bor])uikit_trigger_glide(group_id: str, new_id: str, now_ms: int): non = {
+    if (.len(group_id) == 0) { return; } else {};
+    var n: int = .len(self.palette.uikit.elems);
+    var[mut] old_idx: int = 0 - 1;
+    var[mut] new_idx: int = 0 - 1;
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var e: OscUiKitElem = self.palette.uikit.elems[i];
+        if (e.group_id == group_id) {
+            if (e.id == new_id) { new_idx = i; }
+            else if (.bit_and(e.state, app::UI_STATE_ACTIVE) != 0) { old_idx = i; } else {};
+        } else {};
+        i = i + 1;
+    };
+    if (new_idx < 0) { return; } else {};
+    var[mut] j: int = 0;
+    loop (j < n) {
+        if (self.palette.uikit.elems[j].group_id == group_id) {
+            var[mut] ej: OscUiKitElem = self.palette.uikit.elems[j];
+            if (j == new_idx) {
+                ej.state = .bit_or(ej.state, app::UI_STATE_ACTIVE);
+            } else {
+                ej.state = .bit_and(ej.state, .bit_not(app::UI_STATE_ACTIVE));
+            };
+            self.palette.uikit.elems[j] = ej;
+        } else {};
+        j = j + 1;
+    };
+    if (old_idx >= 0 and old_idx != new_idx) {
+        var oe: OscUiKitElem = self.palette.uikit.elems[old_idx];
+        var ne: OscUiKitElem = self.palette.uikit.elems[new_idx];
+        var gl: OscUiKitGlide = {
+            group_id = group_id,
+            from_x = oe.x, from_y = oe.y, from_w = oe.w, from_h = oe.h,
+            to_x = ne.x, to_y = ne.y, to_w = ne.w, to_h = ne.h,
+            in_px = ne.in_px, z = ne.z,
+            start_ms = now_ms, dur_ms = 420, active = true,
+        };
+        var[mut] found_g: int = 0 - 1;
+        var[mut] gi: int = 0;
+        loop (gi < .len(self.palette.uikit.glides)) {
+            if (self.palette.uikit.glides[gi].group_id == group_id) { found_g = gi; break; } else {};
+            gi = gi + 1;
+        };
+        if (found_g >= 0) {
+            self.palette.uikit.glides[found_g] = gl;
+        } else if (.len(self.palette.uikit.glides) < OSC_UIKIT_MAX_GLIDES) {
+            self.palette.uikit.glides.push(gl);
+        } else {};
+    } else {};
+    return;
+};
+
+// Spawn 5 falling 3x3px Pixel drop particles from click point (matching Halo Pixel feedback).
+pro (Screen[mut, bor])uikit_spawn_pixel_drops(px: int, py: int, rgb: int, now_ms: int): non = {
+    var dxs: vec[flt] = { 0.0 - 24.0, 0.0 - 11.0, 0.0, 12.0, 23.0 };
+    var vys: vec[flt] = { 0.0 - 18.0, 0.0 - 26.0, 0.0 - 30.0, 0.0 - 24.0, 0.0 - 16.0 };
+    var[mut] i: int = 0;
+    loop (i < 5) {
+        if (.len(self.palette.uikit.particles) < OSC_UIKIT_MAX_PARTICLES) {
+            self.palette.uikit.particles.push({
+                x = .int_to_flt(px), y = .int_to_flt(py),
+                vx = dxs[i], vy = vys[i],
+                rgb = rgb, born_ms = now_ms, life_ms = 350,
+            });
+        } else {};
+        i = i + 1;
+    };
+    return;
+};
+
+// Dispatch an incoming OSC 44600 command onto the Screen's UiKitStore.
+pro (Screen[mut, bor])apply_osc44600(body: str): non = {
+    var cmd: osc::OscUiKitCmd = osc::parse_osc44600(body);
+    var bel: bol = self.osc_term_bel;
+    if (cmd.cmd == osc::UIKIT_CMD_NONE) { return; } else {};
+    if (cmd.cmd == osc::UIKIT_CMD_ASK) {
+        self.push_reply(osc::format_osc44600_have(
+            self.palette.uikit.theme_name,
+            self.palette.uikit.theme_glass,
+            self.palette.uikit.theme_motion,
+            bel,
+        ));
+        return;
+    } else {};
+    if (cmd.cmd == osc::UIKIT_CMD_WATCH) {
+        self.palette.uikit.watch_theme = cmd.watch_on;
+        self.palette.uikit.watch_bel = bel;
+        return;
+    } else {};
+    var now_ms: int = std::time::now_ms();
+    if (cmd.cmd == osc::UIKIT_CMD_CLEAR) {
+        if (.len(cmd.prefix) == 0) {
+            self.palette.uikit.elems = {};
+            self.palette.uikit.ghosts = {};
+            self.palette.uikit.glides = {};
+            self.palette.uikit.hover_id = "";
+            self.palette.uikit.pressed_id = "";
+        } else {
+            var[mut] kept: vec[OscUiKitElem] = {};
+            var[mut] i: int = 0;
+            loop (i < .len(self.palette.uikit.elems)) {
+                if (not std::strn::starts_with(self.palette.uikit.elems[i].id, cmd.prefix)) {
+                    kept.push(self.palette.uikit.elems[i]);
+                } else {};
+                i = i + 1;
+            };
+            self.palette.uikit.elems = kept;
+        };
+        self.mark_gfx_dirty();
+        return;
+    } else {};
+    if (cmd.cmd == osc::UIKIT_CMD_DEL) {
+        var idx: int = uikit_find_idx([bor]self.palette.uikit.elems, cmd.id);
+        if (idx >= 0) {
+            var dead: OscUiKitElem = self.palette.uikit.elems[idx];
+            if (dead.w > 0 and dead.h > 0) {
+                self.uikit_spawn_ghost(dead, now_ms);
+            } else {};
+            var[mut] kept: vec[OscUiKitElem] = {};
+            var[mut] i: int = 0;
+            loop (i < .len(self.palette.uikit.elems)) {
+                if (i != idx) { kept.push(self.palette.uikit.elems[i]); } else {};
+                i = i + 1;
+            };
+            self.palette.uikit.elems = kept;
+            if (self.palette.uikit.hover_id == cmd.id) { self.palette.uikit.hover_id = ""; } else {};
+            if (self.palette.uikit.pressed_id == cmd.id) { self.palette.uikit.pressed_id = ""; } else {};
+            self.mark_gfx_dirty();
+        } else {};
+        return;
+    } else {};
+    if (cmd.cmd == osc::UIKIT_CMD_SELECT) {
+        self.uikit_trigger_glide(cmd.group_id, cmd.id, now_ms);
+        self.mark_gfx_dirty();
+        return;
+    } else {};
+    if (cmd.cmd == osc::UIKIT_CMD_STATE) {
+        var idx: int = uikit_find_idx([bor]self.palette.uikit.elems, cmd.id);
+        if (idx >= 0) {
+            var[mut] el: OscUiKitElem = self.palette.uikit.elems[idx];
+            if (cmd.has_state) { el.state = app::parse_ui_state(cmd.state_spec); } else {};
+            if (cmd.has_intent) { el.intent = app::parse_ui_intent(cmd.intent); } else {};
+            if (cmd.has_val) { el.val = cmd.val; } else {};
+            self.palette.uikit.elems[idx] = el;
+            self.mark_gfx_dirty();
+        } else {};
+        return;
+    } else {};
+    if (cmd.cmd == osc::UIKIT_CMD_DRAW) {
+        var idx: int = uikit_find_idx([bor]self.palette.uikit.elems, cmd.id);
+        if (idx >= 0) {
+            var[mut] el: OscUiKitElem = self.palette.uikit.elems[idx];
+            if (cmd.has_text and cmd.text != el.text) {
+                el.prev_text = el.text;
+                el.text = cmd.text;
+                el.decode_ms = now_ms;
+            } else {};
+            if (cmd.has_title) { el.title = cmd.title; } else {};
+            if (cmd.has_badge) { el.badge = cmd.badge; } else {};
+            if (cmd.has_icon) { el.icon = cmd.icon; } else {};
+            if (cmd.has_val) { el.val = cmd.val; } else {};
+            self.palette.uikit.elems[idx] = el;
+            self.mark_gfx_dirty();
+        } else {};
+        return;
+    } else {};
+    if (cmd.cmd == osc::UIKIT_CMD_SET) {
+        var[mut] eid: str = cmd.id;
+        if (.len(eid) == 0) {
+            eid = "ui" + std::fmt::int_to_str(self.palette.uikit.next_seq);
+            self.palette.uikit.next_seq = self.palette.uikit.next_seq + 1;
+        } else {};
+        var idx: int = uikit_find_idx([bor]self.palette.uikit.elems, eid);
+        if (idx >= 0) {
+            var[mut] el: OscUiKitElem = self.palette.uikit.elems[idx];
+            if (.len(cmd.role) > 0) { el.role = app::parse_ui_role(cmd.role); } else {};
+            if (.len(cmd.layer_name) > 0) { el.layer_name = cmd.layer_name; } else {};
+            if (.len(cmd.parent_id) > 0) { el.parent_id = cmd.parent_id; } else {};
+            if (.len(cmd.group_id) > 0) { el.group_id = cmd.group_id; } else {};
+            if (cmd.has_x) { el.x = cmd.x; } else {};
+            if (cmd.has_y) { el.y = cmd.y; } else {};
+            if (cmd.has_w) { el.w = cmd.w; } else {};
+            if (cmd.has_h) { el.h = cmd.h; } else {};
+            if (cmd.has_px) { el.in_px = cmd.in_px; } else {};
+            if (cmd.has_z) { el.z = cmd.z; } else {};
+            if (cmd.has_state) { el.state = app::parse_ui_state(cmd.state_spec); } else {};
+            if (cmd.has_intent) { el.intent = app::parse_ui_intent(cmd.intent); } else {};
+            if (cmd.has_variant) { el.variant = app::parse_ui_variant(cmd.variant); } else {};
+            if (cmd.has_title) { el.title = cmd.title; } else {};
+            if (cmd.has_text and cmd.text != el.text) {
+                el.prev_text = el.text;
+                el.text = cmd.text;
+                el.decode_ms = now_ms;
+            } else {};
+            if (cmd.has_icon) { el.icon = cmd.icon; } else {};
+            if (cmd.has_badge) { el.badge = cmd.badge; } else {};
+            if (cmd.has_val) { el.val = cmd.val; } else {};
+            if (cmd.accent_rgb >= 0) { el.accent_rgb = cmd.accent_rgb; } else {};
+            if (cmd.bg_rgb >= 0) { el.bg_rgb = cmd.bg_rgb; } else {};
+            if (cmd.has_blur) { el.blur_px = cmd.blur_px; el.has_blur = true; } else {};
+            if (cmd.has_decor) { el.decor_override = app::parse_ui_decor_mask(cmd.decor_spec); el.has_decor = true; } else {};
+            if (cmd.has_clickable) { el.clickable = cmd.clickable; } else {};
+            if (cmd.has_kpi_idx) { el.kpi_idx = cmd.kpi_idx; } else {};
+            el.use_bel = bel;
+            self.palette.uikit.elems[idx] = el;
+        } else {
+            if (.len(self.palette.uikit.elems) >= OSC_UIKIT_MAX_ELEMS) { return; } else {};
+            var r_id: int = app::parse_ui_role(cmd.role);
+            var[mut] clk: bol = uikit_role_default_clickable(r_id);
+            if (cmd.has_clickable) { clk = cmd.clickable; } else {};
+            var[mut] st_b: int = app::UI_STATE_NORMAL;
+            if (cmd.has_state) { st_b = app::parse_ui_state(cmd.state_spec); } else {};
+            var[mut] int_v: int = app::UI_INTENT_DEFAULT;
+            if (cmd.has_intent) { int_v = app::parse_ui_intent(cmd.intent); } else {};
+            var[mut] var_v: int = app::UI_VARIANT_DEFAULT;
+            if (cmd.has_variant) { var_v = app::parse_ui_variant(cmd.variant); } else {};
+            var[mut] dec_v: int = 0;
+            if (cmd.has_decor) { dec_v = app::parse_ui_decor_mask(cmd.decor_spec); } else {};
+            var[mut] kidx: int = cmd.kpi_idx;
+            if (not cmd.has_kpi_idx) { kidx = .len(self.palette.uikit.elems); } else {};
+            self.palette.uikit.elems.push({
+                id = eid, role = r_id,
+                layer_name = cmd.layer_name, parent_id = cmd.parent_id, group_id = cmd.group_id,
+                x = cmd.x, y = cmd.y, w = cmd.w, h = cmd.h, in_px = cmd.in_px, z = cmd.z,
+                state = st_b, intent = int_v, variant = var_v,
+                title = cmd.title, text = cmd.text, prev_text = "",
+                icon = cmd.icon, badge = cmd.badge, val = cmd.val,
+                accent_rgb = cmd.accent_rgb, bg_rgb = cmd.bg_rgb,
+                blur_px = cmd.blur_px, has_blur = cmd.has_blur,
+                decor_override = dec_v, has_decor = cmd.has_decor,
+                clickable = clk, kpi_idx = kidx,
+                created_ms = now_ms, hover_ms = 0, press_ms = 0, release_ms = 0,
+                rip_lx = 0.0, rip_ly = 0.0, rip_active = false,
+                scan_ms = 0, decode_ms = 0, use_bel = bel,
+            });
+        };
+        self.mark_gfx_dirty();
+        return;
+    } else {};
+    return;
+};
+
+// Advance active UI Kit animations and prune expired ghosts, particles, and glides.
+pro[exp] (Screen[mut, bor])tick_osc_uikit(now_ms: int): bol = {
+    if (not self.osc_uikit_active()) { return false; } else {};
+    var[mut] dirty: bol = false;
+
+    // Prune finished exit ghosts.
+    if (.len(self.palette.uikit.ghosts) > 0) {
+        var[mut] kg: vec[OscUiKitGhost] = {};
+        var[mut] gi: int = 0;
+        loop (gi < .len(self.palette.uikit.ghosts)) {
+            var gh: OscUiKitGhost = self.palette.uikit.ghosts[gi];
+            if ((now_ms - gh.exit_ms) < gh.dur_ms) {
+                kg.push(gh);
+                dirty = true;
+            } else {
+                dirty = true;
+            };
+            gi = gi + 1;
+        };
+        self.palette.uikit.ghosts = kg;
+    } else {};
+
+    // Prune expired Pixel drop particles.
+    if (.len(self.palette.uikit.particles) > 0) {
+        var[mut] kp: vec[OscUiKitParticle] = {};
+        var[mut] pi: int = 0;
+        loop (pi < .len(self.palette.uikit.particles)) {
+            var pt: OscUiKitParticle = self.palette.uikit.particles[pi];
+            if ((now_ms - pt.born_ms) < pt.life_ms) {
+                kp.push(pt);
+                dirty = true;
+            } else {
+                dirty = true;
+            };
+            pi = pi + 1;
+        };
+        self.palette.uikit.particles = kp;
+    } else {};
+
+    // Prune settled tab/seg glides.
+    if (.len(self.palette.uikit.glides) > 0) {
+        var[mut] kgl: vec[OscUiKitGlide] = {};
+        var[mut] li: int = 0;
+        loop (li < .len(self.palette.uikit.glides)) {
+            var gl: OscUiKitGlide = self.palette.uikit.glides[li];
+            if (gl.active and (now_ms - gl.start_ms) < gl.dur_ms) {
+                kgl.push(gl);
+                dirty = true;
+            } else {
+                dirty = true;
+            };
+            li = li + 1;
+        };
+        self.palette.uikit.glides = kgl;
+    } else {};
+
+    // Check per-element transient animations (enter, hover glint/reticle, ripple, click scan, decode).
+    var en: int = .len(self.palette.uikit.elems);
+    var[mut] ei: int = 0;
+    loop (ei < en) {
+        var el: OscUiKitElem = self.palette.uikit.elems[ei];
+        if (el.created_ms > 0 and (now_ms - el.created_ms) < 480) { dirty = true; } else {};
+        if (el.hover_ms > 0 and (now_ms - el.hover_ms) < 380) { dirty = true; } else {};
+        if (el.scan_ms > 0 and (now_ms - el.scan_ms) < 340) { dirty = true; } else {};
+        if (el.decode_ms > 0 and (now_ms - el.decode_ms) < 340) { dirty = true; } else {};
+        if (el.rip_active) {
+            if (el.release_ms == 0) {
+                if ((now_ms - el.press_ms) < 460) { dirty = true; } else {};
+            } else if ((now_ms - el.release_ms) < 430) {
+                dirty = true;
+            } else {
+                var[mut] e2: OscUiKitElem = el;
+                e2.rip_active = false;
+                self.palette.uikit.elems[ei] = e2;
+                dirty = true;
+            };
+        } else {};
+        ei = ei + 1;
+    };
+    if (dirty) { self.mark_gfx_dirty(); } else {};
+    return dirty;
+};
+
+// Return 16ms ONLY while an OSC 44600 animation is active; -1 when settled (0% idle CPU).
+fun[exp] (Screen[bor])next_osc_uikit_ms(now_ms: int): int = {
+    if (not self.osc_uikit_active()) { return 0 - 1; } else {};
+    if (.len(self.palette.uikit.ghosts) > 0) { return 16; } else {};
+    if (.len(self.palette.uikit.particles) > 0) { return 16; } else {};
+    if (.len(self.palette.uikit.glides) > 0) { return 16; } else {};
+    var en: int = .len(self.palette.uikit.elems);
+    var[mut] ei: int = 0;
+    loop (ei < en) {
+        var el: OscUiKitElem = self.palette.uikit.elems[ei];
+        if (el.created_ms > 0 and (now_ms - el.created_ms) < 480) { return 16; } else {};
+        if (el.hover_ms > 0 and (now_ms - el.hover_ms) < 380) { return 16; } else {};
+        if (el.scan_ms > 0 and (now_ms - el.scan_ms) < 340) { return 16; } else {};
+        if (el.decode_ms > 0 and (now_ms - el.decode_ms) < 340) { return 16; } else {};
+        if (el.rip_active) {
+            if (el.release_ms == 0 and (now_ms - el.press_ms) < 460) { return 16; } else {};
+            if (el.release_ms > 0 and (now_ms - el.release_ms) < 430) { return 16; } else {};
+        } else {};
+        ei = ei + 1;
+    };
+    return 0 - 1;
+};
+
+// Hit-test topmost clickable/interactive OSC 44600 element at pixel (px, py).
+fun (Screen[bor])uikit_hit_idx(px: int, py: int, pad_l: int, pad_t: int, cw: int, ch: int): int = {
+    var en: int = .len(self.palette.uikit.elems);
+    var[mut] best: int = 0 - 1;
+    var[mut] best_z: int = 0 - 1000000;
+    var[mut] i: int = 0;
+    loop (i < en) {
+        var el: OscUiKitElem = self.palette.uikit.elems[i];
+        if (el.clickable and .bit_and(el.state, app::UI_STATE_DISABLED) == 0) {
+            var r: vec[int] = self.uikit_elem_px_rect([bor]el, pad_l, pad_t, cw, ch);
+            if (r[2] > 0 and r[3] > 0 and px >= r[0] and px < (r[0] + r[2]) and py >= r[1] and py < (r[1] + r[3])) {
+                if (el.z >= best_z) {
+                    best = i;
+                    best_z = el.z;
+                } else {};
+            } else {};
+        } else {};
+        i = i + 1;
+    };
+    return best;
+};
+
+// Handle pointer motion over OSC 44600 elements; updates hover state & triggers glint/reticle.
+pro[exp] (Screen[mut, bor])osc_uikit_pointer_move(px: int, py: int, pad_l: int, pad_t: int, cw: int, ch: int): bol = {
+    if (.len(self.palette.uikit.elems) == 0) { return false; } else {};
+    var hit: int = self.uikit_hit_idx(px, py, pad_l, pad_t, cw, ch);
+    var[mut] new_id: str = "";
+    if (hit >= 0) { new_id = self.palette.uikit.elems[hit].id; } else {};
+    if (new_id == self.palette.uikit.hover_id) {
+        return hit >= 0;
+    } else {};
+    var now_ms: int = std::time::now_ms();
+    var old_id: str = self.palette.uikit.hover_id;
+    if (.len(old_id) > 0) {
+        var oi: int = uikit_find_idx([bor]self.palette.uikit.elems, old_id);
+        if (oi >= 0) {
+            var[mut] oe: OscUiKitElem = self.palette.uikit.elems[oi];
+            oe.state = .bit_and(oe.state, .bit_not(app::UI_STATE_HOVER));
+            self.palette.uikit.elems[oi] = oe;
+            self.push_reply(osc::format_osc44600_ev(old_id, "leave", "", oe.use_bel));
+        } else {};
+    } else {};
+    self.palette.uikit.hover_id = new_id;
+    if (hit >= 0) {
+        var[mut] ne: OscUiKitElem = self.palette.uikit.elems[hit];
+        ne.state = .bit_or(ne.state, app::UI_STATE_HOVER);
+        ne.hover_ms = now_ms;
+        self.palette.uikit.elems[hit] = ne;
+        self.push_reply(osc::format_osc44600_ev(new_id, "hover", "", ne.use_bel));
+    } else {};
+    self.mark_gfx_dirty();
+    return hit >= 0;
+};
+
+// Handle pointer press/release over OSC 44600 elements (ripple, scanline, pixel drops, group glide, click event).
+pro[exp] (Screen[mut, bor])osc_uikit_pointer_button(
+    px: int,
+    py: int,
+    pad_l: int,
+    pad_t: int,
+    cw: int,
+    ch: int,
+    pressed: bol,
+    accent_fallback: int,
+): bol = {
+    if (.len(self.palette.uikit.elems) == 0) { return false; } else {};
+    var now_ms: int = std::time::now_ms();
+    if (pressed) {
+        var hit: int = self.uikit_hit_idx(px, py, pad_l, pad_t, cw, ch);
+        if (hit < 0) { return false; } else {};
+        var[mut] el: OscUiKitElem = self.palette.uikit.elems[hit];
+        var r: vec[int] = self.uikit_elem_px_rect([bor]el, pad_l, pad_t, cw, ch);
+        el.state = .bit_or(el.state, app::UI_STATE_PRESSED);
+        el.press_ms = now_ms;
+        el.release_ms = 0;
+        el.rip_lx = .int_to_flt(px - r[0]);
+        el.rip_ly = .int_to_flt(py - r[1]);
+        el.rip_active = true;
+        el.scan_ms = now_ms;
+        self.palette.uikit.pressed_id = el.id;
+        self.palette.uikit.elems[hit] = el;
+        var[mut] pcol: int = accent_fallback;
+        if (el.accent_rgb >= 0) { pcol = el.accent_rgb; } else {};
+        if (self.palette.uikit.theme_name == "pixel") {
+            self.uikit_spawn_pixel_drops(px, py, pcol, now_ms);
+        } else {};
+        self.mark_gfx_dirty();
+        return true;
+    } else {
+        var pid: str = self.palette.uikit.pressed_id;
+        if (.len(pid) == 0) { return false; } else {};
+        self.palette.uikit.pressed_id = "";
+        var pi: int = uikit_find_idx([bor]self.palette.uikit.elems, pid);
+        if (pi < 0) { return false; } else {};
+        var[mut] el: OscUiKitElem = self.palette.uikit.elems[pi];
+        el.state = .bit_and(el.state, .bit_not(app::UI_STATE_PRESSED));
+        el.release_ms = now_ms;
+        var grp: str = el.group_id;
+        var bel: bol = el.use_bel;
+        var is_tog: bol = el.role == app::UI_ROLE_TOGGLE;
+        if (is_tog) {
+            if (.bit_and(el.state, app::UI_STATE_ACTIVE) != 0) {
+                el.state = .bit_and(el.state, .bit_not(app::UI_STATE_ACTIVE));
+            } else {
+                el.state = .bit_or(el.state, app::UI_STATE_ACTIVE);
+            };
+        } else {};
+        self.palette.uikit.elems[pi] = el;
+        var hit_up: int = self.uikit_hit_idx(px, py, pad_l, pad_t, cw, ch);
+        if (hit_up == pi) {
+            if (.len(grp) > 0) {
+                self.uikit_trigger_glide(grp, pid, now_ms);
+            } else {};
+            self.push_reply(osc::format_osc44600_ev(pid, "click", "", bel));
+        } else {};
+        self.mark_gfx_dirty();
+        return true;
+    };
+};
