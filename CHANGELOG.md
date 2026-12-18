@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.9.10] - 2026-12-18
+
+### <!-- 0 -->⛰️  Features
+
+- Add composited theme animations and anim=0 control
+
 ## [0.9.9] - 2026-12-18
 
 ### <!-- 1 -->🐛 Bug Fixes
