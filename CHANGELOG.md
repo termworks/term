@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.9.5] - 2026-12-18
+
+### <!-- 0 -->⛰️  Features
+
+- Optimize layers and wayland pacing
+
+### <!-- 3 -->📚 Documentation
+
+- Replace showcase GIF with 42s reel
+- Simplify README and add showcase GIF
+
 ## [0.9.4] - 2026-12-17
 
 ### <!-- 1 -->🐛 Bug Fixes
