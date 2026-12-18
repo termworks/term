@@ -36,6 +36,6 @@ term.keys["ctrl+shift+r"] = "reload_config"
 --     match = { in_mux = true },
 --     apply = { layout = { inset_cells = { right = 1, bottom = 1 } } },
 --   }
---   term.on.osc({ code = 7701, row = { 0, 2 } }, function(ev)
---     return { handled = true, reply = "\27]7701;ack\7" }
+--   term.on.osc({ code = 44901, row = { 0, 2 } }, function(ev)
+--     return { handled = true, reply = "\27]44901;ack\7" }
 --   end)

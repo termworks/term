@@ -105,6 +105,7 @@
   - [OSC 44300 — Unified GPU Vector Canvas](osc/osc-44300.md)
   - [OSC 44400 — Lifecycle Status](osc/osc-44400.md)
   - [OSC 44401 — Semantic Event Bus](osc/osc-44401.md)
+  - [OSC 44402 — Shell Transcript Frame Marks](osc/osc-44402.md)
   - [OSC 44500 — Native GPU Menus & Dialogs](osc/osc-44500.md)
   - [OSC 44501 — Native Frosted-Glass Toasts & Notifications](osc/osc-44501.md)
   - [OSC 44502 — Floating Markdown Popovers](osc/osc-44502.md)

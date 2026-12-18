@@ -26,6 +26,8 @@ typ[exp] ResolvedLayerPass: rec = {
     backdrop_a: int,
     backdrop_blur: int,
     panel_bg: int,
+    panel_bg2: int,
+    panel_grad: int,
     panel_a: int,
     pad_x_px: flt,
     pad_y_px: flt,
@@ -131,7 +133,7 @@ fun empty_resolved_pass(layer: int): ResolvedLayerPass = {
         sx = 1.0, sy = 1.0, has_clip = false, clip_x = 0, clip_y = 0, clip_w = 0, clip_h = 0,
         radius_px = 0, blend = osc::BLEND_OVER,
         backdrop_dim = 0, backdrop_rgb = 0, backdrop_a = 0, backdrop_blur = 0,
-        panel_bg = 0, panel_a = 0,
+        panel_bg = 0, panel_bg2 = 0, panel_grad = 0, panel_a = 0,
         pad_x_px = 0.0, pad_y_px = 0.0,
         border_rgb = 0, border_a = 0, border_w = 0,
         cursor_vis = false, cursor_shape = 0, cursor_rgb = 0 - 1, cur_col = 0, cur_row = 0,
@@ -238,7 +240,14 @@ fun[exp] (Screen[bor])resolve_single_layer_pass(
         var[mut] box_h: flt = p_h;
         if (m.has_region) {
             var rx_px: flt = eval_length_px_xy(m.rx, cw_f, ch_f, vp_w, vp_h, p_w, p_h, false, scale_120);
-            var ry_px: flt = eval_length_px_xy(m.ry, cw_f, ch_f, vp_w, vp_h, p_w, p_h, true, scale_120);
+            var[mut] ry_px: flt = eval_length_px_xy(m.ry, cw_f, ch_f, vp_w, vp_h, p_w, p_h, true, scale_120);
+            if (m.has_anchor_srow) {
+                var[mut] a_row: int = m.anchor_srow;
+                if (not m.pin and not self.in_alt) {
+                    a_row = (m.anchor_srow - self.layer_base_abs()) + self.view_offset;
+                } else {};
+                ry_px = ry_px + (.int_to_flt(a_row) * ch_f);
+            } else {};
             var rw_px: flt = eval_length_px_xy(m.rw, cw_f, ch_f, vp_w, vp_h, p_w, p_h, false, scale_120);
             var rh_px: flt = eval_length_px_xy(m.rh, cw_f, ch_f, vp_w, vp_h, p_w, p_h, true, scale_120);
             if (rw_px >= 1.0) { box_w = rw_px; } else {};
@@ -289,11 +298,19 @@ fun[exp] (Screen[bor])resolve_single_layer_pass(
         clip_w = .max(0, cx1 - cx0);
         clip_h = .max(0, cy1 - cy0);
     } else {};
-    var[mut] b_rgb: int = leaf.backdrop_rgb;
+    var[mut] b_rgb: int = self.resolve_layer_color_tok(leaf.backdrop_tok, leaf.backdrop_rgb, false);
     var[mut] b_a: int = leaf.backdrop_a;
     if (leaf.backdrop_dim > 0 and b_a == 0) {
         b_rgb = 0x000000;
         b_a = leaf.backdrop_dim;
+    } else {};
+    var eff_pbg: int = self.resolve_layer_color_tok(leaf.panel_bg_tok, leaf.panel_bg, false);
+    var eff_pbg2: int = self.resolve_layer_color_tok(leaf.panel_bg2_tok, leaf.panel_bg2, false);
+    var eff_bdr: int = self.resolve_layer_color_tok(leaf.border_tok, leaf.border_rgb, true);
+    var eff_shd: int = self.resolve_layer_color_tok(leaf.shadow_tok, leaf.shadow_rgb, false);
+    var[mut] eff_cur: int = leaf.cursor_rgb;
+    if (leaf.cursor_tok.kind != osc::COL_TOK_NONE and leaf.cursor_tok.kind != osc::COL_TOK_DEF) {
+        eff_cur = self.resolve_layer_color_tok(leaf.cursor_tok, leaf.cursor_rgb, true);
     } else {};
     var eff_ba: int = (b_a * op_i + 50) / 100;
     var eff_pa: int = (leaf.panel_a * op_i + 50) / 100;
@@ -337,20 +354,22 @@ fun[exp] (Screen[bor])resolve_single_layer_pass(
         backdrop_rgb = b_rgb,
         backdrop_a = eff_ba,
         backdrop_blur = leaf.backdrop_blur,
-        panel_bg = leaf.panel_bg,
+        panel_bg = eff_pbg,
+        panel_bg2 = eff_pbg2,
+        panel_grad = leaf.panel_grad,
         panel_a = eff_pa,
         pad_x_px = pad_x_px,
         pad_y_px = pad_y_px,
-        border_rgb = leaf.border_rgb,
+        border_rgb = eff_bdr,
         border_a = eff_bda,
         border_w = leaf.border_w,
         cursor_vis = leaf.cursor_vis,
         cursor_shape = leaf.cursor_shape,
-        cursor_rgb = leaf.cursor_rgb,
+        cursor_rgb = eff_cur,
         cur_col = cur_c,
         cur_row = cur_r,
         shadow_blur = leaf.shadow_blur,
-        shadow_rgb = leaf.shadow_rgb,
+        shadow_rgb = eff_shd,
         shadow_a = eff_sha,
         shadow_dx = leaf.shadow_dx,
         shadow_dy = leaf.shadow_dy,
@@ -368,8 +387,10 @@ fun[exp] (Screen[bor])resolve_single_layer_pass(
     };
 };
 
-// Return all active/visible layers sorted by (z ASC, layer ASC), filtered by underlay (z < 0) vs overlay (z >= 0).
-fun[exp] (Screen[bor])resolve_layer_passes(
+fun (Screen[bor])resolve_layer_passes_from(
+    st[bor]: LayerStore,
+    bst[bor]: BorderStore,
+    vst[bor]: CanvasStore,
     pad_l: int,
     pad_t: int,
     cw: int,
@@ -379,9 +400,6 @@ fun[exp] (Screen[bor])resolve_layer_passes(
     underlays: bol,
 ): vec[ResolvedLayerPass] = {
     var[mut] out: vec[ResolvedLayerPass] = {};
-    var st: LayerStore = self.active_layer_store_ref();
-    var bst: BorderStore = self.active_border_store_ref();
-    var vst: CanvasStore = self.active_canvas_store_ref();
     var[mut] l: int = 1;
     loop (l < MAX_LAYERS) {
         var m: LayerMeta = st.meta[l];
@@ -393,7 +411,7 @@ fun[exp] (Screen[bor])resolve_layer_passes(
                 or self.has_kitty_on_layer(l)
                 or vst.has_layer(l) or .len(m.shader_key) > 0;
             if (has_content) {
-                var rp: ResolvedLayerPass = self.resolve_single_layer_pass([bor]st, l, pad_l, pad_t, cw, ch, scale_120, now_ms);
+                var rp: ResolvedLayerPass = self.resolve_single_layer_pass(st, l, pad_l, pad_t, cw, ch, scale_120, now_ms);
                 if (rp.visible) {
                     if (not rp.has_clip or (rp.clip_w > 0 and rp.clip_h > 0)) {
                         out.push(rp);
@@ -403,7 +421,6 @@ fun[exp] (Screen[bor])resolve_layer_passes(
         } else {};
         l = l + 1;
     };
-    // Insertion sort by (z ASC, layer ASC) — N <= 63.
     var n: int = .len(out);
     var[mut] i: int = 1;
     loop (i < n) {
@@ -422,14 +439,32 @@ fun[exp] (Screen[bor])resolve_layer_passes(
     return out;
 };
 
-fun[exp] (Screen[bor])has_underlay_layers(): bol = {
-    var st: LayerStore = self.active_layer_store_ref();
-    var bst: BorderStore = self.active_border_store_ref();
+// Return all active/visible layers sorted by (z ASC, layer ASC), filtered by underlay (z < 0) vs overlay (z >= 0).
+fun[exp] (Screen[bor])resolve_layer_passes(
+    pad_l: int,
+    pad_t: int,
+    cw: int,
+    ch: int,
+    scale_120: int,
+    now_ms: int,
+    underlays: bol,
+): vec[ResolvedLayerPass] = {
+    if (self.in_alt) {
+        return self.resolve_layer_passes_from([bor]self.layers_alt, [bor]self.borders_alt, [bor]self.canvas_alt, pad_l, pad_t, cw, ch, scale_120, now_ms, underlays);
+    } else {};
+    return self.resolve_layer_passes_from([bor]self.layers_main, [bor]self.borders_main, [bor]self.canvas_main, pad_l, pad_t, cw, ch, scale_120, now_ms, underlays);
+};
+
+fun (Screen[bor])has_underlay_layers_from(st[bor]: LayerStore, bst[bor]: BorderStore, vst[bor]: CanvasStore): bol = {
     var[mut] l: int = 1;
     loop (l < MAX_LAYERS) {
         var m: LayerMeta = st.meta[l];
         if (m.z < 0 and m.visible and m.opacity > 0) {
-            if (st.layer_counts[l] > 0 or bst.layer_counts[l] > 0 or m.panel_a > 0 or m.backdrop_a > 0 or m.backdrop_dim > 0 or (m.border_a > 0 and m.border_w > 0) or self.has_kitty_on_layer(l)) {
+            if (st.layer_counts[l] > 0 or bst.layer_counts[l] > 0 or m.panel_a > 0
+                or m.backdrop_a > 0 or m.backdrop_dim > 0 or m.backdrop_blur > 0
+                or (m.shadow_a > 0 and m.shadow_blur > 0)
+                or (m.border_a > 0 and m.border_w > 0)
+                or self.has_kitty_on_layer(l) or vst.has_layer(l) or .len(m.shader_key) > 0) {
                 return true;
             } else {};
         } else {};
@@ -438,16 +473,33 @@ fun[exp] (Screen[bor])has_underlay_layers(): bol = {
     return false;
 };
 
-fun[exp] (Screen[bor])has_active_layer_anims(): bol = {
-    var st: LayerStore = self.active_layer_store_ref();
-    if (st.active_anims > 0) { return true; } else {};
+fun[exp] (Screen[bor])has_underlay_layers(): bol = {
+    if (self.in_alt) {
+        return self.has_underlay_layers_from([bor]self.layers_alt, [bor]self.borders_alt, [bor]self.canvas_alt);
+    } else {};
+    return self.has_underlay_layers_from([bor]self.layers_main, [bor]self.borders_main, [bor]self.canvas_main);
+};
+
+fun has_active_layer_anims_in(st[bor]: LayerStore, now_ms: int): bol = {
     var[mut] l: int = 1;
     loop (l < MAX_LAYERS) {
         var m: LayerMeta = st.meta[l];
-        if (m.visible and m.shader_anim and .len(m.shader_key) > 0) { return true; } else {};
+        if (m.visible) {
+            if (m.anim_dur_ms > 0 and now_ms < m.anim_start_ms + m.anim_dur_ms) { return true; } else {};
+            if (m.shader_anim and .len(m.shader_key) > 0) { return true; } else {};
+        } else {};
         l = l + 1;
     };
     return false;
+};
+
+pro[exp] (Screen[bor])has_active_layer_anims(): bol = {
+    if (self.in_alt) {
+        if (self.layers_alt.active_anims <= 0) { return false; } else {};
+        return has_active_layer_anims_in([bor]self.layers_alt, std::time::now_ms());
+    } else {};
+    if (self.layers_main.active_anims <= 0) { return false; } else {};
+    return has_active_layer_anims_in([bor]self.layers_main, std::time::now_ms());
 };
 
 // Apply OSC 44205 per-layer GLSL fragment shader commands (set, uniform, del, ask).
@@ -501,39 +553,47 @@ pro (Screen[mut, bor])apply_osc44205(body: str): non = {
 
 fun[exp] (Screen[bor])layer_shader_key(layer: int): str = {
     if (layer < 1 or layer >= MAX_LAYERS) { return ""; } else {};
-    var st: LayerStore = self.active_layer_store_ref();
-    return st.meta[layer].shader_key;
+    if (self.in_alt) { return self.layers_alt.meta[layer].shader_key; } else {};
+    return self.layers_main.meta[layer].shader_key;
 };
 
 fun[exp] (Screen[bor])layer_shader_u0(layer: int): flt = {
     if (layer < 1 or layer >= MAX_LAYERS) { return 0.0; } else {};
-    var st: LayerStore = self.active_layer_store_ref();
-    return st.meta[layer].shader_u0;
+    if (self.in_alt) { return self.layers_alt.meta[layer].shader_u0; } else {};
+    return self.layers_main.meta[layer].shader_u0;
 };
 
-pro[exp] (Screen[mut, bor])tick_layer_animations(now_ms: int): bol = {
-    var[mut] st: LayerStore = self.layers_main;
-    if (self.in_alt) { st = self.layers_alt; } else {};
-    if (st.active_anims <= 0) { return false; } else {};
+pro (LayerStore[mut, bor])tick_anims_in(now_ms: int): bol = {
+    if (self.active_anims <= 0) { return false; } else {};
     var[mut] still: int = 0;
     var[mut] l: int = 1;
     loop (l < MAX_LAYERS) {
-        var[mut] m: LayerMeta = st.meta[l];
+        var[mut] m: LayerMeta = self.meta[l];
         if (m.anim_dur_ms > 0) {
             var el: int = now_ms - m.anim_start_ms;
             if (el >= m.anim_dur_ms) {
                 m.anim_dur_ms = 0;
-                st.meta[l] = m;
+                self.meta[l] = m;
             } else {
                 still = still + 1;
             };
         } else {};
         l = l + 1;
     };
-    st.active_anims = still;
-    st.dirty = true;
-    if (self.in_alt) { self.layers_alt = st; } else { self.layers_main = st; };
-    self.mark_all_dirty();
+    self.active_anims = still;
+    self.dirty = true;
+    return true;
+};
+
+pro[exp] (Screen[mut, bor])tick_layer_animations(now_ms: int): bol = {
+    var[mut] active: bol = false;
+    if (self.in_alt) {
+        active = self.layers_alt.tick_anims_in(now_ms);
+    } else {
+        active = self.layers_main.tick_anims_in(now_ms);
+    };
+    if (not active) { return false; } else {};
+    self.mark_layer_dirty(false);
     return true;
 };
 

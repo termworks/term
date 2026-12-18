@@ -24,6 +24,8 @@ typ[exp] LayerMeta: rec = {
     ry: osc::LengthExpr,
     rw: osc::LengthExpr,
     rh: osc::LengthExpr,
+    has_anchor_srow: bol,
+    anchor_srow: int,
     clip: bol,
     local: bol,
     scroll_x: osc::LengthExpr,
@@ -35,12 +37,18 @@ typ[exp] LayerMeta: rec = {
     blend: int,
     backdrop_dim: int,
     backdrop_rgb: int,
+    backdrop_tok: osc::ColorTok,
     backdrop_a: int,
     backdrop_blur: int,
     panel_bg: int,
+    panel_bg_tok: osc::ColorTok,
+    panel_bg2: int,
+    panel_bg2_tok: osc::ColorTok,
+    panel_grad: int,
     panel_a: int,
     radius_px: int,
     border_rgb: int,
+    border_tok: osc::ColorTok,
     border_a: int,
     border_w: int,
     pad_x: int,
@@ -48,8 +56,10 @@ typ[exp] LayerMeta: rec = {
     cursor_vis: bol,
     cursor_shape: int,
     cursor_rgb: int,
+    cursor_tok: osc::ColorTok,
     shadow_blur: int,
     shadow_rgb: int,
+    shadow_tok: osc::ColorTok,
     shadow_a: int,
     shadow_dx: int,
     shadow_dy: int,
@@ -120,8 +130,11 @@ typ[exp] LayerStore: rec = {
     hvals: vec[int],
     hcap: int,
     layer_counts: vec[int],
+    layer_gens: vec[int],
     chrome_count: int,
     active_anims: int,
+    non_sticky_count: int,
+    unpinned_count: int,
     last_layer: int,
     last_srow: int,
     last_col: int,
@@ -157,20 +170,22 @@ typ[exp] VisibleLayerCell: rec = {
 
 fun default_layer_meta_for(layer: int): LayerMeta = {
     var zl: osc::LengthExpr = osc::zero_length_expr();
+    var nt: osc::ColorTok = osc::empty_color_tok();
     return {
         allocated = false, name = "", z = layer, parent = 0,
         visible = true, opacity = 100, pin = false, sticky = true,
         tx = zl, ty = zl, anchor = osc::ANCHOR_TL, sx_pct = 100, sy_pct = 100,
         has_region = false, rx = zl, ry = zl, rw = zl, rh = zl,
+        has_anchor_srow = false, anchor_srow = 0,
         clip = false, local = false, scroll_x = zl, scroll_y = zl,
         own_cursor = false, cur_col = 0, cur_row = 0, cur_wrap = false,
         blend = osc::BLEND_OVER,
-        backdrop_dim = 0, backdrop_rgb = 0, backdrop_a = 0, backdrop_blur = 0,
-        panel_bg = 0, panel_a = 0, radius_px = 0,
-        border_rgb = 0, border_a = 0, border_w = 0,
+        backdrop_dim = 0, backdrop_rgb = 0, backdrop_tok = nt, backdrop_a = 0, backdrop_blur = 0,
+        panel_bg = 0, panel_bg_tok = nt, panel_bg2 = 0, panel_bg2_tok = nt, panel_grad = 0, panel_a = 0, radius_px = 0,
+        border_rgb = 0, border_tok = nt, border_a = 0, border_w = 0,
         pad_x = 0, pad_y = 0,
-        cursor_vis = false, cursor_shape = 0, cursor_rgb = 0 - 1,
-        shadow_blur = 0, shadow_rgb = 0, shadow_a = 0, shadow_dx = 0, shadow_dy = 4,
+        cursor_vis = false, cursor_shape = 0, cursor_rgb = 0 - 1, cursor_tok = nt,
+        shadow_blur = 0, shadow_rgb = 0, shadow_tok = nt, shadow_a = 0, shadow_dx = 0, shadow_dy = 4,
         pointer = osc::PTR_AUTO,
         anim_start_ms = 0, anim_dur_ms = 0, anim_ease = "ease-out",
         anim_from_tx = 0.0, anim_from_ty = 0.0, anim_from_a = 100.0,
@@ -180,6 +195,45 @@ fun default_layer_meta_for(layer: int): LayerMeta = {
     };
 };
 
+fun mix_rgb_pct(a: int, b: int, pct: int): int = {
+    var p: int = .max(0, .min(100, pct));
+    var ar: int = .bit_and(.shr(a, 16), 255);
+    var ag: int = .bit_and(.shr(a, 8), 255);
+    var ab: int = .bit_and(a, 255);
+    var br: int = .bit_and(.shr(b, 16), 255);
+    var bg: int = .bit_and(.shr(b, 8), 255);
+    var bb: int = .bit_and(b, 255);
+    var rr: int = ar + (((br - ar) * p + 50) / 100);
+    var rg: int = ag + (((bg - ag) * p + 50) / 100);
+    var rb: int = ab + (((bb - ab) * p + 50) / 100);
+    return .shl(.max(0, .min(255, rr)), 16) + .shl(.max(0, .min(255, rg)), 8) + .max(0, .min(255, rb));
+};
+
+fun[exp] (Screen[bor])resolve_layer_color_tok(tok: osc::ColorTok, fallback: int, def_is_fg: bol): int = {
+    if (tok.kind == osc::COL_TOK_NONE) { return fallback; } else {};
+    var[mut] base: int = fallback;
+    var[mut] tint_to_fg: bol = false;
+    if (tok.kind == osc::COL_TOK_RGB) {
+        base = tok.rgb;
+    } else if (tok.kind == osc::COL_TOK_IDX) {
+        base = self.resolve_palette(tok.idx);
+    } else if (tok.kind == osc::COL_TOK_BG) {
+        base = self.default_bg;
+        tint_to_fg = true;
+    } else if (tok.kind == osc::COL_TOK_FG) {
+        base = self.default_fg;
+    } else if (tok.kind == osc::COL_TOK_DEF) {
+        if (def_is_fg) { base = self.default_fg; } else { base = self.default_bg; tint_to_fg = true; };
+    } else {};
+    if (tok.delta > 0) {
+        if (tint_to_fg) { return mix_rgb_pct(base, self.default_fg, tok.delta); }
+        else { return mix_rgb_pct(base, 0xFFFFFF, tok.delta); };
+    } else if (tok.delta < 0) {
+        return mix_rgb_pct(base, 0x000000, 0 - tok.delta);
+    } else {};
+    return base;
+};
+
 fun default_layer_meta(): LayerMeta = {
     return default_layer_meta_for(0);
 };
@@ -187,10 +241,12 @@ fun default_layer_meta(): LayerMeta = {
 fun[exp] new_layer_store(): LayerStore = {
     var[mut] meta: vec[LayerMeta] = {};
     var[mut] counts: vec[int] = {};
+    var[mut] gens: vec[int] = {};
     var[mut] i: int = 0;
     loop (i < MAX_LAYERS) {
         meta.push(default_layer_meta_for(i));
         counts.push(0);
+        gens.push(1);
         i = i + 1;
     };
     return {
@@ -200,8 +256,11 @@ fun[exp] new_layer_store(): LayerStore = {
         hvals = {},
         hcap = 0,
         layer_counts = counts,
+        layer_gens = gens,
         chrome_count = 0,
         active_anims = 0,
+        non_sticky_count = 0,
+        unpinned_count = 0,
         last_layer = 0,
         last_srow = 0 - 1,
         last_col = 0 - 1,
@@ -276,6 +335,7 @@ pro (LayerStore[mut, bor])put_cell(cell: LayerCell): non = {
     var idx: int = self.find_idx(cell.layer, cell.row, cell.col);
     if (idx >= 0) {
         self.entries[idx] = cell;
+        self.layer_gens[cell.layer] = self.layer_gens[cell.layer] + 1;
         self.dirty = true;
         return;
     } else {};
@@ -294,8 +354,49 @@ pro (LayerStore[mut, bor])put_cell(cell: LayerCell): non = {
     self.hkeys[s] = k;
     self.hvals[s] = n;
     self.layer_counts[cell.layer] = self.layer_counts[cell.layer] + 1;
+    if (self.layer_counts[cell.layer] == 1 and not self.meta[cell.layer].pin) {
+        self.unpinned_count = self.unpinned_count + 1;
+    } else {};
+    self.layer_gens[cell.layer] = self.layer_gens[cell.layer] + 1;
     self.dirty = true;
     return;
+};
+
+pro (LayerStore[mut, bor])erase_rect_cells(layer: int, sr0: int, sr1: int, c0: int, c1: int): bol = {
+    if (self.hcap <= 0 or layer < 1 or layer >= MAX_LAYERS) { return false; } else {};
+    var cnt: int = self.layer_counts[layer];
+    if (cnt <= 0) { return false; } else {};
+    var area: int = (sr1 - sr0 + 1) * (c1 - c0 + 1);
+    if (area > cnt * 2) {
+        var[mut] next: vec[LayerCell] = {};
+        var[mut] removed: bol = false;
+        var n: int = .len(self.entries);
+        var[mut] i: int = 0;
+        loop (i < n) {
+            var e: LayerCell = self.entries[i];
+            if (e.layer == layer and e.row >= sr0 and e.row <= sr1 and e.col >= c0 and e.col <= c1) {
+                removed = true;
+            } else {
+                next.push(e);
+            };
+            i = i + 1;
+        };
+        if (not removed) { return false; } else {};
+        self.entries = next;
+        self.recount_and_rehash();
+        return true;
+    } else {};
+    var before: int = self.layer_counts[layer];
+    var[mut] sr: int = sr0;
+    loop (sr <= sr1) {
+        var[mut] c: int = c0;
+        loop (c <= c1) {
+            self.del_cell(layer, sr, c);
+            c = c + 1;
+        };
+        sr = sr + 1;
+    };
+    return self.layer_counts[layer] != before;
 };
 
 pro (LayerStore[mut, bor])del_cell(layer: int, row: int, col: int): non = {
@@ -348,6 +449,7 @@ pro (LayerStore[mut, bor])del_cell(layer: int, row: int, col: int): non = {
         };
     } else {};
     self.entries.pop();
+    self.layer_gens[layer] = self.layer_gens[layer] + 1;
     self.dirty = true;
     return;
 };
@@ -366,6 +468,7 @@ pro (LayerStore[mut, bor])clear_layer(layer: int): non = {
     };
     self.entries = next;
     self.layer_counts[layer] = 0;
+    self.layer_gens[layer] = self.layer_gens[layer] + 1;
     if (.len(self.entries) == 0) {
         self.hkeys = {};
         self.hvals = {};
@@ -373,6 +476,7 @@ pro (LayerStore[mut, bor])clear_layer(layer: int): non = {
     } else {
         self.rebuild_hash(.max(64, .len(self.entries) * 2));
     };
+    self.refresh_chrome_count();
     self.dirty = true;
     return;
 };
@@ -384,14 +488,15 @@ pro (LayerStore[mut, bor])clear_all_cells(): non = {
     self.hvals = {};
     self.hcap = 0;
     var[mut] i: int = 0;
-    loop (i < MAX_LAYERS) { self.layer_counts[i] = 0; i = i + 1; };
+    loop (i < MAX_LAYERS) { self.layer_counts[i] = 0; self.layer_gens[i] = self.layer_gens[i] + 1; i = i + 1; };
+    self.refresh_chrome_count();
     self.dirty = true;
     return;
 };
 
 pro (LayerStore[mut, bor])recount_and_rehash(): non = {
     var[mut] i: int = 0;
-    loop (i < MAX_LAYERS) { self.layer_counts[i] = 0; i = i + 1; };
+    loop (i < MAX_LAYERS) { self.layer_counts[i] = 0; self.layer_gens[i] = self.layer_gens[i] + 1; i = i + 1; };
     var n: int = .len(self.entries);
     var[mut] ei: int = 0;
     loop (ei < n) {
@@ -408,8 +513,21 @@ pro (LayerStore[mut, bor])recount_and_rehash(): non = {
     } else {
         self.rebuild_hash(.max(64, n * 2));
     };
+    self.refresh_chrome_count();
     self.dirty = true;
     return;
+};
+
+fun[exp] (Screen[bor])layer_cell_gen(layer: int): int = {
+    if (layer < 1 or layer >= MAX_LAYERS) { return 0; } else {};
+    if (self.in_alt) { return (self.layers_alt.layer_gens[layer] * 2) + 1; } else {};
+    return self.layers_main.layer_gens[layer] * 2;
+};
+
+fun (Screen[bor])layer_is_underlay(layer: int): bol = {
+    if (layer < 1 or layer >= MAX_LAYERS) { return false; } else {};
+    if (self.in_alt) { return self.layers_alt.meta[layer].z < 0; } else {};
+    return self.layers_main.meta[layer].z < 0;
 };
 
 fun[exp] (Screen[bor])ext_write_active(): bol = {
@@ -423,6 +541,47 @@ fun[exp] (Screen[bor])has_visible_layers(): bol = {
         if (.len(self.layers_main.entries) > 0 or self.layers_main.chrome_count > 0) { return true; } else {};
     };
     return self.has_any_upper_kitty();
+};
+
+fun[exp] (Screen[bor])has_non_sticky_layers(): bol = {
+    if (self.in_alt) { return self.layers_alt.non_sticky_count > 0; } else {};
+    return self.layers_main.non_sticky_count > 0;
+};
+
+fun[exp] (Screen[bor])has_unpinned_layers(): bol = {
+    if (self.in_alt) { return self.layers_alt.unpinned_count > 0; } else {};
+    return self.layers_main.unpinned_count > 0;
+};
+
+fun (Screen[bor])layer_is_local_region(layer: int): bol = {
+    if (layer < 1 or layer >= MAX_LAYERS) { return false; } else {};
+    if (self.in_alt) { return self.layers_alt.meta[layer].local and self.layers_alt.meta[layer].has_region; } else {};
+    return self.layers_main.meta[layer].local and self.layers_main.meta[layer].has_region;
+};
+
+fun (Screen[bor])layer_has_own_cursor(layer: int): bol = {
+    if (layer < 1 or layer >= MAX_LAYERS) { return false; } else {};
+    if (self.in_alt) { return self.layers_alt.meta[layer].own_cursor; } else {};
+    return self.layers_main.meta[layer].own_cursor;
+};
+
+fun (Screen[bor])layer_prev_ended_zwj(layer: int, srow: int, col: int): bol = {
+    var[mut] pidx: int = 0 - 1;
+    if (self.in_alt) { pidx = self.layers_alt.find_idx(layer, srow, col); }
+    else { pidx = self.layers_main.find_idx(layer, srow, col); };
+    if (pidx < 0) { return false; } else {};
+    var[mut] cid: int = 0;
+    if (self.in_alt) { cid = self.layers_alt.entries[pidx].cluster_id; }
+    else { cid = self.layers_main.entries[pidx].cluster_id; };
+    if (cid <= 0) { return false; } else {};
+    var cid_p: int = cid - 1;
+    if (cid_p >= 0 and cid_p < .len(self.cluster_off) and cid_p < .len(self.cluster_len)) {
+        var tidx: int = self.cluster_off[cid_p] + self.cluster_len[cid_p] - 1;
+        if (tidx >= 0 and tidx < .len(self.cluster_cps) and is_zwj(self.cluster_cps[tidx])) {
+            return true;
+        } else {};
+    } else {};
+    return false;
 };
 
 fun (Screen[bor])layer_base_abs(): int = {
@@ -507,43 +666,38 @@ pro (Screen[mut, bor])layer_set_last_written(layer: int, srow: int, col: int): n
 pro[exp] (Screen[mut, bor])layer_put_char(cp: int): non = {
     var layer: int = self.active_layer;
     if (layer < 1 or layer >= MAX_LAYERS) { return; } else {};
-    var st_snap: LayerStore = self.active_layer_store_ref();
-    var m: LayerMeta = st_snap.meta[layer];
 
-    // Attach combining marks, VS15/VS16, ZWJ, or post-ZWJ emoji onto previous layer cell.
-    var w: int = char_width(cp);
-    var can_attach: bol = (st_snap.last_layer == layer and st_snap.last_srow >= 0 and st_snap.last_col >= 0);
-    if (can_attach) {
-        var is_joiner_or_mark: bol = (w == 0) or is_skin_tone(cp) or is_extend_mark(cp);
-        var[mut] after_zwj: bol = false;
-        if (not is_joiner_or_mark) {
-            var pidx: int = st_snap.find_idx(layer, st_snap.last_srow, st_snap.last_col);
-            if (pidx >= 0) {
-                var pe: LayerCell = st_snap.entries[pidx];
-                if (pe.cluster_id > 0) {
-                    var cid_p: int = pe.cluster_id - 1;
-                    if (cid_p >= 0 and cid_p < .len(self.cluster_off) and cid_p < .len(self.cluster_len)) {
-                        var tidx: int = self.cluster_off[cid_p] + self.cluster_len[cid_p] - 1;
-                        if (tidx >= 0 and tidx < .len(self.cluster_cps) and is_zwj(self.cluster_cps[tidx])) {
-                            after_zwj = true;
-                        } else {};
-                    } else {};
+    var[mut] w: int = 1;
+    if (cp >= 0x80) {
+        w = char_width(cp);
+        var[mut] last_l: int = self.layers_main.last_layer;
+        var[mut] last_r: int = self.layers_main.last_srow;
+        var[mut] last_c: int = self.layers_main.last_col;
+        if (self.in_alt) {
+            last_l = self.layers_alt.last_layer;
+            last_r = self.layers_alt.last_srow;
+            last_c = self.layers_alt.last_col;
+        } else {};
+        if (last_l == layer and last_r >= 0 and last_c >= 0) {
+            var is_joiner_or_mark: bol = (w == 0) or is_skin_tone(cp) or is_extend_mark(cp);
+            var[mut] after_zwj: bol = false;
+            if (not is_joiner_or_mark) {
+                after_zwj = self.layer_prev_ended_zwj(layer, last_r, last_c);
+            } else {};
+            if (is_joiner_or_mark or after_zwj) {
+                if (self.append_layer_cluster_cp(layer, last_r, last_c, cp)) {
+                    self.mark_layer_dirty(self.layer_is_underlay(layer));
+                    return;
                 } else {};
             } else {};
         } else {};
-        if (is_joiner_or_mark or after_zwj) {
-            if (self.append_layer_cluster_cp(layer, st_snap.last_srow, st_snap.last_col, cp)) {
-                self.mark_all_dirty();
-                return;
-            } else {};
-        } else {};
+        if (w == 0) { return; } else {};
     } else {};
-    if (w == 0) { return; } else {};
 
     var[mut] lm: int = self.eff_left();
     var[mut] rm: int = self.eff_right();
     var[mut] max_row: int = self.rows - 1;
-    var[mut] use_local: bol = m.local and m.has_region;
+    var use_local: bol = self.layer_is_local_region(layer);
     if (use_local) {
         var bnd: vec[int] = self.layer_local_bounds(layer);
         lm = 0;
@@ -587,6 +741,14 @@ pro[exp] (Screen[mut, bor])layer_put_char(cp: int): non = {
         fl = .bit_or(fl, FLAG_WIDE_LEAD);
         self.layer_del_entry(layer, srow, col + 1);
     } else {};
+    var[mut] cell_ba: int = self.active_layer_ba;
+    if (cell_ba < 0) {
+        if (self.cur_bg_pal != COLOR_TAG_DEFAULT or .bit_and(fl, FLAG_INVERSE) != 0) {
+            cell_ba = 100;
+        } else {
+            cell_ba = 0;
+        };
+    } else {};
     var lc: LayerCell = {
         layer = layer,
         row = srow,
@@ -600,7 +762,7 @@ pro[exp] (Screen[mut, bor])layer_put_char(cp: int): non = {
         bg_tag = self.cur_bg_pal,
         bg_ns = self.ns_pal.cur_ns,
         fg_alpha = self.active_layer_fa,
-        bg_alpha = self.active_layer_ba,
+        bg_alpha = cell_ba,
         flags = fl,
         ul_color = self.cur_ul_color,
         link_id = self.cur_link_id,
@@ -609,7 +771,7 @@ pro[exp] (Screen[mut, bor])layer_put_char(cp: int): non = {
     };
     self.layer_put_entry(lc);
     self.layer_set_last_written(layer, srow, col);
-    if (row >= 0 and row < self.rows) { self.dirty[row] = 1; } else { self.mark_all_dirty(); };
+    self.mark_layer_dirty(self.layer_is_underlay(layer));
     var[mut] adv: int = 1;
     if (is_wide) { adv = 2; } else {};
     if (col + adv > rlim) {
@@ -625,8 +787,7 @@ pro (Screen[mut, bor])layer_linefeed(): non = {
     var layer: int = self.active_layer;
     self.layer_clear_last_written();
     self.wrap_next = false;
-    var st: LayerStore = self.active_layer_store_ref();
-    if (layer >= 1 and layer < MAX_LAYERS and st.meta[layer].local and st.meta[layer].has_region) {
+    if (self.layer_is_local_region(layer)) {
         var bnd: vec[int] = self.layer_local_bounds(layer);
         var max_r: int = .max(0, bnd[3] - 1);
         if (self.cur_row >= max_r) {
@@ -643,18 +804,18 @@ pro (Screen[mut, bor])layer_linefeed(): non = {
 };
 
 pro (Screen[mut, bor])layer_erase_rect(layer: int, r0: int, r1: int, c0: int, c1: int): non = {
-    if (layer < 1 or layer >= MAX_LAYERS) { return; } else {};
-    var[mut] r: int = r0;
-    loop (r <= r1) {
-        var srow: int = self.layer_storage_row(layer, r);
-        var[mut] c: int = c0;
-        loop (c <= c1) {
-            self.layer_del_entry(layer, srow, c);
-            c = c + 1;
-        };
-        if (r >= 0 and r < self.rows) { self.dirty[r] = 1; } else {};
-        r = r + 1;
+    if (layer < 1 or layer >= MAX_LAYERS or r1 < r0 or c1 < c0) { return; } else {};
+    var sr0: int = self.layer_storage_row(layer, r0);
+    var sr1: int = self.layer_storage_row(layer, r1);
+    var[mut] removed: bol = false;
+    if (self.in_alt) {
+        removed = self.layers_alt.erase_rect_cells(layer, sr0, sr1, c0, c1);
+    } else {
+        removed = self.layers_main.erase_rect_cells(layer, sr0, sr1, c0, c1);
     };
+    if (removed) {
+        self.mark_layer_dirty(self.layer_is_underlay(layer));
+    } else {};
     return;
 };
 
@@ -673,7 +834,7 @@ pro (Screen[mut, bor])layer_erase_display(mode: int): non = {
     var layer: int = self.active_layer;
     if (mode == 2 or mode == 22) {
         if (self.in_alt) { self.layers_alt.clear_layer(layer); } else { self.layers_main.clear_layer(layer); };
-        self.mark_all_dirty();
+        self.mark_layer_dirty(self.layer_is_underlay(layer));
         return;
     } else {};
     var bnd: vec[int] = self.layer_local_bounds(layer);
@@ -751,27 +912,45 @@ pro (Screen[mut, bor])layer_save_cur_to(layer: int): non = {
 
 pro (Screen[mut, bor])layer_restore_cur_from(layer: int): non = {
     if (layer == 0) {
-        var st: LayerStore = self.active_layer_store_ref();
-        if (st.base_cur_saved) {
-            self.cur_col = st.base_cur_col;
-            self.cur_row = st.base_cur_row;
-            self.wrap_next = st.base_cur_wrap;
-            self.cur_fg = st.base_cur_fg;
-            self.cur_fg_pal = st.base_cur_fg_pal;
-            self.cur_bg = st.base_cur_bg;
-            self.cur_bg_pal = st.base_cur_bg_pal;
-            self.cur_flags = st.base_cur_flags;
-            self.cur_ul_color = st.base_cur_ul_color;
-            if (self.in_alt) { self.layers_alt.base_cur_saved = false; } else { self.layers_main.base_cur_saved = false; };
-        } else {};
+        if (self.in_alt) {
+            if (self.layers_alt.base_cur_saved) {
+                self.cur_col = self.layers_alt.base_cur_col;
+                self.cur_row = self.layers_alt.base_cur_row;
+                self.wrap_next = self.layers_alt.base_cur_wrap;
+                self.cur_fg = self.layers_alt.base_cur_fg;
+                self.cur_fg_pal = self.layers_alt.base_cur_fg_pal;
+                self.cur_bg = self.layers_alt.base_cur_bg;
+                self.cur_bg_pal = self.layers_alt.base_cur_bg_pal;
+                self.cur_flags = self.layers_alt.base_cur_flags;
+                self.cur_ul_color = self.layers_alt.base_cur_ul_color;
+                self.layers_alt.base_cur_saved = false;
+            } else {};
+        } else {
+            if (self.layers_main.base_cur_saved) {
+                self.cur_col = self.layers_main.base_cur_col;
+                self.cur_row = self.layers_main.base_cur_row;
+                self.wrap_next = self.layers_main.base_cur_wrap;
+                self.cur_fg = self.layers_main.base_cur_fg;
+                self.cur_fg_pal = self.layers_main.base_cur_fg_pal;
+                self.cur_bg = self.layers_main.base_cur_bg;
+                self.cur_bg_pal = self.layers_main.base_cur_bg_pal;
+                self.cur_flags = self.layers_main.base_cur_flags;
+                self.cur_ul_color = self.layers_main.base_cur_ul_color;
+                self.layers_main.base_cur_saved = false;
+            } else {};
+        };
         return;
     } else {};
     if (layer < 1 or layer >= MAX_LAYERS) { return; } else {};
-    var st2: LayerStore = self.active_layer_store_ref();
-    var m: LayerMeta = st2.meta[layer];
-    self.cur_col = m.cur_col;
-    self.cur_row = m.cur_row;
-    self.wrap_next = m.cur_wrap;
+    if (self.in_alt) {
+        self.cur_col = self.layers_alt.meta[layer].cur_col;
+        self.cur_row = self.layers_alt.meta[layer].cur_row;
+        self.wrap_next = self.layers_alt.meta[layer].cur_wrap;
+    } else {
+        self.cur_col = self.layers_main.meta[layer].cur_col;
+        self.cur_row = self.layers_main.meta[layer].cur_row;
+        self.wrap_next = self.layers_main.meta[layer].cur_wrap;
+    };
     return;
 };
 
@@ -834,8 +1013,7 @@ pro (Screen[mut, bor])apply_osc_layer(code: int, body: str): non = {
         self.layer_clear_last_written();
         var old_l: int = self.active_layer;
         if (.len(self.layer_stack) == 0) {
-            var st_e: LayerStore = self.active_layer_store_ref();
-            if (old_l >= 1 and st_e.meta[old_l].own_cursor) {
+            if (old_l >= 1 and self.layer_has_own_cursor(old_l)) {
                 self.layer_save_cur_to(old_l);
                 self.layer_restore_cur_from(0);
             } else {};
@@ -874,10 +1052,9 @@ pro (Screen[mut, bor])apply_osc_layer(code: int, body: str): non = {
         var ul: int = self.resolve_cmd_layer(cmd, true);
         if (ul < 0 or ul >= MAX_LAYERS) { return; } else {};
         if (.len(self.layer_stack) >= LAYER_STACK_MAX) { return; } else {};
-        var st_u: LayerStore = self.active_layer_store_ref();
         var[mut] use_own: bol = false;
         if (ul >= 1) {
-            use_own = st_u.meta[ul].own_cursor;
+            use_own = self.layer_has_own_cursor(ul);
             if (cmd.has_own_cursor) { use_own = cmd.own_cursor; } else {};
         } else {};
         self.layer_stack.push({
@@ -922,10 +1099,9 @@ pro (Screen[mut, bor])apply_osc_layer(code: int, body: str): non = {
         } else {};
         var changed: bol = target != self.active_layer;
         if (changed) {
-            var st_s: LayerStore = self.active_layer_store_ref();
             var old_l: int = self.active_layer;
-            var old_own: bol = old_l >= 1 and st_s.meta[old_l].own_cursor;
-            var new_own: bol = target >= 1 and st_s.meta[target].own_cursor;
+            var old_own: bol = old_l >= 1 and self.layer_has_own_cursor(old_l);
+            var new_own: bol = target >= 1 and self.layer_has_own_cursor(target);
             if (old_own) { self.layer_save_cur_to(old_l); }
             else if (old_l == 0 and new_own) { self.layer_save_cur_to(0); } else {};
             if (new_own) { self.layer_restore_cur_from(target); }
@@ -966,7 +1142,7 @@ pro (Screen[mut, bor])apply_osc_layer(code: int, body: str): non = {
         self.borders_on_clear_upper();
         self.canvas_on_clear_upper();
         self.clear_kitty_for_layer(0 - 1);
-        self.mark_all_dirty();
+        self.mark_layer_dirty(true);
         return;
     } else {};
     if (cmd.kind == osc::LYR_CMD_CLEAR) {
@@ -975,7 +1151,7 @@ pro (Screen[mut, bor])apply_osc_layer(code: int, body: str): non = {
             self.borders_on_clear_upper();
             self.canvas_on_clear_upper();
             self.clear_kitty_for_layer(0 - 1);
-            self.mark_all_dirty();
+            self.mark_layer_dirty(true);
             return;
         } else {};
         var cl: int = self.resolve_cmd_layer(cmd, false);
@@ -984,7 +1160,7 @@ pro (Screen[mut, bor])apply_osc_layer(code: int, body: str): non = {
             self.borders_on_clear_layer(cl);
             self.canvas_on_clear_layer(cl);
             self.clear_kitty_for_layer(cl);
-            self.mark_all_dirty();
+            self.mark_layer_dirty(self.layer_is_underlay(cl));
         } else {};
         return;
     } else {};
@@ -1057,15 +1233,21 @@ pro (Screen[mut, bor])apply_osc_layer(code: int, body: str): non = {
         var l: int = self.resolve_cmd_layer(cmd, false);
         if (l < 1 or l >= MAX_LAYERS) { return; } else {};
         var base_abs: int = self.layer_base_abs();
-        var[mut] st: LayerStore = self.layers_main;
-        if (self.in_alt) { st = self.layers_alt; } else {};
-        var[mut] m: LayerMeta = st.meta[l];
+        var[mut] m: LayerMeta = self.layers_main.meta[l];
+        if (self.in_alt) { m = self.layers_alt.meta[l]; } else {};
         var old_pin: bol = m.pin;
 
         if (cmd.has_dur and cmd.dur_ms > 0) {
             var[mut] ease_s: str = m.anim_ease;
             if (cmd.has_ease) { ease_s = cmd.ease; } else {};
-            self.begin_layer_anim_snapshot([bor]st, [mut, bor]m, l, cmd.dur_ms, ease_s, std::time::now_ms());
+            var now_anim: int = std::time::now_ms();
+            if (self.in_alt) {
+                var st_anim: LayerStore = self.layers_alt;
+                self.begin_layer_anim_snapshot([bor]st_anim, [mut, bor]m, l, cmd.dur_ms, ease_s, now_anim);
+            } else {
+                var st_anim: LayerStore = self.layers_main;
+                self.begin_layer_anim_snapshot([bor]st_anim, [mut, bor]m, l, cmd.dur_ms, ease_s, now_anim);
+            };
         } else if (cmd.has_dur and cmd.dur_ms == 0) {
             m.anim_dur_ms = 0;
         } else {};
@@ -1092,11 +1274,33 @@ pro (Screen[mut, bor])apply_osc_layer(code: int, body: str): non = {
         if (cmd.has_sy) { m.sy_pct = cmd.sy_pct; } else {};
         if (cmd.clear_region) {
             m.has_region = false;
+            m.has_anchor_srow = false;
+            m.anchor_srow = 0;
             m.clip = false;
             m.local = false;
         } else {};
-        if (cmd.has_rx) { m.rx = cmd.rx; m.has_region = true; } else {};
-        if (cmd.has_ry) { m.ry = cmd.ry; m.has_region = true; } else {};
+        if (cmd.has_rx) {
+            var[mut] rxe: osc::LengthExpr = cmd.rx;
+            if (rxe.u1 == osc::UNIT_CUR) { rxe.u1 = osc::UNIT_CELL; rxe.v1 = self.cur_col * 100; } else {};
+            if (rxe.u2 == osc::UNIT_CUR) { rxe.u2 = osc::UNIT_CELL; rxe.v2 = self.cur_col * 100; } else {};
+            m.rx = rxe;
+            m.has_region = true;
+        } else {};
+        if (cmd.has_ry) {
+            var[mut] rye: osc::LengthExpr = cmd.ry;
+            if (rye.u1 == osc::UNIT_CUR or rye.u2 == osc::UNIT_CUR) {
+                m.has_anchor_srow = true;
+                if (m.pin or self.in_alt) { m.anchor_srow = self.cur_row; }
+                else { m.anchor_srow = base_abs + self.cur_row; };
+                if (rye.u1 == osc::UNIT_CUR) { rye.u1 = osc::UNIT_PX; rye.v1 = 0; } else {};
+                if (rye.u2 == osc::UNIT_CUR) { rye.u2 = osc::UNIT_NONE; rye.v2 = 0; } else {};
+            } else {
+                m.has_anchor_srow = false;
+                m.anchor_srow = 0;
+            };
+            m.ry = rye;
+            m.has_region = true;
+        } else {};
         if (cmd.has_rw) { m.rw = cmd.rw; m.has_region = true; } else {};
         if (cmd.has_rh) { m.rh = cmd.rh; m.has_region = true; } else {};
         if (cmd.has_clip) { m.clip = cmd.clip; } else {};
@@ -1110,37 +1314,29 @@ pro (Screen[mut, bor])apply_osc_layer(code: int, body: str): non = {
         if (cmd.has_own_cursor) { m.own_cursor = cmd.own_cursor; } else {};
         if (cmd.has_blend) { m.blend = cmd.blend; } else {};
         if (cmd.has_backdrop_dim) { m.backdrop_dim = cmd.backdrop_dim; } else {};
-        if (cmd.backdrop_rgb.kind == osc::COL_TOK_RGB) {
-            m.backdrop_rgb = cmd.backdrop_rgb.rgb;
-            if (not cmd.has_backdrop_a and m.backdrop_a == 0) { m.backdrop_a = 45; } else {};
-        } else if (cmd.backdrop_rgb.kind == osc::COL_TOK_IDX) {
-            m.backdrop_rgb = self.resolve_palette(cmd.backdrop_rgb.idx);
+        if (cmd.backdrop_rgb.kind != osc::COL_TOK_NONE) {
+            m.backdrop_tok = cmd.backdrop_rgb;
+            m.backdrop_rgb = self.resolve_layer_color_tok(cmd.backdrop_rgb, m.backdrop_rgb, false);
             if (not cmd.has_backdrop_a and m.backdrop_a == 0) { m.backdrop_a = 45; } else {};
         } else {};
         if (cmd.has_backdrop_a) { m.backdrop_a = cmd.backdrop_a; } else {};
         if (cmd.has_backdrop_blur) { m.backdrop_blur = cmd.backdrop_blur; } else {};
-        if (cmd.panel_bg.kind == osc::COL_TOK_RGB) {
-            m.panel_bg = cmd.panel_bg.rgb;
-            if (not cmd.has_panel_a and m.panel_a == 0) { m.panel_a = 100; } else {};
-        } else if (cmd.panel_bg.kind == osc::COL_TOK_IDX) {
-            m.panel_bg = self.resolve_palette(cmd.panel_bg.idx);
-            if (not cmd.has_panel_a and m.panel_a == 0) { m.panel_a = 100; } else {};
-        } else if (cmd.panel_bg.kind == osc::COL_TOK_DEF) {
-            m.panel_bg = self.default_bg;
+        if (cmd.panel_bg.kind != osc::COL_TOK_NONE) {
+            m.panel_bg_tok = cmd.panel_bg;
+            m.panel_bg = self.resolve_layer_color_tok(cmd.panel_bg, m.panel_bg, false);
             if (not cmd.has_panel_a and m.panel_a == 0) { m.panel_a = 100; } else {};
         } else {};
+        if (cmd.panel_bg2.kind != osc::COL_TOK_NONE) {
+            m.panel_bg2_tok = cmd.panel_bg2;
+            m.panel_bg2 = self.resolve_layer_color_tok(cmd.panel_bg2, m.panel_bg2, false);
+            if (not cmd.has_panel_grad and m.panel_grad == 0) { m.panel_grad = 1; } else {};
+        } else {};
+        if (cmd.has_panel_grad) { m.panel_grad = cmd.panel_grad; } else {};
         if (cmd.has_panel_a) { m.panel_a = cmd.panel_a; } else {};
         if (cmd.has_radius) { m.radius_px = cmd.radius_px; } else {};
-        if (cmd.border_rgb.kind == osc::COL_TOK_RGB) {
-            m.border_rgb = cmd.border_rgb.rgb;
-            if (not cmd.has_border_a and m.border_a == 0) { m.border_a = 100; } else {};
-            if (not cmd.has_border_w and m.border_w == 0) { m.border_w = 1; } else {};
-        } else if (cmd.border_rgb.kind == osc::COL_TOK_IDX) {
-            m.border_rgb = self.resolve_palette(cmd.border_rgb.idx);
-            if (not cmd.has_border_a and m.border_a == 0) { m.border_a = 100; } else {};
-            if (not cmd.has_border_w and m.border_w == 0) { m.border_w = 1; } else {};
-        } else if (cmd.border_rgb.kind == osc::COL_TOK_DEF) {
-            m.border_rgb = self.default_fg;
+        if (cmd.border_rgb.kind != osc::COL_TOK_NONE) {
+            m.border_tok = cmd.border_rgb;
+            m.border_rgb = self.resolve_layer_color_tok(cmd.border_rgb, m.border_rgb, true);
             if (not cmd.has_border_a and m.border_a == 0) { m.border_a = 100; } else {};
             if (not cmd.has_border_w and m.border_w == 0) { m.border_w = 1; } else {};
         } else {};
@@ -1150,12 +1346,10 @@ pro (Screen[mut, bor])apply_osc_layer(code: int, body: str): non = {
         if (cmd.has_pad_y) { m.pad_y = cmd.pad_y; } else {};
         if (cmd.has_cursor_vis) { m.cursor_vis = cmd.cursor_vis; } else {};
         if (cmd.has_cursor_shape) { m.cursor_shape = cmd.cursor_shape; } else {};
-        if (cmd.cursor_rgb.kind == osc::COL_TOK_RGB) {
-            m.cursor_rgb = cmd.cursor_rgb.rgb;
-        } else if (cmd.cursor_rgb.kind == osc::COL_TOK_IDX) {
-            m.cursor_rgb = self.resolve_palette(cmd.cursor_rgb.idx);
-        } else if (cmd.cursor_rgb.kind == osc::COL_TOK_DEF) {
-            m.cursor_rgb = 0 - 1;
+        if (cmd.cursor_rgb.kind != osc::COL_TOK_NONE) {
+            m.cursor_tok = cmd.cursor_rgb;
+            if (cmd.cursor_rgb.kind == osc::COL_TOK_DEF) { m.cursor_rgb = 0 - 1; }
+            else { m.cursor_rgb = self.resolve_layer_color_tok(cmd.cursor_rgb, self.default_fg, true); };
         } else {};
         if (cmd.has_cursor_x) {
             m.cur_col = cmd.cursor_x;
@@ -1170,41 +1364,79 @@ pro (Screen[mut, bor])apply_osc_layer(code: int, body: str): non = {
             m.shadow_dx = cmd.shadow_dx;
             m.shadow_dy = cmd.shadow_dy;
             m.shadow_a = cmd.shadow_a;
-            if (cmd.shadow_rgb.kind == osc::COL_TOK_RGB) { m.shadow_rgb = cmd.shadow_rgb.rgb; }
-            else if (cmd.shadow_rgb.kind == osc::COL_TOK_IDX) { m.shadow_rgb = self.resolve_palette(cmd.shadow_rgb.idx); } else {};
+            if (cmd.shadow_rgb.kind != osc::COL_TOK_NONE) {
+                m.shadow_tok = cmd.shadow_rgb;
+                m.shadow_rgb = self.resolve_layer_color_tok(cmd.shadow_rgb, m.shadow_rgb, false);
+            } else {};
         } else {};
         if (cmd.has_pointer) { m.pointer = cmd.pointer; } else {};
 
-        st.meta[l] = m;
-        if (cmd.has_pin and old_pin != m.pin and st.layer_counts[l] > 0) {
-            var[mut] next: vec[LayerCell] = {};
-            var[mut] i: int = 0;
-            loop (i < .len(st.entries)) {
-                var[mut] e: LayerCell = st.entries[i];
-                if (e.layer == l) {
-                    if (m.pin) {
-                        var vr: int = e.row - base_abs;
-                        if (vr >= 0 and vr < self.rows) { e.row = vr; next.push(e); } else {};
+        if (cmd.has_pin and old_pin != m.pin and m.has_anchor_srow and not self.in_alt) {
+            if (m.pin) {
+                m.anchor_srow = m.anchor_srow - base_abs;
+            } else {
+                m.anchor_srow = base_abs + m.anchor_srow;
+            };
+        } else {};
+        var is_underlay: bol = m.z < 0;
+        var new_pin: bol = m.pin;
+        if (self.in_alt) {
+            self.layers_alt.meta[l] = m;
+            if (cmd.has_pin and old_pin != new_pin and self.layers_alt.layer_counts[l] > 0) {
+                var[mut] next: vec[LayerCell] = {};
+                var[mut] i: int = 0;
+                loop (i < .len(self.layers_alt.entries)) {
+                    var[mut] e: LayerCell = self.layers_alt.entries[i];
+                    if (e.layer == l) {
+                        if (new_pin) {
+                            var vr: int = e.row - base_abs;
+                            if (vr >= 0 and vr < self.rows) { e.row = vr; next.push(e); } else {};
+                        } else {
+                            e.row = base_abs + e.row;
+                            next.push(e);
+                        };
                     } else {
-                        e.row = base_abs + e.row;
                         next.push(e);
                     };
-                } else {
-                    next.push(e);
+                    i = i + 1;
                 };
-                i = i + 1;
+                self.layers_alt.entries = next;
+                self.layers_alt.recount_and_rehash();
+            } else {
+                self.layers_alt.dirty = true;
             };
-            st.entries = next;
-            st.recount_and_rehash();
+            self.layers_alt.refresh_chrome_count();
         } else {
-            st.dirty = true;
+            self.layers_main.meta[l] = m;
+            if (cmd.has_pin and old_pin != new_pin and self.layers_main.layer_counts[l] > 0) {
+                var[mut] next: vec[LayerCell] = {};
+                var[mut] i: int = 0;
+                loop (i < .len(self.layers_main.entries)) {
+                    var[mut] e: LayerCell = self.layers_main.entries[i];
+                    if (e.layer == l) {
+                        if (new_pin) {
+                            var vr: int = e.row - base_abs;
+                            if (vr >= 0 and vr < self.rows) { e.row = vr; next.push(e); } else {};
+                        } else {
+                            e.row = base_abs + e.row;
+                            next.push(e);
+                        };
+                    } else {
+                        next.push(e);
+                    };
+                    i = i + 1;
+                };
+                self.layers_main.entries = next;
+                self.layers_main.recount_and_rehash();
+            } else {
+                self.layers_main.dirty = true;
+            };
+            self.layers_main.refresh_chrome_count();
         };
-        st.refresh_chrome_count();
-        if (self.in_alt) { self.layers_alt = st; } else { self.layers_main = st; };
-        if (cmd.has_pin and old_pin != m.pin) {
-            self.borders_on_pin_change(l, m.pin);
+        if (cmd.has_pin and old_pin != new_pin) {
+            self.borders_on_pin_change(l, new_pin);
         } else {};
-        self.mark_all_dirty();
+        self.mark_layer_dirty(is_underlay);
         return;
     } else {};
 
@@ -1220,7 +1452,7 @@ pro (Screen[mut, bor])apply_osc_layer(code: int, body: str): non = {
         var c1: int = x0 + cmd.w - 1;
         if (x0 >= 0 and y0 >= 0 and r1 >= y0 and c1 >= x0) {
             self.layer_erase_rect(dl, y0, r1, x0, c1);
-            self.mark_all_dirty();
+            self.mark_layer_dirty(self.layer_is_underlay(dl));
         } else {};
         return;
     } else {};
@@ -1229,8 +1461,8 @@ pro (Screen[mut, bor])apply_osc_layer(code: int, body: str): non = {
         var pl: int = self.resolve_cmd_layer(cmd, false);
         if (pl < 1 or pl >= MAX_LAYERS) { return; } else {};
         if (x0 < 0 or y0 < 0) { return; } else {};
-        var st_p: LayerStore = self.active_layer_store_ref();
-        var pm: LayerMeta = st_p.meta[pl];
+        var[mut] pm: LayerMeta = self.layers_main.meta[pl];
+        if (self.in_alt) { pm = self.layers_alt.meta[pl]; } else {};
         var allow_overscan: bol = pm.local or pm.has_region or pm.scroll_x.v1 != 0 or pm.scroll_y.v1 != 0;
         var max_c: int = .max(self.cols, 4096);
         var max_r: int = .max(self.rows, 4096);
@@ -1279,10 +1511,9 @@ pro (Screen[mut, bor])apply_osc_layer(code: int, body: str): non = {
                     });
                     c = c + 1;
                 };
-                if (r >= 0 and r < self.rows) { self.dirty[r] = 1; } else {};
                 r = r + 1;
             };
-            if (allow_overscan) { self.mark_all_dirty(); } else {};
+            self.mark_layer_dirty(self.layer_is_underlay(pl));
             return;
         } else {};
 
@@ -1325,7 +1556,7 @@ pro (Screen[mut, bor])apply_osc_layer(code: int, body: str): non = {
                     i = i + 1;
                 };
             };
-            if (y0 >= 0 and y0 < self.rows) { self.dirty[y0] = 1; } else { self.mark_all_dirty(); };
+            self.mark_layer_dirty(self.layer_is_underlay(pl));
             return;
         } else {};
 
@@ -1343,7 +1574,7 @@ pro (Screen[mut, bor])apply_osc_layer(code: int, body: str): non = {
             bg = bg_v[0], bg_tag = bg_v[1], bg_ns = bg_v[2],
             fg_alpha = fa, bg_alpha = ba, flags = cfl2, ul_color = ul_c, link_id = self.cur_link_id, ox = cmd.ox, oy = cmd.oy,
         });
-        if (y0 >= 0 and y0 < self.rows) { self.dirty[y0] = 1; } else { self.mark_all_dirty(); };
+        self.mark_layer_dirty(self.layer_is_underlay(pl));
     } else {};
     return;
 };
@@ -1351,7 +1582,7 @@ pro (Screen[mut, bor])apply_osc_layer(code: int, body: str): non = {
 // Lifecycle hooks on LayerStore.
 
 pro (Screen[mut, bor])layers_on_overwrite(row: int, col: int): non = {
-    if (not self.has_visible_layers()) { return; } else {};
+    if (not self.has_non_sticky_layers()) { return; } else {};
     var base_abs: int = self.layer_base_abs();
     var[mut] l: int = 1;
     loop (l < MAX_LAYERS) {
@@ -1378,7 +1609,7 @@ pro (Screen[mut, bor])layers_on_overwrite(row: int, col: int): non = {
 };
 
 pro (Screen[mut, bor])layers_on_scroll_up(top: int, bottom: int, count: int, push_sb: bol): non = {
-    if (count <= 0 or not self.has_visible_layers()) { return; } else {};
+    if (count <= 0 or not self.has_unpinned_layers()) { return; } else {};
     if (push_sb and not self.in_alt and top == 0 and bottom == self.rows - 1) { return; } else {};
     var base_abs: int = self.layer_base_abs();
     var[mut] st: LayerStore = self.layers_main;
@@ -1408,12 +1639,25 @@ pro (Screen[mut, bor])layers_on_scroll_up(top: int, bottom: int, count: int, pus
         st.entries = next;
         st.recount_and_rehash();
     } else {};
+    var[mut] ml: int = 1;
+    loop (ml < MAX_LAYERS) {
+        var[mut] lm: LayerMeta = st.meta[ml];
+        if (not lm.pin and lm.has_anchor_srow) {
+            var avr: int = lm.anchor_srow - base_abs;
+            if (avr >= top and avr <= bottom) {
+                lm.anchor_srow = lm.anchor_srow - count;
+                st.meta[ml] = lm;
+                st.dirty = true;
+            } else {};
+        } else {};
+        ml = ml + 1;
+    };
     if (self.in_alt) { self.layers_alt = st; } else { self.layers_main = st; };
     return;
 };
 
 pro (Screen[mut, bor])layers_on_scroll_down(top: int, bottom: int, count: int): non = {
-    if (count <= 0 or not self.has_visible_layers()) { return; } else {};
+    if (count <= 0 or not self.has_unpinned_layers()) { return; } else {};
     var base_abs: int = self.layer_base_abs();
     var[mut] st: LayerStore = self.layers_main;
     if (self.in_alt) { st = self.layers_alt; } else {};
@@ -1442,27 +1686,52 @@ pro (Screen[mut, bor])layers_on_scroll_down(top: int, bottom: int, count: int): 
         st.entries = next;
         st.recount_and_rehash();
     } else {};
+    var[mut] ml: int = 1;
+    loop (ml < MAX_LAYERS) {
+        var[mut] lm: LayerMeta = st.meta[ml];
+        if (not lm.pin and lm.has_anchor_srow) {
+            var avr: int = lm.anchor_srow - base_abs;
+            if (avr >= top and avr <= bottom) {
+                lm.anchor_srow = lm.anchor_srow + count;
+                st.meta[ml] = lm;
+                st.dirty = true;
+            } else {};
+        } else {};
+        ml = ml + 1;
+    };
     if (self.in_alt) { self.layers_alt = st; } else { self.layers_main = st; };
     return;
 };
 
 pro (Screen[mut, bor])layers_on_scrollback_drop(dropped: int): non = {
-    if (dropped <= 0 or .len(self.layers_main.entries) == 0) { return; } else {};
+    if (dropped <= 0 or (.len(self.layers_main.entries) == 0 and self.layers_main.chrome_count == 0)) { return; } else {};
     var[mut] st: LayerStore = self.layers_main;
-    var[mut] next: vec[LayerCell] = {};
-    var[mut] i: int = 0;
-    loop (i < .len(st.entries)) {
-        var[mut] e: LayerCell = st.entries[i];
-        if (st.meta[e.layer].pin) {
-            next.push(e);
-        } else {
-            e.row = e.row - dropped;
-            if (e.row >= 0) { next.push(e); } else {};
+    if (.len(st.entries) > 0) {
+        var[mut] next: vec[LayerCell] = {};
+        var[mut] i: int = 0;
+        loop (i < .len(st.entries)) {
+            var[mut] e: LayerCell = st.entries[i];
+            if (st.meta[e.layer].pin) {
+                next.push(e);
+            } else {
+                e.row = e.row - dropped;
+                if (e.row >= 0) { next.push(e); } else {};
+            };
+            i = i + 1;
         };
-        i = i + 1;
+        st.entries = next;
+        st.recount_and_rehash();
+    } else {};
+    var[mut] ml: int = 1;
+    loop (ml < MAX_LAYERS) {
+        var[mut] lm: LayerMeta = st.meta[ml];
+        if (not lm.pin and lm.has_anchor_srow) {
+            lm.anchor_srow = lm.anchor_srow - dropped;
+            st.meta[ml] = lm;
+            st.dirty = true;
+        } else {};
+        ml = ml + 1;
     };
-    st.entries = next;
-    st.recount_and_rehash();
     self.layers_main = st;
     return;
 };
@@ -1530,7 +1799,7 @@ pro (Screen[mut, bor])layers_on_erase_display(mode: int): non = {
 };
 
 pro (Screen[mut, bor])layers_on_erase_line(row: int, c0: int, c1: int): non = {
-    if (not self.has_visible_layers()) { return; } else {};
+    if (not self.has_non_sticky_layers()) { return; } else {};
     var[mut] c: int = c0;
     loop (c <= c1) {
         self.layers_on_overwrite(row, c);
@@ -1576,7 +1845,9 @@ fun[exp] (Screen[bor])resolve_layer_cell_bg(e: LayerCell): int = {
 };
 
 // Fetch visible cells for one specific layer pass using its resolved effective opacity.
-fun[exp] (Screen[bor])visible_layer_cells_for(
+fun (Screen[bor])visible_layer_cells_from(
+    st[bor]: LayerStore,
+    top_abs: int,
     layer: int,
     eff_opacity_pct: int,
     allow_overscan: bol,
@@ -1584,22 +1855,15 @@ fun[exp] (Screen[bor])visible_layer_cells_for(
     bold_color: int,
 ): vec[VisibleLayerCell] = {
     var[mut] out: vec[VisibleLayerCell] = {};
-    if (layer < 1 or layer >= MAX_LAYERS or eff_opacity_pct <= 0) { return out; } else {};
-    var[mut] st: LayerStore = self.layers_main;
-    var[mut] top_abs: int = self.sb_rows - self.view_offset;
-    if (self.in_alt) {
-        st = self.layers_alt;
-        top_abs = 0;
-    } else {};
     if (st.layer_counts[layer] <= 0) { return out; } else {};
-    var m: LayerMeta = st.meta[layer];
+    var m_pin: bol = st.meta[layer].pin;
     var n: int = .len(st.entries);
     var[mut] i: int = 0;
     loop (i < n) {
         var e: LayerCell = st.entries[i];
         if (e.layer == layer) {
             var[mut] vr: int = e.row - top_abs;
-            if (m.pin) { vr = e.row; } else {};
+            if (m_pin) { vr = e.row; } else {};
             var[mut] in_bounds: bol = vr >= 0 and vr < self.rows and e.col >= 0 and e.col < self.cols;
             if (allow_overscan) {
                 in_bounds = vr >= (0 - 256) and vr < self.rows + 512 and e.col >= 0 and e.col < 4096;
@@ -1624,7 +1888,7 @@ fun[exp] (Screen[bor])visible_layer_cells_for(
                         ul_color = e.ul_color,
                         ox = e.ox,
                         oy = e.oy,
-                        pin = m.pin,
+                        pin = m_pin,
                     });
                 } else {};
             } else {};
@@ -1632,6 +1896,21 @@ fun[exp] (Screen[bor])visible_layer_cells_for(
         i = i + 1;
     };
     return out;
+};
+
+fun[exp] (Screen[bor])visible_layer_cells_for(
+    layer: int,
+    eff_opacity_pct: int,
+    allow_overscan: bol,
+    bold_is_bright: bol,
+    bold_color: int,
+): vec[VisibleLayerCell] = {
+    if (layer < 1 or layer >= MAX_LAYERS or eff_opacity_pct <= 0) { return {}; } else {};
+    if (self.in_alt) {
+        return self.visible_layer_cells_from([bor]self.layers_alt, 0, layer, eff_opacity_pct, allow_overscan, bold_is_bright, bold_color);
+    } else {};
+    var top_abs: int = self.sb_rows - self.view_offset;
+    return self.visible_layer_cells_from([bor]self.layers_main, top_abs, layer, eff_opacity_pct, allow_overscan, bold_is_bright, bold_color);
 };
 
 fun[exp] (Screen[bor])visible_layer_cells(bold_is_bright: bol, bold_color: int): vec[VisibleLayerCell] = {

@@ -66,18 +66,91 @@ pro apply_clip_scissor(g[bor]: GpuRenderer, has_clip: bol, cx: int, cy: int, cw:
     return true;
 };
 
-pro[exp] draw_layer_cells_ex(
+pro draw_bound_layer_vao(
+    g[mut, bor]: GpuRenderer,
+    vao: u32,
+    count: int,
+    params: LayerDrawParams,
+    blink_on: bol,
+): non = {
+    if (not g.ok or count <= 0 or vao == 0) { return; } else {};
+    gl::glEnable(GL_BLEND);
+    set_layer_blend_func(params.blend);
+    gl::glUseProgram(g.cell_prog);
+
+    var extra_w: int = .max(0, g.width - (g.cols * g.cell_w));
+    var extra_h: int = .max(0, g.height - (g.rows * g.cell_h));
+    var[mut] pad_x: int = g.pad;
+    var[mut] pad_y: int = g.pad;
+    if (g.ext.pad_origin_override) {
+        pad_x = g.ext.pad_left;
+        pad_y = g.ext.pad_top;
+    } else {
+        if (g.pad_balance != 0) {
+            pad_x = extra_w / 2;
+            pad_y = extra_h / 2;
+        } else {};
+    };
+
+    gl::glUniform2f(g.u_fb_size, i_to_f32(g.width), i_to_f32(g.height));
+    gl::glUniform2f(g.u_cell_size, i_to_f32(g.cell_w), i_to_f32(g.cell_h));
+    gl::glUniform2f(g.u_pad_origin, i_to_f32(pad_x), i_to_f32(pad_y));
+    gl::glUniform2f(g.u_grid_size, i_to_f32(g.cols), i_to_f32(g.rows));
+    var min_cr: f32 = to_f32(.int_to_flt(g.min_contrast_x10) / 10.0);
+    var faint: f32 = to_f32(.int_to_flt(g.faint_pct) / 100.0);
+    var gamma_exp: f32 = to_f32(100.0 / .int_to_flt(g.gamma_x100));
+    gl::glUniform4f(g.u_render_opts, min_cr, faint, gamma_exp, to_f32(0.0));
+    gl::glUniform1i(g.u_atlas_tex, 0);
+    gl::glUniform1i(g.u_color_atlas_tex, 1);
+    gl::glUniform1i(g.u_pass, to_i32(3));
+    var[mut] blink_vis: f32 = to_f32(0.0);
+    if (blink_on) { blink_vis = to_f32(1.0); } else {};
+    gl::glUniform4f(g.u_cursor, to_f32(0.0 - 1.0), to_f32(0.0 - 1.0), to_f32(0.0), blink_vis);
+    gl::glUniform1f(g.u_flip_y, effective_flip_y(g));
+
+    if (g.ext.u_layer_xform >= 0) {
+        gl::glUniform4f(g.ext.u_layer_xform, to_f32(params.tx_px), to_f32(params.ty_px), to_f32(params.sx), to_f32(params.sy));
+    } else {};
+    if (g.ext.u_layer_clip >= 0) {
+        if (params.has_clip) {
+            gl::glUniform4f(g.ext.u_layer_clip, i_to_f32(params.clip_x), i_to_f32(params.clip_y), i_to_f32(params.clip_w), i_to_f32(params.clip_h));
+        } else {
+            gl::glUniform4f(g.ext.u_layer_clip, to_f32(0.0), to_f32(0.0), to_f32(0.0), to_f32(0.0));
+        };
+    } else {};
+    if (g.ext.u_layer_radius >= 0) {
+        gl::glUniform1f(g.ext.u_layer_radius, i_to_f32(params.radius_px));
+    } else {};
+
+    var[mut] eff_scroll: flt = g.ext.scroll_px_y;
+    if (params.pinned) { eff_scroll = 0.0; } else {};
+    if (g.ext.u_scroll_px >= 0) {
+        gl::glUniform1f(g.ext.u_scroll_px, to_f32(eff_scroll));
+    } else {};
+
+    gl::glActiveTexture(GL_TEXTURE0);
+    gl::glBindTexture(GL_TEXTURE_2D, g.atlas_tex);
+    gl::glActiveTexture(GL_TEXTURE1);
+    gl::glBindTexture(GL_TEXTURE_2D, g.color_atlas_tex);
+    gl::glActiveTexture(GL_TEXTURE0);
+
+    var sc_clip: bol = (not params.pinned) and (eff_scroll > 0.01 or eff_scroll < (0.0 - 0.01));
+    var used_sc: bol = apply_clip_scissor([bor]g, params.has_clip, params.clip_x, params.clip_y, params.clip_w, params.clip_h, sc_clip, pad_y);
+    gl::glBindVertexArray(vao);
+    gl::glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, to_i32(count));
+    if (used_sc) { gl::glDisable(GL_SCISSOR_TEST); } else {};
+    gl::glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    gl::glDisable(GL_BLEND);
+    return;
+};
+
+pro pack_layer_cells_staging(
     g[mut, bor]: GpuRenderer,
     f[mut, bor]: font::FontFace,
     items[bor]: vec[int],
     cluster_tail[bor]: vec[int],
     count: int,
-    params: LayerDrawParams,
-    blink_on: bol,
-): non = {
-    if (not g.ok or count <= 0 or g.ext.layer_vao == 0 or g.ext.layer_vbo == 0) { return; } else {};
-    if (.len(items) < count * 10) { return; } else {};
-
+): vec[u8] = {
     var[mut] staging: vec[u8] = {};
     var ct_len: int = .len(cluster_tail);
     var[mut] i: int = 0;
@@ -143,7 +216,113 @@ pro[exp] draw_layer_cells_ex(
         push_le32([mut, bor]staging, ox_oy);
         i = i + 1;
     };
+    return staging;
+};
 
+pro[exp] try_draw_cached_layer_cells(
+    g[mut, bor]: GpuRenderer,
+    layer: int,
+    layer_gen: int,
+    pal_gen: int,
+    opacity: int,
+    row_off: int,
+    bold_key: int,
+    params: LayerDrawParams,
+    blink_on: bol,
+): bol = {
+    if (not g.ok or layer < 1 or layer >= .len(g.ext.lopt.caches)) { return false; } else {};
+    var c: LayerCellCache = g.ext.lopt.caches[layer];
+    if (c.layer_gen != layer_gen or c.pal_gen != pal_gen or c.opacity != opacity
+        or c.atlas_gen != g.atlas_gen or c.row_off != row_off or c.bold_key != bold_key) {
+        return false;
+    } else {};
+    if (c.count > 0 and c.vao != 0) {
+        draw_bound_layer_vao(g, c.vao, c.count, params, blink_on);
+    } else {};
+    return true;
+};
+
+pro[exp] upload_and_draw_cached_layer_cells(
+    g[mut, bor]: GpuRenderer,
+    f[mut, bor]: font::FontFace,
+    layer: int,
+    layer_gen: int,
+    pal_gen: int,
+    opacity: int,
+    row_off: int,
+    bold_key: int,
+    items[bor]: vec[int],
+    cluster_tail[bor]: vec[int],
+    count: int,
+    params: LayerDrawParams,
+    blink_on: bol,
+): non = {
+    if (not g.ok or layer < 1 or layer >= .len(g.ext.lopt.caches)) {
+        if (count > 0) { draw_layer_cells_ex(g, f, items, cluster_tail, count, params, blink_on); } else {};
+        return;
+    } else {};
+    var[mut] c: LayerCellCache = g.ext.lopt.caches[layer];
+    if (count <= 0) {
+        c.count = 0;
+        c.layer_gen = layer_gen;
+        c.pal_gen = pal_gen;
+        c.opacity = opacity;
+        c.atlas_gen = g.atlas_gen;
+        c.row_off = row_off;
+        c.bold_key = bold_key;
+        g.ext.lopt.caches[layer] = c;
+        return;
+    } else {};
+    if (.len(items) < count * 10) { return; } else {};
+    var staging: vec[u8] = pack_layer_cells_staging(g, f, items, cluster_tail, count);
+    if (c.vao == 0 or c.vbo == 0) {
+        c.vao = gen_one_vao();
+        gl::glBindVertexArray(c.vao);
+        c.vbo = gen_one_buf();
+        gl::glBindBuffer(GL_ARRAY_BUFFER, c.vbo);
+        gl::glEnableVertexAttribArray(0);
+        gl::glVertexAttribIPointer(0, 4, GL_UNSIGNED_INT, 32, 0);
+        gl::glVertexAttribDivisor(0, 1);
+        gl::glEnableVertexAttribArray(1);
+        gl::glVertexAttribIPointer(1, 4, GL_UNSIGNED_INT, 32, 16);
+        gl::glVertexAttribDivisor(1, 1);
+        c.vbo_cap = 0;
+    } else {};
+    var byte_len: int = count * 32;
+    gl::glBindBuffer(GL_ARRAY_BUFFER, c.vbo);
+    if (count > c.vbo_cap) {
+        var[mut] next_cap: int = .max(64, c.vbo_cap * 2);
+        loop (next_cap < count) { next_cap = next_cap * 2; };
+        c.vbo_cap = next_cap;
+        var empty_b: vec[u8] = zero_bytes(next_cap * 32);
+        gl::glBufferData(GL_ARRAY_BUFFER, next_cap * 32, [bor]empty_b, GL_DYNAMIC_DRAW);
+    } else {};
+    gl::glBufferSubData(GL_ARRAY_BUFFER, 0, byte_len, [bor]staging);
+    c.count = count;
+    c.layer_gen = layer_gen;
+    c.pal_gen = pal_gen;
+    c.opacity = opacity;
+    c.atlas_gen = g.atlas_gen;
+    c.row_off = row_off;
+    c.bold_key = bold_key;
+    g.ext.lopt.caches[layer] = c;
+    draw_bound_layer_vao(g, c.vao, count, params, blink_on);
+    return;
+};
+
+pro[exp] draw_layer_cells_ex(
+    g[mut, bor]: GpuRenderer,
+    f[mut, bor]: font::FontFace,
+    items[bor]: vec[int],
+    cluster_tail[bor]: vec[int],
+    count: int,
+    params: LayerDrawParams,
+    blink_on: bol,
+): non = {
+    if (not g.ok or count <= 0 or g.ext.layer_vao == 0 or g.ext.layer_vbo == 0) { return; } else {};
+    if (.len(items) < count * 10) { return; } else {};
+
+    var staging: vec[u8] = pack_layer_cells_staging(g, f, items, cluster_tail, count);
     var byte_len: int = count * 32;
     gl::glBindBuffer(GL_ARRAY_BUFFER, g.ext.layer_vbo);
     if (count > g.ext.layer_vbo_cap) {
@@ -154,74 +333,8 @@ pro[exp] draw_layer_cells_ex(
         gl::glBufferData(GL_ARRAY_BUFFER, next_cap * 32, [bor]empty_b, GL_DYNAMIC_DRAW);
     } else {};
     gl::glBufferSubData(GL_ARRAY_BUFFER, 0, byte_len, [bor]staging);
-
-    gl::glEnable(GL_BLEND);
-    set_layer_blend_func(params.blend);
-    gl::glUseProgram(g.cell_prog);
-
-    var extra_w: int = .max(0, g.width - (g.cols * g.cell_w));
-    var extra_h: int = .max(0, g.height - (g.rows * g.cell_h));
-    var[mut] pad_x: int = g.pad;
-    var[mut] pad_y: int = g.pad;
-    if (g.ext.pad_origin_override) {
-        pad_x = g.ext.pad_left;
-        pad_y = g.ext.pad_top;
-    } else {
-        if (g.pad_balance != 0) {
-            pad_x = extra_w / 2;
-            pad_y = extra_h / 2;
-        } else {};
-    };
-
-    gl::glUniform2f(g.u_fb_size, i_to_f32(g.width), i_to_f32(g.height));
-    gl::glUniform2f(g.u_cell_size, i_to_f32(g.cell_w), i_to_f32(g.cell_h));
-    gl::glUniform2f(g.u_pad_origin, i_to_f32(pad_x), i_to_f32(pad_y));
-    gl::glUniform2f(g.u_grid_size, i_to_f32(g.cols), i_to_f32(g.rows));
-    var min_cr: f32 = to_f32(.int_to_flt(g.min_contrast_x10) / 10.0);
-    var faint: f32 = to_f32(.int_to_flt(g.faint_pct) / 100.0);
-    var gamma_exp: f32 = to_f32(100.0 / .int_to_flt(g.gamma_x100));
-    gl::glUniform4f(g.u_render_opts, min_cr, faint, gamma_exp, to_f32(0.0));
-    gl::glUniform1i(g.u_atlas_tex, 0);
-    gl::glUniform1i(g.u_color_atlas_tex, 1);
-    gl::glUniform1i(g.u_pass, to_i32(3));
-    var[mut] blink_vis: f32 = to_f32(0.0);
-    if (blink_on) { blink_vis = to_f32(1.0); } else {};
-    gl::glUniform4f(g.u_cursor, to_f32(0.0 - 1.0), to_f32(0.0 - 1.0), to_f32(0.0), blink_vis);
-    gl::glUniform1f(g.u_flip_y, effective_flip_y(g));
-
-    if (g.ext.u_layer_xform >= 0) {
-        gl::glUniform4f(g.ext.u_layer_xform, to_f32(params.tx_px), to_f32(params.ty_px), to_f32(params.sx), to_f32(params.sy));
-    } else {};
-    if (g.ext.u_layer_clip >= 0) {
-        if (params.has_clip) {
-            gl::glUniform4f(g.ext.u_layer_clip, i_to_f32(params.clip_x), i_to_f32(params.clip_y), i_to_f32(params.clip_w), i_to_f32(params.clip_h));
-        } else {
-            gl::glUniform4f(g.ext.u_layer_clip, to_f32(0.0), to_f32(0.0), to_f32(0.0), to_f32(0.0));
-        };
-    } else {};
-    if (g.ext.u_layer_radius >= 0) {
-        gl::glUniform1f(g.ext.u_layer_radius, i_to_f32(params.radius_px));
-    } else {};
-
-    var[mut] eff_scroll: flt = g.ext.scroll_px_y;
-    if (params.pinned) { eff_scroll = 0.0; } else {};
-    if (g.ext.u_scroll_px >= 0) {
-        gl::glUniform1f(g.ext.u_scroll_px, to_f32(eff_scroll));
-    } else {};
-
-    gl::glActiveTexture(GL_TEXTURE0);
-    gl::glBindTexture(GL_TEXTURE_2D, g.atlas_tex);
-    gl::glActiveTexture(GL_TEXTURE1);
-    gl::glBindTexture(GL_TEXTURE_2D, g.color_atlas_tex);
-    gl::glActiveTexture(GL_TEXTURE0);
-
-    var sc_clip: bol = (not params.pinned) and (eff_scroll > 0.01 or eff_scroll < (0.0 - 0.01));
-    var used_sc: bol = apply_clip_scissor([bor]g, params.has_clip, params.clip_x, params.clip_y, params.clip_w, params.clip_h, sc_clip, pad_y);
-    gl::glBindVertexArray(g.ext.layer_vao);
-    gl::glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, to_i32(count));
-    if (used_sc) { gl::glDisable(GL_SCISSOR_TEST); } else {};
-    gl::glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-    gl::glDisable(GL_BLEND);
+    var lvao: u32 = g.ext.layer_vao;
+    draw_bound_layer_vao(g, lvao, count, params, blink_on);
     return;
 };
 
@@ -342,7 +455,310 @@ pro[exp] draw_border_cells(
     return;
 };
 
-// Blit active framebuffer region into lazy scratch FBO and draw 13-tap frosted backdrop blur.
+// Blit active framebuffer region into half/quarter FBOs and run Dual-Kawase blur.
+pro ensure_blur_fbos(g[mut, bor]: GpuRenderer): bol = {
+    var hw: int = .max(2, (g.width + 1) / 2);
+    var hh: int = .max(2, (g.height + 1) / 2);
+    if (g.ext.blur_fbo == 0 or g.ext.blur_tex == 0 or g.ext.blur_w != hw or g.ext.blur_h != hh) {
+        if (g.ext.blur_fbo != 0) { del_one_fbo(g.ext.blur_fbo); g.ext.blur_fbo = 0; } else {};
+        if (g.ext.blur_tex != 0) { del_one_tex(g.ext.blur_tex); g.ext.blur_tex = 0; } else {};
+        var btex: u32 = gen_one_tex();
+        set_tex_clamp(btex, GL_LINEAR);
+        var z_empty: vec[u8] = {};
+        gl::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, to_i32(hw), to_i32(hh), 0, GL_RGBA, GL_UNSIGNED_BYTE, [bor]z_empty);
+        var bfbo: u32 = gen_one_fbo();
+        gl::glBindFramebuffer(GL_FRAMEBUFFER, bfbo);
+        gl::glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, btex, 0);
+        g.ext.blur_fbo = bfbo;
+        g.ext.blur_tex = btex;
+        g.ext.blur_w = hw;
+        g.ext.blur_h = hh;
+        g.ext.lopt.z0_valid = false;
+    } else {};
+    var qw: int = .max(2, (g.width + 3) / 4);
+    var qh: int = .max(2, (g.height + 3) / 4);
+    if (g.ext.blur_half_fbo == 0 or g.ext.blur_half_tex == 0 or g.ext.blur_half_w != qw or g.ext.blur_half_h != qh) {
+        if (g.ext.blur_half_fbo != 0) { del_one_fbo(g.ext.blur_half_fbo); g.ext.blur_half_fbo = 0; } else {};
+        if (g.ext.blur_half_tex != 0) { del_one_tex(g.ext.blur_half_tex); g.ext.blur_half_tex = 0; } else {};
+        var htex: u32 = gen_one_tex();
+        set_tex_clamp(htex, GL_LINEAR);
+        var z_empty2: vec[u8] = {};
+        gl::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, to_i32(qw), to_i32(qh), 0, GL_RGBA, GL_UNSIGNED_BYTE, [bor]z_empty2);
+        var hfbo: u32 = gen_one_fbo();
+        gl::glBindFramebuffer(GL_FRAMEBUFFER, hfbo);
+        gl::glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, htex, 0);
+        g.ext.blur_half_fbo = hfbo;
+        g.ext.blur_half_tex = htex;
+        g.ext.blur_half_w = qw;
+        g.ext.blur_half_h = qh;
+    } else {};
+    if (g.ext.lopt.z0_fbo == 0 or g.ext.lopt.z0_tex == 0 or g.ext.lopt.z0_w != qw or g.ext.lopt.z0_h != qh) {
+        if (g.ext.lopt.z0_fbo != 0) { del_one_fbo(g.ext.lopt.z0_fbo); g.ext.lopt.z0_fbo = 0; } else {};
+        if (g.ext.lopt.z0_tex != 0) { del_one_tex(g.ext.lopt.z0_tex); g.ext.lopt.z0_tex = 0; } else {};
+        var ztex: u32 = gen_one_tex();
+        set_tex_clamp(ztex, GL_LINEAR);
+        var z_empty3: vec[u8] = {};
+        gl::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, to_i32(qw), to_i32(qh), 0, GL_RGBA, GL_UNSIGNED_BYTE, [bor]z_empty3);
+        var zfbo: u32 = gen_one_fbo();
+        gl::glBindFramebuffer(GL_FRAMEBUFFER, zfbo);
+        gl::glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ztex, 0);
+        g.ext.lopt.z0_fbo = zfbo;
+        g.ext.lopt.z0_tex = ztex;
+        g.ext.lopt.z0_w = qw;
+        g.ext.lopt.z0_h = qh;
+        g.ext.lopt.z0_valid = false;
+    } else {};
+    return g.ext.blur_fbo != 0 and g.ext.blur_half_fbo != 0 and g.ext.lopt.z0_fbo != 0;
+};
+
+pro blur_region_into_target(
+    g[mut, bor]: GpuRenderer,
+    slot: int,
+    dst_fbo: u32,
+    dst_w: int,
+    dst_h: int,
+    x0: int,
+    y0: int,
+    bw: int,
+    bh: int,
+    blur_px: int,
+): vec[flt] = {
+    var[mut] src_fbo: u32 = slot_fbo(g, slot);
+    var flip_y_scene: bol = .len(g.shaders) > 0 and g.fbo_scene != 0;
+    if (flip_y_scene) { src_fbo = g.fbo_scene; } else {};
+
+    var sub_hw: int = .max(2, .min(g.ext.blur_w, (bw + 1) / 2));
+    var sub_hh: int = .max(2, .min(g.ext.blur_h, (bh + 1) / 2));
+    gl::glBindFramebuffer(GL_READ_FRAMEBUFFER, src_fbo);
+    gl::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g.ext.blur_fbo);
+    var gl_lin_u32: u32 = to_u32(.widen(GL_LINEAR));
+    if (flip_y_scene) {
+        gl::glBlitFramebuffer(
+            to_i32(x0), to_i32(g.height - y0), to_i32(x0 + bw), to_i32(g.height - (y0 + bh)),
+            0, 0, to_i32(sub_hw), to_i32(sub_hh), GL_COLOR_BUFFER_BIT, gl_lin_u32,
+        );
+    } else {
+        gl::glBlitFramebuffer(
+            to_i32(x0), to_i32(y0), to_i32(x0 + bw), to_i32(y0 + bh),
+            0, 0, to_i32(sub_hw), to_i32(sub_hh), GL_COLOR_BUFFER_BIT, gl_lin_u32,
+        );
+    };
+
+    var sub_qw: int = .max(2, .min(dst_w, (bw + 3) / 4));
+    var sub_qh: int = .max(2, .min(dst_h, (bh + 3) / 4));
+    var u_half_x: f32 = to_f32(.int_to_flt(sub_hw) / .int_to_flt(.max(1, g.ext.blur_w)));
+    var u_half_y: f32 = to_f32(.int_to_flt(sub_hh) / .int_to_flt(.max(1, g.ext.blur_h)));
+    var[mut] off_dn_f: flt = .int_to_flt(blur_px) * 0.16;
+    if (off_dn_f < 0.5) { off_dn_f = 0.5; } else {};
+    var off_dn: f32 = to_f32(off_dn_f);
+    gl::glBindFramebuffer(GL_FRAMEBUFFER, dst_fbo);
+    gl::glViewport(0, 0, to_i32(sub_qw), to_i32(sub_qh));
+    gl::glDisable(GL_BLEND);
+    gl::glUseProgram(g.ext.blur_down_prog);
+    gl::glUniform1i(g.ext.u_bdn_tex, 0);
+    gl::glUniform2f(g.ext.u_bdn_texel, to_f32(1.0 / .int_to_flt(.max(1, g.ext.blur_w))), to_f32(1.0 / .int_to_flt(.max(1, g.ext.blur_h))));
+    gl::glUniform2f(g.ext.u_bdn_uv, u_half_x, u_half_y);
+    gl::glUniform1f(g.ext.u_bdn_off, off_dn);
+    gl::glActiveTexture(GL_TEXTURE0);
+    gl::glBindTexture(GL_TEXTURE_2D, g.ext.blur_tex);
+    gl::glBindVertexArray(g.img_vao);
+    gl::glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+    gl::glBindFramebuffer(GL_FRAMEBUFFER, src_fbo);
+    gl::glViewport(0, 0, to_i32(g.width), to_i32(g.height));
+    return {
+        .int_to_flt(sub_qw) / .int_to_flt(.max(1, dst_w)),
+        .int_to_flt(sub_qh) / .int_to_flt(.max(1, dst_h)),
+    };
+};
+
+pro draw_blur_tex_subrect(
+    g[mut, bor]: GpuRenderer,
+    tex: u32,
+    sx0: int,
+    sy0: int,
+    sw: int,
+    sh: int,
+    sux: flt,
+    suy: flt,
+    px_x: int,
+    px_y: int,
+    px_w: int,
+    px_h: int,
+    blur_px: int,
+    radius_px: int,
+    opacity_pct: int,
+): bol = {
+    if (not g.ok or tex == 0 or blur_px <= 0 or opacity_pct <= 0) { return false; } else {};
+    var x0: int = .max(0, px_x);
+    var y0: int = .max(0, px_y);
+    var x1: int = .min(g.width, px_x + px_w);
+    var y1: int = .min(g.height, px_y + px_h);
+    var bw: int = x1 - x0;
+    var bh: int = y1 - y0;
+    if (bw < 2 or bh < 2) { return true; } else {};
+    if (x0 < sx0 or y0 < sy0 or x1 > sx0 + sw or y1 > sy0 + sh or sw < 1 or sh < 1) { return false; } else {};
+
+    var sw_f: flt = .int_to_flt(sw);
+    var sh_f: flt = .int_to_flt(sh);
+    var off_x: f32 = to_f32((.int_to_flt(x0 - sx0) / sw_f) * sux);
+    var off_y: f32 = to_f32((.int_to_flt(y0 - sy0) / sh_f) * suy);
+    var span_x: f32 = to_f32((.int_to_flt(bw) / sw_f) * sux);
+    var span_y: f32 = to_f32((.int_to_flt(bh) / sh_f) * suy);
+
+    gl::glEnable(GL_BLEND);
+    gl::glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    gl::glUseProgram(g.ext.blur_prog);
+    gl::glUniform4f(g.ext.u_blur_bounds, i_to_f32(x0), i_to_f32(y0), i_to_f32(bw), i_to_f32(bh));
+    gl::glUniform2f(g.ext.u_blur_fb, i_to_f32(g.width), i_to_f32(g.height));
+    gl::glUniform1f(g.ext.u_blur_flip, effective_flip_y(g));
+    gl::glUniform2f(g.ext.u_blur_uv, span_x, span_y);
+    gl::glUniform2f(g.ext.u_blur_uv_off, off_x, off_y);
+    gl::glUniform4f(
+        g.ext.u_blur_params,
+        i_to_f32(blur_px), i_to_f32(radius_px),
+        to_f32(.int_to_flt(clamp_i(opacity_pct, 0, 100)) / 100.0), to_f32(0.0),
+    );
+    gl::glUniform1i(g.ext.u_blur_tex, 0);
+    gl::glActiveTexture(GL_TEXTURE0);
+    gl::glBindTexture(GL_TEXTURE_2D, tex);
+    gl::glBindVertexArray(g.img_vao);
+    gl::glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    gl::glDisable(GL_BLEND);
+    return true;
+};
+
+pro[exp] prepare_z0_backdrop_blur_cached(
+    g[mut, bor]: GpuRenderer,
+    slot: int,
+    z0_gen: int,
+    px_x: int,
+    px_y: int,
+    px_w: int,
+    px_h: int,
+    blur_px: int,
+): bol = {
+    if (not g.ok or blur_px <= 0) { return false; } else {};
+    if (not ensure_blur_prog(g) or not ensure_blur_fbos(g)) { return false; } else {};
+    var x0: int = .max(0, px_x);
+    var y0: int = .max(0, px_y);
+    var x1: int = .min(g.width, px_x + px_w);
+    var y1: int = .min(g.height, px_y + px_h);
+    var bw: int = x1 - x0;
+    var bh: int = y1 - y0;
+    if (bw < 2 or bh < 2) { return false; } else {};
+    if (g.ext.lopt.z0_valid and g.ext.lopt.z0_gen == z0_gen
+        and g.ext.lopt.z0_x == x0 and g.ext.lopt.z0_y == y0
+        and g.ext.lopt.z0_bw == bw and g.ext.lopt.z0_bh == bh
+        and g.ext.lopt.z0_px == blur_px) {
+        return true;
+    } else {};
+    var zfbo: u32 = g.ext.lopt.z0_fbo;
+    var zw: int = g.ext.lopt.z0_w;
+    var zh: int = g.ext.lopt.z0_h;
+    var uxy: vec[flt] = blur_region_into_target(g, slot, zfbo, zw, zh, x0, y0, bw, bh, blur_px);
+    g.ext.lopt.z0_valid = true;
+    g.ext.lopt.z0_gen = z0_gen;
+    g.ext.lopt.z0_x = x0;
+    g.ext.lopt.z0_y = y0;
+    g.ext.lopt.z0_bw = bw;
+    g.ext.lopt.z0_bh = bh;
+    g.ext.lopt.z0_px = blur_px;
+    g.ext.lopt.z0_ux = uxy[0];
+    g.ext.lopt.z0_uy = uxy[1];
+    return true;
+};
+
+pro[exp] draw_z0_cached_backdrop_blur(
+    g[mut, bor]: GpuRenderer,
+    px_x: int,
+    px_y: int,
+    px_w: int,
+    px_h: int,
+    blur_px: int,
+    radius_px: int,
+    opacity_pct: int,
+): bol = {
+    if (not g.ext.lopt.z0_valid) { return false; } else {};
+    var ztex: u32 = g.ext.lopt.z0_tex;
+    var zx: int = g.ext.lopt.z0_x;
+    var zy: int = g.ext.lopt.z0_y;
+    var zbw: int = g.ext.lopt.z0_bw;
+    var zbh: int = g.ext.lopt.z0_bh;
+    var zux: flt = g.ext.lopt.z0_ux;
+    var zuy: flt = g.ext.lopt.z0_uy;
+    return draw_blur_tex_subrect(
+        g, ztex,
+        zx, zy, zbw, zbh,
+        zux, zuy,
+        px_x, px_y, px_w, px_h, blur_px, radius_px, opacity_pct,
+    );
+};
+
+pro[exp] prepare_backdrop_blur_region(
+    g[mut, bor]: GpuRenderer,
+    slot: int,
+    px_x: int,
+    px_y: int,
+    px_w: int,
+    px_h: int,
+    blur_px: int,
+): bol = {
+    g.ext.blur_snap_active = false;
+    if (not g.ok or blur_px <= 0) { return false; } else {};
+    if (not ensure_blur_prog(g) or not ensure_blur_fbos(g)) { return false; } else {};
+    var x0: int = .max(0, px_x);
+    var y0: int = .max(0, px_y);
+    var x1: int = .min(g.width, px_x + px_w);
+    var y1: int = .min(g.height, px_y + px_h);
+    var bw: int = x1 - x0;
+    var bh: int = y1 - y0;
+    if (bw < 2 or bh < 2) { return false; } else {};
+    var hfbo: u32 = g.ext.blur_half_fbo;
+    var hw: int = g.ext.blur_half_w;
+    var hh: int = g.ext.blur_half_h;
+    var uxy: vec[flt] = blur_region_into_target(g, slot, hfbo, hw, hh, x0, y0, bw, bh, blur_px);
+    g.ext.blur_snap_active = true;
+    g.ext.blur_snap_x = x0;
+    g.ext.blur_snap_y = y0;
+    g.ext.blur_snap_w = bw;
+    g.ext.blur_snap_h = bh;
+    g.ext.blur_snap_ux = uxy[0];
+    g.ext.blur_snap_uy = uxy[1];
+    return true;
+};
+
+pro[exp] end_backdrop_blur_batch(g[mut, bor]: GpuRenderer): non = {
+    g.ext.blur_snap_active = false;
+    return;
+};
+
+pro[exp] draw_prepared_backdrop_blur(
+    g[mut, bor]: GpuRenderer,
+    px_x: int,
+    px_y: int,
+    px_w: int,
+    px_h: int,
+    blur_px: int,
+    radius_px: int,
+    opacity_pct: int,
+): bol = {
+    if (not g.ext.blur_snap_active) { return false; } else {};
+    var htex: u32 = g.ext.blur_half_tex;
+    var sx: int = g.ext.blur_snap_x;
+    var sy: int = g.ext.blur_snap_y;
+    var sw: int = g.ext.blur_snap_w;
+    var sh: int = g.ext.blur_snap_h;
+    var sux: flt = g.ext.blur_snap_ux;
+    var suy: flt = g.ext.blur_snap_uy;
+    return draw_blur_tex_subrect(
+        g, htex,
+        sx, sy, sw, sh,
+        sux, suy,
+        px_x, px_y, px_w, px_h, blur_px, radius_px, opacity_pct,
+    );
+};
+
 pro[exp] draw_layer_backdrop_blur(
     g[mut, bor]: GpuRenderer,
     slot: int,
@@ -354,69 +770,9 @@ pro[exp] draw_layer_backdrop_blur(
     radius_px: int,
     opacity_pct: int,
 ): non = {
-    if (not g.ok or blur_px <= 0 or opacity_pct <= 0) { return; } else {};
-    if (not ensure_blur_prog(g)) { return; } else {};
-    var x0: int = .max(0, px_x);
-    var y0: int = .max(0, px_y);
-    var x1: int = .min(g.width, px_x + px_w);
-    var y1: int = .min(g.height, px_y + px_h);
-    var bw: int = x1 - x0;
-    var bh: int = y1 - y0;
-    if (bw < 2 or bh < 2) { return; } else {};
-
-    if (g.ext.blur_fbo == 0 or g.ext.blur_tex == 0 or g.ext.blur_w != bw or g.ext.blur_h != bh) {
-        if (g.ext.blur_fbo != 0) { del_one_fbo(g.ext.blur_fbo); g.ext.blur_fbo = 0; } else {};
-        if (g.ext.blur_tex != 0) { del_one_tex(g.ext.blur_tex); g.ext.blur_tex = 0; } else {};
-        var btex: u32 = gen_one_tex();
-        set_tex_clamp(btex, GL_LINEAR);
-        var z_empty: vec[u8] = {};
-        gl::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, to_i32(bw), to_i32(bh), 0, GL_RGBA, GL_UNSIGNED_BYTE, [bor]z_empty);
-        var bfbo: u32 = gen_one_fbo();
-        gl::glBindFramebuffer(GL_FRAMEBUFFER, bfbo);
-        gl::glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, btex, 0);
-        g.ext.blur_fbo = bfbo;
-        g.ext.blur_tex = btex;
-        g.ext.blur_w = bw;
-        g.ext.blur_h = bh;
-    } else {};
-
-    var[mut] src_fbo: u32 = slot_fbo(g, slot);
-    var flip_y_scene: bol = .len(g.shaders) > 0 and g.fbo_scene != 0;
-    if (flip_y_scene) { src_fbo = g.fbo_scene; } else {};
-
-    gl::glBindFramebuffer(GL_READ_FRAMEBUFFER, src_fbo);
-    gl::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g.ext.blur_fbo);
-    var gl_lin_u32: u32 = to_u32(.widen(GL_LINEAR));
-    if (flip_y_scene) {
-        gl::glBlitFramebuffer(
-            to_i32(x0), to_i32(g.height - y0), to_i32(x1), to_i32(g.height - y1),
-            0, 0, to_i32(bw), to_i32(bh), GL_COLOR_BUFFER_BIT, gl_lin_u32,
-        );
-    } else {
-        gl::glBlitFramebuffer(
-            to_i32(x0), to_i32(y0), to_i32(x1), to_i32(y1),
-            0, 0, to_i32(bw), to_i32(bh), GL_COLOR_BUFFER_BIT, gl_lin_u32,
-        );
-    };
-    gl::glBindFramebuffer(GL_FRAMEBUFFER, src_fbo);
-
-    gl::glEnable(GL_BLEND);
-    gl::glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-    gl::glUseProgram(g.ext.blur_prog);
-    gl::glUniform4f(g.ext.u_blur_bounds, i_to_f32(x0), i_to_f32(y0), i_to_f32(bw), i_to_f32(bh));
-    gl::glUniform2f(g.ext.u_blur_fb, i_to_f32(g.width), i_to_f32(g.height));
-    gl::glUniform1f(g.ext.u_blur_flip, effective_flip_y(g));
-    gl::glUniform4f(
-        g.ext.u_blur_params,
-        i_to_f32(blur_px), i_to_f32(radius_px),
-        to_f32(.int_to_flt(clamp_i(opacity_pct, 0, 100)) / 100.0), to_f32(0.0),
-    );
-    gl::glUniform1i(g.ext.u_blur_tex, 0);
-    gl::glActiveTexture(GL_TEXTURE0);
-    gl::glBindTexture(GL_TEXTURE_2D, g.ext.blur_tex);
-    gl::glBindVertexArray(g.img_vao);
-    gl::glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    gl::glDisable(GL_BLEND);
+    if (not prepare_backdrop_blur_region(g, slot, px_x, px_y, px_w, px_h, blur_px)) { return; } else {};
+    var ok: bol = draw_prepared_backdrop_blur(g, px_x, px_y, px_w, px_h, blur_px, radius_px, opacity_pct);
+    g.ext.blur_snap_active = false;
     return;
 };
 
@@ -581,6 +937,8 @@ pro[exp] draw_panel_chrome_blend(
     px_w: int,
     px_h: int,
     fill_rgb: int,
+    fill2_rgb: int,
+    panel_grad: int,
     fill_a_u8: int,
     border_rgb: int,
     border_a_u8: int,
@@ -605,10 +963,12 @@ pro[exp] draw_panel_chrome_blend(
     } else {};
     var has_border: bol = border_a_u8 > 0 and border_w > 0;
     if (fill_a_u8 <= 0 and not has_border) { return; } else {};
+    var[mut] f2_a: int = 0;
+    if (panel_grad != 0) { f2_a = fill_a_u8; } else {};
     if (blend == 0) {
         draw_vector_shape(
             g, 1, px_x, px_y, px_w, px_h,
-            fill_rgb, fill_a_u8, 0, 0, 0,
+            fill_rgb, fill_a_u8, fill2_rgb, f2_a, panel_grad,
             border_rgb, border_a_u8, border_w, radius,
             0, 0, 0, 0, 0,
             100, 0, pinned,
@@ -630,10 +990,10 @@ pro[exp] draw_panel_chrome_blend(
         gl::glUniform2f(g.ext.u_vec_fb, i_to_f32(g.width), i_to_f32(g.height));
         gl::glUniform1f(g.ext.u_vec_flip, effective_flip_y(g));
         gl::glUniform4f(g.ext.u_vec_fill, rgb_ch_f32(fill_rgb, 16), rgb_ch_f32(fill_rgb, 8), rgb_ch_f32(fill_rgb, 0), to_f32(.int_to_flt(clamp_i(fill_a_u8, 0, 255)) / 255.0));
-        gl::glUniform4f(g.ext.u_vec_fill2, to_f32(0.0), to_f32(0.0), to_f32(0.0), to_f32(0.0));
+        gl::glUniform4f(g.ext.u_vec_fill2, rgb_ch_f32(fill2_rgb, 16), rgb_ch_f32(fill2_rgb, 8), rgb_ch_f32(fill2_rgb, 0), to_f32(.int_to_flt(clamp_i(f2_a, 0, 255)) / 255.0));
         gl::glUniform4f(g.ext.u_vec_stroke, to_f32(0.0), to_f32(0.0), to_f32(0.0), to_f32(0.0));
         gl::glUniform4f(g.ext.u_vec_shadow, to_f32(0.0), to_f32(0.0), to_f32(0.0), to_f32(0.0));
-        gl::glUniform4f(g.ext.u_vec_params, to_f32(1.0), i_to_f32(radius), to_f32(0.0), to_f32(0.0));
+        gl::glUniform4f(g.ext.u_vec_params, to_f32(1.0), i_to_f32(radius), to_f32(0.0), i_to_f32(panel_grad));
         gl::glUniform4f(g.ext.u_vec_extra, to_f32(0.0), to_f32(0.0), to_f32(0.0), to_f32(100.0));
         gl::glUniform1f(g.ext.u_vec_start, to_f32(0.0));
         gl::glBindVertexArray(g.img_vao);

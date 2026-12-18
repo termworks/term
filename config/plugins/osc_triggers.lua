@@ -1,20 +1,20 @@
 -- Spatial OSC/DCS/output triggers plugin demonstrating coordinate-aware VT interception.
 local term = require("term")
 
--- Match custom OSC 7701 anywhere on the top 3 rows and reply with cursor + line context.
+-- Match custom OSC 44901 anywhere on the top 3 rows and reply with cursor + line context.
 term.on.osc({
   id = "top_bar_osc",
-  code = 7701,
+  code = 44901,
   row = { 0, 2 },
   cooldown_ms = 50,
 }, function(ev)
   if ev.body == "ping" then
     return {
       handled = true,
-      reply = "\27]7701;pong:" .. tostring(ev.col) .. "," .. tostring(ev.row) .. "\7",
+      reply = "\27]44901;pong:" .. tostring(ev.col) .. "," .. tostring(ev.row) .. "\7",
     }
   end
-  term.ui.toast("OSC 7701 @ (" .. ev.col .. "," .. ev.row .. "): " .. ev.body, { duration_ms = 2000 })
+  term.ui.toast("OSC 44901 @ (" .. ev.col .. "," .. ev.row .. "): " .. ev.body, { duration_ms = 2000 })
 end)
 
 -- Watch live terminal output lines for build failures and raise a warning toast.

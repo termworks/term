@@ -16,13 +16,13 @@ Any numeric OSC sequence that does not match one of the 44 built-in native handl
 
 ## Building Your Own Custom OSC Protocol in `init.lua`
 
-You can invent private OSC codes for your shell (`oslo`), editor, or build tools without recompiling `term`. For example, a custom **OSC 9001** that sets a floating badge and replies with the current terminal geometry:
+You can invent private OSC codes in the reserved `44900–44999` range for your shell (`oslo`), editor, or build tools without recompiling `term`. For example, a custom **OSC 44901** that sets a floating badge and replies with the current terminal geometry:
 
 ```lua
 local term = require("term")
 
--- Spatial custom OSC: only accept OSC 9001 when emitted from row 0..5
-term.on.osc({ code = 9001, row = { 0, 5 } }, function(ev)
+-- Spatial custom OSC: only accept OSC 44901 when emitted from row 0..5
+term.on.osc({ code = 44901, row = { 0, 5 } }, function(ev)
   local cmd, arg = ev.body:match("^([^;]+);?(.*)$")
   if cmd == "badge" then
     term.ui.overlays.custom = arg ~= "" and {
@@ -34,7 +34,7 @@ term.on.osc({ code = 9001, row = { 0, 5 } }, function(ev)
     return false
   elseif cmd == "geom?" then
     local s = term.screen.size()
-    local reply = string.format("\x1b]9001;%dx%d;%dx%d%s", s.cols, s.rows, s.width_px, s.height_px, ev.terminator)
+    local reply = string.format("\x1b]44901;%dx%d;%dx%d%s", s.cols, s.rows, s.width_px, s.height_px, ev.terminator)
     return { handled = true, reply = reply }
   end
 end)
@@ -43,8 +43,8 @@ end)
 Trigger it from any shell or script:
 
 ```bash
-printf '\033]9001;badge;DEPLOYING\033\\'
-printf '\033]9001;geom?\033\\'
+printf '\033]44901;badge;DEPLOYING\033\\'
+printf '\033]44901;geom?\033\\'
 ```
 
 ---

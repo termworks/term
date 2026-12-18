@@ -14,7 +14,7 @@ ESC ] <code> ; <payload> <ST | BEL>
 - **Terminator**: Either `BEL` (`0x07`) or 7-bit String Terminator `ST` (`ESC \`, `0x1B 0x5C`).
 - **Reply terminator mirroring**: Synchronous replies mirror the terminator used by the caller (`BEL` -> `BEL`, `ST` -> `ST`). Asynchronous replies emitted later from D-Bus callbacks (such as OSC 99 click/close notifications) always terminate with `ST` (`ESC \`).
 - **Maximum payload size**: **`osc_buf` is capped at 256 KiB** (262,144 bytes). Sequences exceeding this limit are safely truncated/aborted without stalling the parser.
-- **Zero-round-trip discovery (`TERM_EXT_OSC`)**: `term` exports `TERM_EXT_OSC=44000:1,44001:1,44100:1,44101:1,44102:1,44103:1,44200:1,44201:1,44202:1,44203:1,44204:1,44205:1,44300:1,44400:1,44401:1,44500:1,44501:1,44502:1,44503:1` in the PTY environment so TUIs and shells can detect extended protocol versions without blocking on `ask` queries (and over SSH, `OSC 44000;ask` returns the exact same table).
+- **Zero-round-trip discovery (`TERM_EXT_OSC`)**: `term` exports `TERM_EXT_OSC=44000:1,44001:1,44100:1,44101:1,44102:1,44103:1,44200:1,44201:1,44202:1,44203:1,44204:1,44205:1,44300:1,44400:1,44401:1,44402:1,44500:1,44501:1,44502:1,44503:1` in the PTY environment so TUIs and shells can detect extended protocol versions without blocking on `ask` queries (and over SSH, `OSC 44000;ask` returns the exact same table).
 
 ## Universal Color Specification Parser (`osc::parse_hex_color`)
 
@@ -90,6 +90,7 @@ See [Hooks, Spatial VT Matchers & Interceptors](../lua-api/hooks-and-interceptor
 | **44300** | Unified GPU Vector Canvas | On `ask` / click | Vectors / GPU | [OSC 44300](osc-44300.md) |
 | **44400** | Agent & Process Lifecycle Status | On `ask` | Metadata / UI | [OSC 44400](osc-44400.md) |
 | **44401** | Extensible Semantic Event Bus | On `ask` | Events / IPC | [OSC 44401](osc-44401.md) |
+| **44402** | Shell Transcript Frame Marks | On `ask` | Shell / UI | [OSC 44402](osc-44402.md) |
 | **44500** | Universal Native GPU/CPU Menus & Dialogs | Bidirectional | Native UI | [OSC 44500](osc-44500.md) |
 | **44501** | Native Frosted-Glass Toasts & History | Bidirectional | Native UI | [OSC 44501](osc-44501.md) |
 | **44502** | Floating Markdown Popovers & Hover Cards | Bidirectional | Native UI | [OSC 44502](osc-44502.md) |

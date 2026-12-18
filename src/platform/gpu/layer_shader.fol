@@ -12,8 +12,11 @@ typ LayerShaderEntry: rec = {
     u_res: i32,
     u_time: i32,
     u_channel0: i32,
+    u_channel1: i32,
     u_user: i32,
     u_flip: i32,
+    u_clip: i32,
+    u_radius: i32,
 };
 
 fun mesh_vs_src(): str = {
@@ -132,12 +135,21 @@ fun layer_fx_vs_src(): str = {
 
 fun layer_fx_fs_header(): str = {
     var[mut] s: str = "#version 300 es\nprecision highp float;\nin vec2 v_uv;\nout vec4 _lfx_out;\n";
-    s = s + "uniform vec3 iResolution;\nuniform float iTime;\nuniform sampler2D iChannel0;\nuniform vec4 iUser;\n";
+    s = s + "uniform vec3 iResolution;\nuniform float iTime;\nuniform sampler2D iChannel0;\nuniform sampler2D iChannel1;\n";
+    s = s + "uniform vec4 iUser;\nuniform vec4 u_lfx_clip;\nuniform float u_lfx_radius;\n";
     return s;
 };
 
 fun layer_fx_fs_footer(): str = {
-    return "\nvoid main() {\n  vec4 fc = vec4(0.0);\n  mainImage(fc, v_uv * iResolution.xy);\n  _lfx_out = fc;\n}\n";
+    var[mut] s: str = "\nvoid main() {\n  vec4 fc = vec4(0.0);\n  mainImage(fc, v_uv * iResolution.xy);\n";
+    s = s + "  if (u_lfx_clip.z > 0.0 && u_lfx_clip.w > 0.0 && u_lfx_radius > 0.0) {\n";
+    s = s + "    vec2 px = vec2(v_uv.x * iResolution.x, (1.0 - v_uv.y) * iResolution.y);\n";
+    s = s + "    vec2 chalf = u_lfx_clip.zw * 0.5;\n    vec2 cctr = u_lfx_clip.xy + chalf;\n";
+    s = s + "    float cr = min(u_lfx_radius, min(chalf.x, chalf.y));\n";
+    s = s + "    vec2 cq = abs(px - cctr) - (chalf - vec2(cr));\n";
+    s = s + "    float cd = length(max(cq, vec2(0.0))) + min(max(cq.x, cq.y), 0.0) - cr;\n";
+    s = s + "    fc *= smoothstep(0.55, -0.55, cd);\n  }\n  _lfx_out = fc;\n}\n";
+    return s;
 };
 
 fun layer_fx_passthrough_body(): str = {
@@ -166,20 +178,23 @@ pro compile_layer_shader_entry(key: str, src: str, path: str, clock: int): Layer
         } else {};
     } else {};
     if (.len(raw) == 0 or .len(raw) > MAX_SHADER_FILE_BYTES) {
-        return { key = key, prog = 0, failed = true, last_use = clock, u_res = neg1, u_time = neg1, u_channel0 = neg1, u_user = neg1, u_flip = neg1 };
+        return { key = key, prog = 0, failed = true, last_use = clock, u_res = neg1, u_time = neg1, u_channel0 = neg1, u_channel1 = neg1, u_user = neg1, u_flip = neg1, u_clip = neg1, u_radius = neg1 };
     } else {};
     var wrapped: str = layer_fx_fs_header() + strip_version_line(raw) + layer_fx_fs_footer();
     var prog: u32 = build_program(layer_fx_vs_src(), wrapped, "osc44205");
     if (prog == 0) {
-        return { key = key, prog = 0, failed = true, last_use = clock, u_res = neg1, u_time = neg1, u_channel0 = neg1, u_user = neg1, u_flip = neg1 };
+        return { key = key, prog = 0, failed = true, last_use = clock, u_res = neg1, u_time = neg1, u_channel0 = neg1, u_channel1 = neg1, u_user = neg1, u_flip = neg1, u_clip = neg1, u_radius = neg1 };
     } else {};
     return {
         key = key, prog = prog, failed = false, last_use = clock,
         u_res = get_uloc(prog, "iResolution"),
         u_time = get_uloc(prog, "iTime"),
         u_channel0 = get_uloc(prog, "iChannel0"),
+        u_channel1 = get_uloc(prog, "iChannel1"),
         u_user = get_uloc(prog, "iUser"),
         u_flip = get_uloc(prog, "u_lfx_flip"),
+        u_clip = get_uloc(prog, "u_lfx_clip"),
+        u_radius = get_uloc(prog, "u_lfx_radius"),
     };
 };
 
@@ -282,16 +297,35 @@ pro[exp] end_layer_fx(
     clip_y: int,
     clip_w: int,
     clip_h: int,
+    radius_px: int,
 ): non = {
     g.ext.in_layer_fx = false;
     var[mut] dst_fbo: u32 = slot_fbo(g, slot);
-    if (.len(g.shaders) > 0 and g.fbo_scene != 0) { dst_fbo = g.fbo_scene; } else {};
-    gl::glBindFramebuffer(GL_FRAMEBUFFER, dst_fbo);
-    gl::glViewport(0, 0, to_i32(g.width), to_i32(g.height));
-    if (g.ext.layer_fx_tex == 0) { return; } else {};
+    var flip_scene: bol = .len(g.shaders) > 0 and g.fbo_scene != 0;
+    if (flip_scene) { dst_fbo = g.fbo_scene; } else {};
+    if (g.ext.layer_fx_tex == 0) {
+        gl::glBindFramebuffer(GL_FRAMEBUFFER, dst_fbo);
+        gl::glViewport(0, 0, to_i32(g.width), to_i32(g.height));
+        return;
+    } else {};
 
     var idx: int = lookup_or_compile_layer_shader(g, key, src, path);
     var entry: LayerShaderEntry = g.ext.layer_shaders[idx];
+    var[mut] has_bg_tex: bol = false;
+    if (not entry.failed and entry.prog != 0 and entry.u_channel1 >= 0 and ensure_blur_fbos(g)) {
+        gl::glBindFramebuffer(GL_READ_FRAMEBUFFER, dst_fbo);
+        gl::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g.ext.blur_fbo);
+        var gl_lin_u32: u32 = to_u32(.widen(GL_LINEAR));
+        if (flip_scene) {
+            gl::glBlitFramebuffer(0, 0, to_i32(g.width), to_i32(g.height), 0, 0, to_i32(g.width), to_i32(g.height), GL_COLOR_BUFFER_BIT, gl_lin_u32);
+        } else {
+            gl::glBlitFramebuffer(0, to_i32(g.height), to_i32(g.width), 0, 0, 0, to_i32(g.width), to_i32(g.height), GL_COLOR_BUFFER_BIT, gl_lin_u32);
+        };
+        has_bg_tex = true;
+    } else {};
+    gl::glBindFramebuffer(GL_FRAMEBUFFER, dst_fbo);
+    gl::glViewport(0, 0, to_i32(g.width), to_i32(g.height));
+
     var now_ms: int = std::time::now_ms();
     if (g.ext.layer_shader_start_ms == 0) { g.ext.layer_shader_start_ms = now_ms; } else {};
     var itime: f32 = to_f32(.int_to_flt(now_ms - g.ext.layer_shader_start_ms) / 1000.0);
@@ -304,8 +338,19 @@ pro[exp] end_layer_fx(
         if (entry.u_res >= 0) { gl::glUniform3f(entry.u_res, i_to_f32(g.width), i_to_f32(g.height), to_f32(1.0)); } else {};
         if (entry.u_time >= 0) { gl::glUniform1f(entry.u_time, itime); } else {};
         if (entry.u_channel0 >= 0) { gl::glUniform1i(entry.u_channel0, 0); } else {};
+        if (entry.u_channel1 >= 0) {
+            gl::glUniform1i(entry.u_channel1, 1);
+            gl::glActiveTexture(GL_TEXTURE1);
+            if (has_bg_tex) { gl::glBindTexture(GL_TEXTURE_2D, g.ext.blur_tex); }
+            else { gl::glBindTexture(GL_TEXTURE_2D, g.ext.layer_fx_tex); };
+        } else {};
         if (entry.u_user >= 0) { gl::glUniform4f(entry.u_user, to_f32(u0), to_f32(u1), to_f32(u2), to_f32(u3)); } else {};
         if (entry.u_flip >= 0) { gl::glUniform1f(entry.u_flip, effective_flip_y(g)); } else {};
+        if (entry.u_clip >= 0) {
+            if (has_clip) { gl::glUniform4f(entry.u_clip, i_to_f32(clip_x), i_to_f32(clip_y), i_to_f32(clip_w), i_to_f32(clip_h)); }
+            else { gl::glUniform4f(entry.u_clip, to_f32(0.0), to_f32(0.0), to_f32(0.0), to_f32(0.0)); };
+        } else {};
+        if (entry.u_radius >= 0) { gl::glUniform1f(entry.u_radius, i_to_f32(radius_px)); } else {};
     } else {
         if (not ensure_layer_fx_passthrough(g)) {
             if (used_sc) { gl::glDisable(GL_SCISSOR_TEST); } else {};

@@ -721,22 +721,46 @@ fun border_fs_src(): str = {
     return s;
 };
 
-// 13-tap rounded-rect frosted backdrop blur shader (reads blitted scene snapshot).
+// Dual-Kawase frosted backdrop blur (pass 1: 5-tap downsample, pass 2: 8-tap upsample + SDF rounded mask).
+fun blur_down_vs_src(): str = {
+    var[mut] s: str = "#version 300 es\nprecision highp float;\n";
+    s = s + "uniform vec2 u_bdn_uv;\nout vec2 v_uv;\nvoid main() {\n";
+    s = s + "  vec2 c = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));\n";
+    s = s + "  gl_Position = vec4(c * 2.0 - 1.0, 0.0, 1.0);\n";
+    s = s + "  v_uv = c * u_bdn_uv;\n}\n";
+    return s;
+};
+
+fun blur_down_fs_src(): str = {
+    var[mut] s: str = "#version 300 es\nprecision highp float;\nin vec2 v_uv;\n";
+    s = s + "uniform sampler2D u_bdn_tex;\nuniform vec2 u_bdn_texel;\nuniform vec2 u_bdn_uv;\nuniform float u_bdn_off;\n";
+    s = s + "out vec4 o_color;\nvoid main() {\n";
+    s = s + "  vec2 hp = u_bdn_texel * u_bdn_off;\n";
+    s = s + "  vec2 hi = max(u_bdn_uv - u_bdn_texel * 0.5, vec2(0.0));\n";
+    s = s + "  vec3 sum = texture(u_bdn_tex, clamp(v_uv, vec2(0.0), hi)).rgb * 0.5;\n";
+    s = s + "  sum += texture(u_bdn_tex, clamp(v_uv + vec2( hp.x,  hp.y), vec2(0.0), hi)).rgb * 0.125;\n";
+    s = s + "  sum += texture(u_bdn_tex, clamp(v_uv + vec2(-hp.x,  hp.y), vec2(0.0), hi)).rgb * 0.125;\n";
+    s = s + "  sum += texture(u_bdn_tex, clamp(v_uv + vec2( hp.x, -hp.y), vec2(0.0), hi)).rgb * 0.125;\n";
+    s = s + "  sum += texture(u_bdn_tex, clamp(v_uv + vec2(-hp.x, -hp.y), vec2(0.0), hi)).rgb * 0.125;\n";
+    s = s + "  o_color = vec4(sum, 1.0);\n}\n";
+    return s;
+};
+
 fun blur_vs_src(): str = {
     var[mut] s: str = "#version 300 es\nprecision highp float;\n";
-    s = s + "uniform vec4 u_blur_bounds;\nuniform vec2 u_blur_fb;\nuniform float u_blur_flip;\n";
+    s = s + "uniform vec4 u_blur_bounds;\nuniform vec2 u_blur_fb;\nuniform float u_blur_flip;\nuniform vec2 u_blur_uv;\nuniform vec2 u_blur_uv_off;\n";
     s = s + "out vec2 v_px;\nout vec2 v_uv;\nvoid main() {\n";
     s = s + "  vec2 c = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));\n";
     s = s + "  vec2 px = u_blur_bounds.xy + c * u_blur_bounds.zw;\n";
     s = s + "  float nx = (px.x / u_blur_fb.x) * 2.0 - 1.0;\n";
     s = s + "  float ny = ((px.y / u_blur_fb.y) * 2.0 - 1.0) * u_blur_flip;\n";
-    s = s + "  gl_Position = vec4(nx, ny, 0.0, 1.0);\n  v_px = px;\n  v_uv = c;\n}\n";
+    s = s + "  gl_Position = vec4(nx, ny, 0.0, 1.0);\n  v_px = px;\n  v_uv = u_blur_uv_off + c * u_blur_uv;\n}\n";
     return s;
 };
 
 fun blur_fs_src(): str = {
     var[mut] s: str = "#version 300 es\nprecision highp float;\nin vec2 v_px;\nin vec2 v_uv;\n";
-    s = s + "uniform sampler2D u_blur_tex;\nuniform vec4 u_blur_bounds;\nuniform vec4 u_blur_params;\n";
+    s = s + "uniform sampler2D u_blur_tex;\nuniform vec4 u_blur_bounds;\nuniform vec4 u_blur_params;\nuniform vec2 u_blur_uv;\nuniform vec2 u_blur_uv_off;\n";
     s = s + "out vec4 o_color;\nvoid main() {\n";
     s = s + "  vec2 chalf = u_blur_bounds.zw * 0.5;\n  vec2 cctr = u_blur_bounds.xy + chalf;\n";
     s = s + "  float cr = min(u_blur_params.y, min(chalf.x, chalf.y));\n";
@@ -744,23 +768,21 @@ fun blur_fs_src(): str = {
     s = s + "  float cd = length(max(cq, vec2(0.0))) + min(max(cq.x, cq.y), 0.0) - cr;\n";
     s = s + "  float mask = smoothstep(0.55, -0.55, cd) * u_blur_params.z;\n";
     s = s + "  if (mask <= 0.001) discard;\n";
-    s = s + "  vec2 texel = vec2(1.0) / max(u_blur_bounds.zw, vec2(1.0));\n";
-    s = s + "  float r = max(1.0, u_blur_params.x);\n";
-    s = s + "  vec2 o1 = texel * (r * 0.5);\n  vec2 o2 = texel * r;\n";
-    s = s + "  vec3 sum = texture(u_blur_tex, v_uv).rgb * 0.20;\n";
-    s = s + "  sum += texture(u_blur_tex, clamp(v_uv + vec2( o1.x, 0.0), 0.0, 1.0)).rgb * 0.09;\n";
-    s = s + "  sum += texture(u_blur_tex, clamp(v_uv + vec2(-o1.x, 0.0), 0.0, 1.0)).rgb * 0.09;\n";
-    s = s + "  sum += texture(u_blur_tex, clamp(v_uv + vec2(0.0,  o1.y), 0.0, 1.0)).rgb * 0.09;\n";
-    s = s + "  sum += texture(u_blur_tex, clamp(v_uv + vec2(0.0, -o1.y), 0.0, 1.0)).rgb * 0.09;\n";
-    s = s + "  sum += texture(u_blur_tex, clamp(v_uv + vec2( o2.x,  o2.y), 0.0, 1.0)).rgb * 0.055;\n";
-    s = s + "  sum += texture(u_blur_tex, clamp(v_uv + vec2(-o2.x,  o2.y), 0.0, 1.0)).rgb * 0.055;\n";
-    s = s + "  sum += texture(u_blur_tex, clamp(v_uv + vec2( o2.x, -o2.y), 0.0, 1.0)).rgb * 0.055;\n";
-    s = s + "  sum += texture(u_blur_tex, clamp(v_uv + vec2(-o2.x, -o2.y), 0.0, 1.0)).rgb * 0.055;\n";
-    s = s + "  sum += texture(u_blur_tex, clamp(v_uv + vec2( o2.x, 0.0), 0.0, 1.0)).rgb * 0.055;\n";
-    s = s + "  sum += texture(u_blur_tex, clamp(v_uv + vec2(-o2.x, 0.0), 0.0, 1.0)).rgb * 0.055;\n";
-    s = s + "  sum += texture(u_blur_tex, clamp(v_uv + vec2(0.0,  o2.y), 0.0, 1.0)).rgb * 0.055;\n";
-    s = s + "  sum += texture(u_blur_tex, clamp(v_uv + vec2(0.0, -o2.y), 0.0, 1.0)).rgb * 0.055;\n";
-    s = s + "  o_color = vec4(sum * mask, mask);\n}\n";
+    s = s + "  vec2 texel = u_blur_uv / max(u_blur_bounds.zw * 0.5, vec2(1.0));\n";
+    s = s + "  vec2 lo = u_blur_uv_off + texel * 0.5;\n";
+    s = s + "  vec2 hi = max(u_blur_uv_off + u_blur_uv - texel * 0.5, lo);\n";
+    s = s + "  float r = max(0.5, u_blur_params.x * 0.35);\n";
+    s = s + "  vec2 hp = texel * r;\n";
+    s = s + "  vec3 sum = vec3(0.0);\n";
+    s = s + "  sum += texture(u_blur_tex, clamp(v_uv + vec2(-hp.x * 2.0, 0.0), lo, hi)).rgb;\n";
+    s = s + "  sum += texture(u_blur_tex, clamp(v_uv + vec2( hp.x * 2.0, 0.0), lo, hi)).rgb;\n";
+    s = s + "  sum += texture(u_blur_tex, clamp(v_uv + vec2(0.0,  hp.y * 2.0), lo, hi)).rgb;\n";
+    s = s + "  sum += texture(u_blur_tex, clamp(v_uv + vec2(0.0, -hp.y * 2.0), lo, hi)).rgb;\n";
+    s = s + "  sum += texture(u_blur_tex, clamp(v_uv + vec2(-hp.x,  hp.y), lo, hi)).rgb * 2.0;\n";
+    s = s + "  sum += texture(u_blur_tex, clamp(v_uv + vec2( hp.x,  hp.y), lo, hi)).rgb * 2.0;\n";
+    s = s + "  sum += texture(u_blur_tex, clamp(v_uv + vec2(-hp.x, -hp.y), lo, hi)).rgb * 2.0;\n";
+    s = s + "  sum += texture(u_blur_tex, clamp(v_uv + vec2( hp.x, -hp.y), lo, hi)).rgb * 2.0;\n";
+    s = s + "  o_color = vec4((sum / 12.0) * mask, mask);\n}\n";
     return s;
 };
 
@@ -943,15 +965,28 @@ pro ensure_border_prog(g[mut, bor]: GpuRenderer): bol = {
 };
 
 pro ensure_blur_prog(g[mut, bor]: GpuRenderer): bol = {
-    if (g.ext.blur_prog != 0) { return true; } else {};
-    g.ext.blur_prog = build_program(blur_vs_src(), blur_fs_src(), "layer_blur");
-    if (g.ext.blur_prog == 0) { return false; } else {};
-    var blp: u32 = g.ext.blur_prog;
-    g.ext.u_blur_bounds = get_uloc(blp, "u_blur_bounds");
-    g.ext.u_blur_fb = get_uloc(blp, "u_blur_fb");
-    g.ext.u_blur_flip = get_uloc(blp, "u_blur_flip");
-    g.ext.u_blur_tex = get_uloc(blp, "u_blur_tex");
-    g.ext.u_blur_params = get_uloc(blp, "u_blur_params");
+    if (g.ext.blur_prog != 0 and g.ext.blur_down_prog != 0) { return true; } else {};
+    if (g.ext.blur_down_prog == 0) {
+        g.ext.blur_down_prog = build_program(blur_down_vs_src(), blur_down_fs_src(), "layer_blur_down");
+        if (g.ext.blur_down_prog == 0) { return false; } else {};
+        var bdp: u32 = g.ext.blur_down_prog;
+        g.ext.u_bdn_tex = get_uloc(bdp, "u_bdn_tex");
+        g.ext.u_bdn_texel = get_uloc(bdp, "u_bdn_texel");
+        g.ext.u_bdn_uv = get_uloc(bdp, "u_bdn_uv");
+        g.ext.u_bdn_off = get_uloc(bdp, "u_bdn_off");
+    } else {};
+    if (g.ext.blur_prog == 0) {
+        g.ext.blur_prog = build_program(blur_vs_src(), blur_fs_src(), "layer_blur");
+        if (g.ext.blur_prog == 0) { return false; } else {};
+        var blp: u32 = g.ext.blur_prog;
+        g.ext.u_blur_bounds = get_uloc(blp, "u_blur_bounds");
+        g.ext.u_blur_fb = get_uloc(blp, "u_blur_fb");
+        g.ext.u_blur_flip = get_uloc(blp, "u_blur_flip");
+        g.ext.u_blur_tex = get_uloc(blp, "u_blur_tex");
+        g.ext.u_blur_params = get_uloc(blp, "u_blur_params");
+        g.ext.u_blur_uv = get_uloc(blp, "u_blur_uv");
+        g.ext.u_blur_uv_off = get_uloc(blp, "u_blur_uv_off");
+    } else {};
     return true;
 };
 

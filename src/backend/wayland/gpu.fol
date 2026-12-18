@@ -25,7 +25,7 @@ pro wayland_gpu_loop(
     client.set_blur(cfg.background_blur and cfg.opacity < 100);
     var _cm_init: bol = client.apply_color_space(cfg.instance.wayland_color_space);
     var _tc_init: bol = client.set_tearing_allowed(cfg.instance.wayland_allow_tearing);
-    var _fi_init: bol = client.set_fifo_enabled(not cfg.instance.wayland_allow_tearing);
+    var _fi_init: bol = client.set_fifo_enabled(not cfg.beh.sync_to_monitor and not cfg.instance.wayland_allow_tearing);
     var icon_px: vec[int] = wayland::build_default_term_icon_32();
     var _ic_init: bol = client.set_toplevel_icon_argb(32, 32, [bor]icon_px, 1);
     var env_act_tok: str = std::os::env("XDG_ACTIVATION_TOKEN");
@@ -125,11 +125,11 @@ pro wayland_gpu_loop(
     if (.len(cfg.beh.dump_bytes) > 0) { dump_fh = std::fs::open_write(cfg.beh.dump_bytes); } else {};
     var[mut] last_draw_ms: int = 0;
     var[mut] last_pty_in_ms: int = 0;
+    var[mut] last_drawn_sync_seq: int = 0;
+    var[mut] frame_was_pending: bol = false;
+    var[mut] prev_layer_y0: int = 0;
+    var[mut] prev_layer_y1: int = 0;
     var[mut] pending_pty_rz_ms: int = 0;
-    var[mut] pending_rz_c: int = 0;
-    var[mut] pending_rz_r: int = 0;
-    var[mut] pending_rz_pw: int = 0;
-    var[mut] pending_rz_ph: int = 0;
     var[mut] last_cfg_poll_ms: int = std::time::now_ms();
     var[mut] last_cfg_mtime: int = 0;
     if (.len(cfg_path) > 0 and .file_exists(cfg_path)) {
@@ -202,6 +202,7 @@ pro wayland_gpu_loop(
                     ctx.screen.resize(sg.cols, s_rows);
                     ctx.screen.set_pixel_size(s_px_w, s_px_h, cfg.cell_w, cfg.cell_h);
                     var rzs: int = std::term::pty_resize(master, sg.cols, s_rows, s_px_w, s_px_h);
+                    pending_pty_rz_ms = 0;
                     ctx.tabs.resize_all_bg(sg.cols, s_rows, s_px_w, s_px_h, cfg.cell_w, cfg.cell_h);
                     if (ctx.watchers.has_lua_hooks()) { ctx.sync_lua_snap_only(cfg, [bor]lua_live); } else {};
                     ctx.watchers.fire(cfg, app::WATCH_RESIZE, ctx.tabs.active_id(), ctx.screen.title, ctx.screen.cwd, sg.cols, s_rows, ctx.client.focused, "", "", "", "", "", "");
@@ -236,13 +237,10 @@ pro wayland_gpu_loop(
                 ctx.screen.resize_interactive(ng.cols, eff_rows);
                 if (ctx.screen.has_deferred_reflow()) { deferred_rf_ms = std::time::now_ms(); } else { deferred_rf_ms = 0; };
                 ctx.screen.set_pixel_size(r_px_w, r_px_h, cfg.cell_w, cfg.cell_h);
-                if (cfg.beh.resize_debounce_ms > 0) {
+                if (ctx.st.resize_ov_seen_first and cfg.beh.resize_debounce_ms > 0) {
                     pending_pty_rz_ms = std::time::now_ms();
-                    pending_rz_c = ng.cols;
-                    pending_rz_r = eff_rows;
-                    pending_rz_pw = r_px_w;
-                    pending_rz_ph = r_px_h;
                 } else {
+                    pending_pty_rz_ms = 0;
                     var rz: int = std::term::pty_resize(master, ng.cols, eff_rows, r_px_w, r_px_h);
                 };
                 ctx.tabs.resize_all_bg(ng.cols, eff_rows, r_px_w, r_px_h, cfg.cell_w, cfg.cell_h);
@@ -284,7 +282,7 @@ pro wayland_gpu_loop(
 
         if (pending_pty_rz_ms > 0 and (std::time::now_ms() - pending_pty_rz_ms) >= cfg.beh.resize_debounce_ms) {
             pending_pty_rz_ms = 0;
-            if (master >= 0) { var _rzd: int = std::term::pty_resize(master, pending_rz_c, pending_rz_r, pending_rz_pw, pending_rz_ph); } else {};
+            if (master >= 0) { var _rzd: int = std::term::pty_resize(master, ctx.screen.cols, ctx.screen.rows, ctx.screen.px_w, ctx.screen.px_h); } else {};
         } else {};
         if (deferred_rf_ms > 0 and (std::time::now_ms() - deferred_rf_ms) >= 120) {
             deferred_rf_ms = 0;
@@ -319,6 +317,12 @@ pro wayland_gpu_loop(
         ctx.drain_pending_gesture_actions([mut, bor]lua_live, xkb, master, [mut, bor]cfg, base_font_size, base_opacity, true);
         if (pump_eff.font_changed or pump_eff.shaders_changed) {
             ctx.apply_lua_gpu_font_effects(pump_eff, gpu, face, master, [mut, bor]cfg, lua_live.layout_adj);
+        } else {};
+        if (pump_eff.grid_changed or pump_eff.font_changed) {
+            pending_pty_rz_ms = 0;
+        } else {};
+        if (pump_eff.cfg_changed or pump_eff.grid_changed or pump_eff.font_changed) {
+            pcfg = cfg_for_phys(cfg, ctx.client.effective_scale_120());
         } else {};
         if (ctx.st.pending_tab_op != TAB_OP_NONE) {
             var sw: TabSwapResult = ctx.apply_pending_tab_op(master, child, cfg, pcfg);
@@ -372,6 +376,7 @@ pro wayland_gpu_loop(
                 ctx.client.set_blur(cfg.background_blur and cfg.opacity < 100);
                 var _cm_rel: bol = ctx.client.apply_color_space(cfg.instance.wayland_color_space);
                 var _tc_rel: bol = ctx.client.set_tearing_allowed(cfg.instance.wayland_allow_tearing);
+                var _fi_rel: bol = ctx.client.set_fifo_enabled(not cfg.beh.sync_to_monitor and not cfg.instance.wayland_allow_tearing);
                 pcfg = cfg_for_phys(cfg, res);
                 var rg: layout::AdjustedGrid = ctx.compute_adjusted_grid_lua(pcfg, lua_live.layout_adj);
                 var r_rows: int = .max(1, rg.rows - ctx.tabs.bar_rows());
@@ -380,6 +385,7 @@ pro wayland_gpu_loop(
                 ctx.screen.resize(rg.cols, r_rows);
                 ctx.screen.set_pixel_size(rel_px_w, rel_px_h, cfg.cell_w, cfg.cell_h);
                 var rzp: int = std::term::pty_resize(master, rg.cols, r_rows, rel_px_w, rel_px_h);
+                pending_pty_rz_ms = 0;
                 ctx.tabs.resize_all_bg(rg.cols, r_rows, rel_px_w, rel_px_h, cfg.cell_w, cfg.cell_h);
                 ctx.send_inband_resize(master);
                 ctx.st.reset_scroll_anim();
@@ -409,6 +415,7 @@ pro wayland_gpu_loop(
                 ctx.screen.resize(zg.cols, z_rows);
                 ctx.screen.set_pixel_size(z_px_w, z_px_h, cfg.cell_w, cfg.cell_h);
                 var rzz: int = std::term::pty_resize(master, zg.cols, z_rows, z_px_w, z_px_h);
+                pending_pty_rz_ms = 0;
                 ctx.tabs.resize_all_bg(zg.cols, z_rows, z_px_w, z_px_h, cfg.cell_w, cfg.cell_h);
                 if (ctx.watchers.has_lua_hooks()) { ctx.sync_lua_snap_only(cfg, [bor]lua_live); } else {};
                 ctx.watchers.fire(cfg, app::WATCH_RESIZE, ctx.tabs.active_id(), ctx.screen.title, ctx.screen.cwd, zg.cols, z_rows, ctx.client.focused, "", "", "", "", "", "");
@@ -517,15 +524,15 @@ pro wayland_gpu_loop(
         var needs_draw: bol = (ctx.client.dirty or ctx.client.configure_pending or ctx.screen.has_dirty() or gpu_anim or ctx.st.bell_flash_start_ms > 0 or ctx.st.resize_ov_start_ms > 0 or ctx.st.has_pending_screenshot()) and not ctx.screen.sync_output;
         var repaint_ok: bol = cfg.beh.sync_to_monitor or cfg.beh.repaint_delay_ms <= 0 or (now_draw_chk - last_draw_ms) >= cfg.beh.repaint_delay_ms;
         var typing_recent: bol = ctx.st.last_typing_ms > 0 and (now_draw_chk - ctx.st.last_typing_ms) < 50;
-        var input_ok: bol = cfg.beh.input_delay_ms <= 0 or last_pty_in_ms == 0 or typing_recent or (now_draw_chk - last_pty_in_ms) >= cfg.beh.input_delay_ms or ctx.client.dirty or ctx.client.configure_pending;
-        var[mut] pres_wait_ms: int = 0;
-        if (cfg.beh.sync_to_monitor and not typing_recent and not ctx.client.dirty and not ctx.client.configure_pending and not ctx.st.has_pending_screenshot()) {
-            pres_wait_ms = ctx.client.scanout_deadline_wait_ms(now_draw_ns);
+        var sync_frame_ready: bol = not ctx.screen.sync_output and ctx.screen.sync_seq != last_drawn_sync_seq;
+        var frame_just_done: bol = frame_was_pending and not ctx.client.frame_pending;
+        var input_ok: bol = cfg.beh.input_delay_ms <= 0 or last_pty_in_ms == 0 or typing_recent or sync_frame_ready or frame_just_done or (now_draw_chk - last_pty_in_ms) >= cfg.beh.input_delay_ms or ctx.client.dirty or ctx.client.configure_pending;
+        if (last_pty_in_ms > 0 and (not needs_draw or input_ok)) {
+            last_pty_in_ms = 0;
         } else {};
-        var pres_ok: bol = pres_wait_ms == 0;
-        var urgent_paint: bol = typing_recent or ctx.client.configure_pending or ctx.st.has_pending_screenshot() or ctx.client.dirty;
+        var urgent_paint: bol = typing_recent or sync_frame_ready or frame_just_done or ctx.client.configure_pending or ctx.st.has_pending_screenshot() or ctx.client.dirty;
         var flood_ok: bol = not ctx.st.pty_flood.should_coalesce_paint(now_draw_chk, ctx.client.pres_refresh_ns(), urgent_paint);
-        if (not ctx.client.closed and needs_draw and repaint_ok and input_ok and pres_ok and flood_ok and (not ctx.client.frame_pending or ctx.client.configure_pending or not cfg.beh.sync_to_monitor)) {
+        if (not ctx.client.closed and needs_draw and repaint_ok and input_ok and flood_ok and (not ctx.client.frame_pending or ctx.client.configure_pending or not cfg.beh.sync_to_monitor)) {
             var _snap_gen: int = ctx.st.render_snap.publish_from_screen([bor]ctx.screen);
             var[mut] did_shm_fb: bol = false;
             var use_shm_fb: bol = ctx.st.gpu_fb.should_use_shm(cfg.instance.gpu_contention_fallback, now_draw_chk);
@@ -557,6 +564,7 @@ pro wayland_gpu_loop(
                     last_draw_ms = std::time::now_ms();
                     ctx.st.pty_flood.on_paint_done(last_draw_ms);
                     last_pty_in_ms = 0;
+                    last_drawn_sync_seq = ctx.screen.sync_seq;
                     if (not ctx.client.present()) {
                         code = 1;
                         ctx.client.mark_closed();
@@ -588,17 +596,82 @@ pro wayland_gpu_loop(
                 var act_tab: int = ctx.tabs.active_idx;
                 var[mut] dmg_y0: int = 0;
                 var[mut] dmg_y1: int = dh;
-                var full_dmg: bol = dfup or ctx.client.dirty or ctx.client.configure_pending or gpu_anim or ctx.screen.all_dirty or ctx.screen.gfx_dirty or bms > 0 or rov_ms > 0 or ctx.screen.progress_state > 0;
-                if (not full_dmg) {
-                    var dr: vec[int] = ctx.screen.dirty_row_range();
-                    if (.len(dr) >= 2 and dr[0] >= 0 and dr[1] >= dr[0]) {
-                        var roff: int = ctx.tabs.bar_rows();
-                        var dpr: app::PadRect = app::compute_padding_ex(dw, dh, pcfg.padding, cfg.cell_w, cfg.cell_h, ctx.screen.cols, ctx.screen.rows + roff, pcfg.window_padding_balance, pcfg.vis);
-                        var dtop: int = dpr.top + (roff * cfg.cell_h);
-                        dmg_y0 = .max(0, dtop + (dr[0] * cfg.cell_h) - 2);
-                        dmg_y1 = .min(dh, dtop + ((dr[1] + 1) * cfg.cell_h) + 2);
+                var has_ov_layers: bol = ctx.screen.has_visible_layers();
+                var[mut] cur_ly0: int = dh;
+                var[mut] cur_ly1: int = 0;
+                var[mut] layer_full_dmg: bol = ctx.screen.has_underlay_layers() or ctx.screen.has_visible_borders() or ctx.screen.has_visible_vectors() or ctx.screen.has_active_layer_anims();
+                var roff: int = ctx.tabs.bar_rows();
+                var dpr: app::PadRect = app::compute_padding_ex(dw, dh, pcfg.padding, cfg.cell_w, cfg.cell_h, ctx.screen.cols, ctx.screen.rows + roff, pcfg.window_padding_balance, pcfg.vis);
+                var dtop: int = dpr.top + (roff * cfg.cell_h);
+                if (has_ov_layers and not layer_full_dmg) {
+                    var lpasses: vec[grid::ResolvedLayerPass] = ctx.screen.resolve_layer_passes(dpr.left, dtop, cfg.cell_w, cfg.cell_h, des, 0, false);
+                    var[mut] lpi: int = 0;
+                    loop (lpi < .len(lpasses)) {
+                        var lrp: grid::ResolvedLayerPass = lpasses[lpi];
+                        if (lrp.backdrop_a > 0 or lrp.backdrop_dim > 0) {
+                            layer_full_dmg = true;
+                            break;
+                        } else {};
+                        var[mut] ly0: int = dh;
+                        var[mut] ly1: int = 0;
+                        var pad_m: int = lrp.shadow_blur + lrp.border_w + 6;
+                        if (lrp.panel_h > 0.0) {
+                            var py0: int = .flt_to_int(lrp.panel_y) - pad_m;
+                            var py1: int = .flt_to_int(lrp.panel_y + lrp.panel_h + 1.0) + pad_m + .max(0, lrp.shadow_dy);
+                            if (py0 < ly0) { ly0 = py0; } else {};
+                            if (py1 > ly1) { ly1 = py1; } else {};
+                        } else {};
+                        if (lrp.has_clip and lrp.clip_h > 0) {
+                            var cy0: int = lrp.clip_y - 4;
+                            var cy1: int = lrp.clip_y + lrp.clip_h + 4;
+                            if (cy0 < ly0) { ly0 = cy0; } else {};
+                            if (cy1 > ly1) { ly1 = cy1; } else {};
+                        } else {};
+                        if (ly1 <= ly0) {
+                            layer_full_dmg = true;
+                            break;
+                        } else {};
+                        if (ly0 < cur_ly0) { cur_ly0 = ly0; } else {};
+                        if (ly1 > cur_ly1) { cur_ly1 = ly1; } else {};
+                        lpi = lpi + 1;
+                    };
+                    if (not layer_full_dmg and cur_ly1 > cur_ly0) {
+                        cur_ly0 = .max(0, cur_ly0);
+                        cur_ly1 = .min(dh, cur_ly1);
                     } else {};
                 } else {};
+                var full_dmg: bol = dfup or ctx.client.dirty or ctx.client.configure_pending or gpu_anim or ctx.screen.all_dirty or ctx.screen.gfx_dirty or layer_full_dmg or bms > 0 or rov_ms > 0 or ctx.screen.progress_state > 0;
+                if (not full_dmg) {
+                    var[mut] u_y0: int = dh;
+                    var[mut] u_y1: int = 0;
+                    var dr: vec[int] = ctx.screen.dirty_row_range();
+                    if (.len(dr) >= 2 and dr[0] >= 0 and dr[1] >= dr[0]) {
+                        u_y0 = .max(0, dtop + (dr[0] * cfg.cell_h) - 2);
+                        u_y1 = .min(dh, dtop + ((dr[1] + 1) * cfg.cell_h) + 2);
+                    } else {};
+                    if (cur_ly1 > cur_ly0) {
+                        if (cur_ly0 < u_y0) { u_y0 = cur_ly0; } else {};
+                        if (cur_ly1 > u_y1) { u_y1 = cur_ly1; } else {};
+                    } else {};
+                    if (prev_layer_y1 > prev_layer_y0) {
+                        if (prev_layer_y0 < u_y0) { u_y0 = prev_layer_y0; } else {};
+                        if (prev_layer_y1 > u_y1) { u_y1 = prev_layer_y1; } else {};
+                    } else {};
+                    if (u_y1 > u_y0) {
+                        dmg_y0 = .max(0, u_y0);
+                        dmg_y1 = .min(dh, u_y1);
+                    } else {};
+                } else {};
+                if (layer_full_dmg) {
+                    prev_layer_y0 = 0;
+                    prev_layer_y1 = dh;
+                } else if (cur_ly1 > cur_ly0) {
+                    prev_layer_y0 = cur_ly0;
+                    prev_layer_y1 = cur_ly1;
+                } else {
+                    prev_layer_y0 = 0;
+                    prev_layer_y1 = 0;
+                };
                 var eff_rng: vec[int] = ctx.st.slot_eff_damage(slot, dmg_y0, dmg_y1, dh, full_dmg);
                 var eff_y0: int = eff_rng[0];
                 var eff_y1: int = eff_rng[1];
@@ -635,6 +708,7 @@ pro wayland_gpu_loop(
                 last_draw_ms = std::time::now_ms();
                 ctx.st.pty_flood.on_paint_done(last_draw_ms);
                 last_pty_in_ms = 0;
+                last_drawn_sync_seq = ctx.screen.sync_seq;
                 if (cfg.beh.debug_rendering) {
                     std::io::write_err("term[render]: dt=" + std::fmt::int_to_str(draw_dt_ns / 1000) + "us dmg=" + std::fmt::int_to_str(eff_y0) + ".." + std::fmt::int_to_str(eff_y1) + " pres_lat=" + std::fmt::int_to_str(ctx.client.pres_latency_ema_us()) + "us hz=" + std::fmt::int_to_str(ctx.client.pres_refresh_hz()) + "\n");
                 } else {};
@@ -758,12 +832,9 @@ pro wayland_gpu_loop(
             if (deferred_rf_ms > 0) {
                 poll_ms = fold_timeout_ms(poll_ms, 120);
             } else {};
-            if (last_pty_in_ms > 0 and cfg.beh.input_delay_ms > 0) {
-                poll_ms = fold_timeout_ms(poll_ms, cfg.beh.input_delay_ms);
-            } else {};
-            if (primary_alive and not ctx.client.closed and (ctx.screen.has_dirty() or ctx.client.dirty) and not ctx.client.frame_pending and cfg.beh.sync_to_monitor) {
-                var pw_next: int = ctx.client.scanout_deadline_wait_ms(std::time::mono_ns());
-                if (pw_next > 0) { poll_ms = fold_timeout_ms(poll_ms, pw_next); } else {};
+            if (last_pty_in_ms > 0 and cfg.beh.input_delay_ms > 0 and ctx.screen.has_dirty() and not ctx.screen.sync_output) {
+                var id_rem: int = cfg.beh.input_delay_ms - (std::time::now_ms() - last_pty_in_ms);
+                poll_ms = fold_timeout_ms(poll_ms, .max(1, id_rem));
             } else {};
             if (ctx.st.pty_flood.flood_active) {
                 poll_ms = fold_timeout_ms(poll_ms, 8);
@@ -771,6 +842,7 @@ pro wayland_gpu_loop(
             if (ino_fd < 0 and cfg.beh.auto_reload_config_ms > 0) {
                 poll_ms = fold_timeout_ms(poll_ms, cfg.beh.auto_reload_config_ms);
             } else {};
+            frame_was_pending = primary_alive and ctx.client.frame_pending;
             var ready: vec[int] = std::unix::poll(handles, events, poll_ms);
             if (.len(ready) == 0 and (ctx.st.pty_flood.flood_active or ctx.st.scroll_anim_px != 0.0 or ctx.st.kinetic.is_active() or pgpu::needs_anim(gpu) != 0 or ctx.st.bell_flash_start_ms > 0 or ctx.st.resize_ov_start_ms > 0 or ctx.screen.has_active_layer_anims() or (ctx.screen.progress_state == osc::PROG_INDETERMINATE and cfg.progress_bar != app::PROG_BAR_HIDDEN))) {
                 ctx.client.mark_dirty();
@@ -818,7 +890,7 @@ pro wayland_gpu_loop(
                                     if (ub.len3 > 0) { ctx.screen.feed_u8_n([bor]uring.buf3, ub.len3); } else {};
                                     if (ub.total_bytes > 0) {
                                         turn_bytes = turn_bytes + ub.total_bytes;
-                                        last_pty_in_ms = std::time::now_ms();
+                                        if (last_pty_in_ms == 0) { last_pty_in_ms = std::time::now_ms(); } else {};
                                     } else {};
                                     if (ub.eof) { pty_closed = true; break; } else {};
                                     if (not ub.more) { break; } else {};
@@ -841,7 +913,7 @@ pro wayland_gpu_loop(
                                         if (dump_fh >= 0) { var _dw: int = std::fs::write_chunk(dump_fh, data); } else {};
                                         turn_bytes = turn_bytes + .len(data);
                                         ctx.screen.feed_u8([bor]data);
-                                        last_pty_in_ms = std::time::now_ms();
+                                        if (last_pty_in_ms == 0) { last_pty_in_ms = std::time::now_ms(); } else {};
                                         reads = reads + 1;
                                     };
                                 };
@@ -916,6 +988,7 @@ pro wayland_gpu_loop(
                                                     var sig_eff: lrt::BridgeEffects = lua_live.apply_tx([bor]sig_tx, [mut, bor]cfg, [mut, bor]ctx.screen, snow);
                                                     ctx.apply_lua_effects(sig_eff, [mut, bor]lua_live, [mut, bor]db, master, [mut, bor]cfg, base_font_size, base_opacity, true, true);
                                                     ctx.apply_lua_gpu_font_effects(sig_eff, gpu, face, master, [mut, bor]cfg, lua_live.layout_adj);
+                                                    if (sig_eff.grid_changed or sig_eff.font_changed) { pending_pty_rz_ms = 0; } else {};
                                                 } else {};
                                             } else {
                                                 if (signo == std::os::SIGUSR1 or signo == std::os::SIGUSR2) {
@@ -948,6 +1021,7 @@ pro wayland_gpu_loop(
                                                     var deff: lrt::BridgeEffects = lua_live.apply_tx([bor]dtx, [mut, bor]cfg, [mut, bor]ctx.screen, dnow);
                                                     ctx.apply_lua_effects(deff, [mut, bor]lua_live, [mut, bor]db, master, [mut, bor]cfg, base_font_size, base_opacity, true, true);
                                                     ctx.apply_lua_gpu_font_effects(deff, gpu, face, master, [mut, bor]cfg, lua_live.layout_adj);
+                                                    if (deff.grid_changed or deff.font_changed) { pending_pty_rz_ms = 0; } else {};
                                                 } else {};
                                                 dsi = dsi + 1;
                                             };
@@ -987,6 +1061,7 @@ pro wayland_gpu_loop(
                                                             var fd_eff: lrt::BridgeEffects = lua_live.apply_tx([bor]fd_tx, [mut, bor]cfg, [mut, bor]ctx.screen, lnow);
                                                             ctx.apply_lua_effects(fd_eff, [mut, bor]lua_live, [mut, bor]db, master, [mut, bor]cfg, base_font_size, base_opacity, true, true);
                                                             ctx.apply_lua_gpu_font_effects(fd_eff, gpu, face, master, [mut, bor]cfg, lua_live.layout_adj);
+                                                            if (fd_eff.grid_changed or fd_eff.font_changed) { pending_pty_rz_ms = 0; } else {};
                                                         } else {};
                                                     } else {};
                                                 } else {};

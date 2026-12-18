@@ -14,6 +14,60 @@ typ OverflowGlyph: rec = {
     ox_px: int,
 };
 
+typ LayerCellCache: rec = {
+    vao: u32,
+    vbo: u32,
+    vbo_cap: int,
+    count: int,
+    layer_gen: int,
+    pal_gen: int,
+    opacity: int,
+    atlas_gen: int,
+    row_off: int,
+    bold_key: int,
+};
+
+fun empty_layer_cell_cache(): LayerCellCache = {
+    return {
+        vao = 0, vbo = 0, vbo_cap = 0, count = 0,
+        layer_gen = 0 - 1, pal_gen = 0 - 1, opacity = 0 - 1,
+        atlas_gen = 0 - 1, row_off = 0 - 1, bold_key = 0 - 1,
+    };
+};
+
+fun make_layer_cell_caches(): vec[LayerCellCache] = {
+    var[mut] out: vec[LayerCellCache] = {};
+    var[mut] i: int = 0;
+    loop (i < 64) { out.push(empty_layer_cell_cache()); i = i + 1; };
+    return out;
+};
+
+typ LayerOptCache: rec = {
+    caches: vec[LayerCellCache],
+    z0_fbo: u32,
+    z0_tex: u32,
+    z0_w: int,
+    z0_h: int,
+    z0_valid: bol,
+    z0_gen: int,
+    z0_x: int,
+    z0_y: int,
+    z0_bw: int,
+    z0_bh: int,
+    z0_px: int,
+    z0_ux: flt,
+    z0_uy: flt,
+};
+
+fun empty_layer_opt_cache(): LayerOptCache = {
+    return {
+        caches = make_layer_cell_caches(),
+        z0_fbo = 0, z0_tex = 0, z0_w = 0, z0_h = 0,
+        z0_valid = false, z0_gen = 0 - 1, z0_x = 0, z0_y = 0,
+        z0_bw = 0, z0_bh = 0, z0_px = 0, z0_ux = 0.0, z0_uy = 0.0,
+    };
+};
+
 typ GpuExtState: rec = {
     text_contrast: int,
     text_legacy_comp: int,
@@ -78,6 +132,7 @@ typ GpuExtState: rec = {
     layer_vao: u32,
     layer_vbo: u32,
     layer_vbo_cap: int,
+    lopt: LayerOptCache,
     border_prog: u32,
     border_vao: u32,
     border_vbo: u32,
@@ -91,15 +146,33 @@ typ GpuExtState: rec = {
     u_bd_clip: i32,
     u_bd_radius: i32,
     blur_prog: u32,
+    blur_down_prog: u32,
     blur_fbo: u32,
     blur_tex: u32,
     blur_w: int,
     blur_h: int,
+    blur_half_fbo: u32,
+    blur_half_tex: u32,
+    blur_half_w: int,
+    blur_half_h: int,
     u_blur_bounds: i32,
     u_blur_fb: i32,
     u_blur_flip: i32,
     u_blur_tex: i32,
     u_blur_params: i32,
+    u_blur_uv: i32,
+    u_blur_uv_off: i32,
+    blur_snap_active: bol,
+    blur_snap_x: int,
+    blur_snap_y: int,
+    blur_snap_w: int,
+    blur_snap_h: int,
+    blur_snap_ux: flt,
+    blur_snap_uy: flt,
+    u_bdn_tex: i32,
+    u_bdn_texel: i32,
+    u_bdn_uv: i32,
+    u_bdn_off: i32,
     vec_prog: u32,
     u_vec_bounds: i32,
     u_vec_geom: i32,
@@ -196,11 +269,15 @@ fun empty_gpu_ext(): GpuExtState = {
         u_trail_cutout = neg1,
         u_br_radius = neg1, u_br_size = neg1,
         layer_vao = 0, layer_vbo = 0, layer_vbo_cap = 0,
+        lopt = empty_layer_opt_cache(),
         border_prog = 0, border_vao = 0, border_vbo = 0, border_vbo_cap = 0,
         u_bd_fb = neg1, u_bd_cell = neg1, u_bd_pad = neg1, u_bd_flip = neg1, u_bd_scroll = neg1,
         u_bd_xform = neg1, u_bd_clip = neg1, u_bd_radius = neg1,
-        blur_prog = 0, blur_fbo = 0, blur_tex = 0, blur_w = 0, blur_h = 0,
-        u_blur_bounds = neg1, u_blur_fb = neg1, u_blur_flip = neg1, u_blur_tex = neg1, u_blur_params = neg1,
+        blur_prog = 0, blur_down_prog = 0, blur_fbo = 0, blur_tex = 0, blur_w = 0, blur_h = 0,
+        blur_half_fbo = 0, blur_half_tex = 0, blur_half_w = 0, blur_half_h = 0,
+        u_blur_bounds = neg1, u_blur_fb = neg1, u_blur_flip = neg1, u_blur_tex = neg1, u_blur_params = neg1, u_blur_uv = neg1, u_blur_uv_off = neg1,
+        blur_snap_active = false, blur_snap_x = 0, blur_snap_y = 0, blur_snap_w = 0, blur_snap_h = 0, blur_snap_ux = 0.0, blur_snap_uy = 0.0,
+        u_bdn_tex = neg1, u_bdn_texel = neg1, u_bdn_uv = neg1, u_bdn_off = neg1,
         vec_prog = 0, u_vec_bounds = neg1, u_vec_geom = neg1, u_vec_fb = neg1, u_vec_flip = neg1,
         u_vec_fill = neg1, u_vec_fill2 = neg1, u_vec_stroke = neg1, u_vec_shadow = neg1,
         u_vec_params = neg1, u_vec_extra = neg1, u_vec_start = neg1,
@@ -325,6 +402,41 @@ fun[exp] resolve_builtin_shader_src(spec: str): str = {
         + "    c.rgb = mix(c.rgb, vec3(l), 0.35) * 0.72;\n"
         + "  }\n"
         + "  fragColor = c;\n"
+        + "}\n";
+    } else {};
+    if (name == "frosted-refract") {
+        return "void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n"
+        + "  vec2 uv = fragCoord / iResolution.xy;\n"
+        + "  vec4 fg = texture(iChannel0, uv);\n"
+        + "  if (fg.a <= 0.001) { fragColor = vec4(0.0); return; }\n"
+        + "  float amt = (iUser.x > 0.0) ? iUser.x : 2.5;\n"
+        + "  vec2 off = vec2(sin(uv.y * 28.0 + iTime * 0.6), cos(uv.x * 22.0)) * (amt / iResolution.xy);\n"
+        + "  vec3 bg = texture(iChannel1, clamp(uv + off, 0.0, 1.0)).rgb;\n"
+        + "  float rim = smoothstep(0.0, 0.08, uv.y) * smoothstep(1.0, 0.92, uv.y);\n"
+        + "  vec3 sheen = vec3(0.06) * (1.0 - rim);\n"
+        + "  vec3 col = mix(bg, fg.rgb / max(fg.a, 0.001), clamp(fg.a, 0.0, 1.0)) + sheen;\n"
+        + "  fragColor = vec4(col * fg.a, fg.a);\n"
+        + "}\n";
+    } else {};
+    if (name == "glass-sheen") {
+        return "void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n"
+        + "  vec2 uv = fragCoord / iResolution.xy;\n"
+        + "  vec4 c = texture(iChannel0, uv);\n"
+        + "  if (c.a <= 0.001) { fragColor = vec4(0.0); return; }\n"
+        + "  float band = exp(-pow((uv.x * 1.4 + uv.y * 0.6 - fract(iTime * 0.18) * 2.4 + 0.4) * 5.0, 2.0));\n"
+        + "  float strength = (iUser.x > 0.0) ? iUser.x : 0.14;\n"
+        + "  fragColor = vec4(c.rgb + vec3(band * strength) * c.a, c.a);\n"
+        + "}\n";
+    } else {};
+    if (name == "accent-glow") {
+        return "void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n"
+        + "  vec2 uv = fragCoord / iResolution.xy;\n"
+        + "  vec2 px = ((iUser.x > 0.0) ? iUser.x : 2.0) / iResolution.xy;\n"
+        + "  vec4 c = texture(iChannel0, uv);\n"
+        + "  vec4 s = texture(iChannel0, uv + vec2(px.x, 0.0)) + texture(iChannel0, uv - vec2(px.x, 0.0))\n"
+        + "         + texture(iChannel0, uv + vec2(0.0, px.y)) + texture(iChannel0, uv - vec2(0.0, px.y));\n"
+        + "  float g = (iUser.y > 0.0) ? iUser.y : 0.35;\n"
+        + "  fragColor = clamp(c + s * (0.25 * g), 0.0, 1.0);\n"
         + "}\n";
     } else {};
     return "";

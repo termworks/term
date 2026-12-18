@@ -286,6 +286,7 @@ pro draw_layer_band_gpu(
     blink_on: bol,
     now_ms: int,
     underlays: bol,
+    z0_blur_key: int,
 ): non = {
     if (not underlays) {
         draw_base_borders_gpu(gpu, row_off, screen, scale_120);
@@ -296,6 +297,67 @@ pro draw_layer_band_gpu(
     var np: int = .len(passes);
     if (np == 0) { return; } else {};
     var row_off_px: int = row_off * ch;
+    var skip_solid_underlay_blur: bol = underlays and pgpu::has_bg_image(gpu) == 0 and .len(draws) == 0;
+    var[mut] blur_cnt: int = 0;
+    var[mut] bux0: int = gpu.width;
+    var[mut] buy0: int = gpu.height;
+    var[mut] bux1: int = 0;
+    var[mut] buy1: int = 0;
+    var[mut] rep_blur: int = 0;
+    if (not skip_solid_underlay_blur) {
+        var[mut] pre_rects: vec[int] = {};
+        var[mut] bi: int = 0;
+        loop (bi < np) {
+            var bp: grid::ResolvedLayerPass = passes[bi];
+            var bpw: int = .flt_to_int(bp.panel_w + 0.5);
+            var bph: int = .flt_to_int(bp.panel_h + 0.5);
+            var bpx: int = .flt_to_int(bp.panel_x);
+            var[mut] bpy: int = .flt_to_int(bp.panel_y) + row_off_px;
+            if (not bp.pin) { bpy = bpy + .flt_to_int(gpu.ext.scroll_px_y); } else {};
+            var[mut] ov_pre: bol = false;
+            if (bpw > 0 and bph > 0) {
+                var[mut] pri: int = 0;
+                loop (pri + 3 < .len(pre_rects)) {
+                    if (bpx < pre_rects[pri + 2] and bpx + bpw > pre_rects[pri] and bpy < pre_rects[pri + 3] and bpy + bph > pre_rects[pri + 1]) {
+                        ov_pre = true;
+                        break;
+                    } else {};
+                    pri = pri + 4;
+                };
+            } else {};
+            if (not ov_pre and bp.backdrop_blur > 0 and bpw > 1 and bph > 1) {
+                var cx0: int = .max(0, bpx);
+                var cy0: int = .max(0, bpy);
+                var cx1: int = .min(gpu.width, bpx + bpw);
+                var cy1: int = .min(gpu.height, bpy + bph);
+                if (cx1 - cx0 >= 2 and cy1 - cy0 >= 2) {
+                    if (cx0 < bux0) { bux0 = cx0; } else {};
+                    if (cy0 < buy0) { buy0 = cy0; } else {};
+                    if (cx1 > bux1) { bux1 = cx1; } else {};
+                    if (cy1 > buy1) { buy1 = cy1; } else {};
+                    if (bp.backdrop_blur > rep_blur) { rep_blur = bp.backdrop_blur; } else {};
+                    blur_cnt = blur_cnt + 1;
+                } else {};
+            } else {};
+            if (bpw > 0 and bph > 0) {
+                pre_rects.push(bpx);
+                pre_rects.push(bpy);
+                pre_rects.push(bpx + bpw);
+                pre_rects.push(bpy + bph);
+            } else {};
+            bi = bi + 1;
+        };
+    } else {};
+    var[mut] has_z0_blur: bol = false;
+    var[mut] has_batch_blur: bol = false;
+    if (blur_cnt >= 1 and bux1 - bux0 >= 2 and buy1 - buy0 >= 2) {
+        if (not underlays) {
+            has_z0_blur = pgpu::prepare_z0_backdrop_blur_cached(gpu, slot, z0_blur_key, bux0, buy0, bux1 - bux0, buy1 - buy0, rep_blur);
+        } else if (blur_cnt >= 2) {
+            has_batch_blur = pgpu::prepare_backdrop_blur_region(gpu, slot, bux0, buy0, bux1 - bux0, buy1 - buy0, rep_blur);
+        } else {};
+    } else {};
+    var[mut] drawn_rects: vec[int] = {};
     var[mut] pi: int = 0;
     loop (pi < np) {
         var rp: grid::ResolvedLayerPass = passes[pi];
@@ -325,8 +387,46 @@ pro draw_layer_band_gpu(
             var gh_fb: int = gpu.height;
             pgpu::draw_rect_blend(gpu, 0, 0, gw_fb, gh_fb, rp.backdrop_rgb, ba_u8);
         } else {};
-        if (rp.backdrop_blur > 0 and pw_i > 1 and ph_i > 1) {
-            pgpu::draw_layer_backdrop_blur(gpu, slot, px_i, py_i, pw_i, ph_i, rp.backdrop_blur, rp.radius_px, rp.opacity_pct);
+        if (not skip_solid_underlay_blur and rp.backdrop_blur > 0 and pw_i > 1 and ph_i > 1) {
+            var[mut] blur_sc_y: int = 0;
+            if (not rp.pin) { blur_sc_y = .flt_to_int(gpu.ext.scroll_px_y); } else {};
+            var by_i: int = py_i + blur_sc_y;
+            var[mut] overlaps_prev: bol = false;
+            var[mut] di: int = 0;
+            loop (di + 3 < .len(drawn_rects)) {
+                var rx0: int = drawn_rects[di];
+                var ry0: int = drawn_rects[di + 1];
+                var rx1: int = drawn_rects[di + 2];
+                var ry1: int = drawn_rects[di + 3];
+                if (px_i < rx1 and px_i + pw_i > rx0 and by_i < ry1 and by_i + ph_i > ry0) {
+                    overlaps_prev = true;
+                    break;
+                } else {};
+                di = di + 4;
+            };
+            if (has_z0_blur and not overlaps_prev) {
+                var reused_z0: bol = pgpu::draw_z0_cached_backdrop_blur(gpu, px_i, by_i, pw_i, ph_i, rp.backdrop_blur, rp.radius_px, rp.opacity_pct);
+                if (not reused_z0) {
+                    pgpu::draw_layer_backdrop_blur(gpu, slot, px_i, by_i, pw_i, ph_i, rp.backdrop_blur, rp.radius_px, rp.opacity_pct);
+                } else {};
+            } else if (has_batch_blur and not overlaps_prev) {
+                var reused: bol = pgpu::draw_prepared_backdrop_blur(gpu, px_i, by_i, pw_i, ph_i, rp.backdrop_blur, rp.radius_px, rp.opacity_pct);
+                if (not reused) {
+                    pgpu::draw_layer_backdrop_blur(gpu, slot, px_i, by_i, pw_i, ph_i, rp.backdrop_blur, rp.radius_px, rp.opacity_pct);
+                    has_batch_blur = false;
+                } else {};
+            } else {
+                pgpu::draw_layer_backdrop_blur(gpu, slot, px_i, by_i, pw_i, ph_i, rp.backdrop_blur, rp.radius_px, rp.opacity_pct);
+                if (not has_z0_blur) { has_batch_blur = false; } else {};
+            };
+        } else {};
+        if (pw_i > 0 and ph_i > 0) {
+            var[mut] dsc_y: int = 0;
+            if (not rp.pin) { dsc_y = .flt_to_int(gpu.ext.scroll_px_y); } else {};
+            drawn_rects.push(px_i);
+            drawn_rects.push(py_i + dsc_y);
+            drawn_rects.push(px_i + pw_i);
+            drawn_rects.push(py_i + dsc_y + ph_i);
         } else {};
 
         // Optional OSC 44205 per-layer GLSL shader capture into offscreen transparent FBO.
@@ -335,14 +435,14 @@ pro draw_layer_band_gpu(
             use_lfx = pgpu::begin_layer_fx(gpu);
         } else {};
 
-        // 2. Panel chrome (rounded background, SDF border, and drop shadow, honoring layer blend mode).
+        // 2. Panel chrome (rounded background, gradient, SDF border, and drop shadow).
         if ((rp.panel_a > 0 or (rp.shadow_a > 0 and rp.shadow_blur > 0) or (rp.border_a > 0 and rp.border_w > 0)) and pw_i > 0 and ph_i > 0) {
             var pa_u8: int = (rp.panel_a * 255 + 50) / 100;
             var bda_u8: int = (rp.border_a * 255 + 50) / 100;
             var sha_u8: int = (rp.shadow_a * 255 + 50) / 100;
             pgpu::draw_panel_chrome_blend(
                 gpu, px_i, py_i, pw_i, ph_i,
-                rp.panel_bg, pa_u8,
+                rp.panel_bg, rp.panel_bg2, rp.panel_grad, pa_u8,
                 rp.border_rgb, bda_u8, rp.border_w,
                 rp.radius_px,
                 rp.shadow_blur, rp.shadow_rgb, sha_u8, rp.shadow_dx, rp.shadow_dy,
@@ -353,11 +453,48 @@ pro draw_layer_band_gpu(
         // 2b. Layer-bound Kitty/Sixel/iTerm2 media underneath layer text (z < 0).
         draw_kitty_layer_gpu(gpu, store, draws, rp, pad_l, pad_t, row_off_px, false);
 
-        // 3. Layer cells (with grapheme cluster tail).
+        // 2c. Layer-bound OSC 44300 vectors underneath layer text (z < 0).
+        var vecs: vec[grid::VisibleCanvasShape] = screen.visible_vectors_for_layer(rp, pad_l, pad_t + row_off_px, cw, ch);
+        var nv: int = .len(vecs);
+        var[mut] vi0: int = 0;
+        loop (vi0 < nv) {
+            var s0: grid::VisibleCanvasShape = vecs[vi0];
+            if (s0.z < 0) {
+                if (s0.kind >= osc::VEC_KIND_POLYLINE) {
+                    var mesh0: grid::CanvasMesh = screen.build_vector_mesh_by_id(
+                        s0.id, pad_l, pad_t + row_off_px, cw, ch, rp.tx_px, rp.ty_px, rp.opacity_pct,
+                    );
+                    var mvc0: int = mesh0.vert_count;
+                    if (mvc0 >= 3) {
+                        pgpu::draw_canvas_mesh(
+                            gpu, [bor]mesh0.verts, mvc0, s0.pin,
+                            ldp.has_clip, ldp.clip_x, ldp.clip_y, ldp.clip_w, ldp.clip_h,
+                        );
+                    } else {};
+                } else {
+                    pgpu::draw_vector_shape_clipped(
+                        gpu, s0.kind, s0.px_x, s0.px_y, s0.px_w, s0.px_h,
+                        s0.fill_rgb, s0.fill_a_u8, s0.fill2_rgb, s0.fill2_a_u8, s0.grad,
+                        s0.stroke_rgb, s0.stroke_a_u8, s0.stroke_w, s0.radius,
+                        s0.shadow_blur, s0.shadow_rgb, s0.shadow_a_u8, s0.shadow_dx, s0.shadow_dy,
+                        s0.pct, s0.start_deg, s0.pin,
+                        ldp.has_clip, ldp.clip_x, ldp.clip_y, ldp.clip_w, ldp.clip_h,
+                    );
+                };
+            } else {};
+            vi0 = vi0 + 1;
+        };
+
+        // 3. Layer cells (with grapheme cluster tail and per-layer GPU VBO cache).
         var allow_ov: bol = rp.local or rp.has_region or rp.tx_px != 0.0 or rp.ty_px != 0.0 or rp.sx != 1.0 or rp.sy != 1.0;
-        var cells: vec[grid::VisibleLayerCell] = screen.visible_layer_cells_for(rp.layer, rp.opacity_pct, allow_ov, cfg.bold_is_bright, cfg.bold_color);
-        var nc: int = .len(cells);
-        if (nc > 0) {
+        var lgen: int = screen.layer_cell_gen(rp.layer);
+        var[mut] l_pgen: int = screen.lifecycle.pal_gen;
+        if (not rp.pin and not screen.in_alt) { l_pgen = l_pgen * 131071 + (screen.sb_rows - screen.view_offset); } else {};
+        var[mut] bold_key: int = cfg.bold_color * 2;
+        if (cfg.bold_is_bright) { bold_key = bold_key + 1; } else {};
+        if (not pgpu::try_draw_cached_layer_cells(gpu, rp.layer, lgen, l_pgen, rp.opacity_pct, row_off, bold_key, ldp, blink_on)) {
+            var cells: vec[grid::VisibleLayerCell] = screen.visible_layer_cells_for(rp.layer, rp.opacity_pct, allow_ov, cfg.bold_is_bright, cfg.bold_color);
+            var nc: int = .len(cells);
             var[mut] batch: vec[int] = {};
             var[mut] cluster_tail: vec[int] = {};
             var[mut] ci: int = 0;
@@ -394,7 +531,7 @@ pro draw_layer_band_gpu(
                 batch.push(ox_oy);
                 ci = ci + 1;
             };
-            pgpu::draw_layer_cells_ex(gpu, face, [bor]batch, [bor]cluster_tail, nc, ldp, blink_on);
+            pgpu::upload_and_draw_cached_layer_cells(gpu, face, rp.layer, lgen, l_pgen, rp.opacity_pct, row_off, bold_key, [bor]batch, [bor]cluster_tail, nc, ldp, blink_on);
         } else {};
 
         // 3b. Layer-bound Kitty/Sixel/iTerm2 media above layer text (z >= 0).
@@ -471,33 +608,33 @@ pro draw_layer_band_gpu(
             pgpu::draw_border_cells_ex(gpu, [bor]bbatch, nb, ldp);
         } else {};
 
-        // 5. Bound OSC 44300 vectors attached to this layer.
-        var vecs: vec[grid::VisibleCanvasShape] = screen.visible_vectors_for_layer(rp, pad_l, pad_t + row_off_px, cw, ch);
-        var nv: int = .len(vecs);
+        // 5. Bound OSC 44300 vectors above layer text (z >= 0).
         var[mut] vi: int = 0;
         loop (vi < nv) {
             var s: grid::VisibleCanvasShape = vecs[vi];
-            if (s.kind >= osc::VEC_KIND_POLYLINE) {
-                var mesh: grid::CanvasMesh = screen.build_vector_mesh_by_id(
-                    s.id, pad_l, pad_t + row_off_px, cw, ch, rp.tx_px, rp.ty_px, rp.opacity_pct,
-                );
-                var mvc: int = mesh.vert_count;
-                if (mvc >= 3) {
-                    pgpu::draw_canvas_mesh(
-                        gpu, [bor]mesh.verts, mvc, s.pin,
+            if (s.z >= 0) {
+                if (s.kind >= osc::VEC_KIND_POLYLINE) {
+                    var mesh: grid::CanvasMesh = screen.build_vector_mesh_by_id(
+                        s.id, pad_l, pad_t + row_off_px, cw, ch, rp.tx_px, rp.ty_px, rp.opacity_pct,
+                    );
+                    var mvc: int = mesh.vert_count;
+                    if (mvc >= 3) {
+                        pgpu::draw_canvas_mesh(
+                            gpu, [bor]mesh.verts, mvc, s.pin,
+                            ldp.has_clip, ldp.clip_x, ldp.clip_y, ldp.clip_w, ldp.clip_h,
+                        );
+                    } else {};
+                } else {
+                    pgpu::draw_vector_shape_clipped(
+                        gpu, s.kind, s.px_x, s.px_y, s.px_w, s.px_h,
+                        s.fill_rgb, s.fill_a_u8, s.fill2_rgb, s.fill2_a_u8, s.grad,
+                        s.stroke_rgb, s.stroke_a_u8, s.stroke_w, s.radius,
+                        s.shadow_blur, s.shadow_rgb, s.shadow_a_u8, s.shadow_dx, s.shadow_dy,
+                        s.pct, s.start_deg, s.pin,
                         ldp.has_clip, ldp.clip_x, ldp.clip_y, ldp.clip_w, ldp.clip_h,
                     );
-                } else {};
-            } else {
-                pgpu::draw_vector_shape_clipped(
-                    gpu, s.kind, s.px_x, s.px_y, s.px_w, s.px_h,
-                    s.fill_rgb, s.fill_a_u8, s.fill2_rgb, s.fill2_a_u8, s.grad,
-                    s.stroke_rgb, s.stroke_a_u8, s.stroke_w, s.radius,
-                    s.shadow_blur, s.shadow_rgb, s.shadow_a_u8, s.shadow_dx, s.shadow_dy,
-                    s.pct, s.start_deg, s.pin,
-                    ldp.has_clip, ldp.clip_x, ldp.clip_y, ldp.clip_w, ldp.clip_h,
-                );
-            };
+                };
+            } else {};
             vi = vi + 1;
         };
 
@@ -506,11 +643,13 @@ pro draw_layer_band_gpu(
                 gpu, slot, rp.shader_key, rp.shader_src, rp.shader_path,
                 rp.shader_u0, rp.shader_u1, rp.shader_u2, rp.shader_u3,
                 rp.blend, ldp.has_clip, ldp.clip_x, ldp.clip_y, ldp.clip_w, ldp.clip_h,
+                rp.radius_px,
             );
         } else {};
 
         pi = pi + 1;
     };
+    if (has_batch_blur) { pgpu::end_backdrop_blur_batch(gpu); } else {};
     return;
 };
 
@@ -682,10 +821,6 @@ pro[exp] draw_screen_gpu_tabs_ui_clipped(
     var has_ns_pal: bol = .len(screen.ns_pal.slots) > 0 and screen.ns_pal.slots[0].used;
     var rpal_len: int = .len(screen.resolved_palette);
     var row_stride: int = cols * 5;
-    var[mut] row_buf: vec[int] = {};
-    var[mut] rbi: int = 0;
-    loop (rbi < row_stride) { row_buf.push(0); rbi = rbi + 1; };
-
     if (screen.lifecycle.glyph_proto.gen != pgpu::custom_glyph_gen([bor]gpu)) {
         pgpu::custom_glyphs_begin_sync(gpu, screen.lifecycle.glyph_proto.gen);
         var gn: int = .len(screen.lifecycle.glyph_proto.entries);
@@ -705,6 +840,12 @@ pro[exp] draw_screen_gpu_tabs_ui_clipped(
         };
         eff_full_upload = true;
     } else {};
+
+    var need_row_upload: bol = eff_full_upload or screen.all_dirty or has_bottom_bar or hints_active or (has_preedit and pre_len > 0) or toast_row >= 0 or screen.has_any_row_dirty();
+    if (need_row_upload) {
+    var[mut] row_buf: vec[int] = {};
+    var[mut] rbi: int = 0;
+    loop (rbi < row_stride) { row_buf.push(0); rbi = rbi + 1; };
 
     var[mut] upload_pass: int = 0;
     loop (upload_pass < 2) {
@@ -895,6 +1036,7 @@ pro[exp] draw_screen_gpu_tabs_ui_clipped(
             upload_pass = 2;
         };
     };
+    } else {};
     if (row_off > 0) {
         upload_tab_bar_gpu(gpu, face, cols, tab_titles, tab_bells, tab_active_idx);
     } else {};
@@ -979,12 +1121,17 @@ pro[exp] draw_screen_gpu_tabs_ui_clipped(
             pgpu::begin_frame(gpu, slot, clear_bg, cfg.opacity);
         };
     } else {};
+    var[mut] z0_cur_k: int = 0;
+    if (.bit_and(cur_mode, 15) > 0) {
+        z0_cur_k = (draw_cur_row * 4096 + draw_cur_col) * 32 + cur_mode;
+    } else {};
+    var z0_blur_key: int = screen.lifecycle.z0_gen * 131071 + view_off * 1009 + z0_cur_k;
     if (not use_two_pass) {
         pgpu::draw_cells_pass(
             gpu, draw_cur_col, draw_cur_row, cur_rgb, cur_mode, 2,
         );
         if (scissored) { pgpu::end_frame_scissor(gpu); } else {};
-        draw_layer_band_gpu(gpu, face, slot, scr_pr.left, scr_pr.top, cw, ch, row_off, cfg, screen, store, [bor]draws, cur_rgb, scale_120, blink_on, layer_now_ms, false);
+        draw_layer_band_gpu(gpu, face, slot, scr_pr.left, scr_pr.top, cw, ch, row_off, cfg, screen, store, [bor]draws, cur_rgb, scale_120, blink_on, layer_now_ms, false, z0_blur_key);
         draw_sized_spans_gpu(gpu, face, scr_pr, cw, ch, cfg, screen);
     } else {
         var[mut] has_tier0: bol = pgpu::has_bg_image(gpu) != 0;
@@ -1004,7 +1151,7 @@ pro[exp] draw_screen_gpu_tabs_ui_clipped(
         );
         draw_kitty_tier(gpu, store, [bor]draws, 1, scr_pr.left, scr_pr.top, vp_w, vp_h);
         if (has_underlays) {
-            draw_layer_band_gpu(gpu, face, slot, scr_pr.left, scr_pr.top, cw, ch, row_off, cfg, screen, store, [bor]draws, cur_rgb, scale_120, blink_on, layer_now_ms, true);
+            draw_layer_band_gpu(gpu, face, slot, scr_pr.left, scr_pr.top, cw, ch, row_off, cfg, screen, store, [bor]draws, cur_rgb, scale_120, blink_on, layer_now_ms, true, z0_blur_key);
         } else {};
         if (has_vecs) { draw_vectors_gpu(gpu, scr_pr.left, scr_pr.top, cw, ch, screen, true); } else {};
         pgpu::draw_cells_pass(
@@ -1016,7 +1163,7 @@ pro[exp] draw_screen_gpu_tabs_ui_clipped(
         if (has_bottom_bar) { t2_vp_h = .min(t2_vp_h, .max(0, (rows - 1) * ch)); } else {};
         if (screen.inspector.active) { t2_vp_h = .min(t2_vp_h, .max(0, screen.inspector_split_row() * ch)); } else {};
         draw_kitty_tier(gpu, store, [bor]draws, 2, scr_pr.left, scr_pr.top, vp_w, t2_vp_h);
-        draw_layer_band_gpu(gpu, face, slot, scr_pr.left, scr_pr.top, cw, ch, row_off, cfg, screen, store, [bor]draws, cur_rgb, scale_120, blink_on, layer_now_ms, false);
+        draw_layer_band_gpu(gpu, face, slot, scr_pr.left, scr_pr.top, cw, ch, row_off, cfg, screen, store, [bor]draws, cur_rgb, scale_120, blink_on, layer_now_ms, false, z0_blur_key);
         if (screen.palette.active) {
             var pg: vec[int] = grid::palette_box_geom(cols, rows);
             pgpu::draw_cells_scissored(

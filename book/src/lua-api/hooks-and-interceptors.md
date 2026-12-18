@@ -105,7 +105,7 @@ Up to **128** VT hooks can be registered to match incoming terminal escape seque
 1. **Function registration with filter table**:
    ```lua
    local id = term.on.osc({
-     code = 7501,              -- integer or codes = { 9, 777, 99 }
+     code = 44400,             -- integer or codes = { 9, 777, 99 }
      row = 0,                  -- optional: only fire if cursor row == 0
      col = { 0, 40 },          -- optional: column or { min, max } range
      alt_screen = false,       -- optional: boolean filter
@@ -125,8 +125,8 @@ Up to **128** VT hooks can be registered to match incoming terminal escape seque
 2. **Map shorthands** for quick protocol dispatch:
    ```lua
    -- Match a specific OSC code
-   term.osc[9999] = function(ev)
-     term.ui.toast("Custom OSC 9999: " .. ev.body)
+   term.osc[44900] = function(ev)
+     term.ui.toast("Custom OSC 44900: " .. ev.body)
      return false
    end
 
