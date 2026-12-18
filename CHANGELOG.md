@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.9.7] - 2026-12-18
+
+### <!-- 0 -->⛰️  Features
+
+- Default tsugumori and polish UI themes
+
 ## [0.9.6] - 2026-12-18
 
 ### <!-- 0 -->⛰️  Features
