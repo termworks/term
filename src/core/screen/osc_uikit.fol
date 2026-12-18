@@ -35,6 +35,7 @@ typ[exp] OscUiKitElem: rec = {
     clickable: bol,
     kpi_idx: int,
     created_ms: int,
+    focus_ms: int,
     hover_ms: int,
     press_ms: int,
     release_ms: int,
@@ -54,6 +55,8 @@ typ[exp] OscUiKitGhost: rec = {
     y: int,
     w: int,
     h: int,
+    pad_x: int,
+    pad_y: int,
     in_px: bol,
     z: int,
     accent_rgb: int,
@@ -237,6 +240,46 @@ fun[exp] uikit_decode_text(target: str, elapsed_ms: int, dur_ms: int): str = {
 };
 
 pro (Screen[mut, bor])uikit_spawn_ghost(el: OscUiKitElem, now_ms: int): non = {
+    var[mut] gx: int = el.x;
+    var[mut] gy: int = el.y;
+    var[mut] gw: int = el.w;
+    var[mut] gh: int = el.h;
+    var[mut] gpx: int = 0;
+    var[mut] gpy: int = 0;
+    var[mut] in_px: bol = el.in_px;
+    if ((gw <= 0 or gh <= 0) and .len(el.layer_name) > 0) {
+        if (el.role == app::UI_ROLE_PROMPT or el.role == app::UI_ROLE_PROMPT_RIGHT or el.role == app::UI_ROLE_BAR) {
+            return;
+        } else {};
+        var[mut] found_l: int = 0;
+        var[mut] li: int = 1;
+        loop (li < MAX_LAYERS) {
+            var[mut] lm: LayerMeta = self.layers_main.meta[li];
+            if (self.in_alt) { lm = self.layers_alt.meta[li]; } else {};
+            if (lm.allocated and lm.name == el.layer_name) {
+                found_l = li;
+                break;
+            } else {};
+            li = li + 1;
+        };
+        if (found_l <= 0) { return; } else {};
+        var[mut] m: LayerMeta = self.layers_main.meta[found_l];
+        if (self.in_alt) { m = self.layers_alt.meta[found_l]; } else {};
+        if (not m.has_region or m.rw.v1 <= 0 or m.rh.v1 <= 0) { return; } else {};
+        gx = (m.rx.v1 + 50) / 100;
+        gy = (m.ry.v1 + 50) / 100;
+        if (not m.pin and m.has_anchor_srow) {
+            var top_abs: int = self.sb_rows - self.view_offset;
+            if (self.in_alt) { top_abs = 0; } else {};
+            gy = m.anchor_srow - top_abs;
+        } else {};
+        gw = .max(1, (m.rw.v1 + 50) / 100);
+        gh = .max(1, (m.rh.v1 + 50) / 100);
+        gpx = m.pad_x;
+        gpy = m.pad_y;
+        in_px = false;
+    } else {};
+    if (gw <= 0 or gh <= 0) { return; } else {};
     if (.len(self.palette.uikit.ghosts) >= OSC_UIKIT_MAX_GHOSTS) {
         var[mut] trimmed: vec[OscUiKitGhost] = {};
         var[mut] k: int = 1;
@@ -246,11 +289,13 @@ pro (Screen[mut, bor])uikit_spawn_ghost(el: OscUiKitElem, now_ms: int): non = {
         };
         self.palette.uikit.ghosts = trimmed;
     } else {};
+    var[mut] dur_g: int = 240;
+    if (el.role == app::UI_ROLE_FLOAT or el.role == app::UI_ROLE_MODAL) { dur_g = 260; } else {};
     self.palette.uikit.ghosts.push({
         role = el.role, intent = el.intent, variant = el.variant,
-        x = el.x, y = el.y, w = el.w, h = el.h, in_px = el.in_px, z = el.z,
+        x = gx, y = gy, w = gw, h = gh, pad_x = gpx, pad_y = gpy, in_px = in_px, z = el.z,
         accent_rgb = el.accent_rgb, bg_rgb = el.bg_rgb,
-        exit_ms = now_ms, dur_ms = 260,
+        exit_ms = now_ms, dur_ms = dur_g,
     });
     return;
 };
@@ -371,7 +416,7 @@ pro (Screen[mut, bor])apply_osc44600(body: str): non = {
         var idx: int = uikit_find_idx([bor]self.palette.uikit.elems, cmd.id);
         if (idx >= 0) {
             var dead: OscUiKitElem = self.palette.uikit.elems[idx];
-            if (dead.w > 0 and dead.h > 0) {
+            if (cmd.anim and ((dead.w > 0 and dead.h > 0) or .len(dead.layer_name) > 0)) {
                 self.uikit_spawn_ghost(dead, now_ms);
             } else {};
             var[mut] kept: vec[OscUiKitElem] = {};
@@ -396,9 +441,21 @@ pro (Screen[mut, bor])apply_osc44600(body: str): non = {
         var idx: int = uikit_find_idx([bor]self.palette.uikit.elems, cmd.id);
         if (idx >= 0) {
             var[mut] el: OscUiKitElem = self.palette.uikit.elems[idx];
+            var prev_st: int = el.state;
             if (cmd.has_state) { el.state = app::parse_ui_state(cmd.state_spec); } else {};
             if (cmd.has_intent) { el.intent = app::parse_ui_intent(cmd.intent); } else {};
             if (cmd.has_val) { el.val = cmd.val; } else {};
+            var gained_f: bol = (.bit_and(prev_st, app::UI_STATE_FOCUSED) == 0 and .bit_and(el.state, app::UI_STATE_FOCUSED) != 0)
+                or (.bit_and(prev_st, app::UI_STATE_ACTIVE) == 0 and .bit_and(el.state, app::UI_STATE_ACTIVE) != 0);
+            if (cmd.anim and gained_f) {
+                el.focus_ms = now_ms;
+                el.scan_ms = now_ms;
+                el.rip_lx = 0.0 - 1.0;
+                el.rip_ly = 0.0 - 1.0;
+                el.press_ms = now_ms;
+                el.release_ms = now_ms + 80;
+                el.rip_active = true;
+            } else {};
             self.palette.uikit.elems[idx] = el;
             self.mark_gfx_dirty();
         } else {};
@@ -431,6 +488,7 @@ pro (Screen[mut, bor])apply_osc44600(body: str): non = {
         var idx: int = uikit_find_idx([bor]self.palette.uikit.elems, eid);
         if (idx >= 0) {
             var[mut] el: OscUiKitElem = self.palette.uikit.elems[idx];
+            var prev_st: int = el.state;
             if (.len(cmd.role) > 0) { el.role = app::parse_ui_role(cmd.role); } else {};
             if (.len(cmd.layer_name) > 0) { el.layer_name = cmd.layer_name; } else {};
             if (.len(cmd.parent_id) > 0) { el.parent_id = cmd.parent_id; } else {};
@@ -441,7 +499,21 @@ pro (Screen[mut, bor])apply_osc44600(body: str): non = {
             if (cmd.has_h) { el.h = cmd.h; } else {};
             if (cmd.has_px) { el.in_px = cmd.in_px; } else {};
             if (cmd.has_z) { el.z = cmd.z; } else {};
-            if (cmd.has_state) { el.state = app::parse_ui_state(cmd.state_spec); } else {};
+            if (cmd.has_state) {
+                var hov_keep: int = .bit_and(prev_st, app::UI_STATE_HOVER);
+                el.state = .bit_or(app::parse_ui_state(cmd.state_spec), hov_keep);
+            } else {};
+            var gained_f: bol = (.bit_and(prev_st, app::UI_STATE_FOCUSED) == 0 and .bit_and(el.state, app::UI_STATE_FOCUSED) != 0)
+                or (.bit_and(prev_st, app::UI_STATE_ACTIVE) == 0 and .bit_and(el.state, app::UI_STATE_ACTIVE) != 0);
+            if (cmd.anim and gained_f) {
+                el.focus_ms = now_ms;
+                el.scan_ms = now_ms;
+                el.rip_lx = 0.0 - 1.0;
+                el.rip_ly = 0.0 - 1.0;
+                el.press_ms = now_ms;
+                el.release_ms = now_ms + 80;
+                el.rip_active = true;
+            } else {};
             if (cmd.has_intent) { el.intent = app::parse_ui_intent(cmd.intent); } else {};
             if (cmd.has_variant) { el.variant = app::parse_ui_variant(cmd.variant); } else {};
             if (cmd.has_title) { el.title = cmd.title; } else {};
@@ -476,6 +548,49 @@ pro (Screen[mut, bor])apply_osc44600(body: str): non = {
             if (cmd.has_decor) { dec_v = app::parse_ui_decor_mask(cmd.decor_spec); } else {};
             var[mut] kidx: int = cmd.kpi_idx;
             if (not cmd.has_kpi_idx) { kidx = .len(self.palette.uikit.elems); } else {};
+            var[mut] do_anim: bol = cmd.anim;
+            // Suppress enter/exit animation when a float is swapped in-place within the same frame (e.g. sub-float chip switch).
+            if (do_anim and r_id == app::UI_ROLE_FLOAT and std::strn::starts_with(cmd.layer_name, "hexe.float.")) {
+                var[mut] swapped: bol = false;
+                var[mut] gi_s: int = 0;
+                loop (gi_s < .len(self.palette.uikit.ghosts)) {
+                    var g_s: OscUiKitGhost = self.palette.uikit.ghosts[gi_s];
+                    if (g_s.role == app::UI_ROLE_FLOAT and now_ms >= g_s.exit_ms and (now_ms - g_s.exit_ms) <= 50) {
+                        swapped = true;
+                        break;
+                    } else {};
+                    gi_s = gi_s + 1;
+                };
+                if (swapped) {
+                    do_anim = false;
+                    var[mut] kept_g: vec[OscUiKitGhost] = {};
+                    var[mut] gi_k: int = 0;
+                    loop (gi_k < .len(self.palette.uikit.ghosts)) {
+                        var g_k: OscUiKitGhost = self.palette.uikit.ghosts[gi_k];
+                        var recent_fl: bol = (g_k.role == app::UI_ROLE_FLOAT or g_k.role == app::UI_ROLE_PILL)
+                            and now_ms >= g_k.exit_ms and (now_ms - g_k.exit_ms) <= 50;
+                        if (not recent_fl) { kept_g.push(g_k); } else {};
+                        gi_k = gi_k + 1;
+                    };
+                    self.palette.uikit.ghosts = kept_g;
+                } else {};
+            } else {};
+            var[mut] init_created: int = 0;
+            var[mut] init_focus: int = 0;
+            var[mut] init_press: int = 0;
+            var[mut] init_scan: int = 0;
+            var[mut] init_rip: bol = false;
+            var[mut] init_rel: int = 0;
+            if (do_anim) {
+                init_created = now_ms;
+                init_focus = now_ms;
+                init_press = now_ms;
+                if (r_id == app::UI_ROLE_FLOAT or r_id == app::UI_ROLE_MODAL or r_id == app::UI_ROLE_TOAST or r_id == app::UI_ROLE_PILL or r_id == app::UI_ROLE_PROMPT) {
+                    init_scan = now_ms;
+                    init_rip = true;
+                    init_rel = now_ms + 90;
+                } else {};
+            } else {};
             self.palette.uikit.elems.push({
                 id = eid, role = r_id,
                 layer_name = cmd.layer_name, parent_id = cmd.parent_id, group_id = cmd.group_id,
@@ -487,9 +602,9 @@ pro (Screen[mut, bor])apply_osc44600(body: str): non = {
                 blur_px = cmd.blur_px, has_blur = cmd.has_blur,
                 decor_override = dec_v, has_decor = cmd.has_decor,
                 clickable = clk, kpi_idx = kidx,
-                created_ms = now_ms, hover_ms = 0, press_ms = 0, release_ms = 0,
-                rip_lx = 0.0, rip_ly = 0.0, rip_active = false,
-                scan_ms = 0, decode_ms = 0, use_bel = bel,
+                created_ms = init_created, focus_ms = init_focus, hover_ms = 0, press_ms = init_press, release_ms = init_rel,
+                rip_lx = 0.0 - 1.0, rip_ly = 0.0 - 1.0, rip_active = init_rip,
+                scan_ms = init_scan, decode_ms = 0, use_bel = bel,
             });
         };
         self.mark_gfx_dirty();
@@ -560,6 +675,7 @@ pro[exp] (Screen[mut, bor])tick_osc_uikit(now_ms: int): bol = {
     loop (ei < en) {
         var el: OscUiKitElem = self.palette.uikit.elems[ei];
         if (el.created_ms > 0 and (now_ms - el.created_ms) < 480) { dirty = true; } else {};
+        if (el.focus_ms > 0 and (now_ms - el.focus_ms) < 420) { dirty = true; } else {};
         if (el.hover_ms > 0 and (now_ms - el.hover_ms) < 380) { dirty = true; } else {};
         if (el.scan_ms > 0 and (now_ms - el.scan_ms) < 340) { dirty = true; } else {};
         if (el.decode_ms > 0 and (now_ms - el.decode_ms) < 340) { dirty = true; } else {};
@@ -592,6 +708,7 @@ fun[exp] (Screen[bor])next_osc_uikit_ms(now_ms: int): int = {
     loop (ei < en) {
         var el: OscUiKitElem = self.palette.uikit.elems[ei];
         if (el.created_ms > 0 and (now_ms - el.created_ms) < 480) { return 16; } else {};
+        if (el.focus_ms > 0 and (now_ms - el.focus_ms) < 420) { return 16; } else {};
         if (el.hover_ms > 0 and (now_ms - el.hover_ms) < 380) { return 16; } else {};
         if (el.scan_ms > 0 and (now_ms - el.scan_ms) < 340) { return 16; } else {};
         if (el.decode_ms > 0 and (now_ms - el.decode_ms) < 340) { return 16; } else {};
@@ -604,15 +721,20 @@ fun[exp] (Screen[bor])next_osc_uikit_ms(now_ms: int): int = {
     return 0 - 1;
 };
 
-// Hit-test topmost clickable/interactive OSC 44600 element at pixel (px, py).
-fun (Screen[bor])uikit_hit_idx(px: int, py: int, pad_l: int, pad_t: int, cw: int, ch: int): int = {
+// Hit-test topmost interactive (or layer-bound hoverable) OSC 44600 element at pixel (px, py).
+fun (Screen[bor])uikit_hit_idx_ex(px: int, py: int, pad_l: int, pad_t: int, cw: int, ch: int, include_layers: bol): int = {
     var en: int = .len(self.palette.uikit.elems);
     var[mut] best: int = 0 - 1;
     var[mut] best_z: int = 0 - 1000000;
     var[mut] i: int = 0;
     loop (i < en) {
         var el: OscUiKitElem = self.palette.uikit.elems[i];
-        if (el.clickable and .bit_and(el.state, app::UI_STATE_DISABLED) == 0) {
+        var layer_ok: bol = include_layers and .len(el.layer_name) > 0 and (
+            el.role == app::UI_ROLE_BAR or el.role == app::UI_ROLE_PILL or el.role == app::UI_ROLE_TOAST
+            or el.role == app::UI_ROLE_PROMPT or el.role == app::UI_ROLE_PROMPT_RIGHT
+            or el.role == app::UI_ROLE_MODAL or el.role == app::UI_ROLE_FLOAT
+        );
+        if ((el.clickable or layer_ok) and .bit_and(el.state, app::UI_STATE_DISABLED) == 0) {
             var r: vec[int] = self.uikit_elem_px_rect([bor]el, pad_l, pad_t, cw, ch);
             if (r[2] > 0 and r[3] > 0 and px >= r[0] and px < (r[0] + r[2]) and py >= r[1] and py < (r[1] + r[3])) {
                 if (el.z >= best_z) {
@@ -626,14 +748,22 @@ fun (Screen[bor])uikit_hit_idx(px: int, py: int, pad_l: int, pad_t: int, cw: int
     return best;
 };
 
+fun (Screen[bor])uikit_hit_idx(px: int, py: int, pad_l: int, pad_t: int, cw: int, ch: int): int = {
+    return self.uikit_hit_idx_ex(px, py, pad_l, pad_t, cw, ch, false);
+};
+
 // Handle pointer motion over OSC 44600 elements; updates hover state & triggers glint/reticle.
 pro[exp] (Screen[mut, bor])osc_uikit_pointer_move(px: int, py: int, pad_l: int, pad_t: int, cw: int, ch: int): bol = {
     if (.len(self.palette.uikit.elems) == 0) { return false; } else {};
-    var hit: int = self.uikit_hit_idx(px, py, pad_l, pad_t, cw, ch);
+    var hit: int = self.uikit_hit_idx_ex(px, py, pad_l, pad_t, cw, ch, true);
     var[mut] new_id: str = "";
-    if (hit >= 0) { new_id = self.palette.uikit.elems[hit].id; } else {};
+    var[mut] hit_clickable: bol = false;
+    if (hit >= 0) {
+        new_id = self.palette.uikit.elems[hit].id;
+        hit_clickable = self.palette.uikit.elems[hit].clickable;
+    } else {};
     if (new_id == self.palette.uikit.hover_id) {
-        return hit >= 0;
+        return hit_clickable;
     } else {};
     var now_ms: int = std::time::now_ms();
     var old_id: str = self.palette.uikit.hover_id;
@@ -643,7 +773,9 @@ pro[exp] (Screen[mut, bor])osc_uikit_pointer_move(px: int, py: int, pad_l: int, 
             var[mut] oe: OscUiKitElem = self.palette.uikit.elems[oi];
             oe.state = .bit_and(oe.state, .bit_not(app::UI_STATE_HOVER));
             self.palette.uikit.elems[oi] = oe;
-            self.push_reply(osc::format_osc44600_ev(old_id, "leave", "", oe.use_bel));
+            if (oe.clickable) {
+                self.push_reply(osc::format_osc44600_ev(old_id, "leave", "", oe.use_bel));
+            } else {};
         } else {};
     } else {};
     self.palette.uikit.hover_id = new_id;
@@ -652,10 +784,12 @@ pro[exp] (Screen[mut, bor])osc_uikit_pointer_move(px: int, py: int, pad_l: int, 
         ne.state = .bit_or(ne.state, app::UI_STATE_HOVER);
         ne.hover_ms = now_ms;
         self.palette.uikit.elems[hit] = ne;
-        self.push_reply(osc::format_osc44600_ev(new_id, "hover", "", ne.use_bel));
+        if (ne.clickable) {
+            self.push_reply(osc::format_osc44600_ev(new_id, "hover", "", ne.use_bel));
+        } else {};
     } else {};
     self.mark_gfx_dirty();
-    return hit >= 0;
+    return hit_clickable;
 };
 
 // Handle pointer press/release over OSC 44600 elements (ripple, scanline, pixel drops, group glide, click event).
@@ -673,7 +807,28 @@ pro[exp] (Screen[mut, bor])osc_uikit_pointer_button(
     var now_ms: int = std::time::now_ms();
     if (pressed) {
         var hit: int = self.uikit_hit_idx(px, py, pad_l, pad_t, cw, ch);
-        if (hit < 0) { return false; } else {};
+        if (hit < 0) {
+            // Non-blocking visual click feedback on layer-bound hexe/oslo chrome (passes click through).
+            var lhit: int = self.uikit_hit_idx_ex(px, py, pad_l, pad_t, cw, ch, true);
+            if (lhit >= 0) {
+                var[mut] lel: OscUiKitElem = self.palette.uikit.elems[lhit];
+                var lr: vec[int] = self.uikit_elem_px_rect([bor]lel, pad_l, pad_t, cw, ch);
+                lel.press_ms = now_ms;
+                lel.release_ms = now_ms + 90;
+                lel.rip_lx = .int_to_flt(px - lr[0]);
+                lel.rip_ly = .int_to_flt(py - lr[1]);
+                lel.rip_active = true;
+                lel.scan_ms = now_ms;
+                self.palette.uikit.elems[lhit] = lel;
+                var[mut] lpcol: int = accent_fallback;
+                if (lel.accent_rgb >= 0) { lpcol = lel.accent_rgb; } else {};
+                if (self.palette.uikit.theme_name == "pixel") {
+                    self.uikit_spawn_pixel_drops(px, py, lpcol, now_ms);
+                } else {};
+                self.mark_gfx_dirty();
+            } else {};
+            return false;
+        } else {};
         var[mut] el: OscUiKitElem = self.palette.uikit.elems[hit];
         var r: vec[int] = self.uikit_elem_px_rect([bor]el, pad_l, pad_t, cw, ch);
         el.state = .bit_or(el.state, app::UI_STATE_PRESSED);

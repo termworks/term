@@ -229,9 +229,16 @@ pro[exp] draw_osc_uikit_gpu(
 
                 var[mut] age_e: int = 9999;
                 if (el.created_ms > 0 and now_ms >= el.created_ms) { age_e = now_ms - el.created_ms; } else {};
+                var ce_el: UiCompEnter = eval_ui_comp_enter(cfg, st, el.role, age_e, el.accent_rgb);
+                var[mut] use_comp_el: bol = false;
+                if (ce_el.active and ce_el.comp_mode != pgpu::UK_COMP_NONE) {
+                    use_comp_el = pgpu::begin_layer_fx(gpu);
+                } else {};
+                var[mut] panel_age: int = age_e;
+                if (use_comp_el) { panel_age = 9999; } else {};
                 var af: UiAnimFrame = draw_ui_themed_panel_gpu(
                     gpu, slot, cfg, pal, st, ex, ey, ew, eh,
-                    0 - 1, el.accent_rgb, is_hover or is_active, age_e, el.kpi_idx,
+                    0 - 1, el.accent_rgb, is_hover or is_active, panel_age, el.kpi_idx,
                     rip_cx, rip_cy, rip_r, rip_a,
                 );
                 var draw_y: int = ey + af.dy_px;
@@ -268,7 +275,7 @@ pro[exp] draw_osc_uikit_gpu(
                     } else {};
                 } else {};
 
-                // Content rendering (title, badge, icon, body text, KPI figure, toggle knob).
+                // Content rendering (composited together with panel when entering).
                 var px_in: int = .max(6, st.pad_x);
                 var py_in: int = .max(4, st.pad_y);
                 var inner_x: int = ex + px_in;
@@ -462,8 +469,21 @@ pro[exp] draw_osc_uikit_gpu(
                     } else {};
                 };
 
-                // Tsugumori EVA uncover curtain OVER element content.
-                draw_ui_themed_curtain_gpu(gpu, face, pal, af, el.role, safe_cw, safe_ch, ex, ey, ew, eh, el.accent_rgb);
+                if (use_comp_el) {
+                    pgpu::end_uikit_anim_composite(
+                        gpu, slot, ce_el.comp_mode, ex, ey, ew, eh,
+                        ce_el.raw_t, ce_el.eased_t, ce_el.radius, ce_el.accent,
+                    );
+                    if (ce_el.show_curtain) {
+                        var af_c_el: UiAnimFrame = {
+                            enter_t = ce_el.eased_t, mask_mode = 0, fx_t = 1.0, curtain_t = ce_el.curtain_t,
+                            show_curtain = true, in_enter = true, eff_rad = ce_el.radius, eff_alpha_u8 = 255, dy_px = 0,
+                        };
+                        draw_ui_themed_curtain_gpu(gpu, face, pal, af_c_el, el.role, safe_cw, safe_ch, ex, ey, ew, eh, el.accent_rgb);
+                    } else {};
+                } else {
+                    draw_ui_themed_curtain_gpu(gpu, face, pal, af, el.role, safe_cw, safe_ch, ex, ey, ew, eh, el.accent_rgb);
+                };
             };
         } else {};
         oi = oi + 1;
@@ -487,26 +507,58 @@ pro[exp] draw_osc_uikit_gpu(
                 gw = gw * safe_cw;
                 gh_h = gh_h * safe_ch;
             } else {};
+            if (gh.pad_x > 0) { gx = gx - gh.pad_x; gw = gw + (gh.pad_x * 2); } else {};
+            if (gh.pad_y > 0) { gy = gy - gh.pad_y; gh_h = gh_h + (gh.pad_y * 2); } else {};
             var st_gh: app::ResolvedUiStyle = app::resolve_ui_role_style(cfg, pal, gh.role, app::UI_STATE_NORMAL, gh.intent, gh.variant);
-            var ga: int = .flt_to_int(.int_to_flt(ui_pct_u8(st_gh.alpha)) * (1.0 - gt));
             if (pal.preset == app::UI_THEME_PIXEL) {
-                pgpu::draw_uikit_box(
-                    gpu, gx, gy, gw, gh_h, st_gh.corner_kind, st_gh.radius,
-                    st_gh.bg, ga, st_gh.bg, 0, st_gh.border_rgb, ga, st_gh.border_w,
-                    st_gh.accent, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0,
-                    pgpu::UK_MASK_CHECKER, gt, 16.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0,
-                );
+                if (pgpu::begin_layer_fx(gpu)) {
+                    draw_ui_themed_panel_gpu(
+                        gpu, slot, cfg, pal, st_gh, gx, gy, gw, gh_h,
+                        0 - 1, 0 - 1, false, 9999, 0,
+                        0.0, 0.0, 0.0, 0.0,
+                    );
+                    pgpu::end_uikit_anim_composite(
+                        gpu, slot, pgpu::UK_COMP_PX_EXIT, gx, gy, gw, gh_h,
+                        gt, gt, st_gh.radius, st_gh.accent,
+                    );
+                } else {};
             } else if (pal.preset == app::UI_THEME_TSUGUMORI) {
-                pgpu::draw_uikit_curtain(gpu, gx, gy, gw, gh_h, 1.0 - gt, pal.primary, pal.on_primary, pal.fg);
+                var[mut] c_x: int = gx;
+                var[mut] c_w: int = gw;
+                var[mut] c_ut: flt = 0.0;
+                if (gt < 0.45) {
+                    var p1: flt = app::eval_easing(app::parse_easing("ts-uncover"), gt / 0.45);
+                    c_w = .max(4, .flt_to_int(.int_to_flt(gw) * p1));
+                    c_ut = 0.0;
+                } else if (gt < 0.56) {
+                    c_w = gw;
+                    c_ut = 0.0;
+                } else {
+                    c_ut = app::eval_easing(app::parse_easing("ts-uncover"), (gt - 0.56) / 0.44);
+                };
+                pgpu::draw_uikit_curtain(gpu, c_x, gy, c_w, gh_h, c_ut, pal.primary, pal.on_primary, pal.fg);
+                var cut_g: int = .flt_to_int(.int_to_flt(c_w) * c_ut);
+                var rem_g: int = c_w - cut_g;
+                if (c_ut < 0.72 and rem_g >= 88 and gh_h >= (safe_ch * 3)) {
+                    var call_g: str = ui_eva_callsign(gh.role);
+                    var cw_g: int = .len(call_g) * safe_cw;
+                    var tx_g: int = c_x + cut_g + .max(10, (rem_g - cw_g) / 2);
+                    var ty_g: int = gy + ((gh_h - safe_ch) / 2);
+                    pgpu::draw_sized_text(gpu, face, tx_g, ty_g, .max(safe_cw, rem_g - 20), safe_ch, 1, 0, 0, 1, 0, pal.on_primary, grid::FLAG_BOLD, call_g);
+                } else {};
             } else {
-                var mr: int = st_gh.radius + .flt_to_int(26.0 * gt);
-                var shrink: int = .flt_to_int(14.0 * gt);
-                pgpu::draw_uikit_box(
-                    gpu, gx + shrink, gy + shrink, .max(4, gw - (shrink * 2)), .max(4, gh_h - (shrink * 2)),
-                    app::UI_CORNER_SQUIRCLE, mr,
-                    st_gh.bg, ga, st_gh.bg, 0, 0, 0, 0, st_gh.accent, 0,
-                    0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0, 1.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0,
-                );
+                var et_ex: flt = app::eval_easing(app::parse_easing("m3-out"), gt);
+                if (pgpu::begin_layer_fx(gpu)) {
+                    draw_ui_themed_panel_gpu(
+                        gpu, slot, cfg, pal, st_gh, gx, gy, gw, gh_h,
+                        0 - 1, 0 - 1, false, 9999, 0,
+                        0.0, 0.0, 0.0, 0.0,
+                    );
+                    pgpu::end_uikit_anim_composite(
+                        gpu, slot, pgpu::UK_COMP_M3_EXIT, gx, gy, gw, gh_h,
+                        gt, et_ex, st_gh.radius, pal.primary,
+                    );
+                } else {};
             };
         } else {};
         ghi = ghi + 1;
@@ -553,6 +605,116 @@ fun[exp] uikit_layer_radius(cfg: app::Config, screen[bor]: grid::Screen, layer_i
         i = i + 1;
     };
     return fallback_rad;
+};
+
+typ[exp] UiCompEnter: rec = {
+    active: bol,
+    comp_mode: int,
+    raw_t: flt,
+    eased_t: flt,
+    radius: int,
+    accent: int,
+    role: int,
+    show_curtain: bol,
+    curtain_t: flt,
+};
+
+fun[exp] ui_empty_comp_enter(): UiCompEnter = {
+    return {
+        active = false, comp_mode = pgpu::UK_COMP_NONE,
+        raw_t = 1.0, eased_t = 1.0, radius = 0, accent = 0,
+        role = 0, show_curtain = false, curtain_t = 1.0,
+    };
+};
+
+// Evaluate composite enter state for a given style and elapsed age.
+fun[exp] eval_ui_comp_enter(cfg: app::Config, st: app::ResolvedUiStyle, role: int, age_e: int, accent_override: int): UiCompEnter = {
+    if (cfg.instance.ui_theme.motion == app::UI_MOTION_NONE or age_e < 0 or age_e >= 600) {
+        return ui_empty_comp_enter();
+    } else {};
+    if (role == app::UI_ROLE_PROMPT or role == app::UI_ROLE_PROMPT_RIGHT or role == app::UI_ROLE_BAR) {
+        return ui_empty_comp_enter();
+    } else {};
+    var af: UiAnimFrame = eval_ui_enter_frame(cfg, st, age_e);
+    if (not af.in_enter) { return ui_empty_comp_enter(); } else {};
+    var dur: int = .max(1, st.anim_dur_ms);
+    var[mut] raw_t: flt = .int_to_flt(age_e) / .int_to_flt(dur);
+    if (raw_t < 0.0) { raw_t = 0.0; } else {};
+    if (raw_t > 1.0) { raw_t = 1.0; } else {};
+    var[mut] acc: int = st.accent;
+    if (accent_override >= 0) { acc = accent_override; } else {};
+    var[mut] mode: int = pgpu::UK_COMP_M3_ENTER;
+    var[mut] et: flt = af.enter_t;
+    if (st.anim_enter == app::UI_ANIM_TS_CURTAIN and af.show_curtain) {
+        mode = pgpu::UK_COMP_TS_ENTER;
+        et = af.curtain_t;
+    } else if (st.anim_enter == app::UI_ANIM_TS_LOCK) {
+        mode = pgpu::UK_COMP_TS_ENTER;
+        et = af.enter_t;
+    } else if (st.anim_enter == app::UI_ANIM_PIXEL_FORM) {
+        mode = pgpu::UK_COMP_PX_ENTER;
+    } else {
+        mode = pgpu::UK_COMP_M3_ENTER;
+    };
+    return {
+        active = true,
+        comp_mode = mode,
+        raw_t = raw_t,
+        eased_t = et,
+        radius = st.radius,
+        accent = acc,
+        role = role,
+        show_curtain = af.show_curtain,
+        curtain_t = af.curtain_t,
+    };
+};
+
+// Evaluate composite enter state for a layer bound to OSC 44600.
+pro[exp] uikit_layer_comp_enter(cfg: app::Config, screen[bor]: grid::Screen, layer_idx: int): UiCompEnter = {
+    if (cfg.instance.ui_theme.motion == app::UI_MOTION_NONE or .len(screen.palette.uikit.elems) == 0 or layer_idx <= 0 or layer_idx >= grid::MAX_LAYERS) {
+        return ui_empty_comp_enter();
+    } else {};
+    var[mut] lname: str = screen.layers_main.meta[layer_idx].name;
+    if (screen.in_alt) { lname = screen.layers_alt.meta[layer_idx].name; } else {};
+    if (.len(lname) == 0) { return ui_empty_comp_enter(); } else {};
+    var now_ms: int = std::time::now_ms();
+    var pal: app::UiPalette = app::resolve_ui_palette(cfg);
+    var en: int = .len(screen.palette.uikit.elems);
+    var[mut] i: int = 0;
+    loop (i < en) {
+        var el: grid::OscUiKitElem = screen.palette.uikit.elems[i];
+        if (el.layer_name == lname and el.created_ms > 0 and now_ms >= el.created_ms) {
+            var st: app::ResolvedUiStyle = app::resolve_ui_role_style(cfg, pal, el.role, el.state, el.intent, el.variant);
+            return eval_ui_comp_enter(cfg, st, el.role, now_ms - el.created_ms, el.accent_rgb);
+        } else {};
+        i = i + 1;
+    };
+    return ui_empty_comp_enter();
+};
+
+// Return true if this layer is a docked hexe.ftitle.<id> whose parent hexe.float.<id> is currently mid-enter.
+pro[exp] uikit_layer_is_entering_ftitle(cfg: app::Config, screen[bor]: grid::Screen, layer_idx: int): bol = {
+    if (cfg.instance.ui_theme.motion == app::UI_MOTION_NONE or .len(screen.palette.uikit.elems) == 0 or layer_idx <= 0 or layer_idx >= grid::MAX_LAYERS) {
+        return false;
+    } else {};
+    var[mut] lname: str = screen.layers_main.meta[layer_idx].name;
+    if (screen.in_alt) { lname = screen.layers_alt.meta[layer_idx].name; } else {};
+    if (not std::strn::starts_with(lname, "hexe.ftitle.") or .len(lname) <= 12) { return false; } else {};
+    var parent_name: str = "hexe.float." + std::strn::sub(lname, 12, .len(lname) - 12);
+    var now_ms: int = std::time::now_ms();
+    var pal: app::UiPalette = app::resolve_ui_palette(cfg);
+    var en: int = .len(screen.palette.uikit.elems);
+    var[mut] i: int = 0;
+    loop (i < en) {
+        var el: grid::OscUiKitElem = screen.palette.uikit.elems[i];
+        if (el.layer_name == parent_name and el.created_ms > 0 and now_ms >= el.created_ms) {
+            var st: app::ResolvedUiStyle = app::resolve_ui_role_style(cfg, pal, el.role, el.state, el.intent, el.variant);
+            var ce: UiCompEnter = eval_ui_comp_enter(cfg, st, el.role, now_ms - el.created_ms, el.accent_rgb);
+            return ce.active;
+        } else {};
+        i = i + 1;
+    };
+    return false;
 };
 
 // Resolve the effective UiTheme backdrop blur radius for a layer bound to OSC 44600.
@@ -620,15 +782,49 @@ pro[exp] draw_uikit_layer_chrome_gpu(
             if (el.has_decor) { st.decor = el.decor_override; } else {};
             st.decor = uikit_layer_clean_decor(el.role, st.decor, el.has_decor);
             var now_ms: int = std::time::now_ms();
+            var uc: app::UiThemeConfig = cfg.instance.ui_theme;
             var[mut] age_e: int = 9999;
             if (el.created_ms > 0 and now_ms >= el.created_ms) { age_e = now_ms - el.created_ms; } else {};
-            var is_hi: bol = .bit_and(el.state, app::UI_STATE_HOVER) != 0 or .bit_and(el.state, app::UI_STATE_ACTIVE) != 0;
+            var[mut] foc_age: int = 9999;
+            if (el.focus_ms > 0 and now_ms >= el.focus_ms) { foc_age = now_ms - el.focus_ms; } else {};
+            // Inside composite layer_fx FBO, render settled chrome so the composite shader owns the enter animation.
+            var[mut] anim_age: int = age_e;
+            if (gpu.ext.in_layer_fx) {
+                anim_age = 9999;
+            } else if (age_e >= 480 and foc_age < 340 and pal.preset == app::UI_THEME_TSUGUMORI and st.anim_enter == app::UI_ANIM_TS_LOCK) {
+                anim_age = foc_age;
+            } else {};
+            var is_hov: bol = .bit_and(el.state, app::UI_STATE_HOVER) != 0;
+            var is_hi: bol = is_hov or .bit_and(el.state, app::UI_STATE_ACTIVE) != 0;
+            var[mut] rip_cx: flt = 0.0;
+            var[mut] rip_cy: flt = 0.0;
+            var[mut] rip_r: flt = 0.0;
+            var[mut] rip_a: flt = 0.0;
+            if (el.rip_active and pal.preset == app::UI_THEME_MATERIAL and uc.m3_ripple and uc.motion != app::UI_MOTION_NONE) {
+                var max_r: flt = .int_to_flt(.max(pw, ph)) * 0.95;
+                var grow_t: flt = .int_to_flt(.max(0, now_ms - el.press_ms)) / 420.0;
+                var[mut] gt: flt = grow_t;
+                if (gt > 1.0) { gt = 1.0; } else {};
+                if (el.rip_lx < 0.0) {
+                    rip_cx = .int_to_flt(pw) * 0.5;
+                    rip_cy = .int_to_flt(ph) * 0.5;
+                } else {
+                    rip_cx = el.rip_lx;
+                    rip_cy = el.rip_ly;
+                };
+                rip_r = max_r * app::eval_easing(app::parse_easing("m3-out"), gt);
+                rip_a = 0.26;
+                if (el.release_ms > 0 and now_ms > el.release_ms) {
+                    var ft: flt = .int_to_flt(now_ms - el.release_ms) / 360.0;
+                    if (ft >= 1.0) { rip_a = 0.0; } else { rip_a = 0.26 * (1.0 - ft); };
+                } else {};
+            } else {};
             var[mut] blur_ov: int = 0 - 1;
             if (already_blurred) { blur_ov = 0; } else {};
             var _af: UiAnimFrame = draw_ui_themed_panel_gpu(
                 gpu, slot, cfg, pal, st, px, py, pw, ph,
-                blur_ov, el.accent_rgb, is_hi, age_e, el.kpi_idx,
-                0.0, 0.0, 0.0, 0.0,
+                blur_ov, el.accent_rgb, is_hi, anim_age, el.kpi_idx,
+                rip_cx, rip_cy, rip_r, rip_a,
             );
             drew = true;
         } else {};
@@ -637,7 +833,7 @@ pro[exp] draw_uikit_layer_chrome_gpu(
     return drew;
 };
 
-// Render Tsugumori EVA uncover curtain OVER a layer's cells if bound to an OSC 44600 element.
+// Render theme post-FX (EVA uncover curtain, diagonal glint, laser scanline, hover reticle/sparks) OVER layer cells.
 pro[exp] draw_uikit_layer_curtain_gpu(
     gpu[mut, bor]: pgpu::GpuRenderer,
     face[mut, bor]: pfont::FontFace,
@@ -654,21 +850,91 @@ pro[exp] draw_uikit_layer_curtain_gpu(
     if (.len(screen.palette.uikit.elems) == 0 or pw < 4 or ph < 4 or layer_idx <= 0 or layer_idx >= grid::MAX_LAYERS) {
         return;
     } else {};
+    var uc: app::UiThemeConfig = cfg.instance.ui_theme;
+    if (uc.motion == app::UI_MOTION_NONE) { return; } else {};
     var[mut] lname: str = screen.layers_main.meta[layer_idx].name;
     if (screen.in_alt) { lname = screen.layers_alt.meta[layer_idx].name; } else {};
     if (.len(lname) == 0) { return; } else {};
+    var now_ms: int = std::time::now_ms();
     var en: int = .len(screen.palette.uikit.elems);
     var[mut] i: int = 0;
     loop (i < en) {
         var el: grid::OscUiKitElem = screen.palette.uikit.elems[i];
-        if (el.layer_name == lname and el.created_ms > 0) {
-            var now_ms: int = std::time::now_ms();
-            var age_e: int = now_ms - el.created_ms;
-            if (age_e >= 0 and age_e < 480) {
-                var pal: app::UiPalette = app::resolve_ui_palette(cfg);
-                var st: app::ResolvedUiStyle = app::resolve_ui_role_style(cfg, pal, el.role, el.state, el.intent, el.variant);
-                var af: UiAnimFrame = eval_ui_enter_frame(cfg, st, age_e);
-                draw_ui_themed_curtain_gpu(gpu, face, pal, af, el.role, cw, ch, px, py, pw, ph, el.accent_rgb);
+        if (el.layer_name == lname) {
+            var pal: app::UiPalette = app::resolve_ui_palette(cfg);
+            var st: app::ResolvedUiStyle = app::resolve_ui_role_style(cfg, pal, el.role, el.state, el.intent, el.variant);
+            var is_hov: bol = .bit_and(el.state, app::UI_STATE_HOVER) != 0;
+            var[mut] age_e: int = 9999;
+            if (el.created_ms > 0 and now_ms >= el.created_ms) { age_e = now_ms - el.created_ms; } else {};
+            var[mut] foc_age: int = 9999;
+            if (el.focus_ms > 0 and now_ms >= el.focus_ms) { foc_age = now_ms - el.focus_ms; } else {};
+            var[mut] hov_age: int = 9999;
+            if (el.hover_ms > 0 and now_ms >= el.hover_ms) { hov_age = now_ms - el.hover_ms; } else {};
+            var[mut] scn_age: int = 9999;
+            if (el.scan_ms > 0 and now_ms >= el.scan_ms) { scn_age = now_ms - el.scan_ms; } else {};
+            var eff_acc: int = st.accent;
+            var[mut] acc_c: int = eff_acc;
+            if (el.accent_rgb >= 0) { acc_c = el.accent_rgb; } else {};
+
+            // Post-enter interactive FX only (enter curtain/pixel/material animations are composited in draw_layer_band_gpu).
+            var af_ent: UiAnimFrame = eval_ui_enter_frame(cfg, st, age_e);
+            var post_focus: bol = el.focus_ms > (el.created_ms + 40);
+
+            if (not af_ent.in_enter) {
+                if (pal.preset == app::UI_THEME_TSUGUMORI and uc.motion == app::UI_MOTION_FULL) {
+                    var[mut] gl_age: int = 9999;
+                    if (is_hov and hov_age < 360) { gl_age = hov_age; } else {};
+                    if (post_focus and foc_age < 380 and foc_age < gl_age) { gl_age = foc_age; } else {};
+                    if (gl_age < 380) {
+                        var gl_t: flt = .int_to_flt(gl_age) / 380.0;
+                        pgpu::draw_uikit_box(
+                            gpu, px, py, pw, ph, 0, 0,
+                            0, 0, 0, 0, 0, 0, 0, acc_c, 72,
+                            0, 0, 0, 0, 0, 0, 0, 0, 0.0,
+                            pgpu::UK_MASK_GLINT, gl_t, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0,
+                        );
+                    } else {};
+                    if (scn_age < 300 and el.scan_ms > (el.created_ms + 40)) {
+                        var sc_t: flt = .int_to_flt(scn_age) / 300.0;
+                        pgpu::draw_uikit_box(
+                            gpu, px, py, pw, ph, 0, 0,
+                            0, 0, 0, 0, 0, 0, 0, acc_c, 115,
+                            0, 0, 0, 0, 0, 0, 0, 0, 0.0,
+                            pgpu::UK_MASK_SCAN, sc_t, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0,
+                        );
+                    } else {};
+                    if (is_hov and uc.ts_reticle and el.role != app::UI_ROLE_FLOAT and el.role != app::UI_ROLE_MODAL) {
+                        var[mut] lt: flt = 1.0;
+                        if (hov_age < 260) { lt = .int_to_flt(hov_age) / 260.0; } else {};
+                        pgpu::draw_uikit_reticle(gpu, px, py, pw, ph, 2, lt, acc_c, 185);
+                    } else {};
+                } else if (pal.preset == app::UI_THEME_PIXEL and uc.motion == app::UI_MOTION_FULL) {
+                    if (post_focus and foc_age < 260 and pw >= 24) {
+                        var step_f: int = .min(7, .flt_to_int((.int_to_flt(foc_age) / 260.0) * 8.0));
+                        var seg_w: int = .max(12, pw / 4);
+                        var seg_x: int = px + (((pw - seg_w) * step_f) / 7);
+                        pgpu::draw_rect_blend(gpu, seg_x, py, seg_w, 2, acc_c, 220);
+                    } else {};
+                    if (is_hov or (post_focus and foc_age < 260)) {
+                        var[mut] spa: int = 195;
+                        if (not is_hov and foc_age < 260) { spa = .max(0, 195 - ((foc_age * 195) / 260)); } else {};
+                        if (spa > 12) {
+                            pgpu::draw_uikit_reticle(gpu, px, py, pw, ph, 1, 1.0, acc_c, spa);
+                        } else {};
+                    } else {};
+                } else if (pal.preset == app::UI_THEME_MATERIAL and uc.motion == app::UI_MOTION_FULL) {
+                    if (post_focus and foc_age < 260) {
+                        var mt: flt = app::eval_easing(app::parse_easing("m3-out"), .int_to_flt(foc_age) / 260.0);
+                        var halo_a: int = .flt_to_int(165.0 * (1.0 - mt));
+                        if (halo_a > 4) {
+                            pgpu::draw_uikit_box(
+                                gpu, px, py, pw, ph, app::UI_CORNER_SQUIRCLE, st.radius,
+                                0, 0, 0, 0, acc_c, halo_a, 2, acc_c, 0,
+                                0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0, 1.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0,
+                            );
+                        } else {};
+                    } else {};
+                } else {};
             } else {};
         } else {};
         i = i + 1;
