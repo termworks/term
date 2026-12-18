@@ -379,6 +379,9 @@ pro draw_layer_band_gpu(
         var py_i: int = .flt_to_int(rp.panel_y) + row_off_px;
         var pw_i: int = .flt_to_int(rp.panel_w + 0.5);
         var ph_i: int = .flt_to_int(rp.panel_h + 0.5);
+        var[mut] layer_sc_y: int = 0;
+        if (not rp.pin) { layer_sc_y = .flt_to_int(gpu.ext.scroll_px_y); } else {};
+        var by_i: int = py_i + layer_sc_y;
 
         // 1. Backdrop scrim / frosted blur.
         if (rp.backdrop_a > 0) {
@@ -387,10 +390,9 @@ pro draw_layer_band_gpu(
             var gh_fb: int = gpu.height;
             pgpu::draw_rect_blend(gpu, 0, 0, gw_fb, gh_fb, rp.backdrop_rgb, ba_u8);
         } else {};
-        if (not skip_solid_underlay_blur and rp.backdrop_blur > 0 and pw_i > 1 and ph_i > 1) {
-            var[mut] blur_sc_y: int = 0;
-            if (not rp.pin) { blur_sc_y = .flt_to_int(gpu.ext.scroll_px_y); } else {};
-            var by_i: int = py_i + blur_sc_y;
+        var did_blur: bol = not skip_solid_underlay_blur and rp.backdrop_blur > 0 and pw_i > 1 and ph_i > 1;
+        if (did_blur) {
+            var eff_blur_rad: int = uikit_layer_radius(cfg, screen, rp.layer, rp.radius_px);
             var[mut] overlaps_prev: bol = false;
             var[mut] di: int = 0;
             loop (di + 3 < .len(drawn_rects)) {
@@ -405,28 +407,26 @@ pro draw_layer_band_gpu(
                 di = di + 4;
             };
             if (has_z0_blur and not overlaps_prev) {
-                var reused_z0: bol = pgpu::draw_z0_cached_backdrop_blur(gpu, px_i, by_i, pw_i, ph_i, rp.backdrop_blur, rp.radius_px, rp.opacity_pct);
+                var reused_z0: bol = pgpu::draw_z0_cached_backdrop_blur(gpu, px_i, by_i, pw_i, ph_i, rp.backdrop_blur, eff_blur_rad, rp.opacity_pct);
                 if (not reused_z0) {
-                    pgpu::draw_layer_backdrop_blur(gpu, slot, px_i, by_i, pw_i, ph_i, rp.backdrop_blur, rp.radius_px, rp.opacity_pct);
+                    pgpu::draw_layer_backdrop_blur(gpu, slot, px_i, by_i, pw_i, ph_i, rp.backdrop_blur, eff_blur_rad, rp.opacity_pct);
                 } else {};
             } else if (has_batch_blur and not overlaps_prev) {
-                var reused: bol = pgpu::draw_prepared_backdrop_blur(gpu, px_i, by_i, pw_i, ph_i, rp.backdrop_blur, rp.radius_px, rp.opacity_pct);
+                var reused: bol = pgpu::draw_prepared_backdrop_blur(gpu, px_i, by_i, pw_i, ph_i, rp.backdrop_blur, eff_blur_rad, rp.opacity_pct);
                 if (not reused) {
-                    pgpu::draw_layer_backdrop_blur(gpu, slot, px_i, by_i, pw_i, ph_i, rp.backdrop_blur, rp.radius_px, rp.opacity_pct);
+                    pgpu::draw_layer_backdrop_blur(gpu, slot, px_i, by_i, pw_i, ph_i, rp.backdrop_blur, eff_blur_rad, rp.opacity_pct);
                     has_batch_blur = false;
                 } else {};
             } else {
-                pgpu::draw_layer_backdrop_blur(gpu, slot, px_i, by_i, pw_i, ph_i, rp.backdrop_blur, rp.radius_px, rp.opacity_pct);
+                pgpu::draw_layer_backdrop_blur(gpu, slot, px_i, by_i, pw_i, ph_i, rp.backdrop_blur, eff_blur_rad, rp.opacity_pct);
                 if (not has_z0_blur) { has_batch_blur = false; } else {};
             };
         } else {};
         if (pw_i > 0 and ph_i > 0) {
-            var[mut] dsc_y: int = 0;
-            if (not rp.pin) { dsc_y = .flt_to_int(gpu.ext.scroll_px_y); } else {};
             drawn_rects.push(px_i);
-            drawn_rects.push(py_i + dsc_y);
+            drawn_rects.push(by_i);
             drawn_rects.push(px_i + pw_i);
-            drawn_rects.push(py_i + dsc_y + ph_i);
+            drawn_rects.push(by_i + ph_i);
         } else {};
 
         // Optional OSC 44205 per-layer GLSL shader capture into offscreen transparent FBO.
@@ -436,7 +436,7 @@ pro draw_layer_band_gpu(
         } else {};
 
         // 2. Panel chrome (OSC 44600 themed frame when bound to this layer, else 44200 panel chrome).
-        var uikit_bound: bol = draw_uikit_layer_chrome_gpu(gpu, slot, cfg, screen, rp.layer, px_i, py_i, pw_i, ph_i);
+        var uikit_bound: bol = draw_uikit_layer_chrome_gpu(gpu, slot, cfg, screen, rp.layer, px_i, by_i, pw_i, ph_i, did_blur);
         if (not uikit_bound and (rp.panel_a > 0 or (rp.shadow_a > 0 and rp.shadow_blur > 0) or (rp.border_a > 0 and rp.border_w > 0)) and pw_i > 0 and ph_i > 0) {
             var pa_u8: int = (rp.panel_a * 255 + 50) / 100;
             var bda_u8: int = (rp.border_a * 255 + 50) / 100;
@@ -473,10 +473,15 @@ pro draw_layer_band_gpu(
                         );
                     } else {};
                 } else {
+                    var[mut] vrad0: int = s0.radius;
+                    if (uikit_bound) {
+                        if (cfg.instance.ui_theme.preset == app::UI_THEME_TSUGUMORI) { vrad0 = 0; }
+                        else if (cfg.instance.ui_theme.preset == app::UI_THEME_PIXEL) { vrad0 = .min(3, vrad0); } else {};
+                    } else {};
                     pgpu::draw_vector_shape_clipped(
                         gpu, s0.kind, s0.px_x, s0.px_y, s0.px_w, s0.px_h,
                         s0.fill_rgb, s0.fill_a_u8, s0.fill2_rgb, s0.fill2_a_u8, s0.grad,
-                        s0.stroke_rgb, s0.stroke_a_u8, s0.stroke_w, s0.radius,
+                        s0.stroke_rgb, s0.stroke_a_u8, s0.stroke_w, vrad0,
                         s0.shadow_blur, s0.shadow_rgb, s0.shadow_a_u8, s0.shadow_dx, s0.shadow_dy,
                         s0.pct, s0.start_deg, s0.pin,
                         ldp.has_clip, ldp.clip_x, ldp.clip_y, ldp.clip_w, ldp.clip_h,
@@ -626,10 +631,15 @@ pro draw_layer_band_gpu(
                         );
                     } else {};
                 } else {
+                    var[mut] vrad1: int = s.radius;
+                    if (uikit_bound) {
+                        if (cfg.instance.ui_theme.preset == app::UI_THEME_TSUGUMORI) { vrad1 = 0; }
+                        else if (cfg.instance.ui_theme.preset == app::UI_THEME_PIXEL) { vrad1 = .min(3, vrad1); } else {};
+                    } else {};
                     pgpu::draw_vector_shape_clipped(
                         gpu, s.kind, s.px_x, s.px_y, s.px_w, s.px_h,
                         s.fill_rgb, s.fill_a_u8, s.fill2_rgb, s.fill2_a_u8, s.grad,
-                        s.stroke_rgb, s.stroke_a_u8, s.stroke_w, s.radius,
+                        s.stroke_rgb, s.stroke_a_u8, s.stroke_w, vrad1,
                         s.shadow_blur, s.shadow_rgb, s.shadow_a_u8, s.shadow_dx, s.shadow_dy,
                         s.pct, s.start_deg, s.pin,
                         ldp.has_clip, ldp.clip_x, ldp.clip_y, ldp.clip_w, ldp.clip_h,
@@ -640,7 +650,7 @@ pro draw_layer_band_gpu(
         };
 
         if (uikit_bound) {
-            draw_uikit_layer_curtain_gpu(gpu, cfg, screen, rp.layer, px_i, py_i, pw_i, ph_i);
+            draw_uikit_layer_curtain_gpu(gpu, face, cfg, screen, rp.layer, cw, ch, px_i, by_i, pw_i, ph_i);
         } else {};
 
         if (use_lfx) {
