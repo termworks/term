@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.9.6] - 2026-12-18
+
+### <!-- 0 -->⛰️  Features
+
+- Add unified themes and OSC 44600 kit
+
 ## [0.9.5] - 2026-12-18
 
 ### <!-- 0 -->⛰️  Features
@@ -11,11 +17,19 @@
 - Replace showcase GIF with 42s reel
 - Simplify README and add showcase GIF
 
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.9.5
+
 ## [0.9.4] - 2026-12-17
 
 ### <!-- 1 -->🐛 Bug Fixes
 
 - Retry PTY writes on EINTR
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.9.4
 
 ## [0.9.3] - 2026-12-16
 
