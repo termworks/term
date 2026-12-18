@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.9.9] - 2026-12-18
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Refine hairline borders and glass depth
+
 ## [0.9.8] - 2026-12-18
 
 ### <!-- 1 -->🐛 Bug Fixes
