@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.9.17] - 2026-12-19
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Remove hover glint, scanline, ripple, and background accent tint from floats
+
 ## [0.9.16] - 2026-12-19
 
 ### <!-- 0 -->⛰️  Features
