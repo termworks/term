@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.9.16] - 2026-12-19
+
+### <!-- 0 -->⛰️  Features
+
+- Add symmetric nested bar box roles for prompt and status islands
+
 ## [0.9.15] - 2026-12-19
 
 ### <!-- 1 -->🐛 Bug Fixes
