@@ -1,9 +1,16 @@
 # Changelog
 
+## [0.10.1] - 2026-12-19
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Cover all glass layers in z0 blur rect
+
 ## [0.10.0] - 2026-12-19
 
 ### <!-- 7 -->⚙️ Miscellaneous Tasks
 
+- Bump version to 0.10.0
 - Update fol input to 0.7.9
 
 ## [0.9.19] - 2026-12-19
