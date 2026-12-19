@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.9.14] - 2026-12-19
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Mask panel drop shadows outside translucent box fill
+
 ## [0.9.13] - 2026-12-19
 
 ### <!-- 1 -->🐛 Bug Fixes
