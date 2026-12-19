@@ -1,34 +1,60 @@
 # Changelog
 
+## [0.9.18] - 2026-12-19
+
+### <!-- 0 -->⛰️  Features
+
+- Polish halo themes and layer glass
+
 ## [0.9.17] - 2026-12-19
 
 ### <!-- 1 -->🐛 Bug Fixes
 
-- Remove hover glint, scanline, ripple, and background accent tint from floats
+- Strip hover fx and tint from floats
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.9.17
 
 ## [0.9.16] - 2026-12-19
 
 ### <!-- 0 -->⛰️  Features
 
-- Add symmetric nested bar box roles for prompt and status islands
+- Add symmetric nested bar box roles
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.9.16
 
 ## [0.9.15] - 2026-12-19
 
 ### <!-- 1 -->🐛 Bug Fixes
 
-- Remove focus animations while keeping open/close animations
+- Remove focus animations from uikit
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.9.15
 
 ## [0.9.14] - 2026-12-19
 
 ### <!-- 1 -->🐛 Bug Fixes
 
-- Mask panel drop shadows outside translucent box fill
+- Mask panel shadows outside box fill
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.9.14
 
 ## [0.9.13] - 2026-12-19
 
 ### <!-- 1 -->🐛 Bug Fixes
 
-- Match float background to live pane background
+- Match float background to pane bg
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.9.13
 
 ## [0.9.12] - 2026-12-19
 
@@ -36,17 +62,29 @@
 
 - Remove glossy rim and surface gradients
 
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.9.12
+
 ## [0.9.11] - 2026-12-19
 
 ### <!-- 0 -->⛰️  Features
 
-- Match Halo themes, animations, and background tab reloads
+- Match halo themes, animations and tabs
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.9.11
 
 ## [0.9.10] - 2026-12-18
 
 ### <!-- 0 -->⛰️  Features
 
-- Add composited theme animations and anim=0 control
+- Add composited theme animations
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.9.10
 
 ## [0.9.9] - 2026-12-18
 
@@ -54,23 +92,39 @@
 
 - Refine hairline borders and glass depth
 
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.9.9
+
 ## [0.9.8] - 2026-12-18
 
 ### <!-- 1 -->🐛 Bug Fixes
 
-- Polish float glass, blur, and focus states
+- Polish float glass, blur, focus states
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.9.8
 
 ## [0.9.7] - 2026-12-18
 
 ### <!-- 0 -->⛰️  Features
 
-- Default tsugumori and polish UI themes
+- Default tsugumori and polish ui themes
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.9.7
 
 ## [0.9.6] - 2026-12-18
 
 ### <!-- 0 -->⛰️  Features
 
 - Add unified themes and OSC 44600 kit
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.9.6
 
 ## [0.9.5] - 2026-12-18
 
