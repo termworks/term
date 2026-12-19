@@ -1,10 +1,20 @@
 # Changelog
 
+## [0.9.19] - 2026-12-19
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Default overlay cell ba to auto
+
 ## [0.9.18] - 2026-12-19
 
 ### <!-- 0 -->⛰️  Features
 
 - Polish halo themes and layer glass
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.9.18
 
 ## [0.9.17] - 2026-12-19
 
