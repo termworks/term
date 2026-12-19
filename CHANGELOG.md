@@ -1,10 +1,20 @@
 # Changelog
 
+## [0.10.0] - 2026-12-19
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Update fol input to 0.7.9
+
 ## [0.9.19] - 2026-12-19
 
 ### <!-- 1 -->🐛 Bug Fixes
 
 - Default overlay cell ba to auto
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.9.19
 
 ## [0.9.18] - 2026-12-19
 
