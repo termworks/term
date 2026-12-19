@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.9.12] - 2026-12-19
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Remove glossy rim and surface gradients
+
 ## [0.9.11] - 2026-12-19
 
 ### <!-- 0 -->⛰️  Features
