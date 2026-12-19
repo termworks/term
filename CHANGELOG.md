@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.9.13] - 2026-12-19
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Match float background to live pane background
+
 ## [0.9.12] - 2026-12-19
 
 ### <!-- 1 -->🐛 Bug Fixes
