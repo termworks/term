@@ -12,7 +12,7 @@
     nixpkgs.url = "github:NixOS/nixpkgs?rev=81aaf405385a4a2b475fa9983647adf5e057f87b";
     flake-utils.url = "github:numtide/flake-utils";
     nixgl.url = "github:nix-community/nixGL";
-    fol.url = "github:fol-lang/fol?rev=4f5b19e4439804e81a92d42778141db12d6ac992";
+    fol.url = "github:fol-lang/fol?rev=817858e27b507921fb442a6a8552a8007cb7e15c";
     luna = {
       url = "github:fol-libs/luna?rev=2e7d75a9921b50b01e9f171b851d6fa10fc1db6b";
       flake = false;
