@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.9.11] - 2026-12-19
+
+### <!-- 0 -->⛰️  Features
+
+- Match Halo themes, animations, and background tab reloads
+
 ## [0.9.10] - 2026-12-18
 
 ### <!-- 0 -->⛰️  Features
