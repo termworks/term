@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.9.15] - 2026-12-19
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Remove focus animations while keeping open/close animations
+
 ## [0.9.14] - 2026-12-19
 
 ### <!-- 1 -->🐛 Bug Fixes
