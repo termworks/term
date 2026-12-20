@@ -12,11 +12,11 @@ use kitty: loc = {"../../core/screen/kitty"};
 use media: loc = {"../../core/media"};
 use input: loc = {"../../core/input"};
 use gest: loc = {"../../core/input/gesture"};
-use ipc: loc = {"../../core/ipc"};
 use dbus: loc = {"../../core/dbus"};
 use ltx: loc = {"../../core/lua/tx"};
 use lwatch: loc = {"../../core/lua/watch"};
 use lapi: loc = {"../../core/lua/api"};
+use lrpc: loc = {"../../core/lua/rpc"};
 use lrt: loc = {"../../core/lua/runtime"};
 use lheap: pkg = {"luna/heap"};
 use lval: pkg = {"luna/value"};
@@ -156,12 +156,10 @@ pro wayland_event_loop(
     var master: int = pty_fds[0];
     var slave: int = pty_fds[1];
 
-    var[mut] ipc_srv: IpcServer = open_ipc_server(cfg);
-    var sp: SpawnSpec = build_spawn_spec_with_ipc(cfg, ipc_srv.listen_addr);
+    var sp: SpawnSpec = build_spawn_spec(cfg);
     var child: int = std::term::pty_spawn(slave, sp.prog, sp.args, sp.cwd, sp.env);
     var cl_slave: int = std::unix::close(slave);
     if (child < 0) {
-        ipc_srv.close();
         var cl_m: int = std::unix::close(master);
         client.close();
         std::io::write_err("term: failed to spawn " + sp.prog + "\n");
@@ -177,7 +175,7 @@ pro wayland_event_loop(
     if (cfg.instance.linux_cgroup != app::CGROUP_NEVER and not cfg.login_mode and not cfg.instance.systemd_scope and child > 0) {
         var cg_pid: int = resolve_pty_os_pid(child, master);
         if (cg_pid > 1) {
-            var cg_unit: str = "app-term-surface-" + std::fmt::int_to_str(ipc::self_pid()) + "-" + std::fmt::int_to_str(cg_pid) + ".scope";
+            var cg_unit: str = "app-term-surface-" + std::fmt::int_to_str(app::self_pid()) + "-" + std::fmt::int_to_str(cg_pid) + ".scope";
             var _cg_ok: bol = db.start_transient_scope(cg_unit, cg_pid, "term terminal session");
         } else {};
     } else {};
@@ -199,7 +197,7 @@ pro wayland_event_loop(
     if (cfg.beh.debug_font_fallback) {
         std::io::write_err("term[font]: family=" + cfg.font_family + " size=" + std::fmt::int_to_str(cfg.font_size) + " cell=" + std::fmt::int_to_str(cfg.cell_w) + "x" + std::fmt::int_to_str(cfg.cell_h) + "\n");
     } else {};
-    var[mut] watchers: WatcherRunner = new_watcher_runner(ipc::self_pid(), ipc_srv.listen_addr);
+    var[mut] watchers: WatcherRunner = new_watcher_runner(app::self_pid(), "");
     watchers.set_lua_runtime([mov]initial_lua_rt);
     var[mut] ctx: WaylandCtx = {
         client = [mov]client,
@@ -207,14 +205,11 @@ pro wayland_event_loop(
         st = new_input_state(init_focused),
         kb_table = input::compile_keybinds_ex([bor]init_kbs, cfg.beh.kitty_mod, [bor]init_als),
         mm_table = input::compile_mouse_maps_ex([bor]init_mms, cfg.beh.kitty_mod),
-        tabs = new_tab_manager(cfg.title, child),
-        ipc_srv = ipc_srv,
-        si_srv = { listen_fd = 0 - 1, addr = "" },
         watchers = [mov]watchers,
     };
     ctx.sync_screen_config(cfg);
     cfg = ctx.sync_initial_dbus_theme_cfg([bor]db, cfg);
-    var[mut] lua_live: lrt::LuaLiveEngine = lrt::init_live_engine([mut, bor]ctx.watchers.lua_rt, cfg, ipc::self_pid(), true);
+    var[mut] lua_live: lrt::LuaLiveEngine = lrt::init_live_engine([mut, bor]ctx.watchers.lua_rt, cfg, app::self_pid(), true);
     lua_live.sync_screen_mask([mut, bor]ctx.screen);
     sync_dbus_watches([mut, bor]db, [bor]lua_live);
     var init_ltx: ltx::HostTx = lua_live.fire_immediate_vm([mut, bor]ctx.watchers.lua_rt, std::time::now_ms());
@@ -253,7 +248,7 @@ pro wayland_event_loop(
                 ctx.screen.set_pixel_size(s_px_w, s_px_h, cfg.cell_w, cfg.cell_h);
                 var rzs: int = std::term::pty_resize(master, sg.cols, sg.rows, s_px_w, s_px_h);
                 if (ctx.watchers.has_lua_hooks()) { ctx.sync_lua_snap_only(cfg, [bor]lua_live); } else {};
-                ctx.watchers.fire(cfg, app::WATCH_RESIZE, ctx.tabs.active_id(), ctx.screen.title, ctx.screen.cwd, sg.cols, sg.rows, ctx.client.focused, "", "", "", "", "", "");
+                ctx.watchers.fire(cfg, app::WATCH_RESIZE, 1, ctx.screen.title, ctx.screen.cwd, sg.cols, sg.rows, ctx.client.focused, "", "", "", "", "", "");
                 if (ctx.watchers.has_lua_hooks()) { ctx.st.set_pending_lua_tx(true); } else {};
                 ctx.send_inband_resize(master);
             } else {};
@@ -270,7 +265,8 @@ pro wayland_event_loop(
             ctx.screen.set_pixel_size(r_px_w, r_px_h, cfg.cell_w, cfg.cell_h);
             var rz: int = std::term::pty_resize(master, ng.cols, ng.rows, r_px_w, r_px_h);
             if (ctx.watchers.has_lua_hooks()) { ctx.sync_lua_snap_only(cfg, [bor]lua_live); } else {};
-            ctx.watchers.fire(cfg, app::WATCH_RESIZE, ctx.tabs.active_id(), ctx.screen.title, ctx.screen.cwd, ng.cols, ng.rows, ctx.client.focused, "", "", "", "", "", "");
+            ctx.watchers.fire(cfg, app::WATCH_RESIZE, 1, ctx.screen.title, ctx.screen.cwd, ng.cols, ng.rows, ctx.client.focused, "", "", "", "", "", "");
+            lua_live.publish_rpc_event(lrpc::SUB_RESIZE, "resize", "{\"cols\":" + std::fmt::int_to_str(ng.cols) + ",\"rows\":" + std::fmt::int_to_str(ng.rows) + "}");
             if (ctx.watchers.has_lua_hooks()) { ctx.st.set_pending_lua_tx(true); } else {};
             ctx.send_inband_resize(master);
             ctx.client.mark_dirty();
@@ -278,7 +274,10 @@ pro wayland_event_loop(
 
         if (ctx.client.focused != ctx.st.prev_focused) {
             ctx.st.set_focused(ctx.client.focused);
-            ctx.watchers.fire(cfg, app::WATCH_FOCUS, ctx.tabs.active_id(), ctx.screen.title, ctx.screen.cwd, ctx.screen.cols, ctx.screen.rows, ctx.client.focused, "", "", "", "", "", "");
+            ctx.watchers.fire(cfg, app::WATCH_FOCUS, 1, ctx.screen.title, ctx.screen.cwd, ctx.screen.cols, ctx.screen.rows, ctx.client.focused, "", "", "", "", "", "");
+            var foc_s: str = "false";
+            if (ctx.client.focused) { foc_s = "true"; } else {};
+            lua_live.publish_rpc_event(lrpc::SUB_FOCUS, "focus", "{\"focused\":" + foc_s + "}");
             if (ctx.watchers.has_lua_hooks()) { ctx.st.set_pending_lua_tx(true); } else {};
             if (ctx.screen.focus_reporting) {
                 var[mut] ftag: str = "[O";
@@ -297,10 +296,9 @@ pro wayland_event_loop(
         if (.len(ctx.screen.watcher_evs) > 0 and ctx.watchers.has_lua_hooks()) {
             ctx.sync_lua_snap_only(cfg, [bor]lua_live);
         } else {};
-        ctx.drain_screen_watchers(cfg, "");
+        ctx.drain_screen_watchers_rpc(cfg, "", [mut, bor]lua_live);
+        ctx.drain_dcs_remote_cmds([mut, bor]lua_live, [mut, bor]db, master, child, [mut, bor]cfg, base_font_size, base_opacity, false);
         ctx.watchers.reap();
-        ctx.ipc_srv.reap_idle();
-        ctx.drain_dcs_ipc_cmds(master, child, cfg, pcfg, base_font_size, base_opacity);
 
         ctx.dispatch_events(xkb, master, pcfg, base_font_size, base_opacity, blink_fd, repeat_fd, true, [mut, bor]lua_live);
         var peff: lrt::BridgeEffects = ctx.pump_lua_live([mut, bor]lua_live, [mut, bor]db, master, child, [mut, bor]cfg, base_font_size, base_opacity, true, false, std::time::now_ms());
@@ -428,7 +426,7 @@ pro wayland_event_loop(
                 ctx.screen.set_pixel_size(z_px_w, z_px_h, cfg.cell_w, cfg.cell_h);
                 var rzz: int = std::term::pty_resize(master, zg.cols, zg.rows, z_px_w, z_px_h);
                 if (ctx.watchers.has_lua_hooks()) { ctx.sync_lua_snap_only(cfg, [bor]lua_live); } else {};
-                ctx.watchers.fire(cfg, app::WATCH_RESIZE, ctx.tabs.active_id(), ctx.screen.title, ctx.screen.cwd, zg.cols, zg.rows, ctx.client.focused, "", "", "", "", "", "");
+                ctx.watchers.fire(cfg, app::WATCH_RESIZE, 1, ctx.screen.title, ctx.screen.cwd, zg.cols, zg.rows, ctx.client.focused, "", "", "", "", "", "");
                 if (ctx.watchers.has_lua_hooks()) { ctx.st.set_pending_lua_tx(true); } else {};
                 ctx.send_inband_resize(master);
                 ctx.screen.mark_all_dirty();
@@ -487,7 +485,6 @@ pro wayland_event_loop(
         if (.len(gops) > 0) {
             render::sync_kitty_media_cpu([mut, bor]store, [mut, bor]gops);
             render::sync_kitty_dims([mut, bor]ctx.screen, [bor]store, [bor]gops);
-            if (ctx.tabs.count() > 1) { ctx.tabs.sync_bg_kitty_dims([bor]store, [bor]gops); } else {};
         } else {};
 
         if (ctx.screen.cur_col != ctx.st.prev_cur_col or ctx.screen.cur_row != ctx.st.prev_cur_row) {
@@ -550,9 +547,6 @@ pro wayland_event_loop(
             if (sig_fd >= 0) { handles.push(sig_fd); events.push(std::unix::POLL_IN); } else {};
             if (ino_fd >= 0) { handles.push(ino_fd); events.push(std::unix::POLL_IN); } else {};
             if (dbus_fd >= 0) { handles.push(dbus_fd); events.push(std::unix::POLL_IN); } else {};
-            var ipc_fds: vec[int] = ctx.ipc_srv.poll_fds();
-            var[mut] ifi: int = 0;
-            loop (ifi < .len(ipc_fds)) { handles.push(ipc_fds[ifi]); events.push(std::unix::POLL_IN); ifi = ifi + 1; };
             var lua_fds: vec[int] = lua_live.poll_fds();
             var lua_evs: vec[int] = lua_live.poll_events();
             var[mut] lfi: int = 0;
@@ -632,7 +626,7 @@ pro wayland_event_loop(
                                             if (not std::os::child_running(child)) {
                                                 var tail_data: vec[u8] = std::unix::read(master, 65536);
                                                 if (.len(tail_data) > 0) { ctx.screen.feed_u8([bor]tail_data); } else {};
-                                                if (ctx.tabs.count() > 1) { ctx.st.set_tab_op(TAB_OP_CLOSE, 0); } else { ctx.client.mark_closed(); };
+                                                ctx.client.mark_closed();
                                             } else {};
                                         } else {
                                             if (signo == std::os::SIGUSR1 or signo == std::os::SIGUSR2) {
@@ -651,22 +645,7 @@ pro wayland_event_loop(
                                         if (fd == dbus_fd and dbus_fd >= 0) {
                                             cfg = ctx.handle_dbus_poll_cfg([mut, bor]db, master, cfg);
                                         } else {
-                                            var ih: bol = ctx.handle_ipc_fd(fd, master, child, cfg, pcfg, base_font_size, base_opacity);
-                                            if (not ih) {
-                                                if (fd != lua_live.wreg.ino_fd and fd != lua_live.timer_fd and fd != lua_live.rpc_srv.listen_fd) {
-                                                    ctx.sync_lua_state(cfg, [bor]lua_live);
-                                                } else {
-                                                    ctx.sync_lua_snap_only(cfg, [bor]lua_live);
-                                                };
-                                                var lsnap: ltx::HostSnapshot = ctx.build_lua_snapshot(cfg, [bor]lua_live);
-                                                var lnow: int = std::time::now_ms();
-                                                var fd_tx: ltx::HostTx = lua_live.handle_fd_vm(fd, [mut, bor]ctx.watchers.lua_rt, lsnap, lnow);
-                                                if (.len(fd_tx.ops) > 0) {
-                                                    lua_live.sync_screen_mask([mut, bor]ctx.screen);
-                                                    var fd_eff: lrt::BridgeEffects = lua_live.apply_tx([bor]fd_tx, [mut, bor]cfg, [mut, bor]ctx.screen, lnow);
-                                                    ctx.apply_lua_effects(fd_eff, [mut, bor]lua_live, [mut, bor]db, master, [mut, bor]cfg, base_font_size, base_opacity, true, false);
-                                                } else {};
-                                            } else {};
+                                            var _lfe: lrt::BridgeEffects = ctx.handle_lua_live_fd(fd, [mut, bor]lua_live, [mut, bor]db, master, child, [mut, bor]cfg, base_font_size, base_opacity, true, false);
                                         };
                                     };
                                 };
@@ -676,10 +655,10 @@ pro wayland_event_loop(
                 };
                 r = r + 2;
             };
-            if (not ctx.client.closed and ctx.st.pending_tab_op != TAB_OP_CLOSE and not std::os::child_running(child)) {
+            if (not ctx.client.closed and not std::os::child_running(child)) {
                 var tail_c: vec[u8] = std::unix::read(master, 65536);
                 if (.len(tail_c) > 0) { ctx.screen.feed_u8([bor]tail_c); } else {};
-                if (ctx.tabs.count() > 1) { ctx.st.set_tab_op(TAB_OP_CLOSE, 0); } else { ctx.client.mark_closed(); };
+                ctx.client.mark_closed();
             } else {};
         } else {};
     };
@@ -694,9 +673,6 @@ pro wayland_event_loop(
     var cm: int = std::unix::close(master);
     if (std::os::child_running(child)) { var kg: int = std::os::signal_child(child, std::os::SIGHUP); } else {};
     var wr: int = std::os::await_child(child);
-    ctx.ipc_srv.close();
-    ctx.si_srv.close();
-    ctx.tabs.close_all_bg();
     return code;
 };
 

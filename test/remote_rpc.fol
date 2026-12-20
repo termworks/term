@@ -1,0 +1,258 @@
+// Unified fast extended remote control protocol tests: dual-wire, pipelining, batch, pub/sub, DCS, and microbenchmark.
+
+pro rtest_read_frame(fd: int, acc[mut, bor]: vec[u8]): str = {
+    var[mut] tries: int = 0;
+    loop (tries < 100) {
+        if (.len(acc) >= 4) {
+            var fl: int = lrpc::decode_frame_len([bor]acc);
+            if (fl >= 0 and .len(acc) >= 4 + fl) {
+                var[mut] body: vec[u8] = {};
+                var[mut] k: int = 0;
+                loop (k < fl) { body.push(acc[4 + k]); k = k + 1; };
+                var[mut] tail: vec[u8] = {};
+                var[mut] t: int = 4 + fl;
+                loop (t < .len(acc)) { tail.push(acc[t]); t = t + 1; };
+                acc = tail;
+                return .str_from_bytes(body);
+            } else {};
+        } else {};
+        var ready: vec[int] = std::unix::poll({ fd }, { std::unix::POLL_IN }, 20);
+        if (.len(ready) >= 2) {
+            var ch: vec[u8] = std::unix::read(fd, 65536);
+            if (.len(ch) == 0) { break; } else {};
+            var[mut] ci: int = 0;
+            loop (ci < .len(ch)) { acc.push(ch[ci]); ci = ci + 1; };
+        } else {};
+        tries = tries + 1;
+    };
+    return "";
+};
+
+pro run_remote_rpc_tests(): int = {
+    var[mut] bad: int = 0;
+    var esc: str = .byte_to_str(27);
+    var st: str = esc + "\\";
+
+    // 1. CLI `@` routing and remote-control flags.
+    var at_args: vec[str] = { "@", "info", "--json" };
+    var pre_at: config::CliPreScan = config::prescan_cli_args([bor]at_args, "/tmp/c");
+    var fl_args: vec[str] = { "--listen-on", "/tmp/t-{term_pid}.sock", "--allow-remote-input", "--allow-dcs-remote" };
+    var cli_fl: config::CliApplyResult = config::apply_cli_args(app::default_config(), [bor]fl_args, "/home/u");
+    var res_p: str = lrpc::resolve_live_listen_path("unix:/tmp/t-{term_pid}.sock", 77);
+    bad = bad + expect_true(
+        "Remote CLI @ routing, --listen-on/--allow-remote-input/--allow-dcs-remote flags, and path resolution work",
+        pre_at.subcommand == "@" and .len(pre_at.sub_args) == 2
+        and cli_fl.ok and cli_fl.cfg.instance.live_listen_on == "/tmp/t-{term_pid}.sock"
+        and cli_fl.cfg.instance.live_allow_input and cli_fl.cfg.instance.live_allow_dcs
+        and res_p == "/tmp/t-77.sock"
+    );
+
+    // 2. Request parsing: snake/kebab normalization, legacy Kitty `cmd` envelope, no_response, sub masks.
+    var r_leg: lrpc::RpcRequest = lrpc::parse_rpc_request("{\"v\":1,\"cmd\":\"set-window-title\",\"no_response\":true,\"args\":{\"title\":\"hello\"}}");
+    var r_std: lrpc::RpcRequest = lrpc::parse_rpc_request("{\"call\":\"get-text\",\"args\":[\"screen\",true]}");
+    bad = bad + expect_true(
+        "RPC request parser normalizes kebab/snake verbs, legacy Kitty cmd+object args, no_response, and sub masks",
+        r_leg.ok and r_leg.legacy_cmd and r_leg.call == "set_window_title" and r_leg.no_response
+        and std::strn::contains(r_leg.args_obj_json, "hello")
+        and r_std.ok and not r_std.legacy_cmd and r_std.call == "get_text" and .len(r_std.args_json) == 2
+        and lrpc::parse_sub_mask("title") == lrpc::SUB_TITLE
+        and lrpc::parse_sub_mask("cmd-end") == lrpc::SUB_CMD_END
+        and lrpc::parse_sub_mask("*") == lrpc::SUB_ALL
+    );
+
+    // 3. Direct-Screen extended verbs: inspect, mutate, overlays, OSC, layers, replay, inspector, palette, batch, gating.
+    var[mut] rt: config::LuaRuntime = config::empty_lua_runtime();
+    var[mut] cfg: app::Config = app::default_config();
+    var[mut] eng: lrt::LuaLiveEngine = lrt::init_live_engine([mut, bor]rt, cfg, 0, false);
+    var[mut] scr: grid::Screen = grid::new_screen(40, 10, 0xd8dee9, 0x0e1015);
+    var seed: vec[int] = sbytes("ALPHA\r\n" + esc + "[31mBETA" + esc + "[0m\r\n" + esc + "]133;A" + st + "$ " + esc + "]133;B" + st + "echo hi\r\n" + esc + "]133;C" + st + "hi_out\r\n" + esc + "]133;D;0" + st);
+    scr.feed([bor]seed);
+    var snap: ltx::HostSnapshot = ltx::empty_host_snapshot();
+    var tel: lrpc::RpcTelemetry = lrpc::empty_rpc_telemetry();
+    var now: int = std::time::now_ms();
+
+    var d_ping: lrt::RpcExecResult = eng.dispatch_rpc_screen_verb(lrpc::parse_rpc_request("{\"call\":\"ping\",\"args\":[]}"), [mut, bor]scr, [bor]cfg, snap, [bor]tel, now, 0);
+    var d_txt: lrt::RpcExecResult = eng.dispatch_rpc_screen_verb(lrpc::parse_rpc_request("{\"call\":\"get-text\",\"args\":[\"screen\",true]}"), [mut, bor]scr, [bor]cfg, snap, [bor]tel, now, 0);
+    var d_cells: lrt::RpcExecResult = eng.dispatch_rpc_screen_verb(lrpc::parse_rpc_request("{\"call\":\"cells\",\"args\":[0,0,5,1]}"), [mut, bor]scr, [bor]cfg, snap, [bor]tel, now, 0);
+    var d_last: lrt::RpcExecResult = eng.dispatch_rpc_screen_verb(lrpc::parse_rpc_request("{\"call\":\"get-last-output\",\"args\":[]}"), [mut, bor]scr, [bor]cfg, snap, [bor]tel, now, 0);
+    var d_cols: lrt::RpcExecResult = eng.dispatch_rpc_screen_verb(lrpc::parse_rpc_request("{\"call\":\"colors\",\"args\":[]}"), [mut, bor]scr, [bor]cfg, snap, [bor]tel, now, 0);
+    var d_met: lrt::RpcExecResult = eng.dispatch_rpc_screen_verb(lrpc::parse_rpc_request("{\"call\":\"metrics\",\"args\":[]}"), [mut, bor]scr, [bor]cfg, snap, [bor]tel, now, 0);
+    var d_uv1: lrt::RpcExecResult = eng.dispatch_rpc_screen_verb(lrpc::parse_rpc_request("{\"call\":\"user_var\",\"args\":[\"env\",\"prod\"]}"), [mut, bor]scr, [bor]cfg, snap, [bor]tel, now, 0);
+    var d_uv2: lrt::RpcExecResult = eng.dispatch_rpc_screen_verb(lrpc::parse_rpc_request("{\"call\":\"user_var\",\"args\":[\"env\"]}"), [mut, bor]scr, [bor]cfg, snap, [bor]tel, now, 0);
+    var d_ntf: lrt::RpcExecResult = eng.dispatch_rpc_screen_verb(lrpc::parse_rpc_request("{\"call\":\"notify\",\"args\":[{\"title\":\"Hi\",\"body\":\"Toast\",\"level\":\"ok\"}]}"), [mut, bor]scr, [bor]cfg, snap, [bor]tel, now, 0);
+    var d_pil: lrt::RpcExecResult = eng.dispatch_rpc_screen_verb(lrpc::parse_rpc_request("{\"call\":\"pill\",\"args\":[{\"id\":\"p1\",\"text\":\"LIVE\"}]}"), [mut, bor]scr, [bor]cfg, snap, [bor]tel, now, 0);
+    var d_pop: lrt::RpcExecResult = eng.dispatch_rpc_screen_verb(lrpc::parse_rpc_request("{\"call\":\"popover\",\"args\":[{\"markdown\":\"Hello MD\",\"title\":\"Doc\"}]}"), [mut, bor]scr, [bor]cfg, snap, [bor]tel, now, 0);
+    var d_osc: lrt::RpcExecResult = eng.dispatch_rpc_screen_verb(lrpc::parse_rpc_request("{\"call\":\"osc\",\"args\":[44200,\"alloc;name=hud;z=10\"]}"), [mut, bor]scr, [bor]cfg, snap, [bor]tel, now, 0);
+    var d_lay: lrt::RpcExecResult = eng.dispatch_rpc_screen_verb(lrpc::parse_rpc_request("{\"call\":\"layers\",\"args\":[\"list\"]}"), [mut, bor]scr, [bor]cfg, snap, [bor]tel, now, 0);
+    var d_rep: lrt::RpcExecResult = eng.dispatch_rpc_screen_verb(lrpc::parse_rpc_request("{\"call\":\"replay\",\"args\":[\"capture\"]}"), [mut, bor]scr, [bor]cfg, snap, [bor]tel, now, 0);
+    var d_ins: lrt::RpcExecResult = eng.dispatch_rpc_screen_verb(lrpc::parse_rpc_request("{\"call\":\"inspector\",\"args\":[\"open\"]}"), [mut, bor]scr, [bor]cfg, snap, [bor]tel, now, 0);
+    var d_pal: lrt::RpcExecResult = eng.dispatch_rpc_screen_verb(lrpc::parse_rpc_request("{\"call\":\"palette\",\"args\":[\"open\"]}"), [mut, bor]scr, [bor]cfg, snap, [bor]tel, now, 0);
+    bad = bad + expect_true(
+        "Direct-Screen extended RPC verbs (ping, text+ansi, cells, last_output, colors, metrics, user_var, notify, pill, popover, osc, layers, replay, inspector, palette) work",
+        std::strn::contains(d_ping.reply_json, "\"pong\":true")
+        and std::strn::contains(d_txt.reply_json, "ALPHA") and std::strn::contains(d_txt.reply_json, "BETA")
+        and std::strn::contains(d_cells.reply_json, "\"cp\":65")
+        and std::strn::contains(d_last.reply_json, "hi_out")
+        and std::strn::contains(d_cols.reply_json, "\"palette\":")
+        and std::strn::contains(d_met.reply_json, "\"presentation\":")
+        and std::strn::contains(d_uv1.reply_json, "true") and std::strn::contains(d_uv2.reply_json, "prod")
+        and scr.osc_toasts_active() and scr.osc_pills_active() and scr.osc_popover_active()
+        and std::strn::contains(d_osc.reply_json, "true") and std::strn::contains(d_lay.reply_json, "\"name\":\"hud\"")
+        and std::strn::contains(d_rep.reply_json, "\"frames\":1")
+        and scr.inspector.active and scr.palette.active
+    );
+    scr.inspector_close();
+    scr.palette_close();
+
+    // 4. Input gating & atomic batch execution.
+    var d_deny_sk: lrt::RpcExecResult = eng.dispatch_rpc_screen_verb(lrpc::parse_rpc_request("{\"call\":\"send_key\",\"args\":[\"ctrl+c\"]}"), [mut, bor]scr, [bor]cfg, snap, [bor]tel, now, 0);
+    var d_deny_sig: lrt::RpcExecResult = eng.dispatch_rpc_screen_verb(lrpc::parse_rpc_request("{\"call\":\"signal_child\",\"args\":[\"INT\"]}"), [mut, bor]scr, [bor]cfg, snap, [bor]tel, now, 0);
+    eng.rpc_srv.allow_input = true;
+    var d_ok_sk: lrt::RpcExecResult = eng.dispatch_rpc_screen_verb(lrpc::parse_rpc_request("{\"call\":\"send_key\",\"args\":[\"ctrl+c\"]}"), [mut, bor]scr, [bor]cfg, snap, [bor]tel, now, 0);
+    var d_ok_sig: lrt::RpcExecResult = eng.dispatch_rpc_screen_verb(lrpc::parse_rpc_request("{\"call\":\"signal_child\",\"args\":[\"TERM\"]}"), [mut, bor]scr, [bor]cfg, snap, [bor]tel, now, 0);
+    var d_batch: lrt::RpcExecResult = eng.dispatch_rpc_screen_verb(
+        lrpc::parse_rpc_request("{\"call\":\"batch\",\"args\":[[{\"call\":\"ping\",\"args\":[]},{\"call\":\"title\",\"args\":[\"batched\"]},{\"call\":\"opacity\",\"args\":[\"85\"]},{\"call\":\"font_size\",\"args\":[\"+2\"]}]]}"),
+        [mut, bor]scr, [bor]cfg, snap, [bor]tel, now, 0,
+    );
+    bad = bad + expect_true(
+        "Remote allow_input security gate, PTY send_key/signal_child encoding, and atomic batch work",
+        std::strn::contains(d_deny_sk.reply_json, "\"ok\":false")
+        and std::strn::contains(d_deny_sig.reply_json, "\"ok\":false")
+        and std::strn::contains(d_ok_sk.reply_json, "\"sent\":1") and .len(d_ok_sk.tx_out.ops) == 1
+        and std::strn::contains(d_ok_sig.reply_json, "\"signal\":15") and .len(d_ok_sig.tx_out.ops) == 1
+        and std::strn::contains(d_batch.reply_json, "\"pong\":true")
+        and std::strn::contains(d_batch.reply_json, "batched")
+        and std::strn::contains(d_batch.reply_json, "\"opacity\":85")
+        and .len(d_batch.tx_out.ops) == 3
+    );
+
+    // 5. In-band DCS @term-cmd gating (allow_dcs).
+    var dcs1: vec[int] = sbytes(esc + "P@term-cmd {\"call\":\"ping\",\"args\":[]}" + st);
+    scr.feed([bor]dcs1);
+    var _dt1: ltx::HostTx = eng.drain_dcs_remote([mut, bor]scr, [bor]cfg, snap, [bor]tel, now);
+    var rep_deny: str = bstr(scr.take_replies());
+    eng.rpc_srv.allow_dcs = true;
+    scr.feed([bor]dcs1);
+    var _dt2: ltx::HostTx = eng.drain_dcs_remote([mut, bor]scr, [bor]cfg, snap, [bor]tel, now);
+    var rep_ok: str = bstr(scr.take_replies());
+    var dcs_nr: vec[int] = sbytes(esc + "P@term-cmd {\"call\":\"ping\",\"no_response\":true}" + st);
+    scr.feed([bor]dcs_nr);
+    var _dt3: ltx::HostTx = eng.drain_dcs_remote([mut, bor]scr, [bor]cfg, snap, [bor]tel, now);
+    var rep_nr: str = bstr(scr.take_replies());
+    bad = bad + expect_true(
+        "In-band DCS @term-cmd respects allow_dcs gate, replies via DCS ST, and honors no_response",
+        std::strn::contains(rep_deny, "disabled")
+        and std::strn::contains(rep_ok, "P@term-cmd ") and std::strn::contains(rep_ok, "\"pong\":true")
+        and .len(rep_nr) == 0
+    );
+
+    // 6. Real Unix socket integration: 50-frame pipelining, NDJSON auto-detect, no_response, pub/sub events & benchmark.
+    var sock_p: str = "/tmp/term-remote-test-" + std::fmt::int_to_str(std::os::ppid()) + "-" + std::fmt::int_to_str(std::time::now_ms()) + ".sock";
+    eng.rpc_srv = lrpc::open_live_rpc_server(sock_p);
+    eng.rpc_srv.allow_input = true;
+    var[mut] pipe_ok: bol = false;
+    var[mut] ndjson_ok: bol = false;
+    var[mut] sub_ok: bol = false;
+    var[mut] nr_ok: bol = false;
+    if (eng.rpc_srv.listen_fd >= 0) {
+        // 6a. 50-frame binary pipeline + microbenchmark.
+        var cfd: int = std::unix::connect(sock_p, std::unix::SOCK_STREAM);
+        if (cfd >= 0) {
+            var _nb: int = std::unix::set_nonblock(cfd, true);
+            eng.rpc_srv.accept_pending(now);
+            var sfd: int = eng.rpc_srv.clients[0].fd;
+            var pframe: vec[u8] = lrpc::encode_frame("{\"call\":\"ping\",\"args\":[]}");
+            var[mut] bulk: vec[u8] = {};
+            var[mut] bi: int = 0;
+            loop (bi < 50) {
+                var[mut] fi: int = 0;
+                loop (fi < .len(pframe)) { bulk.push(pframe[fi]); fi = fi + 1; };
+                bi = bi + 1;
+            };
+            var t0: int = std::time::mono_ns();
+            var _w: int = std::unix::write(cfd, bulk);
+            var _txp: ltx::HostTx = eng.handle_rpc_fd_direct(sfd, [mut, bor]scr, [bor]cfg, snap, [bor]tel, now);
+            var[mut] acc: vec[u8] = {};
+            var[mut] got: int = 0;
+            loop (got < 50) {
+                var r: str = rtest_read_frame(cfd, [mut, bor]acc);
+                if (not std::strn::contains(r, "\"pong\":true")) { break; } else {};
+                got = got + 1;
+            };
+            var t1: int = std::time::mono_ns();
+            var pipe_us: int = .max(1, (t1 - t0) / 1000);
+            std::io::echo_str("bench remote_rpc_pipeline 50_frames total_us=" + std::fmt::int_to_str(pipe_us) + " avg_us=" + std::fmt::int_to_str(pipe_us / 50));
+            pipe_ok = got == 50;
+
+            // 6b. Fire-and-forget no_response followed by ping -> only ping reply arrives.
+            var nr_f: vec[u8] = lrpc::encode_frame("{\"call\":\"user_var\",\"args\":[\"nr_k\",\"nr_v\"],\"no_response\":true}");
+            var[mut] b2: vec[u8] = {};
+            var[mut] k1: int = 0;
+            loop (k1 < .len(nr_f)) { b2.push(nr_f[k1]); k1 = k1 + 1; };
+            var[mut] k2: int = 0;
+            loop (k2 < .len(pframe)) { b2.push(pframe[k2]); k2 = k2 + 1; };
+            var _w2: int = std::unix::write(cfd, b2);
+            var _tx2: ltx::HostTx = eng.handle_rpc_fd_direct(sfd, [mut, bor]scr, [bor]cfg, snap, [bor]tel, now);
+            var r_after: str = rtest_read_frame(cfd, [mut, bor]acc);
+            nr_ok = std::strn::contains(r_after, "\"pong\":true") and .len(acc) == 0;
+
+            // 6c. Subscribe + live event push (filtered by subscription mask).
+            var sub_f: vec[u8] = lrpc::encode_frame("{\"call\":\"subscribe\",\"args\":[[\"title\"]]}");
+            var _ws: int = std::unix::write(cfd, sub_f);
+            var _txs: ltx::HostTx = eng.handle_rpc_fd_direct(sfd, [mut, bor]scr, [bor]cfg, snap, [bor]tel, now);
+            var sub_ack: str = rtest_read_frame(cfd, [mut, bor]acc);
+            eng.publish_rpc_event(lrpc::SUB_CWD, "cwd", "{\"cwd\":\"/ignored\"}");
+            eng.publish_rpc_event(lrpc::SUB_TITLE, "title", "{\"title\":\"live-ev\"}");
+            var ev_msg: str = rtest_read_frame(cfd, [mut, bor]acc);
+            sub_ok = std::strn::contains(sub_ack, "\"sub\":1")
+                and std::strn::contains(ev_msg, "\"event\":\"title\"")
+                and std::strn::contains(ev_msg, "live-ev")
+                and not std::strn::contains(ev_msg, "ignored");
+            var _cc1: int = std::unix::close(cfd);
+        } else {};
+
+        // 6d. Persistent NDJSON auto-detection (Kitty + RPC lines on same connection).
+        var cfd2: int = std::unix::connect(sock_p, std::unix::SOCK_STREAM);
+        if (cfd2 >= 0) {
+            var _nb2: int = std::unix::set_nonblock(cfd2, true);
+            eng.rpc_srv.accept_pending(now);
+            var sfd2: int = eng.rpc_srv.clients[.len(eng.rpc_srv.clients) - 1].fd;
+            var nd_req: vec[u8] = .str_bytes("{\"v\":1,\"cmd\":\"ping\"}\n{\"call\":\"title\",\"args\":[\"nd-ok\"]}\n");
+            var _wn: int = std::unix::write(cfd2, nd_req);
+            var _txn: ltx::HostTx = eng.handle_rpc_fd_direct(sfd2, [mut, bor]scr, [bor]cfg, snap, [bor]tel, now);
+            var _pr: vec[int] = std::unix::poll({ cfd2 }, { std::unix::POLL_IN }, 50);
+            var nd_rep: str = .str_from_bytes(std::unix::read(cfd2, 4096));
+            ndjson_ok = std::strn::contains(nd_rep, "\"pong\":true") and std::strn::contains(nd_rep, "\"nd-ok\"");
+            var _cc2: int = std::unix::close(cfd2);
+        } else {};
+    } else {};
+    eng.close();
+
+    bad = bad + expect_true(
+        "Real Unix socket RPC supports 50-frame pipelining, no_response, pub/sub event push, and persistent NDJSON auto-detect",
+        pipe_ok and nr_ok and sub_ok and ndjson_ok
+    );
+
+    // 7. Upgraded term lua-api stub compiles cleanly in luna and exposes new methods.
+    var stub_src: str = lrpc::term_client_stub_lua();
+    var[mut] lvm: luna::heap::Vm = lstd::new_core_vm();
+    var l_empty: vec[luna::value::Value] = {};
+    var check_lua: str = "local chunk = assert(load([====[" + stub_src + "]====]))\n"
+        + "local mod = chunk({})\n"
+        + "return type(mod.connect) == 'function' and type(mod.fetch) == 'function'\n";
+    var l_res: vec[luna::value::Value] = lstd::run_lua_source([mut, bor]lvm, check_lua, "=stub_check") || on(_e) { l_empty };
+    var[mut] stub_ok: bol = false;
+    if (.len(l_res) == 1) {
+        when (l_res[0]) { is (luna::value::Value::Bool(b)) { stub_ok = b; } * {} };
+    } else {};
+    bad = bad + expect_true(
+        "Upgraded term lua-api stub evaluates cleanly in luna and exposes batch/fire/subscribe/poll",
+        stub_ok
+        and std::strn::contains(stub_src, "Session:batch")
+        and std::strn::contains(stub_src, "Session:fire")
+        and std::strn::contains(stub_src, "Session:subscribe")
+        and std::strn::contains(stub_src, "Session:poll")
+    );
+
+    return bad;
+};

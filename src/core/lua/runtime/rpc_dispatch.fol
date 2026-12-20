@@ -1,0 +1,1468 @@
+// Fast native direct-Screen extended RPC dispatcher, batching, pub/sub, and in-band DCS @term-cmd bridge.
+
+typ[exp] RpcExecResult: rec = {
+    handled: bol,
+    needs_vm: bol,
+    reply_json: str,
+    tx_out: tx::HostTx,
+    sub_op: int,
+    sub_mask: int,
+    screen_dirty: bol,
+};
+
+fun rpc_hex_digit(n: int): str = {
+    var d: int = .bit_and(n, 15);
+    if (d < 10) { return .byte_to_str(48 + d); } else {};
+    return .byte_to_str(87 + d);
+};
+
+fun rpc_rgb_hex(rgb: int): str = {
+    if (rgb < 0) { return ""; } else {};
+    var r: int = .bit_and(.shr(rgb, 16), 255);
+    var g: int = .bit_and(.shr(rgb, 8), 255);
+    var b: int = .bit_and(rgb, 255);
+    return "#" + rpc_hex_digit(.shr(r, 4)) + rpc_hex_digit(r)
+        + rpc_hex_digit(.shr(g, 4)) + rpc_hex_digit(g)
+        + rpc_hex_digit(.shr(b, 4)) + rpc_hex_digit(b);
+};
+
+fun rpc_bool_s(b: bol): str = {
+    if (b) { return "true"; } else {};
+    return "false";
+};
+
+fun rpc_json_str(s: str): str = {
+    return "\"" + std::json::escape(s) + "\"";
+};
+
+fun rpc_arg_str(req[bor]: lrpc::RpcRequest, idx: int, key: str, fallback: str): str = {
+    if (.len(req.args_obj_json) > 0 and .len(key) > 0) {
+        var doc: std::jsondoc::Doc = std::jsondoc::parse(req.args_obj_json);
+        var dr: int = doc.root;
+        if (dr >= 0) {
+            var fi: int = std::jsondoc::field([bor]doc, dr, key);
+            if (fi >= 0) { return lrpc::unquote_json_scalar(std::jsondoc::text_of([bor]doc, fi)); } else {};
+        } else {};
+    } else {};
+    if (idx >= 0 and idx < .len(req.args_json)) {
+        var raw: str = std::strn::trim(req.args_json[idx]);
+        if (.len(raw) > 0 and std::strn::starts_with(raw, "{") and .len(key) > 0) {
+            var doc2: std::jsondoc::Doc = std::jsondoc::parse(raw);
+            var dr2: int = doc2.root;
+            if (dr2 >= 0) {
+                var fi2: int = std::jsondoc::field([bor]doc2, dr2, key);
+                if (fi2 >= 0) { return lrpc::unquote_json_scalar(std::jsondoc::text_of([bor]doc2, fi2)); } else {};
+            } else {};
+            return fallback;
+        } else {};
+        if (raw == "null") { return fallback; } else {};
+        return lrpc::unquote_json_scalar(raw);
+    } else {};
+    return fallback;
+};
+
+fun rpc_arg_int(req[bor]: lrpc::RpcRequest, idx: int, key: str, fallback: int): int = {
+    var s: str = rpc_arg_str(req, idx, key, "");
+    if (.len(s) == 0) { return fallback; } else {};
+    return std::strn::to_int(s, fallback);
+};
+
+fun rpc_arg_bool(req[bor]: lrpc::RpcRequest, idx: int, key: str, fallback: bol): bol = {
+    var s: str = std::strn::to_lower(rpc_arg_str(req, idx, key, ""));
+    if (s == "true" or s == "1" or s == "yes" or s == "on") { return true; } else {};
+    if (s == "false" or s == "0" or s == "no" or s == "off") { return false; } else {};
+    return fallback;
+};
+
+fun parse_rpc_rel_int(spec: str, cur: int, base: int, lo: int, hi: int): int = {
+    var s: str = std::strn::trim(spec);
+    if (.len(s) == 0 or s == "0" or s == "default") { return base; } else {};
+    if (std::strn::starts_with(s, "+") and .len(s) > 1) {
+        var d: int = std::strn::to_int(std::strn::sub(s, 1, .len(s) - 1), 0);
+        return .max(lo, .min(hi, cur + d));
+    } else {};
+    if (std::strn::starts_with(s, "-") and .len(s) > 1) {
+        var d: int = std::strn::to_int(std::strn::sub(s, 1, .len(s) - 1), 0);
+        return .max(lo, .min(hi, cur - d));
+    } else {};
+    if (std::strn::contains(s, ".")) {
+        var f: flt = std::strn::to_flt(s, -1.0);
+        if (f >= 0.0 and f <= 1.0) { return .max(lo, .min(hi, .flt_to_int((f * 100.0) + 0.5))); } else {};
+        if (f > 1.0) { return .max(lo, .min(hi, .flt_to_int(f + 0.5))); } else {};
+        return -1;
+    } else {};
+    var v: int = std::strn::to_int(s, -1);
+    if (v < 0) { return -1; } else {};
+    return .max(lo, .min(hi, v));
+};
+
+fun parse_signal_number(spec: str): int = {
+    var s: str = std::strn::to_upper(std::strn::trim(spec));
+    if (std::strn::starts_with(s, "SIG")) { s = std::strn::sub(s, 3, .len(s) - 3); } else {};
+    if (s == "HUP") { return 1; } else {};
+    if (s == "INT") { return 2; } else {};
+    if (s == "QUIT") { return 3; } else {};
+    if (s == "KILL") { return 9; } else {};
+    if (s == "USR1") { return 10; } else {};
+    if (s == "USR2") { return 12; } else {};
+    if (s == "PIPE") { return 13; } else {};
+    if (s == "ALRM") { return 14; } else {};
+    if (s == "TERM") { return 15; } else {};
+    if (s == "CONT") { return 18; } else {};
+    if (s == "STOP") { return 19; } else {};
+    if (s == "TSTP") { return 20; } else {};
+    if (s == "WINCH") { return 28; } else {};
+    var n: int = std::strn::to_int(s, 0);
+    if (n >= 1 and n <= 31) { return n; } else {};
+    return 0;
+};
+
+fun parse_toast_level(raw: str): int = {
+    var s: str = std::strn::to_lower(std::strn::trim(raw));
+    if (s == "ok" or s == "success" or s == "1") { return 1; } else {};
+    if (s == "warn" or s == "warning" or s == "2") { return 2; } else {};
+    if (s == "error" or s == "err" or s == "danger" or s == "3") { return 3; } else {};
+    return 0;
+};
+
+pro rpc_feed_osc(screen[mut, bor]: grid::Screen, payload: str): non = {
+    var esc: str = .byte_to_str(27);
+    var bel: str = .byte_to_str(7);
+    var bs: vec[int] = str_to_ints_rt(esc + "]" + payload + bel);
+    screen.feed([bor]bs);
+    return;
+};
+
+fun format_user_vars_json(screen[bor]: grid::Screen): str = {
+    var ks: vec[str] = screen.user_var_keys;
+    var vs: vec[str] = screen.user_var_vals;
+    var[mut] out: str = "{";
+    var[mut] i: int = 0;
+    loop (i < .len(ks) and i < .len(vs)) {
+        if (i > 0) { out = out + ","; } else {};
+        out = out + rpc_json_str(ks[i]) + ":" + rpc_json_str(vs[i]);
+        i = i + 1;
+    };
+    return out + "}";
+};
+
+fun format_layers_json(screen[bor]: grid::Screen): str = {
+    var[mut] out: str = "[";
+    var[mut] cnt: int = 0;
+    var[mut] id: int = 0;
+    loop (id < grid::MAX_LAYERS) {
+        var[mut] alloc: bol = false;
+        var[mut] lname: str = "";
+        var[mut] lz: int = 0;
+        var[mut] lvis: bol = false;
+        var[mut] lop: int = 100;
+        var[mut] lreg: bol = false;
+        var[mut] lsh: str = "";
+        if (screen.in_alt) {
+            if (id < .len(screen.layers_alt.meta) and screen.layers_alt.meta[id].allocated) {
+                alloc = true;
+                lname = screen.layers_alt.meta[id].name;
+                lz = screen.layers_alt.meta[id].z;
+                lvis = screen.layers_alt.meta[id].visible;
+                lop = screen.layers_alt.meta[id].opacity;
+                lreg = screen.layers_alt.meta[id].has_region;
+                lsh = screen.layers_alt.meta[id].shader_key;
+            } else {};
+        } else {
+            if (id < .len(screen.layers_main.meta) and screen.layers_main.meta[id].allocated) {
+                alloc = true;
+                lname = screen.layers_main.meta[id].name;
+                lz = screen.layers_main.meta[id].z;
+                lvis = screen.layers_main.meta[id].visible;
+                lop = screen.layers_main.meta[id].opacity;
+                lreg = screen.layers_main.meta[id].has_region;
+                lsh = screen.layers_main.meta[id].shader_key;
+            } else {};
+        };
+        if (alloc) {
+            if (cnt > 0) { out = out + ","; } else {};
+            out = out + "{\"id\":" + std::fmt::int_to_str(id)
+                + ",\"name\":" + rpc_json_str(lname)
+                + ",\"z\":" + std::fmt::int_to_str(lz)
+                + ",\"visible\":" + rpc_bool_s(lvis)
+                + ",\"opacity\":" + std::fmt::int_to_str(lop)
+                + ",\"has_region\":" + rpc_bool_s(lreg)
+                + ",\"shader\":" + rpc_json_str(lsh) + "}";
+            cnt = cnt + 1;
+        } else {};
+        id = id + 1;
+    };
+    return out + "]";
+};
+
+fun format_resolved_colors_json(screen[bor]: grid::Screen, cfg[bor]: app::Config): str = {
+    var[mut] pal_j: str = "[";
+    var pn: int = .min(16, .len(screen.resolved_palette));
+    var[mut] pi: int = 0;
+    loop (pi < pn) {
+        if (pi > 0) { pal_j = pal_j + ","; } else {};
+        pal_j = pal_j + rpc_json_str(rpc_rgb_hex(screen.resolved_palette[pi]));
+        pi = pi + 1;
+    };
+    pal_j = pal_j + "]";
+    var[mut] cur_rgb: int = cfg.cursor_rgb;
+    if (screen.cursor_rgb_override >= 0) { cur_rgb = screen.cursor_rgb_override; } else {};
+    var[mut] sbg: int = cfg.sel_bg_rgb;
+    if (screen.sel_bg_override >= 0) { sbg = screen.sel_bg_override; } else {};
+    var[mut] sfg: int = cfg.sel_fg_rgb;
+    if (screen.sel_fg_override >= 0) { sfg = screen.sel_fg_override; } else {};
+    return "{\"fg\":" + rpc_json_str(rpc_rgb_hex(screen.default_fg))
+        + ",\"bg\":" + rpc_json_str(rpc_rgb_hex(screen.default_bg))
+        + ",\"cursor\":" + rpc_json_str(rpc_rgb_hex(cur_rgb))
+        + ",\"selection_bg\":" + rpc_json_str(rpc_rgb_hex(sbg))
+        + ",\"selection_fg\":" + rpc_json_str(rpc_rgb_hex(sfg))
+        + ",\"opacity\":" + std::fmt::int_to_str(cfg.opacity)
+        + ",\"palette\":" + pal_j + "}";
+};
+
+fun rpc_empty_exec(): RpcExecResult = {
+    return {
+        handled = false,
+        needs_vm = false,
+        reply_json = "",
+        tx_out = tx::new_host_tx(),
+        sub_op = 0,
+        sub_mask = 0,
+        screen_dirty = false,
+    };
+};
+
+fun rpc_ok_exec(val_json: str, tx_out: tx::HostTx, dirty: bol): RpcExecResult = {
+    return {
+        handled = true,
+        needs_vm = false,
+        reply_json = lrpc::wire_ok_single(val_json),
+        tx_out = tx_out,
+        sub_op = 0,
+        sub_mask = 0,
+        screen_dirty = dirty,
+    };
+};
+
+fun rpc_err_exec(msg: str): RpcExecResult = {
+    return {
+        handled = true,
+        needs_vm = false,
+        reply_json = lrpc::wire_err(msg),
+        tx_out = tx::new_host_tx(),
+        sub_op = 0,
+        sub_mask = 0,
+        screen_dirty = false,
+    };
+};
+
+// Direct compiled-FOL dispatcher for all extended remote verbs without touching the Lua VM.
+pro[exp] (LuaLiveEngine[mut, bor])dispatch_rpc_screen_verb(
+    req: lrpc::RpcRequest,
+    screen[mut, bor]: grid::Screen,
+    cfg[bor]: app::Config,
+    snap: tx::HostSnapshot,
+    tel[bor]: lrpc::RpcTelemetry,
+    now_ms: int,
+    depth: int,
+): RpcExecResult = {
+    var[mut] out_tx: tx::HostTx = tx::new_host_tx();
+    if (not req.ok) { return rpc_err_exec(req.err); } else {};
+    var c: str = req.call;
+    var allow_in: bol = self.rpc_srv.allow_input;
+
+    if (c == "ping") {
+        var pj: str = "{\"pong\":true,\"ts_ms\":" + std::fmt::int_to_str(now_ms)
+            + ",\"pid\":" + std::fmt::int_to_str(snap.pid) + "}";
+        return rpc_ok_exec(pj, out_tx, false);
+    } else {};
+
+    if (c == "verbs") {
+        return rpc_ok_exec(lrpc::verbs_json(allow_in), out_tx, false);
+    } else {};
+
+    if (c == "client") {
+        return rpc_ok_exec(rpc_json_str(lrpc::term_client_stub_lua()), out_tx, false);
+    } else {};
+
+    if (c == "version") {
+        return rpc_ok_exec(rpc_json_str(app::VERSION), out_tx, false);
+    } else {};
+
+    if (c == "session") {
+        var sj: str = "{\"id\":" + std::fmt::int_to_str(snap.pid)
+            + ",\"pid\":" + std::fmt::int_to_str(snap.pid)
+            + ",\"title\":" + rpc_json_str(screen.title)
+            + ",\"cwd\":" + rpc_json_str(app::normalize_cwd(screen.cwd))
+            + ",\"socket\":" + rpc_json_str(self.rpc_srv.sock_path) + "}";
+        return rpc_ok_exec(sj, out_tx, false);
+    } else {};
+
+    if (c == "info" or c == "ls") {
+        var replay_j: str = "{\"active\":" + rpc_bool_s(screen.lifecycle.replay.active)
+            + ",\"frames\":" + std::fmt::int_to_str(screen.lifecycle.replay.count)
+            + ",\"view_idx\":" + std::fmt::int_to_str(screen.lifecycle.replay.view_idx)
+            + ",\"bytes\":" + std::fmt::int_to_str(screen.lifecycle.replay.total_bytes) + "}";
+        var ov_j: str = "{\"inspector\":" + rpc_bool_s(screen.inspector.active)
+            + ",\"palette\":" + rpc_bool_s(screen.palette.active)
+            + ",\"osc_menu\":" + rpc_bool_s(screen.osc_menu_active())
+            + ",\"osc_toasts\":" + rpc_bool_s(screen.osc_toasts_active())
+            + ",\"osc_popover\":" + rpc_bool_s(screen.osc_popover_active())
+            + ",\"osc_pills\":" + rpc_bool_s(screen.osc_pills_active())
+            + ",\"osc_uikit\":" + rpc_bool_s(screen.osc_uikit_active())
+            + ",\"lua_overlays\":" + std::fmt::int_to_str(.len(self.ui_st.overlays)) + "}";
+        var cur_j: str = "{\"col\":" + std::fmt::int_to_str(screen.cur_col)
+            + ",\"row\":" + std::fmt::int_to_str(screen.cur_row)
+            + ",\"visible\":" + rpc_bool_s(screen.cur_visible)
+            + ",\"shape\":" + std::fmt::int_to_str(screen.cursor_shape) + "}";
+        var ij: str = "{\"id\":" + std::fmt::int_to_str(snap.pid)
+            + ",\"pid\":" + std::fmt::int_to_str(snap.pid)
+            + ",\"cols\":" + std::fmt::int_to_str(screen.cols)
+            + ",\"rows\":" + std::fmt::int_to_str(screen.rows)
+            + ",\"fb_w\":" + std::fmt::int_to_str(snap.fb_w)
+            + ",\"fb_h\":" + std::fmt::int_to_str(snap.fb_h)
+            + ",\"cell_w\":" + std::fmt::int_to_str(snap.cell_w)
+            + ",\"cell_h\":" + std::fmt::int_to_str(snap.cell_h)
+            + ",\"scale_120\":" + std::fmt::int_to_str(snap.scale_120)
+            + ",\"font_size\":" + std::fmt::int_to_str(cfg.font_size)
+            + ",\"opacity\":" + std::fmt::int_to_str(cfg.opacity)
+            + ",\"ui_theme\":" + rpc_json_str(app::ui_theme_name(cfg.instance.ui_theme.preset))
+            + ",\"focused\":" + rpc_bool_s(snap.focused)
+            + ",\"alt_screen\":" + rpc_bool_s(screen.in_alt)
+            + ",\"in_mux\":" + rpc_bool_s(snap.proc.in_mux)
+            + ",\"at_prompt\":" + rpc_bool_s(snap.at_prompt)
+            + ",\"progress_state\":" + std::fmt::int_to_str(screen.progress_state)
+            + ",\"sb_rows\":" + std::fmt::int_to_str(screen.sb_rows)
+            + ",\"view_offset\":" + std::fmt::int_to_str(screen.view_offset)
+            + ",\"title\":" + rpc_json_str(screen.title)
+            + ",\"cwd\":" + rpc_json_str(app::normalize_cwd(screen.cwd))
+            + ",\"shell\":" + rpc_json_str(snap.proc.shell_name)
+            + ",\"fg_proc\":" + rpc_json_str(snap.proc.fg_name)
+            + ",\"fg_cmd\":" + rpc_json_str(screen.shell.last_cmdline)
+            + ",\"cursor\":" + cur_j
+            + ",\"user_vars\":" + format_user_vars_json([bor]screen)
+            + ",\"replay\":" + replay_j
+            + ",\"overlays\":" + ov_j
+            + ",\"socket\":" + rpc_json_str(self.rpc_srv.sock_path) + "}";
+        return rpc_ok_exec(ij, out_tx, false);
+    } else {};
+
+    if (c == "metrics") {
+        var[mut] sub_cnt: int = 0;
+        var[mut] si: int = 0;
+        loop (si < .len(self.rpc_srv.clients)) {
+            if (self.rpc_srv.clients[si].sub_mask != 0) { sub_cnt = sub_cnt + 1; } else {};
+            si = si + 1;
+        };
+        var rpc_j: str = "{\"requests\":" + std::fmt::int_to_str(self.rpc_srv.req_count)
+            + ",\"clients\":" + std::fmt::int_to_str(.len(self.rpc_srv.clients))
+            + ",\"subscribers\":" + std::fmt::int_to_str(sub_cnt)
+            + ",\"events_pushed\":" + std::fmt::int_to_str(self.rpc_srv.events_pushed)
+            + ",\"bytes_in\":" + std::fmt::int_to_str(self.rpc_srv.bytes_in)
+            + ",\"bytes_out\":" + std::fmt::int_to_str(self.rpc_srv.bytes_out)
+            + ",\"allow_input\":" + rpc_bool_s(self.rpc_srv.allow_input)
+            + ",\"allow_dcs\":" + rpc_bool_s(self.rpc_srv.allow_dcs) + "}";
+        var pres_j: str = "{\"bound\":" + rpc_bool_s(tel.bound)
+            + ",\"refresh_hz\":" + std::fmt::int_to_str(tel.refresh_hz)
+            + ",\"presented\":" + std::fmt::int_to_str(tel.presented)
+            + ",\"discarded\":" + std::fmt::int_to_str(tel.discarded)
+            + ",\"zero_copy\":" + std::fmt::int_to_str(tel.zero_copy)
+            + ",\"render_ema_us\":" + std::fmt::int_to_str(tel.render_ema_us)
+            + ",\"scanout_latency_us\":" + std::fmt::int_to_str(tel.scanout_latency_us)
+            + ",\"render_backend\":" + rpc_json_str(tel.render_backend)
+            + ",\"gpu_stalls\":" + std::fmt::int_to_str(tel.gpu_stalls)
+            + ",\"shm_frames\":" + std::fmt::int_to_str(tel.shm_frames) + "}";
+        var io_j: str = "{\"backend\":" + rpc_json_str(tel.io_backend)
+            + ",\"sqes\":" + std::fmt::int_to_str(tel.io_sqes)
+            + ",\"enters\":" + std::fmt::int_to_str(tel.io_enters)
+            + ",\"pty_bytes_drained\":" + std::fmt::int_to_str(tel.pty_bytes_drained)
+            + ",\"flood_coalesced_frames\":" + std::fmt::int_to_str(tel.flood_coalesced_frames)
+            + ",\"kbd_preempts\":" + std::fmt::int_to_str(tel.kbd_preempts)
+            + ",\"snapshot_gen\":" + std::fmt::int_to_str(tel.snapshot_gen) + "}";
+        var sb_j: str = "{\"rows\":" + std::fmt::int_to_str(screen.sb_rows)
+            + ",\"cap\":" + std::fmt::int_to_str(screen.sb_cap)
+            + ",\"cold_rows\":" + std::fmt::int_to_str(screen.sb_cold.count) + "}";
+        var rep_j: str = "{\"frames\":" + std::fmt::int_to_str(screen.lifecycle.replay.count)
+            + ",\"bytes\":" + std::fmt::int_to_str(screen.lifecycle.replay.total_bytes) + "}";
+        var[mut] gcaps: str = "null";
+        if (.len(tel.gpu_caps_json) > 0) { gcaps = tel.gpu_caps_json; } else {};
+        var mj: str = "{\"rpc\":" + rpc_j + ",\"presentation\":" + pres_j + ",\"io\":" + io_j
+            + ",\"scrollback\":" + sb_j + ",\"replay\":" + rep_j + ",\"gpu_caps\":" + gcaps + "}";
+        return rpc_ok_exec(mj, out_tx, false);
+    } else {};
+
+    if (c == "subscribe") {
+        var[mut] mask: int = 0;
+        if (.len(req.args_json) == 0) {
+            mask = lrpc::SUB_ALL;
+        } else {
+            var[mut] ai: int = 0;
+            loop (ai < .len(req.args_json)) {
+                var raw_a: str = std::strn::trim(req.args_json[ai]);
+                if (std::strn::starts_with(raw_a, "[")) {
+                    var adoc: std::jsondoc::Doc = std::jsondoc::parse(raw_a);
+                    var ar: int = adoc.root;
+                    if (ar >= 0 and std::jsondoc::kind_of([bor]adoc, ar) == std::jsondoc::ARR) {
+                        var kids: vec[int] = std::jsondoc::child_indices([bor]adoc, ar);
+                        var[mut] ki: int = 0;
+                        loop (ki < .len(kids)) {
+                            mask = .bit_or(mask, lrpc::parse_sub_mask(lrpc::unquote_json_scalar(std::jsondoc::text_of([bor]adoc, kids[ki]))));
+                            ki = ki + 1;
+                        };
+                    } else {};
+                } else {
+                    mask = .bit_or(mask, lrpc::parse_sub_mask(lrpc::unquote_json_scalar(raw_a)));
+                };
+                ai = ai + 1;
+            };
+        };
+        if (mask == 0) { return rpc_err_exec("subscribe: no valid event names"); } else {};
+        var[mut] res_s: RpcExecResult = rpc_empty_exec();
+        res_s.handled = true;
+        res_s.sub_op = 1;
+        res_s.sub_mask = mask;
+        return res_s;
+    } else {};
+
+    if (c == "unsubscribe") {
+        var[mut] res_u: RpcExecResult = rpc_empty_exec();
+        res_u.handled = true;
+        res_u.sub_op = 2;
+        res_u.reply_json = lrpc::wire_ok_single("true");
+        return res_u;
+    } else {};
+
+    if (c == "batch") {
+        if (depth >= 1) { return rpc_err_exec("nested batch is not allowed"); } else {};
+        if (.len(req.args_json) < 1) { return rpc_err_exec("batch expects an array of call objects"); } else {};
+        var bdoc: std::jsondoc::Doc = std::jsondoc::parse(req.args_json[0]);
+        var br: int = bdoc.root;
+        if (br < 0 or std::jsondoc::kind_of([bor]bdoc, br) != std::jsondoc::ARR) {
+            return rpc_err_exec("batch argument must be a JSON array");
+        } else {};
+        var kids: vec[int] = std::jsondoc::child_indices([bor]bdoc, br);
+        if (.len(kids) > lrpc::RPC_MAX_BATCH_OPS) {
+            return rpc_err_exec("batch exceeds max ops (" + std::fmt::int_to_str(lrpc::RPC_MAX_BATCH_OPS) + ")");
+        } else {};
+        var[mut] replies: str = "[";
+        var[mut] dirty_any: bol = false;
+        var[mut] bi: int = 0;
+        loop (bi < .len(kids)) {
+            if (bi > 0) { replies = replies + ","; } else {};
+            var item_json: str = lrpc::jsondoc_to_json([bor]bdoc, kids[bi], 0);
+            var sub_req: lrpc::RpcRequest = lrpc::parse_rpc_request(item_json);
+            var sub_res: RpcExecResult = self.dispatch_rpc_screen_verb(sub_req, screen, cfg, snap, tel, now_ms, depth + 1);
+            if (sub_res.needs_vm) {
+                replies = replies + lrpc::wire_err("verb '" + sub_req.call + "' is not supported inside batch");
+            } else {
+                replies = replies + sub_res.reply_json;
+                if (sub_res.screen_dirty) { dirty_any = true; } else {};
+                var[mut] oi: int = 0;
+                loop (oi < .len(sub_res.tx_out.ops)) {
+                    out_tx.push(sub_res.tx_out.ops[oi], sub_res.tx_out.dirty);
+                    oi = oi + 1;
+                };
+            };
+            bi = bi + 1;
+        };
+        replies = replies + "]";
+        return rpc_ok_exec(replies, out_tx, dirty_any);
+    } else {};
+
+    if (c == "text" or c == "get_text") {
+        var ext: str = rpc_arg_str([bor]req, 0, "extent", "screen");
+        var ansi: bol = rpc_arg_bool([bor]req, 1, "ansi", false);
+        var[mut] txt: str = "";
+        if (ext == "all") { txt = screen.dump_scrollback_ansi(ansi, false); }
+        else if (ext == "selection") { txt = screen.selected_text_ext(false); }
+        else if (ext == "last_cmd_output" or ext == "last_non_empty_output") { txt = screen.dump_scrollback_ansi(ansi, true); }
+        else { txt = screen.dump_viewport_ansi(ansi); };
+        return rpc_ok_exec(rpc_json_str(txt), out_tx, false);
+    } else {};
+
+    if (c == "cells" or c == "get_cells") {
+        var c0: int = .max(0, .min(screen.cols - 1, rpc_arg_int([bor]req, 0, "col", 0)));
+        var r0: int = .max(0, .min(screen.rows - 1, rpc_arg_int([bor]req, 1, "row", 0)));
+        var w: int = .max(1, .min(screen.cols - c0, rpc_arg_int([bor]req, 2, "cols", screen.cols - c0)));
+        var h: int = .max(1, .min(screen.rows - r0, rpc_arg_int([bor]req, 3, "rows", screen.rows - r0)));
+        var[mut] cj: str = "{\"col\":" + std::fmt::int_to_str(c0)
+            + ",\"row\":" + std::fmt::int_to_str(r0)
+            + ",\"cols\":" + std::fmt::int_to_str(w)
+            + ",\"rows\":" + std::fmt::int_to_str(h) + ",\"cells\":[";
+        var[mut] emitted: int = 0;
+        var[mut] rr: int = r0;
+        loop (rr < r0 + h and emitted < 4096) {
+            var[mut] cc: int = c0;
+            loop (cc < c0 + w and emitted < 4096) {
+                var cell: grid::Cell = screen.cell_at(cc, rr);
+                if (emitted > 0) { cj = cj + ","; } else {};
+                cj = cj + "{\"c\":" + std::fmt::int_to_str(cc)
+                    + ",\"r\":" + std::fmt::int_to_str(rr)
+                    + ",\"cp\":" + std::fmt::int_to_str(cell.cp)
+                    + ",\"fg\":" + std::fmt::int_to_str(cell.fg)
+                    + ",\"bg\":" + std::fmt::int_to_str(cell.bg)
+                    + ",\"flags\":" + std::fmt::int_to_str(cell.flags)
+                    + ",\"link\":" + std::fmt::int_to_str(cell.link_id) + "}";
+                emitted = emitted + 1;
+                cc = cc + 1;
+            };
+            rr = rr + 1;
+        };
+        cj = cj + "]}";
+        return rpc_ok_exec(cj, out_tx, false);
+    } else {};
+
+    if (c == "last_output" or c == "get_last_output") {
+        var lout: str = screen.last_command_output();
+        var[mut] ec: int = screen.shell.last_exit_code;
+        var[mut] dur: int = 0;
+        var[mut] cmdl: str = screen.shell.last_cmdline;
+        var bn: int = .len(screen.shell.cmd_blocks);
+        if (bn > 0) {
+            ec = screen.shell.cmd_blocks[bn - 1].exit_code;
+            dur = screen.shell.cmd_blocks[bn - 1].duration_ms;
+            cmdl = screen.shell.cmd_blocks[bn - 1].cmdline;
+        } else {};
+        var loj: str = "{\"output\":" + rpc_json_str(lout)
+            + ",\"exit_code\":" + std::fmt::int_to_str(ec)
+            + ",\"duration_ms\":" + std::fmt::int_to_str(dur)
+            + ",\"cmdline\":" + rpc_json_str(cmdl) + "}";
+        return rpc_ok_exec(loj, out_tx, false);
+    } else {};
+
+    if (c == "colors" or c == "get_colors" or c == "set_colors") {
+        var[mut] reset_flag: bol = rpc_arg_bool([bor]req, 0, "reset", false);
+        var[mut] dirty_c: bol = false;
+        if (reset_flag) {
+            var pal_r: vec[int] = self.base_cfg.palette;
+            screen.apply_full_theme(
+                self.base_cfg.fg_rgb, self.base_cfg.bg_rgb, self.base_cfg.cursor_shape, [bor]pal_r,
+                self.base_cfg.cursor_rgb, self.base_cfg.cursor_text_rgb, self.base_cfg.sel_bg_rgb, self.base_cfg.sel_fg_rgb, false,
+            );
+            dirty_c = true;
+        } else if (.len(req.args_json) >= 1) {
+            var[mut] csrc: str = req.args_json[0];
+            var pdoc: std::jsondoc::Doc = std::jsondoc::parse(csrc);
+            var[mut] proot: int = pdoc.root;
+            if (proot >= 0 and std::jsondoc::kind_of([bor]pdoc, proot) == std::jsondoc::OBJ) {
+                var sub_c: int = std::jsondoc::field([bor]pdoc, proot, "colors");
+                if (sub_c >= 0 and std::jsondoc::kind_of([bor]pdoc, sub_c) == std::jsondoc::OBJ) {
+                    proot = sub_c;
+                } else {};
+                var mems: vec[int] = std::jsondoc::child_indices([bor]pdoc, proot);
+                var[mut] mi: int = 0;
+                loop (mi < .len(mems)) {
+                    var k: str = std::jsondoc::text_of([bor]pdoc, mems[mi]);
+                    if (k != "reset") {
+                        var vidx: int = std::jsondoc::member_value([bor]pdoc, mems[mi]);
+                        var val_s: str = lrpc::unquote_json_scalar(std::jsondoc::text_of([bor]pdoc, vidx));
+                        out_tx.push_kv(k, val_s);
+                        dirty_c = true;
+                    } else {};
+                    mi = mi + 1;
+                };
+            } else {};
+        } else {};
+        return rpc_ok_exec(format_resolved_colors_json([bor]screen, cfg), out_tx, dirty_c);
+    } else {};
+
+    if (c == "config" or c == "get_config" or c == "set_config") {
+        if (.len(req.args_json) == 0) {
+            return rpc_ok_exec(rpc_json_str(config::format_active_config(cfg)), out_tx, false);
+        } else {};
+        if (.len(req.args_json) >= 2) {
+            var ck: str = lrpc::unquote_json_scalar(req.args_json[0]);
+            var cv: str = lrpc::unquote_json_scalar(req.args_json[1]);
+            out_tx.push_kv(ck, cv);
+            return rpc_ok_exec("true", out_tx, true);
+        } else {};
+        var cdoc: std::jsondoc::Doc = std::jsondoc::parse(req.args_json[0]);
+        var cr: int = cdoc.root;
+        if (cr >= 0 and std::jsondoc::kind_of([bor]cdoc, cr) == std::jsondoc::OBJ) {
+            var mems: vec[int] = std::jsondoc::child_indices([bor]cdoc, cr);
+            var[mut] mi: int = 0;
+            loop (mi < .len(mems)) {
+                var k: str = std::jsondoc::text_of([bor]cdoc, mems[mi]);
+                var vidx: int = std::jsondoc::member_value([bor]cdoc, mems[mi]);
+                out_tx.push_kv(k, lrpc::unquote_json_scalar(std::jsondoc::text_of([bor]cdoc, vidx)));
+                mi = mi + 1;
+            };
+            return rpc_ok_exec("true", out_tx, true);
+        } else {};
+        return rpc_err_exec("config expects (key, val) or {key: val}");
+    } else {};
+
+    if (c == "title" or c == "set_window_title") {
+        if (.len(req.args_json) >= 1) {
+            var nt: str = rpc_arg_str([bor]req, 0, "title", "");
+            var lock: bol = rpc_arg_bool([bor]req, 1, "lock", false);
+            out_tx.push_win_cmd("title", nt, 0, lock);
+            return rpc_ok_exec(rpc_json_str(nt), out_tx, true);
+        } else {};
+        return rpc_ok_exec(rpc_json_str(screen.title), out_tx, false);
+    } else {};
+
+    if (c == "font_size" or c == "set_font_size") {
+        if (.len(req.args_json) == 0) {
+            return rpc_ok_exec(std::fmt::int_to_str(cfg.font_size), out_tx, false);
+        } else {};
+        var spec: str = rpc_arg_str([bor]req, 0, "spec", "0");
+        var next: int = parse_rpc_rel_int(spec, cfg.font_size, self.base_cfg.font_size, 6, 128);
+        if (next < 6) { return rpc_err_exec("invalid font size: " + spec); } else {};
+        out_tx.push_kv("font_size", std::fmt::int_to_str(next));
+        return rpc_ok_exec("{\"font_size\":" + std::fmt::int_to_str(next) + "}", out_tx, true);
+    } else {};
+
+    if (c == "opacity" or c == "set_background_opacity") {
+        if (.len(req.args_json) == 0) {
+            return rpc_ok_exec(std::fmt::int_to_str(cfg.opacity), out_tx, false);
+        } else {};
+        var spec: str = rpc_arg_str([bor]req, 0, "spec", "default");
+        var next: int = parse_rpc_rel_int(spec, cfg.opacity, self.base_cfg.opacity, 0, 100);
+        if (next < 0) { return rpc_err_exec("invalid opacity: " + spec); } else {};
+        out_tx.push_win_cmd("opacity", "", next, false);
+        return rpc_ok_exec("{\"opacity\":" + std::fmt::int_to_str(next) + "}", out_tx, true);
+    } else {};
+
+    if (c == "theme" or c == "set_theme") {
+        if (.len(req.args_json) == 0) {
+            return rpc_ok_exec(rpc_json_str(cfg.theme), out_tx, false);
+        } else {};
+        var tname: str = rpc_arg_str([bor]req, 0, "name", "");
+        if (.len(tname) == 0) { return rpc_err_exec("theme requires name"); } else {};
+        var[mut] top: tx::HostOp = tx::empty_host_op(tx::OP_APPLY_THEME);
+        top.val = tname;
+        out_tx.push(top, tx::DIRTY_COLORS);
+        return rpc_ok_exec(rpc_json_str(tname), out_tx, true);
+    } else {};
+
+    if (c == "ui_theme" or c == "set_ui_theme") {
+        if (.len(req.args_json) == 0) {
+            return rpc_ok_exec(rpc_json_str(app::ui_theme_name(cfg.instance.ui_theme.preset)), out_tx, false);
+        } else {};
+        var ut: str = std::strn::to_lower(rpc_arg_str([bor]req, 0, "name", "cycle"));
+        var[mut] aop: tx::HostOp = tx::empty_host_op(tx::OP_RUN_ACTION);
+        if (ut == "cycle" or ut == "next") {
+            aop.key = "cycle_ui_theme";
+        } else {
+            aop.key = "set_ui_theme";
+            aop.val = ut;
+        };
+        out_tx.push(aop, tx::DIRTY_REDRAW);
+        return rpc_ok_exec(rpc_json_str(ut), out_tx, true);
+    } else {};
+
+    if (c == "padding" or c == "set_padding") {
+        if (.len(req.args_json) == 0) {
+            return rpc_ok_exec(std::fmt::int_to_str(cfg.padding), out_tx, false);
+        } else {};
+        var pspec: str = rpc_arg_str([bor]req, 0, "spec", "");
+        if (std::strn::contains(pspec, " ")) {
+            out_tx.push_kv("window_padding_width", pspec);
+        } else {
+            out_tx.push_kv("padding", pspec);
+        };
+        return rpc_ok_exec(rpc_json_str(pspec), out_tx, true);
+    } else {};
+
+    if (c == "padding_flex" or c == "set_padding_flex") {
+        if (.len(req.args_json) == 0) {
+            return rpc_ok_exec(std::fmt::int_to_str(cfg.window_padding_flex), out_tx, false);
+        } else {};
+        var pf: int = rpc_arg_int([bor]req, 0, "pct", -1);
+        if (pf < 0 or pf > 100) { return rpc_err_exec("padding_flex must be 0..100"); } else {};
+        out_tx.push_kv("window_padding_flex", std::fmt::int_to_str(pf));
+        return rpc_ok_exec(std::fmt::int_to_str(pf), out_tx, true);
+    } else {};
+
+    if (c == "layout" or c == "set_layout") {
+        var d: lrpc::LiveRpcDispatchOut = lrpc::dispatch_live_verb_ex(req, snap, app::VERSION, self.rpc_srv.sock_path, allow_in);
+        return {
+            handled = true,
+            needs_vm = false,
+            reply_json = d.reply_json,
+            tx_out = d.tx_out,
+            sub_op = 0,
+            sub_mask = 0,
+            screen_dirty = .len(d.tx_out.ops) > 0,
+        };
+    } else {};
+
+    if (c == "user_var" or c == "get_user_vars" or c == "set_user_var") {
+        if (.len(req.args_json) == 0) {
+            return rpc_ok_exec(format_user_vars_json([bor]screen), out_tx, false);
+        } else {};
+        if (.len(req.args_json) == 1 and .len(req.args_obj_json) == 0) {
+            var qk: str = lrpc::unquote_json_scalar(req.args_json[0]);
+            var[mut] ui: int = 0;
+            loop (ui < .len(screen.user_var_keys) and ui < .len(screen.user_var_vals)) {
+                if (screen.user_var_keys[ui] == qk) {
+                    return rpc_ok_exec(rpc_json_str(screen.user_var_vals[ui]), out_tx, false);
+                } else {};
+                ui = ui + 1;
+            };
+            return rpc_ok_exec("null", out_tx, false);
+        } else {};
+        var uk: str = rpc_arg_str([bor]req, 0, "key", "");
+        var uv: str = rpc_arg_str([bor]req, 1, "value", "");
+        if (.len(uk) == 0) { return rpc_err_exec("user_var requires key"); } else {};
+        screen.set_user_var(uk, uv);
+        return rpc_ok_exec("true", out_tx, false);
+    } else {};
+
+    if (c == "notify" or c == "toast") {
+        if (.len(req.args_json) == 0) { return rpc_err_exec("notify expects message or {title, body, level, ttl, id}"); } else {};
+        var[mut] title: str = "";
+        var[mut] body: str = "";
+        var[mut] level_s: str = "info";
+        var[mut] ttl: int = cfg.instance.toast_ttl_ms;
+        var[mut] tid: str = "";
+        var first_raw: str = std::strn::trim(req.args_json[0]);
+        if (std::strn::starts_with(first_raw, "{")) {
+            title = rpc_arg_str([bor]req, 0, "title", "");
+            var msg_fb: str = rpc_arg_str([bor]req, 0, "message", "");
+            body = rpc_arg_str([bor]req, 0, "body", msg_fb);
+            level_s = rpc_arg_str([bor]req, 0, "level", "info");
+            ttl = rpc_arg_int([bor]req, 0, "ttl", ttl);
+            tid = rpc_arg_str([bor]req, 0, "id", "");
+        } else if (.len(req.args_json) == 1) {
+            body = lrpc::unquote_json_scalar(req.args_json[0]);
+        } else {
+            title = lrpc::unquote_json_scalar(req.args_json[0]);
+            body = lrpc::unquote_json_scalar(req.args_json[1]);
+            if (.len(req.args_json) >= 3) { level_s = lrpc::unquote_json_scalar(req.args_json[2]); } else {};
+            if (.len(req.args_json) >= 4) { ttl = std::strn::to_int(lrpc::unquote_json_scalar(req.args_json[3]), ttl); } else {};
+            if (.len(req.args_json) >= 5) { tid = lrpc::unquote_json_scalar(req.args_json[4]); } else {};
+        };
+        screen.push_hud_toast(tid, title, body, parse_toast_level(level_s), ttl);
+        return rpc_ok_exec("true", out_tx, true);
+    } else {};
+
+    if (c == "pill") {
+        var pid_s: str = rpc_arg_str([bor]req, 0, "id", "");
+        var rm_f: bol = rpc_arg_bool([bor]req, 2, "remove", false);
+        if (.len(pid_s) == 0) {
+            return rpc_ok_exec("{\"active\":" + rpc_bool_s(screen.osc_pills_active()) + "}", out_tx, false);
+        } else {};
+        if (rm_f or rpc_arg_str([bor]req, 1, "op", "") == "remove") {
+            rpc_feed_osc(screen, "44503;remove;id=" + pid_s);
+            return rpc_ok_exec("true", out_tx, true);
+        } else {};
+        var ptxt: str = rpc_arg_str([bor]req, 1, "text", "");
+        var picon: str = rpc_arg_str([bor]req, 2, "icon", "");
+        var pacc: str = rpc_arg_str([bor]req, 3, "accent", "");
+        var[mut] pl: str = "44503;set;id=" + pid_s + ";label=" + ptxt;
+        if (.len(picon) > 0) { pl = pl + ";icon=" + picon; } else {};
+        if (.len(pacc) > 0) { pl = pl + ";accent=" + pacc; } else {};
+        rpc_feed_osc(screen, pl);
+        return rpc_ok_exec("true", out_tx, true);
+    } else {};
+
+    if (c == "popover") {
+        var close_f: bol = rpc_arg_bool([bor]req, 0, "close", false);
+        var pmd_fb: str = rpc_arg_str([bor]req, 0, "body", "");
+        var pmd: str = rpc_arg_str([bor]req, 0, "markdown", pmd_fb);
+        if (close_f or pmd == "close") {
+            rpc_feed_osc(screen, "44502;close");
+            return rpc_ok_exec("true", out_tx, true);
+        } else {};
+        if (.len(pmd) == 0) {
+            return rpc_ok_exec("{\"active\":" + rpc_bool_s(screen.osc_popover_active()) + "}", out_tx, false);
+        } else {};
+        var ptitle: str = rpc_arg_str([bor]req, 1, "title", "");
+        var pcol: int = rpc_arg_int([bor]req, 2, "col", -1);
+        var prow: int = rpc_arg_int([bor]req, 3, "row", -1);
+        var[mut] pl: str = "44502;show;id=remote;body=" + pmd;
+        if (.len(ptitle) > 0) { pl = pl + ";title=" + ptitle; } else {};
+        if (pcol >= 0 and prow >= 0) {
+            pl = pl + ";anchor=cell;x=" + std::fmt::int_to_str(pcol) + ";y=" + std::fmt::int_to_str(prow);
+        } else {};
+        rpc_feed_osc(screen, pl);
+        return rpc_ok_exec("true", out_tx, true);
+    } else {};
+
+    if (c == "menu") {
+        var mop: str = rpc_arg_str([bor]req, 0, "op", "status");
+        if (mop == "close") {
+            rpc_feed_osc(screen, "44500;close");
+            return rpc_ok_exec("true", out_tx, true);
+        } else if (mop == "raw") {
+            var raw_m: str = rpc_arg_str([bor]req, 1, "payload", "");
+            if (.len(raw_m) > 0) { rpc_feed_osc(screen, "44500;" + raw_m); } else {};
+            return rpc_ok_exec("true", out_tx, true);
+        } else {};
+        var mj: str = "{\"active\":" + rpc_bool_s(screen.osc_menu_active())
+            + ",\"id\":" + rpc_json_str(screen.osc_menu_top_id())
+            + ",\"breadcrumb\":" + rpc_json_str(screen.osc_menu_breadcrumb()) + "}";
+        return rpc_ok_exec(mj, out_tx, false);
+    } else {};
+
+    if (c == "osc") {
+        if (.len(req.args_json) == 0) { return rpc_err_exec("osc requires code/payload"); } else {};
+        var[mut] payload: str = rpc_arg_str([bor]req, 0, "payload", "");
+        if (.len(req.args_json) >= 2 and .len(req.args_obj_json) == 0) {
+            var code_s: str = lrpc::unquote_json_scalar(req.args_json[0]);
+            var body_s: str = lrpc::unquote_json_scalar(req.args_json[1]);
+            payload = code_s + ";" + body_s;
+        } else if (.len(req.args_obj_json) > 0) {
+            var code_s: str = rpc_arg_str([bor]req, 0, "code", "");
+            if (.len(code_s) > 0) { payload = code_s + ";" + payload; } else {};
+        } else {};
+        if (.len(payload) == 0) { return rpc_err_exec("osc payload is empty"); } else {};
+        rpc_feed_osc(screen, payload);
+        return rpc_ok_exec("true", out_tx, true);
+    } else {};
+
+    if (c == "layers") {
+        var lop: str = rpc_arg_str([bor]req, 0, "op", "list");
+        if (lop == "clear") {
+            var lid: str = rpc_arg_str([bor]req, 1, "id", "all");
+            if (lid == "all" or .len(lid) == 0) {
+                rpc_feed_osc(screen, "44200;clear;all");
+            } else {
+                rpc_feed_osc(screen, "44200;clear;layer=" + lid);
+            };
+            return rpc_ok_exec("true", out_tx, true);
+        } else if (lop == "visible") {
+            var lid: str = rpc_arg_str([bor]req, 1, "id", "1");
+            var vis: bol = rpc_arg_bool([bor]req, 2, "visible", true);
+            var vs: str = "0";
+            if (vis) { vs = "1"; } else {};
+            rpc_feed_osc(screen, "44200;cfg;layer=" + lid + ";vis=" + vs);
+            return rpc_ok_exec("true", out_tx, true);
+        } else if (lop == "opacity") {
+            var lid: str = rpc_arg_str([bor]req, 1, "id", "1");
+            var opv: int = .max(0, .min(100, rpc_arg_int([bor]req, 2, "opacity", 100)));
+            rpc_feed_osc(screen, "44200;cfg;layer=" + lid + ";a=" + std::fmt::int_to_str(opv));
+            return rpc_ok_exec("true", out_tx, true);
+        } else {};
+        return rpc_ok_exec(format_layers_json([bor]screen), out_tx, false);
+    } else {};
+
+    if (c == "overlay") {
+        var oop: str = rpc_arg_str([bor]req, 0, "op", "list");
+        if (oop == "del" or oop == "delete" or oop == "remove") {
+            var oid: str = rpc_arg_str([bor]req, 1, "id", "");
+            if (.len(oid) == 0) { return rpc_err_exec("overlay del requires id"); } else {};
+            var[mut] dop: tx::HostOp = tx::empty_host_op(tx::OP_UI_OVERLAY_DEL);
+            dop.key = oid;
+            out_tx.push(dop, tx::DIRTY_OVERLAYS);
+            return rpc_ok_exec("true", out_tx, true);
+        } else if (oop == "set" or oop == "upsert") {
+            var oid: str = rpc_arg_str([bor]req, 1, "id", "remote");
+            var otxt: str = rpc_arg_str([bor]req, 2, "text", "");
+            var ocol: int = rpc_arg_int([bor]req, 3, "col", 0);
+            var orow: int = rpc_arg_int([bor]req, 4, "row", 0);
+            var[mut] oop_tx: tx::HostOp = tx::empty_host_op(tx::OP_UI_OVERLAY);
+            oop_tx.key = oid;
+            oop_tx.val = otxt;
+            oop_tx.val2 = rpc_arg_str([bor]req, 5, "fg", "#c0caf5");
+            oop_tx.val3 = rpc_arg_str([bor]req, 6, "bg", "#1a1b26");
+            oop_tx.int1 = 0;
+            oop_tx.int2 = rpc_arg_int([bor]req, 7, "anchor", 0);
+            oop_tx.int3 = ocol;
+            oop_tx.int4 = orow;
+            oop_tx.flag = true;
+            out_tx.push(oop_tx, tx::DIRTY_OVERLAYS);
+            return rpc_ok_exec("true", out_tx, true);
+        } else {};
+        var[mut] oj: str = "[";
+        var[mut] oi: int = 0;
+        loop (oi < .len(self.ui_st.overlays)) {
+            if (oi > 0) { oj = oj + ","; } else {};
+            var ov: lui::LuaOverlay = self.ui_st.overlays[oi];
+            oj = oj + "{\"id\":" + rpc_json_str(ov.id)
+                + ",\"text\":" + rpc_json_str(ov.text)
+                + ",\"col\":" + std::fmt::int_to_str(ov.col)
+                + ",\"row\":" + std::fmt::int_to_str(ov.row)
+                + ",\"visible\":" + rpc_bool_s(ov.visible) + "}";
+            oi = oi + 1;
+        };
+        return rpc_ok_exec(oj + "]", out_tx, false);
+    } else {};
+
+    if (c == "replay") {
+        var rop: str = rpc_arg_str([bor]req, 0, "op", "status");
+        var rval: int = rpc_arg_int([bor]req, 1, "value", 0);
+        var[mut] rdirty: bol = false;
+        if (rop == "enter") { var _r: bol = screen.replay_enter(); rdirty = true; }
+        else if (rop == "exit") { screen.replay_exit(); rdirty = true; }
+        else if (rop == "toggle") { var _r: bol = screen.replay_toggle(); rdirty = true; }
+        else if (rop == "step") { var _r: bol = screen.replay_step(rval); rdirty = true; }
+        else if (rop == "jump") { var _r: bol = screen.replay_jump(rval); rdirty = true; }
+        else if (rop == "capture") { var _r: bol = screen.replay_capture(now_ms, true); rdirty = true; }
+        else {};
+        var rj: str = "{\"active\":" + rpc_bool_s(screen.lifecycle.replay.active)
+            + ",\"frames\":" + std::fmt::int_to_str(screen.lifecycle.replay.count)
+            + ",\"view_idx\":" + std::fmt::int_to_str(screen.lifecycle.replay.view_idx)
+            + ",\"bytes\":" + std::fmt::int_to_str(screen.lifecycle.replay.total_bytes)
+            + ",\"in_alt\":" + rpc_bool_s(screen.lifecycle.replay.decoded_in_alt) + "}";
+        return rpc_ok_exec(rj, out_tx, rdirty);
+    } else {};
+
+    if (c == "inspector") {
+        var iop: str = rpc_arg_str([bor]req, 0, "op", "status");
+        var[mut] idirty: bol = false;
+        if (iop == "toggle") { screen.inspector_toggle(); idirty = true; }
+        else if (iop == "open") { if (not screen.inspector.active) { screen.inspector_toggle(); idirty = true; } else {}; }
+        else if (iop == "close") { screen.inspector_close(); idirty = true; }
+        else if (iop == "clear") { screen.inspector_clear_log(); idirty = true; }
+        else if (iop == "tab") { screen.inspector_set_tab(rpc_arg_int([bor]req, 1, "tab", 0)); idirty = true; }
+        else if (iop == "lines") {
+            var ls: vec[str] = screen.inspector_tab_lines();
+            var[mut] lj: str = "[";
+            var[mut] li: int = 0;
+            loop (li < .len(ls)) {
+                if (li > 0) { lj = lj + ","; } else {};
+                lj = lj + rpc_json_str(ls[li]);
+                li = li + 1;
+            };
+            return rpc_ok_exec(lj + "]", out_tx, false);
+        } else {};
+        var inj: str = "{\"active\":" + rpc_bool_s(screen.inspector.active)
+            + ",\"tab\":" + std::fmt::int_to_str(screen.inspector.tab)
+            + ",\"log_count\":" + std::fmt::int_to_str(screen.inspector.log_count) + "}";
+        return rpc_ok_exec(inj, out_tx, idirty);
+    } else {};
+
+    if (c == "palette") {
+        var pop: str = rpc_arg_str([bor]req, 0, "op", "status");
+        var[mut] pdirty: bol = false;
+        if (pop == "open") {
+            var empty_h: vec[str] = {};
+            screen.palette_open_with_hints([bor]empty_h);
+            pdirty = true;
+        } else if (pop == "close") {
+            screen.palette_close();
+            pdirty = true;
+        } else if (pop == "toggle") {
+            if (screen.palette.active) { screen.palette_close(); }
+            else { var empty_h: vec[str] = {}; screen.palette_open_with_hints([bor]empty_h); };
+            pdirty = true;
+        } else {};
+        var pj: str = "{\"active\":" + rpc_bool_s(screen.palette.active)
+            + ",\"query\":" + rpc_json_str(screen.palette.query)
+            + ",\"matches\":" + std::fmt::int_to_str(.len(screen.palette.filtered)) + "}";
+        return rpc_ok_exec(pj, out_tx, pdirty);
+    } else {};
+
+    if (c == "shader") {
+        var sop: str = rpc_arg_str([bor]req, 0, "op", "reload");
+        var[mut] gop: tx::HostOp = tx::empty_host_op(tx::OP_GPU_UNIFORM);
+        if (sop == "reload") {
+            gop.key = "__reload__";
+        } else if (sop == "uniform") {
+            gop.key = rpc_arg_str([bor]req, 1, "name", "");
+            gop.val = rpc_arg_str([bor]req, 2, "value", "0");
+            if (.len(gop.key) == 0) { return rpc_err_exec("shader uniform requires name and value"); } else {};
+        } else {
+            gop.key = sop;
+            gop.val = rpc_arg_str([bor]req, 1, "value", "0");
+        };
+        out_tx.push(gop, tx::DIRTY_SHADERS);
+        return rpc_ok_exec("true", out_tx, true);
+    } else {};
+
+    if (c == "screenshot") {
+        var spath: str = rpc_arg_str([bor]req, 0, "path", "");
+        var clip_m: bol = spath == "clipboard" or spath == "--clipboard" or rpc_arg_bool([bor]req, 1, "clipboard", false);
+        var cmd_m: bol = spath == "last-command" or spath == "last_command" or rpc_arg_bool([bor]req, 2, "last_command", false);
+        if (.len(spath) == 0 and not clip_m and not cmd_m) {
+            return rpc_err_exec("screenshot requires a path, clipboard, or last_command");
+        } else {};
+        var[mut] sop: tx::HostOp = tx::empty_host_op(tx::OP_GPU_SCREENSHOT);
+        if (cmd_m) {
+            if (spath != "last-command" and spath != "last_command") { sop.val = spath; } else {};
+            sop.int1 = 2;
+        } else if (clip_m) {
+            if (spath != "clipboard" and spath != "--clipboard") { sop.val = spath; } else {};
+            sop.int1 = 1;
+        } else {
+            sop.val = spath;
+            sop.int1 = 0;
+        };
+        out_tx.push(sop, tx::DIRTY_REDRAW);
+        return rpc_ok_exec("{\"path\":" + rpc_json_str(sop.val) + ",\"mode\":" + std::fmt::int_to_str(sop.int1) + "}", out_tx, true);
+    } else {};
+
+    if (c == "clipboard") {
+        var cop: str = rpc_arg_str([bor]req, 0, "op", "set");
+        var prim: bol = rpc_arg_bool([bor]req, 2, "primary", false);
+        var[mut] op_c: tx::HostOp = tx::empty_host_op(tx::OP_CLIP_SET);
+        if (prim) { op_c.key = "primary"; } else { op_c.key = "clipboard"; };
+        if (cop == "clear") {
+            op_c.flag = true;
+        } else {
+            op_c.val = rpc_arg_str([bor]req, 1, "text", "");
+        };
+        out_tx.push(op_c, tx::DIRTY_NONE);
+        return rpc_ok_exec("true", out_tx, false);
+    } else {};
+
+    if (c == "scroll") {
+        var spec: str = std::strn::to_lower(rpc_arg_str([bor]req, 0, "to", "0"));
+        if (spec == "top") { screen.scroll_view(screen.sb_rows); }
+        else if (spec == "bottom") { screen.scroll_view(0 - screen.view_offset); }
+        else if (spec == "prompt_prev" or spec == "prompt-prev") { screen.jump_prompt(-1); }
+        else if (spec == "prompt_next" or spec == "prompt-next") { screen.jump_prompt(1); }
+        else { screen.scroll_view(std::strn::to_int(spec, 0)); };
+        return rpc_ok_exec("{\"view_offset\":" + std::fmt::int_to_str(screen.view_offset) + "}", out_tx, true);
+    } else {};
+
+    if (c == "focus_window") {
+        out_tx.push_win_cmd("attention", "", 0, true);
+        return rpc_ok_exec("true", out_tx, false);
+    } else {};
+
+    if (c == "fullscreen") {
+        var mode: str = std::strn::to_lower(rpc_arg_str([bor]req, 0, "mode", "toggle"));
+        var next_f: bol = (mode == "on" or mode == "true" or mode == "1") or (mode == "toggle" and not snap.fullscreen);
+        out_tx.push_win_cmd("fullscreen", "", 0, next_f);
+        return rpc_ok_exec(rpc_bool_s(next_f), out_tx, false);
+    } else {};
+
+    if (c == "maximize") {
+        var mode: str = std::strn::to_lower(rpc_arg_str([bor]req, 0, "mode", "toggle"));
+        var next_m: bol = (mode == "on" or mode == "true" or mode == "1") or (mode == "toggle" and not snap.maximized);
+        out_tx.push_win_cmd("maximized", "", 0, next_m);
+        return rpc_ok_exec(rpc_bool_s(next_m), out_tx, false);
+    } else {};
+
+    if (c == "minimize") {
+        out_tx.push_win_cmd("minimize", "", 0, true);
+        return rpc_ok_exec("true", out_tx, false);
+    } else {};
+
+    if (c == "reload" or c == "load_config") {
+        out_tx.push(tx::empty_host_op(tx::OP_RELOAD_CFG), tx::DIRTY_NONE);
+        return rpc_ok_exec("true", out_tx, false);
+    } else {};
+
+    if (c == "keys") {
+        return rpc_ok_exec(self.gesture_status_json(now_ms), out_tx, false);
+    } else {};
+
+    if (c == "layer" or c == "key_layer") {
+        if (.len(req.args_json) >= 1) {
+            var lraw: str = std::strn::trim(req.args_json[0]);
+            if (lraw == "null" or lraw == "\"\"" or lraw == "\"pop\"") {
+                var pl: vec[gest::GestureAction] = self.gestures.pop_layer();
+                var[mut] pi: int = 0;
+                loop (pi < .len(pl)) { self.pending_gacts.push(pl[pi]); pi = pi + 1; };
+            } else {
+                var lname: str = lrpc::unquote_json_scalar(lraw);
+                var pl2: vec[gest::GestureAction] = self.gestures.push_layer(lname, gest::LAYER_LOCKED, 0, 0, now_ms);
+                var[mut] pi2: int = 0;
+                loop (pi2 < .len(pl2)) { self.pending_gacts.push(pl2[pi2]); pi2 = pi2 + 1; };
+            };
+            self.arm_next_timer(now_ms);
+        } else {};
+        return rpc_ok_exec(rpc_json_str(self.gestures.active_layer_name()), out_tx, false);
+    } else {};
+
+    // Input-gated verbs (require term.live.allow_input = true or --allow-remote-input).
+    if (c == "send_text") {
+        if (not allow_in) { return rpc_err_exec("send_text is disabled (set term.live.allow_input = true)"); } else {};
+        if (.len(req.args_json) < 1) { return rpc_err_exec("send_text requires text argument"); } else {};
+        var txt: str = rpc_arg_str([bor]req, 0, "text", "");
+        var brk: bol = rpc_arg_bool([bor]req, 1, "bracketed", false);
+        var[mut] final_txt: str = txt;
+        if (brk and screen.bracketed_paste) {
+            var esc: str = .byte_to_str(27);
+            final_txt = esc + "[200~" + txt + esc + "[201~";
+        } else {};
+        out_tx.push_pty(final_txt);
+        return rpc_ok_exec("true", out_tx, false);
+    } else {};
+
+    if (c == "send_key") {
+        if (not allow_in) { return rpc_err_exec("send_key is disabled (set term.live.allow_input = true)"); } else {};
+        if (.len(req.args_json) < 1) { return rpc_err_exec("send_key requires key spec"); } else {};
+        var ph: str = rpc_arg_str([bor]req, 1, "phase", "");
+        if (ph == "press" or ph == "release" or ph == "tap" or ph == "gesture") {
+            var[mut] vm_r: RpcExecResult = rpc_empty_exec();
+            vm_r.needs_vm = true;
+            return vm_r;
+        } else {};
+        var[mut] kspecs: vec[str] = {};
+        if (.len(req.args_obj_json) > 0) {
+            var kdoc: std::jsondoc::Doc = std::jsondoc::parse(req.args_obj_json);
+            var kr: int = kdoc.root;
+            if (kr >= 0) {
+                var ki: int = std::jsondoc::field([bor]kdoc, kr, "keys");
+                if (ki >= 0 and std::jsondoc::kind_of([bor]kdoc, ki) == std::jsondoc::ARR) {
+                    var kids: vec[int] = std::jsondoc::child_indices([bor]kdoc, ki);
+                    var[mut] j: int = 0;
+                    loop (j < .len(kids)) {
+                        kspecs.push(lrpc::unquote_json_scalar(std::jsondoc::text_of([bor]kdoc, kids[j])));
+                        j = j + 1;
+                    };
+                } else {
+                    var ks1: str = rpc_arg_str([bor]req, 0, "key", "");
+                    if (.len(ks1) > 0) { kspecs.push(ks1); } else {};
+                };
+            } else {};
+        } else {
+            var[mut] ai: int = 0;
+            loop (ai < .len(req.args_json)) {
+                var raw_k: str = std::strn::trim(req.args_json[ai]);
+                if (std::strn::starts_with(raw_k, "[")) {
+                    var kdoc2: std::jsondoc::Doc = std::jsondoc::parse(raw_k);
+                    var kr2: int = kdoc2.root;
+                    if (kr2 >= 0 and std::jsondoc::kind_of([bor]kdoc2, kr2) == std::jsondoc::ARR) {
+                        var kids2: vec[int] = std::jsondoc::child_indices([bor]kdoc2, kr2);
+                        var[mut] j2: int = 0;
+                        loop (j2 < .len(kids2)) {
+                            kspecs.push(lrpc::unquote_json_scalar(std::jsondoc::text_of([bor]kdoc2, kids2[j2])));
+                            j2 = j2 + 1;
+                        };
+                    } else {};
+                } else {
+                    kspecs.push(lrpc::unquote_json_scalar(raw_k));
+                };
+                ai = ai + 1;
+            };
+        };
+        var[mut] sent: int = 0;
+        var[mut] i: int = 0;
+        loop (i < .len(kspecs)) {
+            var kseq: str = encode_send_key_spec(kspecs[i], [bor]screen);
+            if (.len(kseq) > 0) {
+                out_tx.push_pty(kseq);
+                sent = sent + 1;
+            } else {};
+            i = i + 1;
+        };
+        return rpc_ok_exec("{\"sent\":" + std::fmt::int_to_str(sent) + "}", out_tx, false);
+    } else {};
+
+    if (c == "inject_vt") {
+        if (not allow_in) { return rpc_err_exec("inject_vt is disabled (set term.live.allow_input = true)"); } else {};
+        var seq: str = rpc_arg_str([bor]req, 0, "data", "");
+        if (.len(seq) == 0) { return rpc_err_exec("inject_vt requires data"); } else {};
+        var[mut] vop: tx::HostOp = tx::empty_host_op(tx::OP_INJECT_VT);
+        vop.val = seq;
+        out_tx.push(vop, tx::DIRTY_REDRAW);
+        return rpc_ok_exec("true", out_tx, true);
+    } else {};
+
+    if (c == "signal_child") {
+        if (not allow_in) { return rpc_err_exec("signal_child is disabled (set term.live.allow_input = true)"); } else {};
+        var sig_s: str = rpc_arg_str([bor]req, 0, "signal", "INT");
+        var sig_n: int = parse_signal_number(sig_s);
+        if (sig_n <= 0) { return rpc_err_exec("invalid signal: " + sig_s); } else {};
+        out_tx.push_win_cmd("signal_child", sig_s, sig_n, false);
+        return rpc_ok_exec("{\"signal\":" + std::fmt::int_to_str(sig_n) + "}", out_tx, false);
+    } else {};
+
+    if (c == "clear") {
+        if (not allow_in) { return rpc_err_exec("clear is disabled (set term.live.allow_input = true)"); } else {};
+        var[mut] op_cl: tx::HostOp = tx::empty_host_op(tx::OP_SCREEN_CMD);
+        op_cl.key = "clear";
+        out_tx.push(op_cl, tx::DIRTY_REDRAW);
+        return rpc_ok_exec("true", out_tx, true);
+    } else {};
+
+    if (c == "reset") {
+        if (not allow_in) { return rpc_err_exec("reset is disabled (set term.live.allow_input = true)"); } else {};
+        var[mut] op_rs: tx::HostOp = tx::empty_host_op(tx::OP_SCREEN_CMD);
+        op_rs.key = "reset";
+        out_tx.push(op_rs, tx::DIRTY_REDRAW);
+        return rpc_ok_exec("true", out_tx, true);
+    } else {};
+
+    if (c == "action") {
+        if (not allow_in) { return rpc_err_exec("action is disabled (set term.live.allow_input = true)"); } else {};
+        var aname: str = rpc_arg_str([bor]req, 0, "name", "");
+        if (.len(aname) == 0) { return rpc_err_exec("action expects name"); } else {};
+        var aarg: str = rpc_arg_str([bor]req, 1, "arg", "");
+        var[mut] aop: tx::HostOp = tx::empty_host_op(tx::OP_RUN_ACTION);
+        aop.key = aname;
+        aop.val = aarg;
+        out_tx.push(aop, tx::DIRTY_REDRAW);
+        return rpc_ok_exec("true", out_tx, true);
+    } else {};
+
+    if (c == "close_window") {
+        if (not allow_in) { return rpc_err_exec("close_window is disabled (set term.live.allow_input = true)"); } else {};
+        out_tx.push_win_cmd("close", "", 0, true);
+        return rpc_ok_exec("true", out_tx, false);
+    } else {};
+
+    if (c == "state") {
+        var[mut] vm_s: RpcExecResult = rpc_empty_exec();
+        vm_s.needs_vm = true;
+        return vm_s;
+    } else {};
+
+    return rpc_err_exec("no such call: " + c);
+};
+
+fun[exp] (LuaLiveEngine[bor])is_rpc_client_fd(fd: int): bol = {
+    if (fd < 0) { return false; } else {};
+    var[mut] i: int = 0;
+    loop (i < .len(self.rpc_srv.clients)) {
+        if (self.rpc_srv.clients[i].fd == fd) { return true; } else {};
+        i = i + 1;
+    };
+    return false;
+};
+
+fun[exp] (LuaLiveEngine[bor])has_pending_vm_rpcs(): bol = {
+    return .len(self.pending_vm_rpcs) > 0;
+};
+
+// Publish a live event to all subscribed RPC clients (zero work when no subscriber matches).
+pro[exp] (LuaLiveEngine[mut, bor])publish_rpc_event(mask: int, name: str, data_json: str): non = {
+    if (not self.rpc_srv.has_subscribers(mask)) { return; } else {};
+    self.rpc_srv.publish_event(mask, name, std::time::now_ms(), data_json);
+    return;
+};
+
+// Fast direct-screen RPC fd handler: drains all pipelined frames without entering the Lua VM.
+pro[exp] (LuaLiveEngine[mut, bor])handle_rpc_fd_direct(
+    fd: int,
+    screen[mut, bor]: grid::Screen,
+    cfg[bor]: app::Config,
+    snap: tx::HostSnapshot,
+    tel[bor]: lrpc::RpcTelemetry,
+    now_ms: int,
+): tx::HostTx = {
+    var[mut] out: tx::HostTx = tx::new_host_tx();
+    var[mut] cls: vec[lrpc::LiveRpcClient] = self.rpc_srv.clients;
+    var[mut] kept: vec[lrpc::LiveRpcClient] = {};
+    var[mut] ci: int = 0;
+    loop (ci < .len(cls)) {
+        var[mut] cl: lrpc::LiveRpcClient = cls[ci];
+        if (cl.fd == fd) {
+            var[mut] alive: bol = true;
+            if (cl.out_sent < .len(cl.out_buf)) {
+                if (not lrpc::flush_client_out([mut, bor]cl)) { alive = false; } else {};
+            } else {};
+            if (alive) {
+                var chunk: vec[u8] = std::unix::read(cl.fd, 65536);
+                if (.len(chunk) == 0 and std::os::error_kind() != std::os::ERR_WOULD_BLOCK) {
+                    alive = false;
+                } else {
+                    var avail_cur: int = .len(cl.buf) - cl.buf_off;
+                    if (avail_cur + .len(chunk) > lrpc::RPC_MAX_REQUEST_BYTES * 2) {
+                        alive = false;
+                    } else {
+                        self.rpc_srv.bytes_in = self.rpc_srv.bytes_in + .len(chunk);
+                        var[mut] bi: int = 0;
+                        loop (bi < .len(chunk)) { cl.buf.push(chunk[bi]); bi = bi + 1; };
+                        if (.len(chunk) > 0) { cl.last_active_ms = now_ms; } else {};
+                    };
+                };
+            } else {};
+
+            var[mut] frames_done: int = 0;
+            loop (alive and frames_done < 256) {
+                var pf: lrpc::PopFrameResult = lrpc::pop_client_frame([mut, bor]cl);
+                if (pf.fatal) { alive = false; break; } else {};
+                if (not pf.has_frame) { break; } else {};
+                frames_done = frames_done + 1;
+                cl.last_active_ms = now_ms;
+                self.rpc_srv.req_count = self.rpc_srv.req_count + 1;
+
+                var req: lrpc::RpcRequest = lrpc::parse_rpc_request(pf.body);
+                var[mut] res: RpcExecResult = self.dispatch_rpc_screen_verb(req, screen, cfg, snap, tel, now_ms, 0);
+                if (res.needs_vm) {
+                    self.pending_vm_rpcs.push({
+                        fd = cl.fd,
+                        wire_mode = cl.wire_mode,
+                        no_response = req.no_response,
+                        req = req,
+                    });
+                } else {
+                    if (res.sub_op == 1) {
+                        if (cl.sub_id == 0) {
+                            cl.sub_id = self.rpc_srv.next_sub_id;
+                            self.rpc_srv.next_sub_id = self.rpc_srv.next_sub_id + 1;
+                        } else {};
+                        cl.sub_mask = .bit_or(cl.sub_mask, res.sub_mask);
+                        screen.set_watchers_enabled(true);
+                        res.reply_json = lrpc::wire_ok_single(
+                            "{\"sub\":" + std::fmt::int_to_str(cl.sub_id)
+                            + ",\"mask\":" + std::fmt::int_to_str(cl.sub_mask) + "}"
+                        );
+                    } else if (res.sub_op == 2) {
+                        cl.sub_mask = 0;
+                    } else {};
+                    if (res.screen_dirty) { self.rpc_screen_dirty = true; } else {};
+                    var[mut] oi: int = 0;
+                    loop (oi < .len(res.tx_out.ops)) {
+                        out.push(res.tx_out.ops[oi], res.tx_out.dirty);
+                        oi = oi + 1;
+                    };
+                    if (not req.no_response) {
+                        var before_len: int = .len(cl.out_buf);
+                        if (not lrpc::queue_client_reply([mut, bor]cl, res.reply_json)) {
+                            alive = false;
+                            break;
+                        } else {};
+                        self.rpc_srv.bytes_out = self.rpc_srv.bytes_out + (.len(cl.out_buf) - before_len);
+                    } else {};
+                };
+            };
+            if (alive and cl.out_sent < .len(cl.out_buf)) {
+                if (not lrpc::flush_client_out([mut, bor]cl)) { alive = false; } else {};
+            } else {};
+            if (alive) { kept.push(cl); } else { var _c2: int = std::unix::close(cl.fd); };
+        } else {
+            kept.push(cl);
+        };
+        ci = ci + 1;
+    };
+    self.rpc_srv.clients = kept;
+    self.arm_next_timer(now_ms);
+    return out;
+};
+
+// Phase B: finish any deferred Lua-VM RPC verbs (`state`, gesture-phase `send_key`) without borrowing Screen.
+pro[exp] (LuaLiveEngine[mut, bor])drain_rpc_vm_reqs(
+    rt[mut, bor]: config::LuaRuntime,
+    snap: tx::HostSnapshot,
+    now_ms: int,
+): tx::HostTx = {
+    var[mut] out: tx::HostTx = tx::new_host_tx();
+    if (.len(self.pending_vm_rpcs) == 0) { return out; } else {};
+    var reqs: vec[PendingVmRpc] = self.pending_vm_rpcs;
+    self.pending_vm_rpcs = {};
+    var[mut] ri: int = 0;
+    loop (ri < .len(reqs)) {
+        var pr: PendingVmRpc = reqs[ri];
+        var req: lrpc::RpcRequest = pr.req;
+        var[mut] reply: str = lrpc::wire_ok_single("null");
+
+        if (req.call == "state") {
+            if (rt.active) {
+                var[mut] sk: str = "";
+                if (.len(req.args_json) >= 1) {
+                    sk = lrpc::unquote_json_scalar(req.args_json[0]);
+                } else {};
+                var has_v: bol = .len(req.args_json) >= 2;
+                var[mut] vj: str = "null";
+                if (has_v) { vj = req.args_json[1]; } else {};
+                var res_j: str = lapi::rpc_handle_state([mut, bor]rt.vm, sk, has_v, vj);
+                reply = lrpc::wire_ok_single(res_j);
+                var dtx: tx::HostTx = lapi::drain_tx_from_vm([mut, bor]rt.vm);
+                var[mut] di: int = 0;
+                loop (di < .len(dtx.ops)) { out.push(dtx.ops[di], dtx.dirty); di = di + 1; };
+            } else {
+                reply = lrpc::wire_err("lua runtime is not active");
+            };
+        } else if (req.call == "send_key" and self.rpc_srv.allow_input) {
+            var kspec: str = rpc_arg_str([bor]req, 0, "key", "");
+            var ph_s: str = rpc_arg_str([bor]req, 1, "phase", "tap");
+            var gctx_sk: gest::GestureContext = {
+                alt_screen = snap.in_alt_screen,
+                in_mux = snap.proc.in_mux,
+                has_selection = snap.selection_active,
+                fg_proc = snap.proc.fg_name,
+                shell = snap.proc.shell_name,
+                cwd = snap.cwd,
+                screen_id = 0,
+            };
+            var st_sk: input::KeyStroke = input::parse_key_stroke(kspec);
+            var ev_sk: int = gest::stroke_evdev_of(st_sk);
+            var[mut] cp_sk: int = 0;
+            if (st_sk.match_kind == input::KEY_MATCH_CP) { cp_sk = st_sk.key_code; } else {};
+            if (ev_sk > 0) {
+                var[mut] gest_fired: bol = false;
+                if (ph_s == "press" or ph_s == "tap" or ph_s == "gesture") {
+                    if (rt.active and self.gestures.has_lua_preds) {
+                        lapi::eval_gesture_lua_preds([mut, bor]rt.vm, [mut, bor]self.gestures, ev_sk, gctx_sk);
+                    } else {};
+                    var pr_sk: gest::GestureStepOut = self.gestures.on_key_press(ev_sk, cp_sk, cp_sk, st_sk.mods, gctx_sk, now_ms);
+                    if (.len(pr_sk.actions) > 0) {
+                        gest_fired = true;
+                        self.dispatch_gacts_vm(rt, [bor]pr_sk.actions, now_ms);
+                    } else {};
+                } else {};
+                if (ph_s == "release" or ph_s == "tap" or ph_s == "gesture") {
+                    var rl_sk: gest::GestureStepOut = self.gestures.on_key_release(ev_sk, cp_sk, cp_sk, st_sk.mods, gctx_sk, now_ms);
+                    if (.len(rl_sk.actions) > 0) {
+                        gest_fired = true;
+                        self.dispatch_gacts_vm(rt, [bor]rl_sk.actions, now_ms);
+                    } else {};
+                } else {};
+                if ((not gest_fired) and rt.active and (ph_s == "press" or ph_s == "tap")) {
+                    var ev_t: int = lheap::table_new([mut, bor]rt.vm, 0, 4);
+                    var _ok_kc: bol = lapi::invoke_key_closure([mut, bor]rt.vm, kspec, ev_t);
+                } else {};
+                self.arm_next_timer(now_ms);
+            } else {};
+            if (rt.active) {
+                var dtx_sk: tx::HostTx = lapi::drain_tx_from_vm([mut, bor]rt.vm);
+                var[mut] ski: int = 0;
+                loop (ski < .len(dtx_sk.ops)) { out.push(dtx_sk.ops[ski], dtx_sk.dirty); ski = ski + 1; };
+            } else {};
+            reply = lrpc::wire_ok_single("true");
+        } else {};
+
+        if (not pr.no_response) {
+            var[mut] cls: vec[lrpc::LiveRpcClient] = self.rpc_srv.clients;
+            var[mut] kept: vec[lrpc::LiveRpcClient] = {};
+            var[mut] ci: int = 0;
+            loop (ci < .len(cls)) {
+                var[mut] cl: lrpc::LiveRpcClient = cls[ci];
+                if (cl.fd == pr.fd) {
+                    var before_l: int = .len(cl.out_buf);
+                    if (lrpc::queue_client_reply([mut, bor]cl, reply) and lrpc::flush_client_out([mut, bor]cl)) {
+                        self.rpc_srv.bytes_out = self.rpc_srv.bytes_out + (.len(cl.out_buf) - before_l);
+                        kept.push(cl);
+                    } else {
+                        var _cc: int = std::unix::close(cl.fd);
+                    };
+                } else {
+                    kept.push(cl);
+                };
+                ci = ci + 1;
+            };
+            self.rpc_srv.clients = kept;
+        } else {};
+        ri = ri + 1;
+    };
+    return out;
+};
+
+// Drain in-band `DCS @term-cmd <json> ST` commands queued on Screen when term.live.allow_dcs is enabled.
+pro[exp] (LuaLiveEngine[mut, bor])drain_dcs_remote(
+    screen[mut, bor]: grid::Screen,
+    cfg[bor]: app::Config,
+    snap: tx::HostSnapshot,
+    tel[bor]: lrpc::RpcTelemetry,
+    now_ms: int,
+): tx::HostTx = {
+    var[mut] out: tx::HostTx = tx::new_host_tx();
+    if (.len(screen.dcs_cmds) == 0) { return out; } else {};
+    var cmds: vec[str] = screen.take_dcs_cmds();
+    var esc: str = .byte_to_str(27);
+    var[mut] i: int = 0;
+    loop (i < .len(cmds)) {
+        var req: lrpc::RpcRequest = lrpc::parse_rpc_request(cmds[i]);
+        var[mut] reply: str = "";
+        if (not self.rpc_srv.allow_dcs) {
+            reply = lrpc::wire_err("in-band DCS remote control is disabled (set term.live.allow_dcs = true)");
+        } else {
+            var res: RpcExecResult = self.dispatch_rpc_screen_verb(req, screen, cfg, snap, tel, now_ms, 0);
+            if (res.needs_vm) {
+                reply = lrpc::wire_err("verb '" + req.call + "' is not supported via DCS");
+            } else {
+                reply = res.reply_json;
+                if (res.screen_dirty) { self.rpc_screen_dirty = true; } else {};
+                var[mut] oi: int = 0;
+                loop (oi < .len(res.tx_out.ops)) {
+                    out.push(res.tx_out.ops[oi], res.tx_out.dirty);
+                    oi = oi + 1;
+                };
+            };
+        };
+        if (not req.no_response) {
+            screen.push_reply(esc + "P@term-cmd " + reply + esc + "\\");
+        } else {};
+        i = i + 1;
+    };
+    return out;
+};

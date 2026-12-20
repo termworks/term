@@ -9,7 +9,7 @@ pro (WaylandCtx[bor])build_lua_snapshot(cfg: app::Config, live[bor]: lrt::LuaLiv
     return {
         pid = live.pid,
         now_ms = std::time::now_ms(),
-        listen_on = self.ipc_srv.listen_addr,
+        listen_on = "",
         cols = self.screen.cols,
         rows = self.screen.rows,
         fb_w = self.client.width,
@@ -66,7 +66,7 @@ fun (WaylandCtx[bor])compute_adjusted_grid_ex(pcfg: app::Config, ladj: layout::L
     var[mut] prev_r: int = 0;
     if (use_hyst) {
         prev_c = self.screen.cols;
-        prev_r = self.screen.rows + self.tabs.bar_rows();
+        prev_r = self.screen.rows;
     } else {};
     return layout::compute_grid_adjusted_flex(
         self.client.width, self.client.height,
@@ -176,17 +176,13 @@ pro (WaylandCtx[mut, bor])apply_lua_grid_resize(
     with_tabs: bol,
 ): non = {
     var ag: layout::AdjustedGrid = self.compute_adjusted_grid_lua(pcfg, ladj);
-    var[mut] eff_rows: int = ag.rows;
-    if (with_tabs) { eff_rows = .max(1, ag.rows - self.tabs.bar_rows()); } else {};
+    var eff_rows: int = .max(1, ag.rows);
     var px_w: int = ag.cols * cfg.cell_w;
     var px_h: int = eff_rows * cfg.cell_h;
     if (ag.cols == self.screen.cols and eff_rows == self.screen.rows and px_w == self.screen.px_w and px_h == self.screen.px_h) { return; } else {};
     self.screen.resize(ag.cols, eff_rows);
     self.screen.set_pixel_size(px_w, px_h, cfg.cell_w, cfg.cell_h);
     var _rz: int = std::term::pty_resize(master, ag.cols, eff_rows, px_w, px_h);
-    if (with_tabs) {
-        self.tabs.resize_all_bg(ag.cols, eff_rows, px_w, px_h, cfg.cell_w, cfg.cell_h);
-    } else {};
     self.send_inband_resize(master);
     self.st.set_full_upload(true);
     self.client.mark_dirty();
@@ -301,8 +297,8 @@ pro (WaylandCtx[mut, bor])apply_lua_effects(
     if (.len(eff.spawn_progs) > 0) {
         live.launch_effect_spawns([bor]eff);
     } else {};
-    if (.len(eff.screenshot_path) > 0) {
-        self.st.set_pending_screenshot(eff.screenshot_path);
+    if (.len(eff.screenshot_path) > 0 or eff.screenshot_mode > 0) {
+        self.st.set_pending_screenshot_ex(eff.screenshot_path, eff.screenshot_mode);
         self.client.mark_dirty();
     } else {};
     if (eff.keys_changed or eff.mouse_changed) {
@@ -341,14 +337,123 @@ pro (WaylandCtx[mut, bor])apply_lua_effects(
     };
     if (eff.reload_req) { self.st.set_pending_reload(true); } else {};
     if (eff.close_req) { self.client.mark_closed(); } else {};
-    if (eff.colors_changed) {
-        self.tabs.apply_theme_all_bg(cfg, true);
-    } else {};
     if (eff.redraw or eff.colors_changed) {
         self.st.set_full_upload(true);
         self.client.mark_dirty();
     } else {};
     return;
+};
+
+fun (WaylandCtx[bor])build_rpc_telemetry(cfg: app::Config): lrpc::RpcTelemetry = {
+    return {
+        bound = self.client.has_presentation(),
+        refresh_hz = self.client.pres_refresh_hz(),
+        presented = self.client.pres_presented_count(),
+        discarded = self.client.pres_discarded_count(),
+        zero_copy = self.client.pres_zero_copy_count(),
+        render_ema_us = self.client.pres_render_ema_us(),
+        scanout_latency_us = self.client.pres_latency_ema_us(),
+        render_backend = self.st.gpu_fb.backend_name(cfg.instance.gpu_contention_fallback),
+        gpu_stalls = self.st.gpu_fb.total_stalls,
+        shm_frames = self.st.gpu_fb.shm_frames,
+        io_backend = self.st.io_backend,
+        io_sqes = self.st.io_sqes,
+        io_enters = self.st.io_enters,
+        pty_bytes_drained = self.st.pty_flood.total_bytes,
+        flood_coalesced_frames = self.st.pty_flood.coalesced_frames,
+        kbd_preempts = self.st.pty_flood.kbd_preempts,
+        snapshot_gen = self.st.render_snap.gen,
+        gpu_caps_json = self.st.gpu_caps_json,
+    };
+};
+
+// Handle a ready LuaLiveEngine fd; RPC client fds bypass full-screen Lua VM sync via direct-Screen dispatch.
+pro (WaylandCtx[mut, bor])handle_lua_live_fd(
+    fd: int,
+    live[mut, bor]: lrt::LuaLiveEngine,
+    db[mut, bor]: dbus::DbusClient,
+    master: int,
+    child: int,
+    cfg[mut, bor]: app::Config,
+    base_font_size: int,
+    base_opacity: int,
+    allow_zoom_search: bol,
+    with_tabs: bol,
+): lrt::BridgeEffects = {
+    var lnow: int = std::time::now_ms();
+    var lsnap: ltx::HostSnapshot = self.build_lua_snapshot(cfg, [bor]live);
+    if (live.is_rpc_client_fd(fd)) {
+        var ltel: lrpc::RpcTelemetry = self.build_rpc_telemetry(cfg);
+        var[mut] rpc_tx: ltx::HostTx = live.handle_rpc_fd_direct(fd, [mut, bor]self.screen, [bor]cfg, lsnap, [bor]ltel, lnow);
+        if (live.has_pending_vm_rpcs()) {
+            var vm_tx: ltx::HostTx = live.drain_rpc_vm_reqs([mut, bor]self.watchers.lua_rt, lsnap, lnow);
+            var[mut] vi: int = 0;
+            loop (vi < .len(vm_tx.ops)) { rpc_tx.push(vm_tx.ops[vi], vm_tx.dirty); vi = vi + 1; };
+        } else {};
+        var[mut] eff: lrt::BridgeEffects = lrt::empty_bridge_effects();
+        if (.len(rpc_tx.ops) > 0) {
+            live.sync_screen_mask([mut, bor]self.screen);
+            eff = live.apply_tx([bor]rpc_tx, cfg, [mut, bor]self.screen, lnow);
+            if (eff.signal_child_num > 0 and child > 0) {
+                var _sg: int = std::os::signal_child(child, eff.signal_child_num);
+            } else {};
+            self.apply_lua_effects(eff, live, db, master, cfg, base_font_size, base_opacity, allow_zoom_search, with_tabs);
+        } else {};
+        if (live.rpc_screen_dirty) {
+            live.rpc_screen_dirty = false;
+            self.st.set_full_upload(true);
+            self.client.mark_dirty();
+            eff.redraw = true;
+        } else {};
+        return eff;
+    } else {};
+
+    self.sync_lua_snap_only(cfg, [bor]live);
+    var fd_tx: ltx::HostTx = live.handle_fd_vm(fd, [mut, bor]self.watchers.lua_rt, lsnap, lnow);
+    if (.len(fd_tx.ops) > 0) {
+        live.sync_screen_mask([mut, bor]self.screen);
+        var fd_eff: lrt::BridgeEffects = live.apply_tx([bor]fd_tx, cfg, [mut, bor]self.screen, lnow);
+        if (fd_eff.signal_child_num > 0 and child > 0) {
+            var _sg2: int = std::os::signal_child(child, fd_eff.signal_child_num);
+        } else {};
+        self.apply_lua_effects(fd_eff, live, db, master, cfg, base_font_size, base_opacity, allow_zoom_search, with_tabs);
+        return fd_eff;
+    } else {};
+    return lrt::empty_bridge_effects();
+};
+
+// Drain in-band `DCS @term-cmd` requests queued on Screen through the unified RPC dispatcher.
+pro (WaylandCtx[mut, bor])drain_dcs_remote_cmds(
+    live[mut, bor]: lrt::LuaLiveEngine,
+    db[mut, bor]: dbus::DbusClient,
+    master: int,
+    child: int,
+    cfg[mut, bor]: app::Config,
+    base_font_size: int,
+    base_opacity: int,
+    with_tabs: bol,
+): lrt::BridgeEffects = {
+    if (.len(self.screen.dcs_cmds) == 0) { return lrt::empty_bridge_effects(); } else {};
+    var lnow: int = std::time::now_ms();
+    var lsnap: ltx::HostSnapshot = self.build_lua_snapshot(cfg, [bor]live);
+    var ltel: lrpc::RpcTelemetry = self.build_rpc_telemetry(cfg);
+    var dtx: ltx::HostTx = live.drain_dcs_remote([mut, bor]self.screen, [bor]cfg, lsnap, [bor]ltel, lnow);
+    var[mut] eff: lrt::BridgeEffects = lrt::empty_bridge_effects();
+    if (.len(dtx.ops) > 0) {
+        live.sync_screen_mask([mut, bor]self.screen);
+        eff = live.apply_tx([bor]dtx, cfg, [mut, bor]self.screen, lnow);
+        if (eff.signal_child_num > 0 and child > 0) {
+            var _sg: int = std::os::signal_child(child, eff.signal_child_num);
+        } else {};
+        self.apply_lua_effects(eff, live, db, master, cfg, base_font_size, base_opacity, true, with_tabs);
+    } else {};
+    if (live.rpc_screen_dirty) {
+        live.rpc_screen_dirty = false;
+        self.st.set_full_upload(true);
+        self.client.mark_dirty();
+        eff.redraw = true;
+    } else {};
+    return eff;
 };
 
 pro (WaylandCtx[mut, bor])pump_lua_live(

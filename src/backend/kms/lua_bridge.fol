@@ -91,6 +91,57 @@ pro kms_apply_lua_effects(
     return eff.redraw or eff.colors_changed or eff.grid_changed;
 };
 
+// Fast direct-Screen RPC & LuaLiveEngine fd handler for KMS backends.
+pro kms_handle_lua_live_fd(
+    fd: int,
+    live[mut, bor]: lrt::LuaLiveEngine,
+    lua_rt[mut, bor]: config::LuaRuntime,
+    ctx[mut, bor]: KmsCtx,
+    master: int,
+    child: int,
+    fb_w: int,
+    fb_h: int,
+    cfg[mut, bor]: app::Config,
+): bol = {
+    var know: int = std::time::now_ms();
+    var ksnap: ltx::HostSnapshot = kms_build_lua_snapshot([bor]ctx.screen, cfg, fb_w, fb_h, [bor]live);
+    if (live.is_rpc_client_fd(fd)) {
+        var ktel: lrpc::RpcTelemetry = lrpc::empty_rpc_telemetry();
+        var[mut] rpc_tx: ltx::HostTx = live.handle_rpc_fd_direct(fd, [mut, bor]ctx.screen, [bor]cfg, ksnap, [bor]ktel, know);
+        if (live.has_pending_vm_rpcs()) {
+            var vm_tx: ltx::HostTx = live.drain_rpc_vm_reqs(lua_rt, ksnap, know);
+            var[mut] vi: int = 0;
+            loop (vi < .len(vm_tx.ops)) { rpc_tx.push(vm_tx.ops[vi], vm_tx.dirty); vi = vi + 1; };
+        } else {};
+        var[mut] dirty: bol = false;
+        if (.len(rpc_tx.ops) > 0) {
+            live.sync_screen_mask([mut, bor]ctx.screen);
+            var eff: lrt::BridgeEffects = live.apply_tx([bor]rpc_tx, cfg, [mut, bor]ctx.screen, know);
+            if (eff.signal_child_num > 0 and child > 0) {
+                var _sg: int = std::os::signal_child(child, eff.signal_child_num);
+            } else {};
+            if (kms_apply_lua_effects(eff, live, ctx, master, fb_w, fb_h, cfg)) { dirty = true; } else {};
+        } else {};
+        if (live.rpc_screen_dirty) {
+            live.rpc_screen_dirty = false;
+            dirty = true;
+        } else {};
+        return dirty;
+    } else {};
+
+    if (lua_rt.active) { lapi::sync_snapshot_to_vm([mut, bor]lua_rt.vm, ksnap); } else {};
+    var fd_tx: ltx::HostTx = live.handle_fd_vm(fd, lua_rt, ksnap, know);
+    if (.len(fd_tx.ops) > 0) {
+        live.sync_screen_mask([mut, bor]ctx.screen);
+        var fd_eff: lrt::BridgeEffects = live.apply_tx([bor]fd_tx, cfg, [mut, bor]ctx.screen, know);
+        if (fd_eff.signal_child_num > 0 and child > 0) {
+            var _sg2: int = std::os::signal_child(child, fd_eff.signal_child_num);
+        } else {};
+        return kms_apply_lua_effects(fd_eff, live, ctx, master, fb_w, fb_h, cfg);
+    } else {};
+    return false;
+};
+
 // Pump spatial VT hooks (with pre-dispatch deferral), context rules, dynamic overlays, and async jobs on KMS.
 pro kms_pump_lua_live(
     live[mut, bor]: lrt::LuaLiveEngine,

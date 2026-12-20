@@ -1,16 +1,84 @@
-// 4-byte big-endian length-prefixed JSON wire codec for cross-process term.live RPC.
+// Dual-wire (4-byte BE framed + persistent NDJSON) JSON codec, telemetry, and pub/sub constants for term remote RPC.
 
-con[exp] RPC_MAX_REQUEST_BYTES: int  = 65536;
-con[exp] RPC_MAX_RESPONSE_BYTES: int = 4194304;
-con[exp] RPC_MAX_FRAME_BYTES: int    = 4194304;
-con[exp] RPC_MAX_SOCKET_PATH: int    = 108;
-con[exp] RPC_IDLE_TIMEOUT_MS: int    = 30000;
+con[exp] RPC_MAX_REQUEST_BYTES: int   = 262144;
+con[exp] RPC_MAX_RESPONSE_BYTES: int  = 4194304;
+con[exp] RPC_MAX_FRAME_BYTES: int     = 4194304;
+con[exp] RPC_MAX_SUB_QUEUE_BYTES: int = 1048576;
+con[exp] RPC_MAX_BATCH_OPS: int       = 128;
+con[exp] RPC_MAX_SOCKET_PATH: int     = 108;
+con[exp] RPC_IDLE_TIMEOUT_MS: int     = 30000;
+
+con[exp] WIRE_UNKNOWN: int = 0;
+con[exp] WIRE_FRAME: int   = 1;
+con[exp] WIRE_NDJSON: int  = 2;
+
+con[exp] SUB_TITLE: int        = 1;
+con[exp] SUB_CWD: int          = 2;
+con[exp] SUB_FOCUS: int        = 4;
+con[exp] SUB_RESIZE: int       = 8;
+con[exp] SUB_BELL: int         = 16;
+con[exp] SUB_PROMPT: int       = 32;
+con[exp] SUB_CMD_START: int    = 64;
+con[exp] SUB_CMD_END: int      = 128;
+con[exp] SUB_USER_VAR: int     = 256;
+con[exp] SUB_COLOR_SCHEME: int = 512;
+con[exp] SUB_LAYER: int        = 1024;
+con[exp] SUB_REPLAY: int       = 2048;
+con[exp] SUB_THEME: int        = 4096;
+con[exp] SUB_ALL: int          = 8191;
 
 typ[exp] RpcRequest: rec = {
     ok: bol,
     call: str,
     args_json: vec[str],
+    args_obj_json: str,
+    no_response: bol,
+    legacy_cmd: bol,
     err: str,
+};
+
+typ[exp] RpcTelemetry: rec = {
+    bound: bol,
+    refresh_hz: int,
+    presented: int,
+    discarded: int,
+    zero_copy: int,
+    render_ema_us: int,
+    scanout_latency_us: int,
+    render_backend: str,
+    gpu_stalls: int,
+    shm_frames: int,
+    io_backend: str,
+    io_sqes: int,
+    io_enters: int,
+    pty_bytes_drained: int,
+    flood_coalesced_frames: int,
+    kbd_preempts: int,
+    snapshot_gen: int,
+    gpu_caps_json: str,
+};
+
+fun[exp] empty_rpc_telemetry(): RpcTelemetry = {
+    return {
+        bound = false,
+        refresh_hz = 60,
+        presented = 0,
+        discarded = 0,
+        zero_copy = 0,
+        render_ema_us = 0,
+        scanout_latency_us = 0,
+        render_backend = "none",
+        gpu_stalls = 0,
+        shm_frames = 0,
+        io_backend = "poll",
+        io_sqes = 0,
+        io_enters = 0,
+        pty_bytes_drained = 0,
+        flood_coalesced_frames = 0,
+        kbd_preempts = 0,
+        snapshot_gen = 0,
+        gpu_caps_json = "",
+    };
 };
 
 fun u8_b(n: int): u8 = {
@@ -19,6 +87,44 @@ fun u8_b(n: int): u8 = {
 
 fun[exp] socket_path_too_long(path: str): bol = {
     return .len(.str_bytes(path)) >= RPC_MAX_SOCKET_PATH;
+};
+
+fun[exp] parse_sub_mask(raw: str): int = {
+    var s: str = std::strn::to_lower(std::strn::trim(raw));
+    if (s == "*" or s == "all") { return SUB_ALL; } else {};
+    if (s == "title") { return SUB_TITLE; } else {};
+    if (s == "cwd") { return SUB_CWD; } else {};
+    if (s == "focus") { return SUB_FOCUS; } else {};
+    if (s == "resize") { return SUB_RESIZE; } else {};
+    if (s == "bell") { return SUB_BELL; } else {};
+    if (s == "prompt") { return SUB_PROMPT; } else {};
+    if (s == "cmd_start" or s == "cmd-start") { return SUB_CMD_START; } else {};
+    if (s == "cmd_end" or s == "cmd-end" or s == "cmd") { return SUB_CMD_END; } else {};
+    if (s == "user_var" or s == "user-var") { return SUB_USER_VAR; } else {};
+    if (s == "color_scheme" or s == "color-scheme") { return SUB_COLOR_SCHEME; } else {};
+    if (s == "layer" or s == "layers") { return SUB_LAYER; } else {};
+    if (s == "replay") { return SUB_REPLAY; } else {};
+    if (s == "theme") { return SUB_THEME; } else {};
+    return 0;
+};
+
+fun[exp] normalize_verb_name(raw: str): str = {
+    var bs: vec[u8] = .str_bytes(std::strn::trim(raw));
+    var n: int = .len(bs);
+    var[mut] out: vec[u8] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var b: int = .widen(bs[i]);
+        if (b == 45) {
+            out.push(u8_b(95));
+        } else if (b >= 65 and b <= 90) {
+            out.push(u8_b(b + 32));
+        } else {
+            out.push(bs[i]);
+        };
+        i = i + 1;
+    };
+    return .str_from_bytes(out);
 };
 
 fun[exp] encode_frame(body: str): vec[u8] = {
@@ -34,13 +140,24 @@ fun[exp] encode_frame(body: str): vec[u8] = {
     return out;
 };
 
-fun[exp] decode_frame_len(hdr[bor]: vec[u8]): int = {
-    if (.len(hdr) < 4) { return 0 - 1; } else {};
-    var b0: int = .widen(hdr[0]);
-    var b1: int = .widen(hdr[1]);
-    var b2: int = .widen(hdr[2]);
-    var b3: int = .widen(hdr[3]);
+fun[exp] encode_wire_reply(wire_mode: int, body: str): vec[u8] = {
+    if (wire_mode == WIRE_NDJSON) {
+        return .str_bytes(body + "\n");
+    } else {};
+    return encode_frame(body);
+};
+
+fun[exp] decode_frame_len_at(buf[bor]: vec[u8], off: int): int = {
+    if (off < 0 or .len(buf) - off < 4) { return 0 - 1; } else {};
+    var b0: int = .widen(buf[off]);
+    var b1: int = .widen(buf[off + 1]);
+    var b2: int = .widen(buf[off + 2]);
+    var b3: int = .widen(buf[off + 3]);
     return .shl(b0, 24) + .shl(b1, 16) + .shl(b2, 8) + b3;
+};
+
+fun[exp] decode_frame_len(hdr[bor]: vec[u8]): int = {
+    return decode_frame_len_at(hdr, 0);
 };
 
 fun[exp] wire_ok_single(val_json: str): str = {
@@ -55,7 +172,14 @@ fun[exp] wire_err(msg: str): str = {
     return "{\"ok\":false,\"error\":\"" + std::json::escape(msg) + "\"}";
 };
 
-fun jsondoc_to_json(doc[bor]: std::jsondoc::Doc, idx: int, depth: int): str = {
+fun[exp] wire_event(name: str, sub_id: int, ts_ms: int, data_json: str): str = {
+    return "{\"event\":\"" + std::json::escape(name)
+        + "\",\"sub\":" + std::fmt::int_to_str(sub_id)
+        + ",\"ts_ms\":" + std::fmt::int_to_str(ts_ms)
+        + ",\"args\":[" + data_json + "]}";
+};
+
+fun[exp] jsondoc_to_json(doc[bor]: std::jsondoc::Doc, idx: int, depth: int): str = {
     if (idx < 0 or depth > 24) { return "null"; } else {};
     var k: int = std::jsondoc::kind_of(doc, idx);
     if (k == std::jsondoc::STR) {
@@ -91,35 +215,67 @@ fun jsondoc_to_json(doc[bor]: std::jsondoc::Doc, idx: int, depth: int): str = {
     return "null";
 };
 
+fun[exp] unquote_json_scalar(raw: str): str = {
+    var s: str = std::strn::trim(raw);
+    if (.len(s) >= 2 and std::strn::starts_with(s, "\"") and std::strn::ends_with(s, "\"")) {
+        return std::json::unescape(std::strn::sub(s, 1, .len(s) - 2));
+    } else {};
+    return s;
+};
+
 fun[exp] parse_rpc_request(body: str): RpcRequest = {
     var doc: std::jsondoc::Doc = std::jsondoc::parse(body);
     var droot: int = doc.root;
     if (droot < 0 or std::jsondoc::kind_of([bor]doc, droot) != std::jsondoc::OBJ) {
-        return { ok = false, call = "", args_json = {}, err = "invalid JSON request object" };
+        return { ok = false, call = "", args_json = {}, args_obj_json = "", no_response = false, legacy_cmd = false, err = "invalid JSON request object" };
     } else {};
-    var c_idx: int = std::jsondoc::field([bor]doc, droot, "call");
+    var[mut] legacy: bol = false;
+    var[mut] c_idx: int = std::jsondoc::field([bor]doc, droot, "call");
+    if (c_idx < 0) {
+        c_idx = std::jsondoc::field([bor]doc, droot, "cmd");
+        if (c_idx >= 0) { legacy = true; } else {};
+    } else {};
     if (c_idx < 0 or std::jsondoc::kind_of([bor]doc, c_idx) != std::jsondoc::STR) {
-        return { ok = false, call = "", args_json = {}, err = "missing string 'call' field" };
+        return { ok = false, call = "", args_json = {}, args_obj_json = "", no_response = false, legacy_cmd = false, err = "missing string 'call' field" };
     } else {};
     var raw_c: str = std::jsondoc::text_of([bor]doc, c_idx);
-    var[mut] call_name: str = raw_c;
-    if (.len(raw_c) >= 2 and std::strn::starts_with(raw_c, "\"") and std::strn::ends_with(raw_c, "\"")) {
-        call_name = std::json::unescape(std::strn::sub(raw_c, 1, .len(raw_c) - 2));
+    var call_name: str = normalize_verb_name(unquote_json_scalar(raw_c));
+
+    var[mut] no_resp: bol = false;
+    var nr_idx: int = std::jsondoc::field([bor]doc, droot, "no_response");
+    if (nr_idx >= 0 and std::jsondoc::kind_of([bor]doc, nr_idx) == std::jsondoc::BOOL) {
+        no_resp = std::jsondoc::text_of([bor]doc, nr_idx) == "true";
     } else {};
+
     var[mut] args: vec[str] = {};
+    var[mut] args_obj: str = "";
     var a_idx: int = std::jsondoc::field([bor]doc, droot, "args");
-    if (a_idx >= 0 and std::jsondoc::kind_of([bor]doc, a_idx) == std::jsondoc::ARR) {
-        var kids: vec[int] = std::jsondoc::child_indices([bor]doc, a_idx);
-        var[mut] i: int = 0;
-        loop (i < .len(kids)) {
-            args.push(jsondoc_to_json([bor]doc, kids[i], 0));
-            i = i + 1;
-        };
+    if (a_idx >= 0) {
+        var ak: int = std::jsondoc::kind_of([bor]doc, a_idx);
+        if (ak == std::jsondoc::ARR) {
+            var kids: vec[int] = std::jsondoc::child_indices([bor]doc, a_idx);
+            var[mut] i: int = 0;
+            loop (i < .len(kids)) {
+                args.push(jsondoc_to_json([bor]doc, kids[i], 0));
+                i = i + 1;
+            };
+        } else if (ak == std::jsondoc::OBJ) {
+            args_obj = jsondoc_to_json([bor]doc, a_idx, 0);
+            args.push(args_obj);
+        } else {};
     } else {
         var a1_idx: int = std::jsondoc::field([bor]doc, droot, "arg");
         if (a1_idx >= 0) {
             args.push(jsondoc_to_json([bor]doc, a1_idx, 0));
         } else {};
     };
-    return { ok = true, call = call_name, args_json = args, err = "" };
+    return {
+        ok = true,
+        call = call_name,
+        args_json = args,
+        args_obj_json = args_obj,
+        no_response = no_resp,
+        legacy_cmd = legacy,
+        err = "",
+    };
 };

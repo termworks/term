@@ -1,9 +1,9 @@
-// Remote control CLI frontend (`term @ <subcmd> [ARGS...]`) over Unix socket JSON IPC.
+// Fast extended remote control CLI (`term @ <cmd> [args...]`) over persistent 4-byte framed Unix RPC.
 
-pro read_stdin_all(): str = {
+pro remote_read_stdin_all(): str = {
     var[mut] out: vec[u8] = {};
     var[mut] tries: int = 0;
-    loop (tries < 256 and .len(out) < 262144) {
+    loop (tries < 256 and .len(out) < lrpc::RPC_MAX_REQUEST_BYTES) {
         var chunk: vec[u8] = std::unix::read(0, 8192);
         var n: int = .len(chunk);
         if (n <= 0) { break; } else {};
@@ -14,267 +14,654 @@ pro read_stdin_all(): str = {
     return .str_from_bytes(out);
 };
 
-pro send_ipc_request(addr: str, req_json: str): str = {
-    var sock_addr: str = ipc::strip_unix_prefix(addr);
-    var fd: int = std::unix::connect(sock_addr, std::unix::SOCK_STREAM);
-    if (fd < 0) { return ""; } else {};
-    var payload: vec[u8] = .str_bytes(req_json + "\n");
-    var w: int = std::unix::write(fd, payload);
-    if (w < 0) {
-        var cl: int = std::unix::close(fd);
-        return "";
+pro remote_resolve_sock(override_in: str): str = {
+    var[mut] s: str = std::strn::trim(override_in);
+    if (.len(s) > 0) {
+        if (std::strn::starts_with(s, "unix:")) {
+            s = std::strn::sub(s, 5, .len(s) - 5);
+        } else {};
+        return s;
     } else {};
-    var[mut] out: vec[u8] = {};
-    var[mut] tries: int = 0;
-    loop (tries < 50) {
-        var ready: vec[int] = std::unix::poll({ fd }, { std::unix::POLL_IN }, 100);
-        if (.len(ready) == 0) {
-            if (.len(out) > 0) { break; } else {};
-            tries = tries + 1;
-        } else {
-            var chunk: vec[u8] = std::unix::read(fd, 8192);
-            var n: int = .len(chunk);
-            if (n <= 0) { break; } else {};
-            var[mut] i: int = 0;
-            loop (i < n) { out.push(chunk[i]); i = i + 1; };
-            var last_b: int = .widen(out[.len(out) - 1]);
-            if (last_b == 10) { break; } else {};
-        };
-    };
-    var cl: int = std::unix::close(fd);
-    return std::strn::trim(.str_from_bytes(out));
+    var env_l: str = std::os::env("TERM_LISTEN_ON");
+    if (.len(env_l) > 0) {
+        var clean: str = env_l;
+        if (std::strn::starts_with(clean, "unix:")) {
+            var p: str = std::strn::sub(clean, 5, .len(clean) - 5);
+            if (.file_exists(p)) { return p; } else {};
+        } else if (.file_exists(clean)) {
+            return clean;
+        } else {};
+    } else {};
+    return discover_live_sock();
 };
 
-fun build_remote_args_json(cmd: str, rest[bor]: vec[str], stdin_fallback: str): str = {
+pro remote_read_one_frame(fd: int, acc[mut, bor]: vec[u8], timeout_ms: int): str = {
+    var deadline: int = std::time::now_ms() + timeout_ms;
+    loop (true) {
+        if (.len(acc) >= 4) {
+            var flen: int = lrpc::decode_frame_len([bor]acc);
+            if (flen < 0 or flen > lrpc::RPC_MAX_RESPONSE_BYTES) { return ""; } else {};
+            if (.len(acc) >= 4 + flen) {
+                var[mut] body: vec[u8] = {};
+                var[mut] k: int = 0;
+                loop (k < flen) { body.push(acc[4 + k]); k = k + 1; };
+                var[mut] tail: vec[u8] = {};
+                var[mut] t: int = 4 + flen;
+                loop (t < .len(acc)) { tail.push(acc[t]); t = t + 1; };
+                acc = tail;
+                return .str_from_bytes(body);
+            } else {};
+        } else {};
+        var rem: int = deadline - std::time::now_ms();
+        if (rem <= 0) { return ""; } else {};
+        var ready: vec[int] = std::unix::poll({ fd }, { std::unix::POLL_IN }, rem);
+        if (.len(ready) < 2) { return ""; } else {};
+        var chunk: vec[u8] = std::unix::read(fd, 65536);
+        if (.len(chunk) == 0) {
+            if (std::os::error_kind() != std::os::ERR_WOULD_BLOCK) { return ""; } else {};
+        } else {
+            if (.len(acc) + .len(chunk) > lrpc::RPC_MAX_RESPONSE_BYTES + 4) { return ""; } else {};
+            var[mut] ci: int = 0;
+            loop (ci < .len(chunk)) { acc.push(chunk[ci]); ci = ci + 1; };
+        };
+    };
+    return "";
+};
+
+fun rj_str(s: str): str = {
+    return "\"" + std::json::escape(s) + "\"";
+};
+
+fun rj_bool(b: bol): str = {
+    if (b) { return "true"; } else {};
+    return "false";
+};
+
+fun remote_build_req(cmd_raw: str, rest[bor]: vec[str], stdin_txt: str, no_resp: bol): str = {
+    var cmd: str = lrpc::normalize_verb_name(cmd_raw);
     var n: int = .len(rest);
-    if (cmd == "ls" or cmd == "load-config") { return "{}"; } else {};
-    if (cmd == "get-text") {
+    var[mut] call_name: str = cmd;
+    var[mut] args_j: str = "[]";
+
+    if (cmd == "ls" or cmd == "info" or cmd == "ping" or cmd == "metrics" or cmd == "verbs"
+        or cmd == "session" or cmd == "version" or cmd == "load_config" or cmd == "reload"
+        or cmd == "focus_window" or cmd == "close_window" or cmd == "minimize"
+        or cmd == "clear" or cmd == "reset" or cmd == "keys" or cmd == "get_last_output" or cmd == "last_output") {
+        args_j = "[]";
+    } else if (cmd == "get_text" or cmd == "text") {
+        call_name = "get_text";
         var[mut] ext: str = "screen";
         var[mut] ansi: bol = false;
         var[mut] i: int = 0;
         loop (i < n) {
-            var a: str = rest[i];
-            if (a == "--ansi") { ansi = true; i = i + 1; } else {
-                if (a == "--extent" and i + 1 < n) { ext = rest[i + 1]; i = i + 2; } else { i = i + 1; };
-            };
+            if (rest[i] == "--ansi") { ansi = true; i = i + 1; }
+            else if (rest[i] == "--extent" and i + 1 < n) { ext = rest[i + 1]; i = i + 2; }
+            else { ext = rest[i]; i = i + 1; };
         };
-        return "{\"extent\":" + ipc::json_str(ext) + ",\"ansi\":" + ipc::json_bool(ansi) + "}";
-    } else {};
-    if (cmd == "send-text") {
+        args_j = "[" + rj_str(ext) + "," + rj_bool(ansi) + "]";
+    } else if (cmd == "get_cells" or cmd == "cells") {
+        call_name = "cells";
+        var[mut] arr: str = "[";
+        var[mut] i: int = 0;
+        loop (i < n and i < 4) {
+            if (i > 0) { arr = arr + ","; } else {};
+            arr = arr + cli_arg_to_json(rest[i]);
+            i = i + 1;
+        };
+        args_j = arr + "]";
+    } else if (cmd == "send_text") {
         var[mut] brk: bol = false;
         var[mut] txt: str = "";
         var[mut] has_pos: bol = false;
         var[mut] i: int = 0;
         loop (i < n) {
-            var a: str = rest[i];
-            if (a == "--bracketed") { brk = true; } else {
-                if (a != "-") {
-                    if (has_pos) { txt = txt + " " + a; } else { txt = a; has_pos = true; };
-                } else {};
-            };
+            if (rest[i] == "--bracketed") { brk = true; }
+            else if (rest[i] != "-") {
+                if (has_pos) { txt = txt + " " + rest[i]; } else { txt = rest[i]; has_pos = true; };
+            } else {};
             i = i + 1;
         };
-        if (not has_pos) { txt = stdin_fallback; } else {};
-        return "{\"text\":" + ipc::json_str(txt) + ",\"bracketed\":" + ipc::json_bool(brk) + "}";
-    } else {};
-    if (cmd == "send-key") {
-        return "{\"keys\":" + ipc::json_str_array(rest) + "}";
-    } else {};
-    if (cmd == "set-colors") {
-        var[mut] reset: bol = false;
-        var[mut] cols_j: str = "{";
-        var[mut] ccnt: int = 0;
+        if (not has_pos) { txt = stdin_txt; } else {};
+        args_j = "[" + rj_str(txt) + "," + rj_bool(brk) + "]";
+    } else if (cmd == "send_key") {
+        var[mut] phase: str = "";
+        var[mut] ks: vec[str] = {};
         var[mut] i: int = 0;
         loop (i < n) {
-            var a: str = rest[i];
-            if (a == "--reset") {
-                reset = true;
-            } else {
-                var eq: int = std::strn::find(a, "=");
-                if (eq > 0) {
-                    var k: str = std::strn::sub(a, 0, eq);
-                    var v: str = std::strn::sub(a, eq + 1, .len(a) - eq - 1);
-                    if (ccnt > 0) { cols_j = cols_j + ","; } else {};
-                    cols_j = cols_j + ipc::json_str(k) + ":" + ipc::json_str(v);
-                    ccnt = ccnt + 1;
-                } else {};
-            };
-            i = i + 1;
+            if (rest[i] == "--phase" and i + 1 < n) { phase = rest[i + 1]; i = i + 2; }
+            else { ks.push(rest[i]); i = i + 1; };
         };
-        return "{\"reset\":" + ipc::json_bool(reset) + ",\"colors\":" + cols_j + "}}";
-    } else {};
-    if (cmd == "set-font-size" or cmd == "set-background-opacity") {
-        var[mut] spec: str = "0";
-        if (n > 0) { spec = rest[0]; } else {};
-        return "{\"spec\":" + ipc::json_str(spec) + "}";
-    } else {};
-    if (cmd == "set-window-title") {
-        var[mut] title: str = "";
-        var[mut] i: int = 0;
-        loop (i < n) {
-            if (i > 0) { title = title + " "; } else {};
-            title = title + rest[i];
-            i = i + 1;
-        };
-        return "{\"title\":" + ipc::json_str(title) + "}";
-    } else {};
-    if (cmd == "create-marker") {
-        var[mut] slot: int = 1;
-        var[mut] pat: str = "";
-        var[mut] icase: bol = false;
-        if (n == 1) {
-            var col: int = std::strn::find(rest[0], ":");
-            if (col > 0) {
-                slot = std::strn::to_int(std::strn::sub(rest[0], 0, col), 1);
-                pat = std::strn::sub(rest[0], col + 1, .len(rest[0]) - col - 1);
-            } else { pat = rest[0]; };
+        if (.len(phase) > 0 and .len(ks) >= 1) {
+            args_j = "[" + rj_str(ks[0]) + "," + rj_str(phase) + "]";
         } else {
-            if (n >= 3) {
-                if (rest[0] == "iregex" or rest[0] == "itext") { icase = true; } else {};
-                slot = std::strn::to_int(rest[1], 1);
-                pat = rest[2];
+            var[mut] ka: str = "[";
+            var[mut] ki: int = 0;
+            loop (ki < .len(ks)) {
+                if (ki > 0) { ka = ka + ","; } else {};
+                ka = ka + rj_str(ks[ki]);
+                ki = ki + 1;
+            };
+            args_j = "[" + ka + "]]";
+        };
+    } else if (cmd == "inject_vt") {
+        var[mut] seq: str = "";
+        var[mut] i: int = 0;
+        loop (i < n) {
+            if (rest[i] != "-") {
+                if (.len(seq) > 0) { seq = seq + " "; } else {};
+                seq = seq + rest[i];
+            } else {};
+            i = i + 1;
+        };
+        if (.len(seq) == 0) { seq = stdin_txt; } else {};
+        args_j = "[" + rj_str(seq) + "]";
+    } else if (cmd == "set_window_title" or cmd == "title") {
+        call_name = "title";
+        var[mut] lock: bol = false;
+        var[mut] t: str = "";
+        var[mut] i: int = 0;
+        loop (i < n) {
+            if (rest[i] == "--lock") { lock = true; }
+            else {
+                if (.len(t) > 0) { t = t + " "; } else {};
+                t = t + rest[i];
+            };
+            i = i + 1;
+        };
+        if (.len(t) > 0) { args_j = "[" + rj_str(t) + "," + rj_bool(lock) + "]"; } else { args_j = "[]"; };
+    } else if (cmd == "set_colors" or cmd == "colors" or cmd == "get_colors") {
+        call_name = "colors";
+        var[mut] reset_f: bol = false;
+        var[mut] obj: str = "{";
+        var[mut] cnt: int = 0;
+        var[mut] i: int = 0;
+        loop (i < n) {
+            if (rest[i] == "--reset") { reset_f = true; }
+            else {
+                var eq: int = std::strn::find(rest[i], "=");
+                if (eq > 0) {
+                    var k: str = std::strn::sub(rest[i], 0, eq);
+                    var v: str = std::strn::sub(rest[i], eq + 1, .len(rest[i]) - eq - 1);
+                    if (cnt > 0) { obj = obj + ","; } else {};
+                    obj = obj + rj_str(k) + ":" + rj_str(v);
+                    cnt = cnt + 1;
+                } else {};
+            };
+            i = i + 1;
+        };
+        if (reset_f) {
+            args_j = "[{\"reset\":true}]";
+        } else if (cnt > 0) {
+            args_j = "[" + obj + "}]";
+        } else {
+            args_j = "[]";
+        };
+    } else if (cmd == "notify" or cmd == "toast") {
+        call_name = "notify";
+        var[mut] level_s: str = "info";
+        var[mut] ttl_s: str = "";
+        var[mut] tid_s: str = "";
+        var[mut] pos: vec[str] = {};
+        var[mut] i: int = 0;
+        loop (i < n) {
+            if (rest[i] == "--level" and i + 1 < n) { level_s = rest[i + 1]; i = i + 2; }
+            else if (rest[i] == "--ttl" and i + 1 < n) { ttl_s = rest[i + 1]; i = i + 2; }
+            else if (rest[i] == "--id" and i + 1 < n) { tid_s = rest[i + 1]; i = i + 2; }
+            else { pos.push(rest[i]); i = i + 1; };
+        };
+        var[mut] title_s: str = "";
+        var[mut] body_s: str = "";
+        if (.len(pos) == 1) { body_s = pos[0]; }
+        else if (.len(pos) >= 2) {
+            title_s = pos[0];
+            var[mut] pi: int = 1;
+            loop (pi < .len(pos)) {
+                if (pi > 1) { body_s = body_s + " "; } else {};
+                body_s = body_s + pos[pi];
+                pi = pi + 1;
+            };
+        } else {};
+        var[mut] oj: str = "{\"title\":" + rj_str(title_s) + ",\"body\":" + rj_str(body_s) + ",\"level\":" + rj_str(level_s);
+        if (.len(ttl_s) > 0) { oj = oj + ",\"ttl\":" + ttl_s; } else {};
+        if (.len(tid_s) > 0) { oj = oj + ",\"id\":" + rj_str(tid_s); } else {};
+        args_j = "[" + oj + "}]";
+    } else if (cmd == "pill") {
+        var[mut] icon_s: str = "";
+        var[mut] acc_s: str = "";
+        var[mut] rm_f: bol = false;
+        var[mut] pos: vec[str] = {};
+        var[mut] i: int = 0;
+        loop (i < n) {
+            if (rest[i] == "--icon" and i + 1 < n) { icon_s = rest[i + 1]; i = i + 2; }
+            else if (rest[i] == "--accent" and i + 1 < n) { acc_s = rest[i + 1]; i = i + 2; }
+            else if (rest[i] == "--remove" or rest[i] == "--del") { rm_f = true; i = i + 1; }
+            else { pos.push(rest[i]); i = i + 1; };
+        };
+        if (.len(pos) == 0) {
+            args_j = "[]";
+        } else if (rm_f) {
+            args_j = "[{\"id\":" + rj_str(pos[0]) + ",\"remove\":true}]";
+        } else {
+            var[mut] ptxt: str = "";
+            var[mut] pi: int = 1;
+            loop (pi < .len(pos)) {
+                if (pi > 1) { ptxt = ptxt + " "; } else {};
+                ptxt = ptxt + pos[pi];
+                pi = pi + 1;
+            };
+            args_j = "[{\"id\":" + rj_str(pos[0]) + ",\"text\":" + rj_str(ptxt)
+                + ",\"icon\":" + rj_str(icon_s) + ",\"accent\":" + rj_str(acc_s) + "}]";
+        };
+    } else if (cmd == "popover") {
+        var[mut] title_s: str = "";
+        var[mut] col_s: str = "";
+        var[mut] row_s: str = "";
+        var[mut] close_f: bol = false;
+        var[mut] pos: vec[str] = {};
+        var[mut] i: int = 0;
+        loop (i < n) {
+            if (rest[i] == "--title" and i + 1 < n) { title_s = rest[i + 1]; i = i + 2; }
+            else if (rest[i] == "--col" and i + 1 < n) { col_s = rest[i + 1]; i = i + 2; }
+            else if (rest[i] == "--row" and i + 1 < n) { row_s = rest[i + 1]; i = i + 2; }
+            else if (rest[i] == "--close") { close_f = true; i = i + 1; }
+            else { pos.push(rest[i]); i = i + 1; };
+        };
+        if (close_f) {
+            args_j = "[{\"close\":true}]";
+        } else if (.len(pos) == 0) {
+            args_j = "[]";
+        } else {
+            var[mut] md: str = "";
+            var[mut] pi: int = 0;
+            loop (pi < .len(pos)) {
+                if (pi > 0) { md = md + " "; } else {};
+                md = md + pos[pi];
+                pi = pi + 1;
+            };
+            var[mut] oj: str = "{\"markdown\":" + rj_str(md) + ",\"title\":" + rj_str(title_s);
+            if (.len(col_s) > 0) { oj = oj + ",\"col\":" + col_s; } else {};
+            if (.len(row_s) > 0) { oj = oj + ",\"row\":" + row_s; } else {};
+            args_j = "[" + oj + "}]";
+        };
+    } else if (cmd == "screenshot") {
+        var[mut] sp: str = "";
+        var[mut] clip_f: bol = false;
+        var[mut] cmd_f: bol = false;
+        var[mut] i: int = 0;
+        loop (i < n) {
+            if (rest[i] == "--clipboard" or rest[i] == "clipboard") { clip_f = true; }
+            else if (rest[i] == "--last-command" or rest[i] == "last-command") { cmd_f = true; }
+            else { sp = rest[i]; };
+            i = i + 1;
+        };
+        args_j = "[{\"path\":" + rj_str(sp) + ",\"clipboard\":" + rj_bool(clip_f) + ",\"last_command\":" + rj_bool(cmd_f) + "}]";
+    } else if (cmd == "clipboard") {
+        var[mut] op_s: str = "set";
+        var[mut] prim_f: bol = false;
+        var[mut] pos: vec[str] = {};
+        var[mut] i: int = 0;
+        loop (i < n) {
+            if (rest[i] == "--primary") { prim_f = true; }
+            else { pos.push(rest[i]); };
+            i = i + 1;
+        };
+        if (.len(pos) >= 1 and (pos[0] == "clear" or pos[0] == "set")) {
+            op_s = pos[0];
+            var[mut] txt: str = "";
+            var[mut] pi: int = 1;
+            loop (pi < .len(pos)) {
+                if (pi > 1) { txt = txt + " "; } else {};
+                txt = txt + pos[pi];
+                pi = pi + 1;
+            };
+            args_j = "[{\"op\":" + rj_str(op_s) + ",\"text\":" + rj_str(txt) + ",\"primary\":" + rj_bool(prim_f) + "}]";
+        } else {
+            var[mut] txt: str = "";
+            var[mut] pi: int = 0;
+            loop (pi < .len(pos)) {
+                if (pi > 0) { txt = txt + " "; } else {};
+                txt = txt + pos[pi];
+                pi = pi + 1;
+            };
+            args_j = "[{\"op\":\"set\",\"text\":" + rj_str(txt) + ",\"primary\":" + rj_bool(prim_f) + "}]";
+        };
+    } else if (cmd == "set_padding" or cmd == "padding") {
+        call_name = "padding";
+        if (n == 0) { args_j = "[]"; }
+        else {
+            var[mut] spec: str = "";
+            var[mut] i: int = 0;
+            loop (i < n) { if (i > 0) { spec = spec + " "; } else {}; spec = spec + rest[i]; i = i + 1; };
+            args_j = "[" + rj_str(spec) + "]";
+        };
+    } else {
+        var[mut] arr: str = "[";
+        var[mut] i: int = 0;
+        loop (i < n) {
+            if (i > 0) { arr = arr + ","; } else {};
+            arr = arr + cli_arg_to_json(rest[i]);
+            i = i + 1;
+        };
+        args_j = arr + "]";
+    };
+
+    var[mut] req: str = "{\"call\":" + rj_str(call_name) + ",\"args\":" + args_j;
+    if (no_resp) { req = req + ",\"no_response\":true"; } else {};
+    return req + "}";
+};
+
+pro remote_print_reply(cmd_raw: str, raw_reply: str, want_json: bol): int = {
+    if (want_json) {
+        std::io::echo_str(raw_reply);
+        return 0;
+    } else {};
+    var doc: std::jsondoc::Doc = std::jsondoc::parse(raw_reply);
+    var droot: int = doc.root;
+    if (droot < 0 or std::jsondoc::kind_of([bor]doc, droot) != std::jsondoc::OBJ) {
+        std::io::echo_str(raw_reply);
+        return 0;
+    } else {};
+    var ok_i: int = std::jsondoc::field([bor]doc, droot, "ok");
+    if (ok_i >= 0 and std::jsondoc::text_of([bor]doc, ok_i) == "false") {
+        var err_i: int = std::jsondoc::field([bor]doc, droot, "error");
+        var[mut] em: str = "remote call failed";
+        if (err_i >= 0) { em = lrpc::unquote_json_scalar(std::jsondoc::text_of([bor]doc, err_i)); } else {};
+        std::io::write_err("term @: " + em + "\n");
+        return 1;
+    } else {};
+    var res_i: int = std::jsondoc::field([bor]doc, droot, "result");
+    if (res_i < 0 or std::jsondoc::kind_of([bor]doc, res_i) != std::jsondoc::ARR) { return 0; } else {};
+    var kids: vec[int] = std::jsondoc::child_indices([bor]doc, res_i);
+    if (.len(kids) == 0) { return 0; } else {};
+    var v0: int = kids[0];
+    var k0: int = std::jsondoc::kind_of([bor]doc, v0);
+    var cmd: str = lrpc::normalize_verb_name(cmd_raw);
+    if (k0 == std::jsondoc::STR) {
+        var s: str = lrpc::unquote_json_scalar(std::jsondoc::text_of([bor]doc, v0));
+        if (cmd == "get_text" or cmd == "text" or cmd == "get_config" or cmd == "config") {
+            var _w: int = std::unix::write(1, .str_bytes(s));
+        } else {
+            std::io::echo_str(s);
+        };
+        return 0;
+    } else {};
+    if (k0 == std::jsondoc::BOOL and std::jsondoc::text_of([bor]doc, v0) == "true") {
+        return 0;
+    } else {};
+    std::io::echo_str(lrpc::jsondoc_to_json([bor]doc, v0, 0));
+    return 0;
+};
+
+pro remote_run_subscribe(fd: int, rest[bor]: vec[str], timeout_ms: int): int = {
+    var req_j: str = remote_build_req("subscribe", rest, "", false);
+    var frame: vec[u8] = lrpc::encode_frame(req_j);
+    if (not write_all_framed(fd, [bor]frame, timeout_ms)) {
+        std::io::write_err("term @: failed to send subscribe request\n");
+        return 1;
+    } else {};
+    var[mut] acc: vec[u8] = {};
+    var ack: str = remote_read_one_frame(fd, [mut, bor]acc, timeout_ms);
+    if (.len(ack) == 0) {
+        std::io::write_err("term @: subscribe timed out\n");
+        return 1;
+    } else {};
+    var adoc: std::jsondoc::Doc = std::jsondoc::parse(ack);
+    var aroot: int = adoc.root;
+    if (aroot >= 0) {
+        var ok_i: int = std::jsondoc::field([bor]adoc, aroot, "ok");
+        if (ok_i >= 0 and std::jsondoc::text_of([bor]adoc, ok_i) == "false") {
+            return remote_print_reply("subscribe", ack, false);
+        } else {};
+    } else {};
+    loop (true) {
+        var ev: str = remote_read_one_frame(fd, [mut, bor]acc, 60000);
+        if (.len(ev) > 0) {
+            std::io::echo_str(ev);
+        } else {
+            var p: vec[int] = std::unix::poll({ fd }, { std::unix::POLL_IN }, 0);
+            if (.len(p) >= 2 and (.bit_and(p[1], std::unix::POLL_HUP) != 0 or .bit_and(p[1], std::unix::POLL_ERR) != 0)) {
+                break;
             } else {};
         };
-        return "{\"slot\":" + std::fmt::int_to_str(slot) + ",\"pattern\":" + ipc::json_str(pat) + ",\"icase\":" + ipc::json_bool(icase) + "}";
-    } else {};
-    if (cmd == "remove-marker") {
-        var[mut] slot: int = 0;
-        if (n > 0) { slot = std::strn::to_int(rest[0], 0); } else {};
-        return "{\"slot\":" + std::fmt::int_to_str(slot) + "}";
-    } else {};
-    if (cmd == "launch" or cmd == "new-tab" or cmd == "new-window") {
-        var[mut] ltype: str = "window";
-        if (cmd == "new-tab") { ltype = "tab"; } else {};
-        var[mut] cwd: str = "";
-        var[mut] title: str = "";
-        var[mut] app_cls: str = "";
-        var[mut] argv: vec[str] = {};
-        var[mut] i: int = 0;
-        loop (i < n) {
-            var a: str = rest[i];
-            if (a == "--type" and i + 1 < n) { ltype = rest[i + 1]; i = i + 2; }
-            else if (a == "--cwd" and i + 1 < n) { cwd = rest[i + 1]; i = i + 2; }
-            else if (a == "--title" and i + 1 < n) { title = rest[i + 1]; i = i + 2; }
-            else if (a == "--class" and i + 1 < n) { app_cls = rest[i + 1]; i = i + 2; }
-            else {
-                argv.push(a);
-                i = i + 1;
+    };
+    return 0;
+};
+
+pro remote_run_bench(fd: int, rest[bor]: vec[str], timeout_ms: int): int = {
+    var[mut] n_iters: int = 200;
+    if (.len(rest) >= 1) { n_iters = .max(1, .min(10000, std::strn::to_int(rest[0], 200))); } else {};
+    var ping_frame: vec[u8] = lrpc::encode_frame("{\"call\":\"ping\",\"args\":[]}");
+    var[mut] acc: vec[u8] = {};
+
+    // Serial round-trip benchmark.
+    var t0: int = std::time::mono_ns();
+    var[mut] i: int = 0;
+    loop (i < n_iters) {
+        if (not write_all_framed(fd, [bor]ping_frame, timeout_ms)) {
+            std::io::write_err("term @ bench: write failed\n");
+            return 1;
+        } else {};
+        var rep: str = remote_read_one_frame(fd, [mut, bor]acc, timeout_ms);
+        if (.len(rep) == 0) {
+            std::io::write_err("term @ bench: read failed\n");
+            return 1;
+        } else {};
+        i = i + 1;
+    };
+    var t1: int = std::time::mono_ns();
+    var serial_us: int = .max(1, (t1 - t0) / 1000);
+    var avg_us: int = serial_us / n_iters;
+
+    // Pipelined burst benchmark (batches of 32 frames per write).
+    var t2: int = std::time::mono_ns();
+    var[mut] done: int = 0;
+    loop (done < n_iters) {
+        var burst: int = .min(32, n_iters - done);
+        var[mut] bulk: vec[u8] = {};
+        var[mut] bi: int = 0;
+        loop (bi < burst) {
+            var[mut] fi: int = 0;
+            loop (fi < .len(ping_frame)) { bulk.push(ping_frame[fi]); fi = fi + 1; };
+            bi = bi + 1;
+        };
+        if (not write_all_framed(fd, [bor]bulk, timeout_ms)) { return 1; } else {};
+        var[mut] ri: int = 0;
+        loop (ri < burst) {
+            var rep2: str = remote_read_one_frame(fd, [mut, bor]acc, timeout_ms);
+            if (.len(rep2) == 0) { return 1; } else {};
+            ri = ri + 1;
+        };
+        done = done + burst;
+    };
+    var t3: int = std::time::mono_ns();
+    var pipe_us: int = .max(1, (t3 - t2) / 1000);
+    var pipe_rps: int = (n_iters * 1000000) / pipe_us;
+
+    std::io::echo_str(
+        "{\"iters\":" + std::fmt::int_to_str(n_iters)
+        + ",\"serial_total_us\":" + std::fmt::int_to_str(serial_us)
+        + ",\"serial_avg_us\":" + std::fmt::int_to_str(avg_us)
+        + ",\"pipelined_total_us\":" + std::fmt::int_to_str(pipe_us)
+        + ",\"pipelined_req_per_sec\":" + std::fmt::int_to_str(pipe_rps) + "}"
+    );
+    return 0;
+};
+
+pro remote_run_batch_stdin(fd: int, want_json: bol, no_resp: bol, timeout_ms: int): int = {
+    var raw_in: str = remote_read_stdin_all();
+    var lines: vec[str] = std::strn::lines(raw_in);
+    var[mut] acc: vec[u8] = {};
+    var[mut] rc: int = 0;
+    var[mut] i: int = 0;
+    loop (i < .len(lines)) {
+        var ln: str = std::strn::trim(lines[i]);
+        if (.len(ln) > 0 and not std::strn::starts_with(ln, "#")) {
+            var[mut] req_j: str = "";
+            var[mut] cmd_name: str = "";
+            if (std::strn::starts_with(ln, "{")) {
+                req_j = ln;
+            } else {
+                var parts: vec[str] = std::strn::split(ln, " ");
+                var[mut] toks: vec[str] = {};
+                var[mut] pi: int = 0;
+                loop (pi < .len(parts)) {
+                    var tok: str = std::strn::trim(parts[pi]);
+                    if (.len(tok) > 0) { toks.push(tok); } else {};
+                    pi = pi + 1;
+                };
+                if (.len(toks) > 0) {
+                    cmd_name = toks[0];
+                    var[mut] rest: vec[str] = {};
+                    var[mut] ti: int = 1;
+                    loop (ti < .len(toks)) { rest.push(toks[ti]); ti = ti + 1; };
+                    req_j = remote_build_req(cmd_name, [bor]rest, "", no_resp);
+                } else {};
             };
-        };
-        return "{\"type\":" + ipc::json_str(ltype) + ",\"cwd\":" + ipc::json_str(cwd)
-        + ",\"title\":" + ipc::json_str(title) + ",\"class\":" + ipc::json_str(app_cls)
-        + ",\"argv\":" + ipc::json_str_array([bor]argv) + "}";
-    } else {};
-    if (cmd == "focus-window") { return "{}"; } else {};
-    if (cmd == "focus-tab") {
-        var[mut] target: str = "";
-        var[mut] idx_v: int = 0 - 1;
-        var[mut] i: int = 0;
-        loop (i < n) {
-            var a: str = rest[i];
-            if (a == "--index" and i + 1 < n) { idx_v = std::strn::to_int(rest[i + 1], 0 - 1); i = i + 2; } else {
-                target = a;
-                i = i + 1;
-            };
-        };
-        return "{\"target\":" + ipc::json_str(target) + ",\"index\":" + std::fmt::int_to_str(idx_v) + "}";
-    } else {};
-    if (cmd == "replay") {
-        var[mut] op: str = "status";
-        var[mut] val: int = 0;
-        if (n > 0) { op = rest[0]; } else {};
-        if (n > 1) { val = std::strn::to_int(rest[1], 0); } else {};
-        return "{\"op\":" + ipc::json_str(op) + ",\"value\":" + std::fmt::int_to_str(val) + "}";
-    } else {};
-    if (cmd == "screenshot") {
-        var[mut] p: str = "";
-        if (n > 0) { p = rest[0]; } else {};
-        return "{\"path\":" + ipc::json_str(p) + "}";
-    } else {};
-    if (cmd == "save-session" or cmd == "restore-session") {
-        var[mut] p: str = "";
-        var[mut] i: int = 0;
-        loop (i < n) {
-            if (rest[i] == "--path" and i + 1 < n) { p = rest[i + 1]; i = i + 2; }
-            else { p = rest[i]; i = i + 1; };
-        };
-        return "{\"path\":" + ipc::json_str(p) + "}";
-    } else {};
-    return "{}";
+            if (.len(req_j) > 0) {
+                var frame: vec[u8] = lrpc::encode_frame(req_j);
+                if (not write_all_framed(fd, [bor]frame, timeout_ms)) { return 1; } else {};
+                if (not no_resp) {
+                    var rep: str = remote_read_one_frame(fd, [mut, bor]acc, timeout_ms);
+                    if (.len(rep) == 0) { return 1; } else {};
+                    var r1: int = remote_print_reply(cmd_name, rep, want_json);
+                    if (r1 != 0) { rc = r1; } else {};
+                } else {};
+            } else {};
+        } else {};
+        i = i + 1;
+    };
+    return rc;
 };
 
 pro cmd_remote(args[bor]: vec[str]): int = {
-    var[mut] to_addr: str = std::os::env("TERM_LISTEN_ON");
-    var[mut] pw: str = std::os::env("TERM_REMOTE_PASSWORD");
-    var[mut] match_expr: str = "";
+    var[mut] to_addr: str = "";
+    var[mut] timeout_ms: int = 5000;
+    var[mut] want_json: bol = false;
+    var[mut] no_resp: bol = false;
+    var[mut] batch_stdin: bol = false;
     var[mut] cmd: str = "";
     var[mut] rest: vec[str] = {};
     var n: int = .len(args);
     var[mut] i: int = 0;
     loop (i < n) {
         var a: str = args[i];
-        if ((a == "--to") and i + 1 < n) {
-            to_addr = args[i + 1];
-            i = i + 2;
-        } else {
-            if ((a == "--password") and i + 1 < n) {
-                pw = args[i + 1];
+        if (.len(cmd) == 0) {
+            if ((a == "--to" or a == "--sock") and i + 1 < n) {
+                to_addr = args[i + 1];
                 i = i + 2;
+            } else if (a == "--timeout" and i + 1 < n) {
+                timeout_ms = .max(100, std::strn::to_int(args[i + 1], 5000));
+                i = i + 2;
+            } else if (a == "--json") {
+                want_json = true;
+                i = i + 1;
+            } else if (a == "--no-response") {
+                no_resp = true;
+                i = i + 1;
+            } else if (a == "--batch") {
+                batch_stdin = true;
+                i = i + 1;
             } else {
-                if ((a == "--match" or a == "-m") and i + 1 < n) {
-                    match_expr = args[i + 1];
-                    i = i + 2;
-                } else {
-                    if (.len(cmd) == 0) { cmd = a; } else { rest.push(a); };
-                    i = i + 1;
-                };
+                cmd = a;
+                i = i + 1;
             };
+        } else {
+            rest.push(a);
+            i = i + 1;
         };
     };
-    if (.len(cmd) == 0 or cmd == "--help" or cmd == "-h") {
-        std::io::echo_str("Usage: term @ [--to ADDR] [--password PW] [--match EXPR] <cmd> [ARGS...]\nCommands: ls, new-window, focus-window, close-window, get-text, get-last-output, send-text, send-key,\n  set-colors, set-font-size, set-background-opacity, set-window-title, load-config,\n  create-marker, remove-marker, launch, new-tab, focus-tab, screenshot, save-session, restore-session");
+
+    if ((not batch_stdin and .len(cmd) == 0) or cmd == "--help" or cmd == "-h") {
+        std::io::echo_str(
+            "Usage: term @ [--to SOCK] [--timeout MS] [--json] [--no-response] [--batch] <cmd> [ARGS...]\n\n" +
+            "Inspect & Telemetry:\n" +
+            "  ls | info | ping | metrics | verbs | session | version | bench [N]\n" +
+            "  get-text [--extent screen|all|selection|last_cmd_output] [--ansi]\n" +
+            "  get-cells [col] [row] [cols] [rows] | get-last-output | get-colors | get-config\n" +
+            "  get-user-vars [key] | set-user-var <key> <val>\n\n" +
+            "Appearance & Window:\n" +
+            "  set-window-title [--lock] <TITLE> | set-colors [--reset] [k=#rrggbb ...]\n" +
+            "  set-font-size <spec> | set-background-opacity <spec> | set-theme <NAME>\n" +
+            "  set-ui-theme <pixel|tsugumori|material|cycle> | set-padding <PX|T R B L>\n" +
+            "  set-padding-flex <0..100> | set-layout <JSON> | set-config <k> <v> | load-config\n" +
+            "  focus-window | fullscreen | maximize | minimize | clipboard | screenshot <PATH|--clipboard|--last-command>\n\n" +
+            "Overlays, OSC & Engine:\n" +
+            "  notify [title] <body> [--level info|ok|warn|error] [--ttl MS] [--id ID]\n" +
+            "  pill <id> [text] [--icon S] [--accent HEX] [--remove]\n" +
+            "  popover [markdown] [--title T] [--col C] [--row R] [--close]\n" +
+            "  menu [status|close|raw <payload>] | osc <code> [payload]\n" +
+            "  layers [list|clear [id]|visible <id> <bool>|opacity <id> <0..100>]\n" +
+            "  overlay [list|set <id> <text> [col] [row]|del <id>]\n" +
+            "  replay [status|enter|exit|toggle|step N|jump N|capture]\n" +
+            "  inspector [status|toggle|open|close|tab N|clear|lines] | palette [status|open|close|toggle]\n" +
+            "  shader [reload|uniform <name> <val>] | scroll <N|top|bottom|prompt-prev|prompt-next>\n" +
+            "  state [key [json]] | keys | key-layer [name|pop] | subscribe [events...]\n\n" +
+            "Input-Gated (requires term.live.allow_input = true or --allow-remote-input):\n" +
+            "  send-text [--bracketed] [TEXT|-] | send-key [--phase press|release|tap] <KEY...>\n" +
+            "  inject-vt [SEQ|-] | signal-child <SIG> | clear | reset | action <name> [arg] | close-window"
+        );
         return 0;
     } else {};
-    if (.len(to_addr) == 0) {
-        std::io::write_err("term @: no target socket (set --to or TERM_LISTEN_ON)\n");
+
+    var spath: str = remote_resolve_sock(to_addr);
+    if (.len(spath) == 0) {
+        std::io::write_err("term @: no running term socket found (set --to or TERM_LIVE_SOCK)\n");
+        return 2;
+    } else {};
+    if (lrpc::socket_path_too_long(spath)) {
+        std::io::write_err("term @: socket path exceeds 107 bytes\n");
         return 2;
     } else {};
 
-    var[mut] stdin_txt: str = "";
-    if (cmd == "send-text" and (.len(rest) == 0 or (.len(rest) == 1 and (rest[0] == "-" or rest[0] == "--bracketed")))) {
-        stdin_txt = read_stdin_all();
-    } else {};
-    var args_j: str = build_remote_args_json(cmd, [bor]rest, stdin_txt);
-    var req_j: str = "{\"v\":1,\"cmd\":" + ipc::json_str(cmd)
-    + ",\"pw\":" + ipc::json_str(pw)
-    + ",\"match\":" + ipc::json_str(match_expr)
-    + ",\"args\":" + args_j + "}";
-
-    var resp_raw: str = send_ipc_request(to_addr, req_j);
-    if (.len(resp_raw) == 0) {
-        std::io::write_err("term @: failed to connect to " + to_addr + "\n");
+    var fd: int = std::unix::connect(spath, std::unix::SOCK_STREAM);
+    if (fd < 0) {
+        std::io::write_err("term @: failed to connect to " + spath + "\n");
         return 1;
     } else {};
-    var obj: ipc::JsonObj = ipc::json_parse_obj(resp_raw);
-    if (not obj.ok) {
-        std::io::echo_str(resp_raw);
+    var _nb: int = std::unix::set_nonblock(fd, true);
+
+    if (batch_stdin) {
+        var brc: int = remote_run_batch_stdin(fd, want_json, no_resp, timeout_ms);
+        var _cb: int = std::unix::close(fd);
+        return brc;
+    } else {};
+
+    var ncmd: str = lrpc::normalize_verb_name(cmd);
+    if (ncmd == "subscribe") {
+        var src: int = remote_run_subscribe(fd, [bor]rest, timeout_ms);
+        var _cs: int = std::unix::close(fd);
+        return src;
+    } else {};
+    if (ncmd == "bench") {
+        var br: int = remote_run_bench(fd, [bor]rest, timeout_ms);
+        var _ck: int = std::unix::close(fd);
+        return br;
+    } else {};
+
+    var[mut] stdin_txt: str = "";
+    if ((ncmd == "send_text" or ncmd == "inject_vt")
+        and (.len(rest) == 0 or (.len(rest) == 1 and (rest[0] == "-" or rest[0] == "--bracketed")))) {
+        stdin_txt = remote_read_stdin_all();
+    } else {};
+
+    var req_j: str = remote_build_req(cmd, [bor]rest, stdin_txt, no_resp);
+    var frame: vec[u8] = lrpc::encode_frame(req_j);
+    if (not write_all_framed(fd, [bor]frame, timeout_ms)) {
+        var _cw: int = std::unix::close(fd);
+        std::io::write_err("term @: failed to write request\n");
+        return 1;
+    } else {};
+    if (no_resp) {
+        var _cn: int = std::unix::close(fd);
         return 0;
     } else {};
-    if (not ipc::json_get_bool([bor]obj, "ok", false)) {
-        std::io::write_err("term @: " + ipc::json_get_str([bor]obj, "err", "error") + "\n");
+
+    var[mut] acc: vec[u8] = {};
+    var rep: str = remote_read_one_frame(fd, [mut, bor]acc, timeout_ms);
+    var _cl: int = std::unix::close(fd);
+    if (.len(rep) == 0) {
+        std::io::write_err("term @: timed out waiting for reply\n");
         return 1;
     } else {};
-    var data_raw: str = ipc::json_get_raw([bor]obj, "data");
-    if (cmd == "get-text") {
-        var dobj: ipc::JsonObj = ipc::json_parse_obj(data_raw);
-        if (dobj.ok) {
-            var txt: str = ipc::json_get_str([bor]dobj, "text", "");
-            var w: int = std::unix::write(1, .str_bytes(txt));
-            return 0;
-        } else {};
-    } else {};
-    if (data_raw != "true" and .len(data_raw) > 0) {
-        std::io::echo_str(data_raw);
-    } else {};
-    return 0;
+    return remote_print_reply(cmd, rep, want_json);
 };

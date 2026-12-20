@@ -63,6 +63,8 @@ typ[exp] BridgeEffects: rec = {
     shader_uniform_vals: vec[str],
     shader_reload_req: bol,
     screenshot_path: str,
+    screenshot_mode: int,
+    signal_child_num: int,
 };
 
 typ[exp] AsyncJob: rec = {
@@ -79,6 +81,13 @@ typ[exp] AsyncJob: rec = {
     watch_dedupe: bol,
 };
 
+typ[exp] PendingVmRpc: rec = {
+    fd: int,
+    wire_mode: int,
+    no_response: bol,
+    req: lrpc::RpcRequest,
+};
+
 typ[exp] LuaLiveEngine: rec = {
     wreg: lwatch::WatchRegistry,
     treg: lwatch::TimerRegistry,
@@ -89,6 +98,8 @@ typ[exp] LuaLiveEngine: rec = {
     ui_st: lui::LuaUiState,
     layout_adj: layout::LayoutAdjust,
     rpc_srv: lrpc::LiveRpcServer,
+    pending_vm_rpcs: vec[PendingVmRpc],
+    rpc_screen_dirty: bol,
     async_jobs: vec[AsyncJob],
     job_seq: int,
     last_proc: proc::ProcSnapshot,
@@ -144,6 +155,8 @@ fun[exp] empty_bridge_effects(): BridgeEffects = {
         shader_uniform_vals = {},
         shader_reload_req = false,
         screenshot_path = "",
+        screenshot_mode = 0,
+        signal_child_num = 0,
     };
 };
 
@@ -205,7 +218,11 @@ pro[exp] (BridgeEffects[mut, bor])merge(other: BridgeEffects): non = {
         i = i + 1;
     };
     if (other.shader_reload_req) { self.shader_reload_req = true; } else {};
-    if (.len(other.screenshot_path) > 0) { self.screenshot_path = other.screenshot_path; } else {};
+    if (.len(other.screenshot_path) > 0 or other.screenshot_mode > 0) {
+        self.screenshot_path = other.screenshot_path;
+        self.screenshot_mode = other.screenshot_mode;
+    } else {};
+    if (other.signal_child_num > 0) { self.signal_child_num = other.signal_child_num; } else {};
     return;
 };
 
@@ -245,6 +262,23 @@ fun read_live_bool_opt(rt[bor]: config::LuaRuntime, field: str, fallback: bol): 
     return out;
 };
 
+fun read_live_str_opt(rt[bor]: config::LuaRuntime, field: str, fallback: str): str = {
+    var[mut] out: str = fallback;
+    if (not rt.active) { return out; } else {};
+    var reg: int = rt.vm.registry_table;
+    var mod_v: lval::Value = lheap::table_raw_get_cstr([bor]rt.vm, reg, "_TERM_MOD");
+    var[mut] mtid: int = -1;
+    when ([bor]mod_v) { is (lval::Value::Table(t)) { mtid = t; } * {} };
+    if (mtid < 0) { return out; } else {};
+    var lv: lval::Value = lheap::table_raw_get_cstr([bor]rt.vm, mtid, "live");
+    var[mut] ltid: int = -1;
+    when ([bor]lv) { is (lval::Value::Table(t)) { ltid = t; } * {} };
+    if (ltid < 0) { return out; } else {};
+    var fv: lval::Value = lheap::table_raw_get_cstr([bor]rt.vm, ltid, field);
+    when ([bor]fv) { is (lval::Value::Str(sid)) { out = lheap::str_to_str([bor]rt.vm, sid); } * {} };
+    return out;
+};
+
 pro[exp] default_live_sock_path(pid: int): str = {
     return lrpc::default_live_sock_path(pid);
 };
@@ -265,12 +299,18 @@ pro[exp] init_live_engine(
     var[mut] rpc_srv: lrpc::LiveRpcServer = lrpc::empty_live_rpc_server();
 
     var auto_serve: bol = read_live_bool_opt([bor]rt, "auto_serve", true);
-    var allow_input: bol = read_live_bool_opt([bor]rt, "allow_input", false);
-    if (open_rpc and auto_serve and pid > 0) {
-        var spath: str = lrpc::default_live_sock_path(pid);
-        rpc_srv = lrpc::open_live_rpc_server(spath);
+    var allow_input: bol = base_cfg.instance.live_allow_input or read_live_bool_opt([bor]rt, "allow_input", false);
+    var allow_dcs: bol = base_cfg.instance.live_allow_dcs or read_live_bool_opt([bor]rt, "allow_dcs", false);
+    var[mut] listen_spec: str = base_cfg.instance.live_listen_on;
+    if (.len(listen_spec) == 0) { listen_spec = read_live_str_opt([bor]rt, "listen_on", ""); } else {};
+    if (open_rpc and (auto_serve or .len(listen_spec) > 0) and pid > 0) {
+        var spath: str = lrpc::resolve_live_listen_path(listen_spec, pid);
+        if (.len(spath) > 0) {
+            rpc_srv = lrpc::open_live_rpc_server(spath);
+        } else {};
     } else {};
     rpc_srv.allow_input = allow_input;
+    rpc_srv.allow_dcs = allow_dcs;
     sync_rpc_state_to_vm(rt, rpc_srv.sock_path);
 
     if (rt.active) {
@@ -293,6 +333,8 @@ pro[exp] init_live_engine(
         ui_st = lui::new_lua_ui_state(),
         layout_adj = ladj,
         rpc_srv = [mov]rpc_srv,
+        pending_vm_rpcs = {},
+        rpc_screen_dirty = false,
         async_jobs = {},
         job_seq = 1,
         last_proc = proc::empty_proc_snapshot(),

@@ -183,16 +183,28 @@ fun[exp] term_client_stub_lua(): str = {
     "  return s:byte(1) * 16777216 + s:byte(2) * 65536 + s:byte(3) * 256 + s:byte(4)\n" +
     "end\n" +
     "\n" +
-    "local function exactly(handle, n)\n" +
+    "local function exactly(handle, n, to_ms)\n" +
     "  local parts, have = {}, 0\n" +
     "  while have < n do\n" +
-    "    local chunk, why = handle:recv(n - have)\n" +
+    "    local chunk, why = handle:recv(n - have, to_ms)\n" +
     "    if not chunk then return nil, why end\n" +
     "    if #chunk == 0 then return nil, 'term closed the connection' end\n" +
     "    parts[#parts + 1] = chunk\n" +
     "    have = have + #chunk\n" +
     "  end\n" +
     "  return table.concat(parts)\n" +
+    "end\n" +
+    "\n" +
+    "local function read_msg(handle, to_ms)\n" +
+    "  local head, gone = exactly(handle, 4, to_ms)\n" +
+    "  if not head then return nil, gone end\n" +
+    "  local len = be32(head)\n" +
+    "  if len > MAX_FRAME then return nil, 'reply frame exceeds 4 MiB' end\n" +
+    "  local body, cut = exactly(handle, len)\n" +
+    "  if not body then return nil, cut end\n" +
+    "  local ok_dec, msg = pcall(decode, body)\n" +
+    "  if not ok_dec or type(msg) ~= 'table' then return nil, tostring(msg) end\n" +
+    "  return msg\n" +
     "end\n" +
     "\n" +
     "local Session = {}\n" +
@@ -203,17 +215,60 @@ fun[exp] term_client_stub_lua(): str = {
     "  local request = encode({ call = name, args = { ... } })\n" +
     "  local sent, why = self.handle:send(frame(request))\n" +
     "  if not sent then return nil, why end\n" +
-    "  local head, gone = exactly(self.handle, 4)\n" +
-    "  if not head then return nil, gone end\n" +
-    "  local len = be32(head)\n" +
-    "  if len > MAX_FRAME then return nil, 'reply frame exceeds 4 MiB' end\n" +
-    "  local body, cut = exactly(self.handle, len)\n" +
-    "  if not body then return nil, cut end\n" +
-    "  local ok_dec, reply = pcall(decode, body)\n" +
-    "  if not ok_dec or type(reply) ~= 'table' then return nil, tostring(reply) end\n" +
-    "  if not reply.ok then return nil, reply.error or 'term refused the call' end\n" +
-    "  local vals = reply.result or {}\n" +
-    "  return table.unpack(vals, 1, reply.n or #vals)\n" +
+    "  while true do\n" +
+    "    local reply, err = read_msg(self.handle)\n" +
+    "    if not reply then return nil, err end\n" +
+    "    if reply.event ~= nil then\n" +
+    "      self.queued[#self.queued + 1] = reply\n" +
+    "    else\n" +
+    "      if not reply.ok then return nil, reply.error or 'term refused the call' end\n" +
+    "      local vals = reply.result or {}\n" +
+    "      return table.unpack(vals, 1, reply.n or #vals)\n" +
+    "    end\n" +
+    "  end\n" +
+    "end\n" +
+    "\n" +
+    "function Session:fire(name, ...)\n" +
+    "  if not self.handle then return nil, 'this connection is closed' end\n" +
+    "  local request = encode({ call = name, args = { ... }, no_response = true })\n" +
+    "  local sent, why = self.handle:send(frame(request))\n" +
+    "  if not sent then return nil, why end\n" +
+    "  return true\n" +
+    "end\n" +
+    "\n" +
+    "function Session:batch(calls)\n" +
+    "  return self:call('batch', calls)\n" +
+    "end\n" +
+    "\n" +
+    "function Session:subscribe(events, fn)\n" +
+    "  if type(events) == 'function' then fn = events; events = { 'all' } end\n" +
+    "  if type(events) == 'string' then events = { events } end\n" +
+    "  self.on_event = fn\n" +
+    "  return self:call('subscribe', events or { 'all' })\n" +
+    "end\n" +
+    "\n" +
+    "function Session:unsubscribe()\n" +
+    "  self.on_event = nil\n" +
+    "  return self:call('unsubscribe')\n" +
+    "end\n" +
+    "\n" +
+    "function Session:poll(timeout_ms)\n" +
+    "  local count = 0\n" +
+    "  local q = self.queued\n" +
+    "  if #q > 0 then\n" +
+    "    self.queued = {}\n" +
+    "    for _, ev in ipairs(q) do\n" +
+    "      count = count + 1\n" +
+    "      if self.on_event then self.on_event(ev.event, ev.args and ev.args[1], ev.ts_ms) end\n" +
+    "    end\n" +
+    "  end\n" +
+    "  if not self.handle then return count end\n" +
+    "  local msg = read_msg(self.handle, timeout_ms or 1)\n" +
+    "  if msg and msg.event ~= nil then\n" +
+    "    count = count + 1\n" +
+    "    if self.on_event then self.on_event(msg.event, msg.args and msg.args[1], msg.ts_ms) end\n" +
+    "  end\n" +
+    "  return count\n" +
     "end\n" +
     "\n" +
     "function Session:close()\n" +
@@ -225,9 +280,15 @@ fun[exp] term_client_stub_lua(): str = {
     "end\n" +
     "\n" +
     "local SURFACE = {\n" +
-    "  'verbs', 'client', 'version', 'session', 'info', 'colors', 'layout',\n" +
-    "  'title', 'text', 'user_var', 'notify', 'state', 'reload', 'keys', 'layer',\n" +
-    "  'send_text', 'send_key', 'action',\n" +
+    "  'verbs', 'client', 'version', 'ping', 'session', 'info', 'metrics',\n" +
+    "  'text', 'cells', 'last_output', 'colors', 'config', 'layout',\n" +
+    "  'title', 'font_size', 'opacity', 'theme', 'ui_theme', 'padding', 'padding_flex',\n" +
+    "  'user_var', 'notify', 'pill', 'popover', 'menu', 'osc',\n" +
+    "  'layers', 'overlay', 'replay', 'inspector', 'palette',\n" +
+    "  'shader', 'screenshot', 'clipboard', 'scroll',\n" +
+    "  'focus_window', 'fullscreen', 'maximize', 'minimize',\n" +
+    "  'state', 'reload', 'keys', 'layer',\n" +
+    "  'send_text', 'send_key', 'inject_vt', 'signal_child', 'clear', 'reset', 'action', 'close_window',\n" +
     "}\n" +
     "\n" +
     "local function attach(session)\n" +
@@ -300,7 +361,7 @@ fun[exp] term_client_stub_lua(): str = {
     "    else\n" +
     "      local handle, why = transport.connect(candidate.path, timeout)\n" +
     "      if handle then\n" +
-    "        return attach(setmetatable({ handle = handle, path = candidate.path }, Session))\n" +
+    "        return attach(setmetatable({ handle = handle, path = candidate.path, queued = {} }, Session))\n" +
     "      end\n" +
     "      last = why\n" +
     "    end\n" +

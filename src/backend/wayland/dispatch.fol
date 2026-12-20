@@ -79,9 +79,6 @@ typ InputState: rec = {
     pointer_hidden_typing: bol,
     last_typing_ms: int,
     last_mouse_ms: int,
-    tab_bar_rows: int,
-    pending_tab_op: int,
-    pending_tab_arg: int,
     wheel_accum_120: int,
     wheel_accum_px: int,
     wheel_accum_h_px: int,
@@ -153,9 +150,6 @@ fun new_input_state(focused: bol): InputState = {
         pointer_hidden_typing = false,
         last_typing_ms = 0,
         last_mouse_ms = 0,
-        tab_bar_rows = 0,
-        pending_tab_op = 0,
-        pending_tab_arg = 0,
         wheel_accum_120 = 0,
         wheel_accum_px = 0,
         wheel_accum_h_px = 0,
@@ -323,12 +317,11 @@ pro (WaylandCtx[mut, bor])complete_pending_screenshot(rgba[bor]: vec[u8], dw: in
     var[mut] cy: int = 0;
     var[mut] rw: int = dw;
     var[mut] rh: int = dh;
-    var row_off: int = self.st.tab_bar_rows;
     var pr: app::PadRect = app::compute_padding_ex(
-        dw, dh, pcfg.padding, cw, ch, self.screen.cols, self.screen.rows + row_off,
+        dw, dh, pcfg.padding, cw, ch, self.screen.cols, self.screen.rows,
         pcfg.window_padding_balance, pcfg.vis,
     );
-    var top_y: int = pr.top + (row_off * ch);
+    var top_y: int = pr.top;
     if (mode == 1 and self.screen.sel_active) {
         var r0: int = .max(0, .min(self.screen.rows - 1, .min(self.screen.sel_start_row, self.screen.sel_end_row)));
         var r1: int = .max(0, .min(self.screen.rows - 1, .max(self.screen.sel_start_row, self.screen.sel_end_row)));
@@ -395,8 +388,6 @@ pro (InputState[mut, bor])set_last_typing_ms(ms: int): non = {
     return;
 };
 pro (InputState[mut, bor])set_last_mouse_ms(ms: int): non = { self.last_mouse_ms = ms; return; };
-pro (InputState[mut, bor])set_tab_bar_rows(r: int): non = { self.tab_bar_rows = r; return; };
-pro (InputState[mut, bor])set_tab_op(op: int, arg: int): non = { self.pending_tab_op = op; self.pending_tab_arg = arg; return; };
 pro (InputState[mut, bor])set_wheel_accum_120(v: int): non = { self.wheel_accum_120 = v; return; };
 pro (InputState[mut, bor])set_wheel_accum_px(v: int): non = { self.wheel_accum_px = v; return; };
 pro (InputState[mut, bor])set_wheel_accum_h_px(v: int): non = { self.wheel_accum_h_px = v; return; };
@@ -468,32 +459,25 @@ typ WaylandCtx: rec = {
     st: InputState,
     kb_table: input::KeybindTable,
     mm_table: input::MouseMapTable,
-    tabs: TabManager,
-    ipc_srv: IpcServer,
-    si_srv: SingleInstanceServer,
     watchers: WatcherRunner,
 };
 
 pro (WaylandCtx[bor])build_info_overlay(cfg: app::Config, rpc_sock: str): lui::InfoOverlay = {
-    var self_pid: int = ipc::self_pid();
-    var win_id: int = self.tabs.active_id();
-    var tab_num: int = self.tabs.active_idx + 1;
-    var tab_cnt: int = self.tabs.count();
-    var[mut] shell_pid: int = 0;
-    if (self.tabs.active_idx >= 0 and self.tabs.active_idx < .len(self.tabs.metas)) {
-        shell_pid = self.tabs.metas[self.tabs.active_idx].child_pid;
-    } else {};
+    var self_pid: int = app::self_pid();
+    var win_id: int = 1;
+    var tab_num: int = 1;
+    var tab_cnt: int = 1;
+    var shell_pid: int = 0;
     var[mut] title_s: str = self.st.raw_title;
     if (.len(title_s) == 0) { title_s = self.screen.title; } else {};
     if (.len(title_s) == 0) { title_s = cfg.title; } else {};
     if (.len(title_s) == 0) { title_s = app::DEFAULT_TITLE; } else {};
     var[mut] cls_s: str = cfg.app_class;
     if (.len(cls_s) == 0) { cls_s = "term"; } else {};
-    var[mut] cwd_s: str = ipc::normalize_match_cwd(self.screen.cwd);
+    var[mut] cwd_s: str = app::normalize_cwd(self.screen.cwd);
     if (.len(cwd_s) == 0) { cwd_s = "(unknown)"; } else {};
-    var ipc_addr: str = self.ipc_srv.listen_addr;
-    var[mut] ipc_disp: str = ipc_addr;
-    if (.len(ipc_disp) == 0) { ipc_disp = "(disabled)"; } else {};
+    var ipc_addr: str = "";
+    var ipc_disp: str = "(disabled)";
     var[mut] rpc_disp: str = rpc_sock;
     if (.len(rpc_disp) == 0) { rpc_disp = "(disabled)"; } else {};
     var[mut] best_sock: str = ipc_addr;
@@ -630,13 +614,12 @@ pro (WaylandCtx[mut, bor])sync_ime(master: int, cfg: app::Config): non = {
     if (self.client.text_input_id == 0 or not self.client.ime_entered) { return; } else {};
     var cw: int = self.client.width;
     var ch: int = self.client.height;
-    var row_off: int = self.st.tab_bar_rows;
     var pr_ime: app::PadRect = app::compute_padding_ex(
         cw, ch, cfg.padding, cfg.cell_w, cfg.cell_h,
-        self.screen.cols, self.screen.rows + row_off, cfg.window_padding_balance, cfg.vis,
+        self.screen.cols, self.screen.rows, cfg.window_padding_balance, cfg.vis,
     );
     var cx_px: int = app::cell_x(self.screen.cur_col, pr_ime.left, cfg.cell_w);
-    var cy_px: int = app::cell_y(self.screen.cur_row + row_off, pr_ime.top, cfg.cell_h);
+    var cy_px: int = app::cell_y(self.screen.cur_row, pr_ime.top, cfg.cell_h);
     var es: int = self.client.effective_scale_120();
     var lx: int = wayland::unscale_px(cx_px, es);
     var ly: int = wayland::unscale_px(cy_px, es);
@@ -710,36 +693,11 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                             insp_used = self.handle_inspector_key(a, b, iu32);
                         } else {};
                         if (not insp_used) {
-                            if (self.screen.hints.active) {
-                                var hu32: int = xkb.key_utf32(a, b);
-                                self.handle_hints_key(master, cfg, a, hu32);
+                            if (self.screen.lifecycle.replay.active) {
+                                var rpu32: int = xkb.key_utf32(a, b);
+                                self.handle_replay_key(a, b, rpu32, cfg);
                             } else {
-                                if (allow_zoom_search and self.screen.search_active) {
-                                    var su32: int = xkb.key_utf32(a, b);
-                                    self.screen.search_handle_key(a, b, su32);
-                                    self.st.set_full_upload(true);
-                                    self.client.mark_dirty();
-                                } else if (self.screen.lifecycle.replay.active) {
-                                    var rpu32: int = xkb.key_utf32(a, b);
-                                    self.handle_replay_key(a, b, rpu32, cfg);
-                                } else if (self.screen.vi.active) {
-                                    var vu32: int = xkb.key_utf32(a, b);
-                                    var vres: int = self.screen.vi_handle_key(a, b, vu32);
-                                    if (vres == grid::VI_RES_YANK) {
-                                        var ytxt: str = self.screen.vi_yank_text(cfg.clipboard_trim_trailing_spaces);
-                                        if (.len(ytxt) > 0) {
-                                            self.client.set_clipboard(ytxt);
-                                            self.client.set_primary(ytxt);
-                                        } else {};
-                                        self.screen.vi_exit();
-                                    } else if (vres == grid::VI_RES_SEARCH and allow_zoom_search) {
-                                        self.screen.vi_exit();
-                                        self.screen.open_search();
-                                    } else {};
-                                    self.st.set_full_upload(true);
-                                    self.client.mark_dirty();
-                                } else {
-                                    var unsh: int = xkb.key_level(a, 0);
+                                var unsh: int = xkb.key_level(a, 0);
                                     var now_ms: int = std::time::now_ms();
                                     var[mut] key_ev: int = a;
                                     var[mut] key_mods: int = lua_live.gestures.effective_mods(b);
@@ -853,7 +811,6 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                                             } else {};
                                         } else {};
                                     } else {};
-                                };
                             };
                         } else {};
                     };
@@ -897,7 +854,7 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                 } else {};
                 if (grstep.consumed) { rel_cons = true; } else {};
                 lua_live.arm_next_timer(rel_now);
-                if (not rel_cons and self.screen.kitty_kbd_flags > 0 and not lua_live.ui_st.info.active and not self.screen.search_active and not self.screen.hints.active and not self.screen.palette.active and not self.screen.osc_menu_active() and self.screen.banner_kind == app::BANNER_NONE) {
+                if (not rel_cons and self.screen.kitty_kbd_flags > 0 and not lua_live.ui_st.info.active and not self.screen.palette.active and not self.screen.osc_menu_active() and self.screen.banner_kind == app::BANNER_NONE) {
                     var rel: vec[int] = encode_xkb_key(xkb, [bor]self.screen, a, b, input::KEY_EV_RELEASE);
                     if (.len(rel) > 0) { write_all_pty(master, [bor]rel); } else {};
                 } else {};
@@ -927,14 +884,13 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                             if (cfg.instance.menu_enabled and self.screen.osc_menu_active() and b == 0) {
                                 var[mut] wd: int = 1;
                                 if (a < 0) { wd = 0 - 1; } else {};
-                                var mw_off: int = self.st.tab_bar_rows;
                                 var mw_pr: app::PadRect = app::compute_padding_ex(
                                     self.client.width, self.client.height, cfg.padding, cfg.cell_w, cfg.cell_h,
-                                    self.screen.cols, self.screen.rows + mw_off, cfg.window_padding_balance, cfg.vis,
+                                    self.screen.cols, self.screen.rows, cfg.window_padding_balance, cfg.vis,
                                 );
                                 var _mw: bol = self.screen.osc_menu_handle_wheel_at(
                                     self.client.pointer_x, self.client.pointer_y, wd,
-                                    self.client.width, self.client.height, mw_pr.left, mw_pr.top + (mw_off * cfg.cell_h),
+                                    self.client.width, self.client.height, mw_pr.left, mw_pr.top,
                                     cfg.cell_w, cfg.cell_h, cfg.instance.menu_max_width, cfg.instance.menu_max_rows,
                                 );
                                 self.flush_screen_io(master);
@@ -946,7 +902,7 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                                 if (a < 0) { pwd = 0 - 1; } else {};
                                 if (self.screen.osc_popover_handle_wheel(
                                     self.client.pointer_x, self.client.pointer_y, pwd,
-                                    self.client.width, self.client.height, cfg.padding, cfg.padding + (self.st.tab_bar_rows * cfg.cell_h),
+                                    self.client.width, self.client.height, cfg.padding, cfg.padding,
                                     cfg.cell_w, cfg.cell_h,
                                 )) {
                                     wh_cons = true;
@@ -967,10 +923,9 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                                 self.st.set_last_mouse_ms(std::time::now_ms());
                                 self.st.set_pointer_hidden_typing(false);
                                 self.sync_pointer_shape(cfg);
-                                var w_off: int = self.st.tab_bar_rows;
                                 var pr: app::PadRect = app::compute_padding_ex(
                                     self.client.width, self.client.height, cfg.padding, cfg.cell_w, cfg.cell_h,
-                                    self.screen.cols, self.screen.rows + w_off, cfg.window_padding_balance, cfg.vis,
+                                    self.screen.cols, self.screen.rows, cfg.window_padding_balance, cfg.vis,
                                 );
                                 var px: int = self.client.pointer_x;
                                 var py: int = self.client.pointer_y;
@@ -1015,7 +970,7 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                                             var[mut] sdir: int = 1;
                                             if (acc_px < 0) { sdir = 0 - 1; acc_px = acc_px + step_px; } else { acc_px = acc_px - step_px; };
                                             if (is_tui_scroll) {
-                                                var _sd_t: int = handle_wheel(master, [bor]self.screen, cfg, pr.left, pr.top + (w_off * cfg.cell_h), px, py, sdir, b, mods);
+                                                var _sd_t: int = handle_wheel(master, [bor]self.screen, cfg, pr.left, pr.top, px, py, sdir, b, mods);
                                             } else {
                                                 var prev_vo: int = self.screen.view_offset;
                                                 var[mut] line_d: int = 0 - sdir;
@@ -1037,7 +992,7 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                                     loop (acc_h >= step_h or acc_h <= 0 - step_h) {
                                         var[mut] hdir: int = 1;
                                         if (acc_h < 0) { hdir = 0 - 1; acc_h = acc_h + step_h; } else { acc_h = acc_h - step_h; };
-                                        var _sd_h: int = handle_wheel(master, [bor]self.screen, cfg, pr.left, pr.top + (w_off * cfg.cell_h), px, py, hdir, b, mods);
+                                        var _sd_h: int = handle_wheel(master, [bor]self.screen, cfg, pr.left, pr.top, px, py, hdir, b, mods);
                                     };
                                     self.st.set_wheel_accum_h_px(acc_h);
                                 };
@@ -1048,14 +1003,13 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                                 if (cfg.instance.menu_enabled and self.screen.osc_menu_active() and b == 0 and a != 0) {
                                     var[mut] wd120: int = 1;
                                     if (a < 0) { wd120 = 0 - 1; } else {};
-                                    var mw2_off: int = self.st.tab_bar_rows;
                                     var mw2_pr: app::PadRect = app::compute_padding_ex(
                                         self.client.width, self.client.height, cfg.padding, cfg.cell_w, cfg.cell_h,
-                                        self.screen.cols, self.screen.rows + mw2_off, cfg.window_padding_balance, cfg.vis,
+                                        self.screen.cols, self.screen.rows, cfg.window_padding_balance, cfg.vis,
                                     );
                                     var _mw2: bol = self.screen.osc_menu_handle_wheel_at(
                                         self.client.pointer_x, self.client.pointer_y, wd120,
-                                        self.client.width, self.client.height, mw2_pr.left, mw2_pr.top + (mw2_off * cfg.cell_h),
+                                        self.client.width, self.client.height, mw2_pr.left, mw2_pr.top,
                                         cfg.cell_w, cfg.cell_h, cfg.instance.menu_max_width, cfg.instance.menu_max_rows,
                                     );
                                     self.flush_screen_io(master);
@@ -1078,10 +1032,9 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                                     self.sync_pointer_shape(cfg);
                                     var next_acc: int = self.st.wheel_accum_120 + a;
                                     var[mut] rem: int = next_acc;
-                                    var w_off120: int = self.st.tab_bar_rows;
                                     var pr120: app::PadRect = app::compute_padding_ex(
                                         self.client.width, self.client.height, cfg.padding, cfg.cell_w, cfg.cell_h,
-                                        self.screen.cols, self.screen.rows + w_off120, cfg.window_padding_balance, cfg.vis,
+                                        self.screen.cols, self.screen.rows, cfg.window_padding_balance, cfg.vis,
                                     );
                                     var px120: int = self.client.pointer_x;
                                     var py120: int = self.client.pointer_y;
@@ -1092,7 +1045,7 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                                         loop (rem >= 120 or rem <= 0 - 120) {
                                             var[mut] step_d: int = 120;
                                             if (rem < 0) { step_d = 0 - 120; rem = rem + 120; } else { rem = rem - 120; };
-                                            var sd120: int = handle_wheel(master, [bor]self.screen, cfg, pr120.left, pr120.top + (w_off120 * cfg.cell_h), px120, py120, step_d, b, mods120);
+                                            var sd120: int = handle_wheel(master, [bor]self.screen, cfg, pr120.left, pr120.top, px120, py120, step_d, b, mods120);
                                             if (sd120 != 0) {
                                                 self.screen.scroll_view(sd120);
                                                 self.st.set_full_upload(true);
@@ -1214,12 +1167,11 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                                         var[mut] ts: TouchState = self.st.touch;
                                         var c_ch: int = .max(1, cfg.cell_h);
                                         var c_cw: int = .max(1, cfg.cell_w);
-                                        var row_off_t: int = self.st.tab_bar_rows;
                                         var pr_t: app::PadRect = app::compute_padding_ex(
                                             self.client.width, self.client.height, cfg.padding, c_cw, c_ch,
-                                            self.screen.cols, self.screen.rows + row_off_t, cfg.window_padding_balance, cfg.vis,
+                                            self.screen.cols, self.screen.rows, cfg.window_padding_balance, cfg.vis,
                                         );
-                                        var top_yt: int = pr_t.top + (row_off_t * c_ch);
+                                        var top_yt: int = pr_t.top;
                                         if (kind == wayland::EV_TOUCH_DOWN) {
                                             if (not ts.active0) {
                                                 ts.active0 = true; ts.id0 = a; ts.x0 = b; ts.y0 = ev_c;
@@ -1356,7 +1308,7 @@ pro (WaylandCtx[mut, bor])dispatch_events(
 };
 
 pro (WaylandCtx[mut, bor])handle_repeat_tick(xkb[mut, bor]: xkb_mod::XkbMap, master: int, lua_live[bor]: lrt::LuaLiveEngine): non = {
-    if (self.st.repeat_key <= 0 or lua_live.ui_st.info.active or self.screen.search_active or self.screen.hints.active or self.screen.palette.active or self.screen.osc_menu_active() or self.screen.banner_kind != app::BANNER_NONE) { return; } else {};
+    if (self.st.repeat_key <= 0 or lua_live.ui_st.info.active or self.screen.palette.active or self.screen.osc_menu_active() or self.screen.banner_kind != app::BANNER_NONE) { return; } else {};
     var[mut] rk: int = self.st.repeat_key;
     var[mut] rm: int = self.st.repeat_mods;
     if (self.watchers.lua_rt.active and lapi::has_extra_hooks([bor]self.watchers.lua_rt.vm, "key")) {

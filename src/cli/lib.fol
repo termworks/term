@@ -1,4 +1,4 @@
-// Built-in '+' utility subcommands: show-config, validate-config, list-themes, install-terminfo, ssh.
+// Built-in '+' utility subcommands: show-config, validate-config, list-themes, install-terminfo.
 use std: pkg = {"std"};
 use pfont: loc = {"../platform/font"};
 use app: loc = {"../core/app"};
@@ -8,7 +8,6 @@ use kitty: loc = {"../core/screen/kitty"};
 use media: loc = {"../core/media"};
 use grid: loc = {"../core/screen"};
 use render: loc = {"../render"};
-use ipc: loc = {"../core/ipc"};
 use lrpc: loc = {"../core/lua/rpc"};
 
 fun cli_bytes_to_str(buf[bor]: vec[int], count: int): str = {
@@ -209,135 +208,6 @@ pro cmd_install_terminfo(): int = {
     return rc;
 };
 
-fun ssh_flag_takes_value(flag: str): bol = {
-    return flag == "-B" or flag == "-b" or flag == "-c" or flag == "-D" or flag == "-E"
-    or flag == "-e" or flag == "-F" or flag == "-I" or flag == "-i" or flag == "-J"
-    or flag == "-L" or flag == "-l" or flag == "-m" or flag == "-O" or flag == "-o"
-    or flag == "-p" or flag == "-Q" or flag == "-R" or flag == "-S" or flag == "-W"
-    or flag == "-w";
-};
-
-fun[exp] parse_ssh_target(args[bor]: vec[str]): str = {
-    var n: int = .len(args);
-    var[mut] i: int = 0;
-    loop (i < n) {
-        var a: str = args[i];
-        if (a == "--") {
-            if (i + 1 < n) { return args[i + 1]; } else { return ""; };
-        } else {};
-        if (std::strn::starts_with(a, "-")) {
-            if (ssh_flag_takes_value(a)) {
-                i = i + 2;
-            } else {
-                i = i + 1;
-            };
-        } else {
-            return a;
-        };
-    };
-    return "";
-};
-
-fun ssh_pre_target_flags(args[bor]: vec[str]): vec[str] = {
-    var n: int = .len(args);
-    var[mut] out: vec[str] = {};
-    var[mut] i: int = 0;
-    loop (i < n) {
-        var a: str = args[i];
-        if (a == "--") { break; } else {};
-        if (std::strn::starts_with(a, "-")) {
-            out.push(a);
-            if (ssh_flag_takes_value(a) and i + 1 < n) {
-                out.push(args[i + 1]);
-                i = i + 2;
-            } else {
-                i = i + 1;
-            };
-        } else {
-            break;
-        };
-    };
-    return out;
-};
-
-fun shell_single_quote(s: str): str = {
-    var bs: vec[u8] = .str_bytes(s);
-    var n: int = .len(bs);
-    var[mut] out: str = "'";
-    var[mut] i: int = 0;
-    loop (i < n) {
-        var b: int = .widen(bs[i]);
-        if (b == 39) {
-            out = out + "'\\''";
-        } else {
-            out = out + std::strn::from_byte(b);
-        };
-        i = i + 1;
-    };
-    return out + "'";
-};
-
-pro cmd_ssh(args[bor]: vec[str]): int = {
-    var[mut] fallback_only: bol = false;
-    var[mut] pass_args: vec[str] = {};
-    var n: int = .len(args);
-    var[mut] i: int = 0;
-    loop (i < n) {
-        var a: str = args[i];
-        if (i == 0 and (a == "--help" or a == "-h")) {
-            std::io::echo_str("Usage: term +ssh [--fallback] [ssh-options...] [user@]host [command...]");
-            std::io::echo_str("  Auto-provisions xterm-term terminfo on the remote host if missing,");
-            std::io::echo_str("  then connects with TERM=xterm-term and COLORTERM=truecolor.");
-            std::io::echo_str("  --fallback   Skip terminfo provisioning and use TERM=xterm-256color.");
-            return 0;
-        } else {};
-        if (a == "--fallback" or a == "--no-terminfo") {
-            fallback_only = true;
-        } else {
-            pass_args.push(a);
-        };
-        i = i + 1;
-    };
-
-    var[mut] term_env: str = "TERM=xterm-256color";
-    var target: str = parse_ssh_target([bor]pass_args);
-    var ti_src: str = find_terminfo_src();
-    var no_boot: str = std::os::env("TERM_SSH_NO_BOOTSTRAP");
-    if (not fallback_only and .len(no_boot) == 0 and .len(target) > 0 and .len(ti_src) > 0) {
-        var flags: vec[str] = ssh_pre_target_flags([bor]pass_args);
-        var[mut] boot_cmd: str = "ssh -o BatchMode=yes -o ConnectTimeout=5";
-        var[mut] fi: int = 0;
-        loop (fi < .len(flags)) {
-            boot_cmd = boot_cmd + " " + shell_single_quote(flags[fi]);
-            fi = fi + 1;
-        };
-        boot_cmd = boot_cmd + " " + shell_single_quote(target)
-            + " 'infocmp xterm-term >/dev/null 2>&1 || (command -v tic >/dev/null 2>&1 && tic -x - >/dev/null 2>&1)'"
-            + " < " + shell_single_quote(ti_src);
-        var bpid: int = std::os::spawn("sh", { "-c", boot_cmd });
-        if (bpid >= 0) {
-            var brc: int = std::os::await_child(bpid);
-            if (brc == 0) {
-                term_env = "TERM=xterm-term";
-            } else {};
-        } else {};
-    } else {};
-
-    var[mut] argv: vec[str] = { term_env, "COLORTERM=truecolor", "ssh", "-o", "SendEnv=COLORTERM" };
-    var pn: int = .len(pass_args);
-    var[mut] pi: int = 0;
-    loop (pi < pn) {
-        argv.push(pass_args[pi]);
-        pi = pi + 1;
-    };
-    var pid: int = std::os::spawn("env", argv);
-    if (pid < 0) {
-        std::io::write_err("term +ssh: failed to spawn ssh\n");
-        return 1;
-    } else {};
-    return std::os::await_child(pid);
-};
-
 pro[exp] run_subcommand(sub: str, args[bor]: vec[str]): int = {
     if (sub == "+show-config") { return cmd_show_config(args); } else {};
     if (sub == "+validate-config") { return cmd_validate_config(args); } else {};
@@ -347,18 +217,16 @@ pro[exp] run_subcommand(sub: str, args[bor]: vec[str]): int = {
     if (sub == "+icat") { return cmd_icat(args); } else {};
     if (sub == "+show-face") { return cmd_show_face(args); } else {};
     if (sub == "+install-terminfo") { return cmd_install_terminfo(); } else {};
-    if (sub == "+ssh") { return cmd_ssh(args); } else {};
     if (sub == "+unicode-input") { return cmd_unicode_input(args); } else {};
     if (sub == "+menu") { return cmd_menu(args); } else {};
     if (sub == "+notify") { return cmd_notify(args); } else {};
     if (sub == "+popover") { return cmd_popover(args); } else {};
     if (sub == "+pill") { return cmd_pill(args); } else {};
     if (sub == "+screenshot") { return cmd_screenshot(args); } else {};
-    if (sub == "+attach-pty") { return cmd_attach_pty(args); } else {};
     if (sub == "@") { return cmd_remote(args); } else {};
     if (sub == "api") { return cmd_live_api(args); } else {};
     if (sub == "lua-api") { return cmd_lua_api(args); } else {};
     std::io::write_err("unknown subcommand: " + sub + "\n");
-    std::io::write_err("available: @ api lua-api +show-config +validate-config +list-themes +list-fonts +show-key +icat +show-face +unicode-input +menu +notify +popover +pill +screenshot +attach-pty +install-terminfo +ssh\n");
+    std::io::write_err("available: @ api lua-api +show-config +validate-config +list-themes +list-fonts +show-key +icat +show-face +unicode-input +menu +notify +popover +pill +screenshot +install-terminfo\n");
     return 2;
 };
