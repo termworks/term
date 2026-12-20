@@ -1,10 +1,20 @@
 # Changelog
 
+## [0.10.6] - 2026-12-20
+
+### <!-- 0 -->⛰️  Features
+
+- Add osc 44700 gesture protocol
+
 ## [0.10.5] - 2026-12-20
 
 ### <!-- 0 -->⛰️  Features
 
 - Support osc 66 and fix float glass
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.10.5
 
 ## [0.10.4] - 2026-12-20
 
