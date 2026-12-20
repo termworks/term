@@ -1,10 +1,20 @@
 # Changelog
 
+## [0.10.4] - 2026-12-20
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Keep prompt_right role transparent
+
 ## [0.10.3] - 2026-12-20
 
 ### <!-- 0 -->⛰️  Features
 
 - Support explicit overrides & parents
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.10.3
 
 ## [0.10.2] - 2026-12-20
 
