@@ -3,6 +3,8 @@
 con MAX_SIZED_SPANS: int = 256;
 
 typ[exp] SizedTextSpan: rec = {
+    layer: int,
+    pin: bol,
     abs_row: int,
     col: int,
     span_cols: int,
@@ -44,7 +46,7 @@ fun spans_overlap(a: SizedTextSpan, r0: int, r1: int, c0: int, c1: int): bol = {
     return true;
 };
 
-pro (Screen[mut, bor])sized_prune_box(r0: int, r1: int, c0: int, c1: int): non = {
+pro (Screen[mut, bor])sized_prune_box_layer(layer: int, r0: int, r1: int, c0: int, c1: int): non = {
     var[mut] list: vec[SizedTextSpan] = self.sized_main;
     if (self.in_alt) { list = self.sized_alt; } else {};
     var n: int = .len(list);
@@ -52,12 +54,180 @@ pro (Screen[mut, bor])sized_prune_box(r0: int, r1: int, c0: int, c1: int): non =
     var[mut] next: vec[SizedTextSpan] = {};
     var[mut] i: int = 0;
     loop (i < n) {
-        if (not spans_overlap(list[i], r0, r1, c0, c1)) {
+        if (list[i].layer != layer or not spans_overlap(list[i], r0, r1, c0, c1)) {
             next.push(list[i]);
         } else {};
         i = i + 1;
     };
     if (self.in_alt) { self.sized_alt = next; } else { self.sized_main = next; };
+    return;
+};
+
+pro (Screen[mut, bor])sized_prune_box(r0: int, r1: int, c0: int, c1: int): non = {
+    self.sized_prune_box_layer(0, r0, r1, c0, c1);
+    return;
+};
+
+pro (Screen[mut, bor])push_sized_span(span: SizedTextSpan): non = {
+    if (self.in_alt) {
+        if (.len(self.sized_alt) >= MAX_SIZED_SPANS) {
+            var old_a: vec[SizedTextSpan] = self.sized_alt;
+            var[mut] tr: vec[SizedTextSpan] = {};
+            var[mut] i: int = 1;
+            loop (i < .len(old_a)) { tr.push(old_a[i]); i = i + 1; };
+            self.sized_alt = tr;
+        } else {};
+        self.sized_alt.push(span);
+    } else {
+        if (.len(self.sized_main) >= MAX_SIZED_SPANS) {
+            var old_m: vec[SizedTextSpan] = self.sized_main;
+            var[mut] tr: vec[SizedTextSpan] = {};
+            var[mut] i: int = 1;
+            loop (i < .len(old_m)) { tr.push(old_m[i]); i = i + 1; };
+            self.sized_main = tr;
+        } else {};
+        self.sized_main.push(span);
+    };
+    return;
+};
+
+pro (Screen[mut, bor])apply_osc66_layer_one(
+    layer: int,
+    scale: int,
+    frac_n: int,
+    frac_d: int,
+    valign: int,
+    halign: int,
+    span_cols_in: int,
+    span_rows_in: int,
+    text: str,
+    cps[bor]: vec[int],
+): non = {
+    var[mut] lm: int = self.eff_left();
+    var[mut] rm: int = self.eff_right();
+    var[mut] max_row: int = self.rows - 1;
+    var use_local: bol = self.layer_is_local_region(layer);
+    if (use_local) {
+        var bnd: vec[int] = self.layer_local_bounds(layer);
+        lm = 0;
+        rm = .max(0, bnd[2] - 1);
+        max_row = .max(0, bnd[3] - 1);
+    } else {};
+    var line_w: int = .max(1, rm - lm + 1);
+    if (self.wrap_next) {
+        if (self.auto_wrap) {
+            self.cur_col = lm;
+            if (self.cur_row < max_row) {
+                self.cur_row = self.cur_row + 1;
+            } else if (use_local) {
+                self.layer_op_scroll(layer, 0, 0, rm + 1, max_row + 1, 0, 0 - 1);
+            } else {};
+            self.wrap_next = false;
+        } else {
+            self.cur_col = rm;
+            self.wrap_next = false;
+        };
+    } else {};
+
+    var[mut] span_cols: int = span_cols_in;
+    if (span_cols > line_w) { span_cols = line_w; } else {};
+    if (self.cur_col + span_cols > rm + 1 and self.auto_wrap and self.cur_col > lm) {
+        self.cur_col = lm;
+        if (self.cur_row < max_row) {
+            self.cur_row = self.cur_row + 1;
+        } else if (use_local) {
+            self.layer_op_scroll(layer, 0, 0, rm + 1, max_row + 1, 0, 0 - 1);
+        } else {};
+    } else {};
+
+    var start_col: int = self.cur_col;
+    var start_row: int = self.cur_row;
+    var max_c_bound: int = rm + 1;
+    if (start_col + span_cols > max_c_bound) {
+        span_cols = .max(1, max_c_bound - start_col);
+    } else {};
+    var[mut] span_rows: int = span_rows_in;
+    if (start_row + span_rows > max_row + 1) {
+        span_rows = .max(1, (max_row + 1) - start_row);
+    } else {};
+
+    var srow0: int = self.layer_storage_row(layer, start_row);
+    var m_pin: bol = self.layer_is_pinned(layer);
+    self.sized_prune_box_layer(layer, srow0, srow0 + span_rows - 1, start_col, start_col + span_cols - 1);
+
+    var[mut] cell_flags: int = .bit_or(self.cur_flags, FLAG_SIZED_TEXT);
+    if (self.cur_fg_idx >= 0 and self.cur_fg_idx <= 7) {
+        cell_flags = .bit_or(cell_flags, FLAG_FG_ANSI8 + .shl(self.cur_fg_idx, FLAG_FG_IDX_SHIFT));
+    } else {};
+    var[mut] cell_ba: int = self.active_layer_ba;
+    if (cell_ba < 0) {
+        if ((self.cur_bg_pal == COLOR_TAG_DEFAULT or self.cur_bg == self.default_bg) and .bit_and(cell_flags, FLAG_INVERSE) == 0) {
+            cell_ba = 0;
+        } else {
+            cell_ba = 100;
+        };
+    } else {};
+    var cmeta: int = self.cur_color_meta();
+    var ncps: int = .len(cps);
+    var[mut] dr: int = 0;
+    loop (dr < span_rows) {
+        var sr: int = self.layer_storage_row(layer, start_row + dr);
+        var[mut] dc: int = 0;
+        loop (dc < span_cols) {
+            var[mut] cp: int = 32;
+            if (dr == 0 and dc < ncps) { cp = cps[dc]; } else {};
+            self.layer_put_entry({
+                layer = layer,
+                row = sr,
+                col = start_col + dc,
+                cp = cp,
+                cluster_id = 0,
+                fg = self.cur_fg,
+                fg_tag = self.cur_fg_pal,
+                fg_ns = self.ns_pal.cur_ns,
+                bg = self.cur_bg,
+                bg_tag = self.cur_bg_pal,
+                bg_ns = self.ns_pal.cur_ns,
+                fg_alpha = self.active_layer_fa,
+                bg_alpha = cell_ba,
+                flags = cell_flags,
+                ul_color = self.cur_ul_color,
+                link_id = self.cur_link_id,
+                ox = self.active_layer_ox,
+                oy = self.active_layer_oy,
+            });
+            dc = dc + 1;
+        };
+        dr = dr + 1;
+    };
+
+    self.push_sized_span({
+        layer = layer,
+        pin = m_pin,
+        abs_row = srow0,
+        col = start_col,
+        span_cols = span_cols,
+        span_rows = span_rows,
+        scale = scale,
+        frac_n = frac_n,
+        frac_d = frac_d,
+        valign = valign,
+        halign = halign,
+        fg = self.cur_fg,
+        bg = self.cur_bg,
+        flags = cell_flags,
+        color_meta = cmeta,
+        text = text,
+    });
+    self.mark_layer_dirty(self.layer_is_underlay(layer));
+
+    if (start_col + span_cols > rm) {
+        self.cur_col = rm;
+        self.wrap_next = self.auto_wrap;
+    } else {
+        self.cur_col = start_col + span_cols;
+        self.wrap_next = false;
+    };
     return;
 };
 
@@ -72,6 +242,13 @@ pro (Screen[mut, bor])apply_osc66_one(
     text: str,
     cps[bor]: vec[int],
 ): non = {
+    if (self.active_layer >= 1 and self.active_layer < MAX_LAYERS) {
+        self.apply_osc66_layer_one(
+            self.active_layer, scale, frac_n, frac_d, valign, halign,
+            span_cols_in, span_rows_in, text, cps,
+        );
+        return;
+    } else {};
     var lm: int = self.eff_left();
     var rm: int = self.eff_right();
     var line_w: int = .max(1, rm - lm + 1);
@@ -153,6 +330,8 @@ pro (Screen[mut, bor])apply_osc66_one(
     };
 
     var span: SizedTextSpan = {
+        layer = 0,
+        pin = false,
         abs_row = abs_r0,
         col = start_col,
         span_cols = span_cols,
@@ -168,25 +347,7 @@ pro (Screen[mut, bor])apply_osc66_one(
         color_meta = cmeta,
         text = text,
     };
-    if (self.in_alt) {
-        if (.len(self.sized_alt) >= MAX_SIZED_SPANS) {
-            var old_a: vec[SizedTextSpan] = self.sized_alt;
-            var[mut] tr: vec[SizedTextSpan] = {};
-            var[mut] i: int = 1;
-            loop (i < .len(old_a)) { tr.push(old_a[i]); i = i + 1; };
-            self.sized_alt = tr;
-        } else {};
-        self.sized_alt.push(span);
-    } else {
-        if (.len(self.sized_main) >= MAX_SIZED_SPANS) {
-            var old_m: vec[SizedTextSpan] = self.sized_main;
-            var[mut] tr: vec[SizedTextSpan] = {};
-            var[mut] i: int = 1;
-            loop (i < .len(old_m)) { tr.push(old_m[i]); i = i + 1; };
-            self.sized_main = tr;
-        } else {};
-        self.sized_main.push(span);
-    };
+    self.push_sized_span(span);
 
     if (start_col + span_cols > rm) {
         self.cur_col = rm;
@@ -223,8 +384,13 @@ pro (Screen[mut, bor])apply_osc66(body: str): non = {
     var cmd: osc::SizingCmd = osc::parse_osc66(body);
     if (not cmd.valid or cmd.span_cols <= 0 or cmd.span_rows <= 0) { return; } else {};
     self.clear_last_cell();
-    var lm: int = self.eff_left();
-    var rm: int = self.eff_right();
+    var[mut] lm: int = self.eff_left();
+    var[mut] rm: int = self.eff_right();
+    if (self.active_layer >= 1 and self.active_layer < MAX_LAYERS and self.layer_is_local_region(self.active_layer)) {
+        var bnd: vec[int] = self.layer_local_bounds(self.active_layer);
+        lm = 0;
+        rm = .max(0, bnd[2] - 1);
+    } else {};
     var line_w: int = .max(1, rm - lm + 1);
     var cps: vec[int] = cmd.cps;
     var ncps: int = .len(cps);
@@ -270,15 +436,19 @@ pro (Screen[mut, bor])sized_on_scroll_up(top: int, bottom: int, count: int, push
     var[mut] i: int = 0;
     loop (i < n) {
         var[mut] s: SizedTextSpan = src[i];
-        var vr0: int = s.abs_row - base_row;
-        var vr1: int = vr0 + s.span_rows - 1;
-        if (vr1 >= top and vr0 <= bottom) {
-            if (vr0 >= top and vr1 <= bottom and vr0 - count >= top) {
-                s.abs_row = s.abs_row - count;
-                next.push(s);
-            } else {};
-        } else {
+        if (s.layer != 0) {
             next.push(s);
+        } else {
+            var vr0: int = s.abs_row - base_row;
+            var vr1: int = vr0 + s.span_rows - 1;
+            if (vr1 >= top and vr0 <= bottom) {
+                if (vr0 >= top and vr1 <= bottom and vr0 - count >= top) {
+                    s.abs_row = s.abs_row - count;
+                    next.push(s);
+                } else {};
+            } else {
+                next.push(s);
+            };
         };
         i = i + 1;
     };
@@ -298,15 +468,19 @@ pro (Screen[mut, bor])sized_on_scroll_down(top: int, bottom: int, count: int): n
     var[mut] i: int = 0;
     loop (i < n) {
         var[mut] s: SizedTextSpan = src[i];
-        var vr0: int = s.abs_row - base_row;
-        var vr1: int = vr0 + s.span_rows - 1;
-        if (vr1 >= top and vr0 <= bottom) {
-            if (vr0 >= top and vr1 <= bottom and vr1 + count <= bottom) {
-                s.abs_row = s.abs_row + count;
-                next.push(s);
-            } else {};
-        } else {
+        if (s.layer != 0) {
             next.push(s);
+        } else {
+            var vr0: int = s.abs_row - base_row;
+            var vr1: int = vr0 + s.span_rows - 1;
+            if (vr1 >= top and vr0 <= bottom) {
+                if (vr0 >= top and vr1 <= bottom and vr1 + count <= bottom) {
+                    s.abs_row = s.abs_row + count;
+                    next.push(s);
+                } else {};
+            } else {
+                next.push(s);
+            };
         };
         i = i + 1;
     };
@@ -321,7 +495,7 @@ pro (Screen[mut, bor])sized_on_unscroll(new_sb_rows: int): non = {
     var[mut] next: vec[SizedTextSpan] = {};
     var[mut] i: int = 0;
     loop (i < .len(src)) {
-        if (src[i].abs_row < max_abs) { next.push(src[i]); } else {};
+        if ((src[i].layer > 0 and src[i].pin) or src[i].abs_row < max_abs) { next.push(src[i]); } else {};
         i = i + 1;
     };
     self.sized_main = next;
@@ -336,8 +510,12 @@ pro (Screen[mut, bor])sized_on_scrollback_drop(dropped: int): non = {
     var[mut] i: int = 0;
     loop (i < n) {
         var[mut] s: SizedTextSpan = src[i];
-        s.abs_row = s.abs_row - dropped;
-        if (s.abs_row + s.span_rows > 0) { next.push(s); } else {};
+        if (s.layer > 0 and s.pin) {
+            next.push(s);
+        } else {
+            s.abs_row = s.abs_row - dropped;
+            if (s.abs_row + s.span_rows > 0) { next.push(s); } else {};
+        };
         i = i + 1;
     };
     self.sized_main = next;
@@ -388,6 +566,69 @@ pro (Screen[mut, bor])sized_on_overwrite(row: int, col: int): non = {
     return;
 };
 
+pro (Screen[mut, bor])sized_on_layer_clear(layer: int): non = {
+    var[mut] src: vec[SizedTextSpan] = self.sized_main;
+    if (self.in_alt) { src = self.sized_alt; } else {};
+    var n: int = .len(src);
+    if (n == 0) { return; } else {};
+    var[mut] next: vec[SizedTextSpan] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var s: SizedTextSpan = src[i];
+        var drop: bol = (layer < 0 and s.layer > 0) or (layer > 0 and s.layer == layer);
+        if (not drop) { next.push(s); } else {};
+        i = i + 1;
+    };
+    if (self.in_alt) { self.sized_alt = next; } else { self.sized_main = next; };
+    return;
+};
+
+pro (Screen[mut, bor])sized_on_layer_erase_rect(layer: int, sr0: int, sr1: int, c0: int, c1: int): non = {
+    self.sized_prune_box_layer(layer, sr0, sr1, c0, c1);
+    return;
+};
+
+pro (Screen[mut, bor])sized_on_layer_overwrite(layer: int, srow: int, col: int): non = {
+    self.sized_prune_box_layer(layer, srow, srow, col, col);
+    return;
+};
+
+pro (Screen[mut, bor])sized_on_layer_scroll(layer: int, base_abs: int, x: int, y: int, w: int, h: int, dx: int, dy: int): non = {
+    var[mut] src: vec[SizedTextSpan] = self.sized_main;
+    if (self.in_alt) { src = self.sized_alt; } else {};
+    var n: int = .len(src);
+    if (n == 0) { return; } else {};
+    var[mut] next: vec[SizedTextSpan] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var[mut] s: SizedTextSpan = src[i];
+        if (s.layer != layer) {
+            next.push(s);
+        } else {
+            var[mut] vr0: int = s.abs_row - base_abs;
+            if (s.pin) { vr0 = s.abs_row; } else {};
+            var vr1: int = vr0 + s.span_rows - 1;
+            var vc1: int = s.col + s.span_cols - 1;
+            if (vr1 >= y and vr0 < y + h and vc1 >= x and s.col < x + w) {
+                var nvr0: int = vr0 + dy;
+                var nvr1: int = vr1 + dy;
+                var nvc0: int = s.col + dx;
+                var nvc1: int = vc1 + dx;
+                if (nvr0 >= y and nvr1 < y + h and nvc0 >= x and nvc1 < x + w) {
+                    s.col = nvc0;
+                    if (s.pin) { s.abs_row = nvr0; } else { s.abs_row = base_abs + nvr0; };
+                    next.push(s);
+                } else {};
+            } else {
+                next.push(s);
+            };
+        };
+        i = i + 1;
+    };
+    if (self.in_alt) { self.sized_alt = next; } else { self.sized_main = next; };
+    return;
+};
+
 fun[exp] (Screen[bor])visible_sized_spans(): vec[VisibleSizedSpan] = {
     var[mut] out: vec[VisibleSizedSpan] = {};
     var[mut] src: vec[SizedTextSpan] = self.sized_main;
@@ -402,7 +643,7 @@ fun[exp] (Screen[bor])visible_sized_spans(): vec[VisibleSizedSpan] = {
     loop (i < n) {
         var s: SizedTextSpan = src[i];
         var s_end: int = s.abs_row + s.span_rows - 1;
-        if (s_end >= top_abs and s.abs_row <= bot_abs) {
+        if (s.layer == 0 and s_end >= top_abs and s.abs_row <= bot_abs) {
             out.push({
                 vis_row = s.abs_row - top_abs,
                 col = s.col,
@@ -419,6 +660,51 @@ fun[exp] (Screen[bor])visible_sized_spans(): vec[VisibleSizedSpan] = {
                 color_meta = s.color_meta,
                 text = s.text,
             });
+        } else {};
+        i = i + 1;
+    };
+    return out;
+};
+
+fun[exp] (Screen[bor])visible_sized_spans_for_layer(layer: int, allow_overscan: bol): vec[VisibleSizedSpan] = {
+    var[mut] out: vec[VisibleSizedSpan] = {};
+    if (layer < 1 or layer >= MAX_LAYERS) { return out; } else {};
+    var[mut] src: vec[SizedTextSpan] = self.sized_main;
+    var[mut] top_abs: int = self.sb_rows - self.view_offset;
+    if (self.in_alt) {
+        src = self.sized_alt;
+        top_abs = 0;
+    } else {};
+    var n: int = .len(src);
+    if (n == 0) { return out; } else {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var s: SizedTextSpan = src[i];
+        if (s.layer == layer) {
+            var[mut] vr: int = s.abs_row - top_abs;
+            if (s.pin) { vr = s.abs_row; } else {};
+            var[mut] in_b: bol = vr + s.span_rows > 0 and vr < self.rows and s.col >= 0 and s.col < self.cols;
+            if (allow_overscan) {
+                in_b = vr >= (0 - 256) and vr < self.rows + 512 and s.col >= 0 and s.col < 4096;
+            } else {};
+            if (in_b) {
+                out.push({
+                    vis_row = vr,
+                    col = s.col,
+                    span_cols = s.span_cols,
+                    span_rows = s.span_rows,
+                    scale = s.scale,
+                    frac_n = s.frac_n,
+                    frac_d = s.frac_d,
+                    valign = s.valign,
+                    halign = s.halign,
+                    fg = s.fg,
+                    bg = s.bg,
+                    flags = s.flags,
+                    color_meta = s.color_meta,
+                    text = s.text,
+                });
+            } else {};
         } else {};
         i = i + 1;
     };
