@@ -1,10 +1,20 @@
 # Changelog
 
+## [0.11.2] - 2026-12-20
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Stop blinking steady cursors in compute
+
 ## [0.11.1] - 2026-12-20
 
 ### <!-- 1 -->🐛 Bug Fixes
 
 - Keep layers synced on padding flex
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.11.1
 
 ## [0.11.0] - 2026-12-20
 
