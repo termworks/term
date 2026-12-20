@@ -115,8 +115,22 @@ fun (GestureEngine[bor])find_layer_spec(name: str): int = {
     return -1;
 };
 
-pro[exp] (GestureEngine[mut, bor])push_layer(
+fun (GestureEngine[bor])find_layer_spec_for(name: str, owner_screen_id: int): int = {
+    var[mut] fallback: int = -1;
+    var[mut] i: int = 0;
+    loop (i < .len(self.layers)) {
+        if (self.layers[i].name == name) {
+            if (self.layers[i].owner_screen_id == owner_screen_id) { return i; } else {};
+            if (self.layers[i].owner_screen_id == 0 and fallback < 0) { fallback = i; } else {};
+        } else {};
+        i = i + 1;
+    };
+    return fallback;
+};
+
+pro[exp] (GestureEngine[mut, bor])push_layer_owned(
     name: str,
+    owner_screen_id: int,
     kind: int,
     owner_evdev: int,
     timeout_ms: int,
@@ -126,15 +140,17 @@ pro[exp] (GestureEngine[mut, bor])push_layer(
     if (.len(name) == 0) { return acts; } else {};
     var prev: str = self.active_layer_name();
     var[mut] tms: int = timeout_ms;
-    var lidx: int = self.find_layer_spec(name);
+    var lidx: int = self.find_layer_spec_for(name, owner_screen_id);
     if (lidx >= 0 and tms <= 0 and self.layers[lidx].timeout_ms > 0) {
         tms = self.layers[lidx].timeout_ms;
     } else {};
     var[mut] exp_ms: int = 0;
     if (tms > 0) { exp_ms = now_ms + tms; } else {};
     var[mut] stk: vec[ActiveLayer] = self.layer_stack;
+    var[mut] eff_owner: int = owner_screen_id;
+    if (lidx >= 0) { eff_owner = self.layers[lidx].owner_screen_id; } else {};
     if (.len(stk) < 16) {
-        stk.push({ name = name, kind = kind, owner_evdev = owner_evdev, expires_ms = exp_ms });
+        stk.push({ name = name, owner_screen_id = eff_owner, kind = kind, owner_evdev = owner_evdev, expires_ms = exp_ms });
         self.layer_stack = stk;
     } else {};
     if (lidx >= 0 and self.layers[lidx].on_enter_cb > 0) {
@@ -142,6 +158,11 @@ pro[exp] (GestureEngine[mut, bor])push_layer(
         a.cb_id = self.layers[lidx].on_enter_cb;
         a.spec_id = name;
         acts.push(a);
+    } else {};
+    if (lidx >= 0 and self.layers[lidx].owner_screen_id > 0) {
+        var[mut] ex: str = "layer=" + name;
+        if (.len(prev) > 0) { ex = ex + ";prev=" + prev; } else {};
+        acts.push(make_osc44700_ev_action(name, "layer_enter", ex, self.layers[lidx].osc_bel));
     } else {};
     var[mut] h: GestureAction = empty_gesture_action(GACT_HOOK_EVENT);
     h.hook_kind = GHOOK_LAYER_CHANGE;
@@ -152,6 +173,16 @@ pro[exp] (GestureEngine[mut, bor])push_layer(
     return acts;
 };
 
+pro[exp] (GestureEngine[mut, bor])push_layer(
+    name: str,
+    kind: int,
+    owner_evdev: int,
+    timeout_ms: int,
+    now_ms: int,
+): vec[GestureAction] = {
+    return self.push_layer_owned(name, 0, kind, owner_evdev, timeout_ms, now_ms);
+};
+
 pro[exp] (GestureEngine[mut, bor])pop_layer(): vec[GestureAction] = {
     var[mut] acts: vec[GestureAction] = {};
     var[mut] stk: vec[ActiveLayer] = self.layer_stack;
@@ -160,12 +191,18 @@ pro[exp] (GestureEngine[mut, bor])pop_layer(): vec[GestureAction] = {
     var popped: ActiveLayer = stk[n - 1];
     stk.pop();
     self.layer_stack = stk;
-    var lidx: int = self.find_layer_spec(popped.name);
+    var lidx: int = self.find_layer_spec_for(popped.name, popped.owner_screen_id);
     if (lidx >= 0 and self.layers[lidx].on_exit_cb > 0) {
         var[mut] a: GestureAction = empty_gesture_action(GACT_INVOKE_LUA);
         a.cb_id = self.layers[lidx].on_exit_cb;
         a.spec_id = popped.name;
         acts.push(a);
+    } else {};
+    if (lidx >= 0 and self.layers[lidx].owner_screen_id > 0) {
+        var cur: str = self.active_layer_name();
+        var[mut] ex: str = "layer=" + popped.name;
+        if (.len(cur) > 0) { ex = ex + ";next=" + cur; } else {};
+        acts.push(make_osc44700_ev_action(popped.name, "layer_exit", ex, self.layers[lidx].osc_bel));
     } else {};
     var[mut] h: GestureAction = empty_gesture_action(GACT_HOOK_EVENT);
     h.hook_kind = GHOOK_LAYER_CHANGE;
@@ -175,15 +212,62 @@ pro[exp] (GestureEngine[mut, bor])pop_layer(): vec[GestureAction] = {
     return acts;
 };
 
+pro[exp] (GestureEngine[mut, bor])pop_layer_for_owner(owner_screen_id: int): vec[GestureAction] = {
+    var[mut] acts: vec[GestureAction] = {};
+    var[mut] stk: vec[ActiveLayer] = self.layer_stack;
+    var[mut] idx: int = .len(stk) - 1;
+    loop (idx >= 0) {
+        if (stk[idx].owner_screen_id == owner_screen_id) {
+            var popped: ActiveLayer = stk[idx];
+            var[mut] nxt: vec[ActiveLayer] = {};
+            var[mut] k: int = 0;
+            loop (k < .len(stk)) {
+                if (k != idx) { nxt.push(stk[k]); } else {};
+                k = k + 1;
+            };
+            self.layer_stack = nxt;
+            var lidx: int = self.find_layer_spec_for(popped.name, owner_screen_id);
+            if (lidx >= 0 and self.layers[lidx].owner_screen_id > 0) {
+                acts.push(make_osc44700_ev_action(popped.name, "layer_exit", "layer=" + popped.name, self.layers[lidx].osc_bel));
+            } else {};
+            return acts;
+        } else {};
+        idx = idx - 1;
+    };
+    return acts;
+};
+
+pro[exp] (GestureEngine[mut, bor])clear_layers_for_owner(owner_screen_id: int): vec[GestureAction] = {
+    var[mut] acts: vec[GestureAction] = {};
+    var[mut] kept: vec[ActiveLayer] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(self.layer_stack)) {
+        var al: ActiveLayer = self.layer_stack[i];
+        if (al.owner_screen_id == owner_screen_id) {
+            var lidx: int = self.find_layer_spec_for(al.name, owner_screen_id);
+            if (lidx >= 0 and self.layers[lidx].owner_screen_id > 0) {
+                acts.push(make_osc44700_ev_action(al.name, "layer_exit", "layer=" + al.name, self.layers[lidx].osc_bel));
+            } else {};
+        } else {
+            kept.push(al);
+        };
+        i = i + 1;
+    };
+    self.layer_stack = kept;
+    return acts;
+};
+
 pro[exp] (GestureEngine[mut, bor])pop_momentary_for_owner(owner_evdev: int): vec[GestureAction] = {
     var[mut] acts: vec[GestureAction] = {};
     var[mut] kept: vec[ActiveLayer] = {};
     var[mut] popped_names: vec[str] = {};
+    var[mut] popped_owners: vec[int] = {};
     var[mut] i: int = 0;
     loop (i < .len(self.layer_stack)) {
         var al: ActiveLayer = self.layer_stack[i];
         if (al.kind == LAYER_MOMENTARY and (owner_evdev < 0 or al.owner_evdev == owner_evdev)) {
             popped_names.push(al.name);
+            popped_owners.push(al.owner_screen_id);
         } else {
             kept.push(al);
         };
@@ -193,12 +277,16 @@ pro[exp] (GestureEngine[mut, bor])pop_momentary_for_owner(owner_evdev: int): vec
     var[mut] pi: int = 0;
     loop (pi < .len(popped_names)) {
         var pname: str = popped_names[pi];
-        var lidx: int = self.find_layer_spec(pname);
+        var pown: int = popped_owners[pi];
+        var lidx: int = self.find_layer_spec_for(pname, pown);
         if (lidx >= 0 and self.layers[lidx].on_exit_cb > 0) {
             var[mut] a: GestureAction = empty_gesture_action(GACT_INVOKE_LUA);
             a.cb_id = self.layers[lidx].on_exit_cb;
             a.spec_id = pname;
             acts.push(a);
+        } else {};
+        if (lidx >= 0 and self.layers[lidx].owner_screen_id > 0) {
+            acts.push(make_osc44700_ev_action(pname, "layer_exit", "layer=" + pname, self.layers[lidx].osc_bel));
         } else {};
         var[mut] h: GestureAction = empty_gesture_action(GACT_HOOK_EVENT);
         h.hook_kind = GHOOK_LAYER_CHANGE;
@@ -220,7 +308,7 @@ pro[exp] (GestureEngine[mut, bor])clear_layers(): vec[GestureAction] = {
     return acts;
 };
 
-pro (GestureEngine[mut, bor])dispatch_active_layers(evdev: int, unshifted: int, mods: int): GestureStepOut = {
+pro (GestureEngine[mut, bor])dispatch_active_layers(evdev: int, unshifted: int, mods: int, screen_id: int): GestureStepOut = {
     var[mut] acts: vec[GestureAction] = {};
     var n: int = .len(self.layer_stack);
     if (n == 0) { return { consumed = false, suppress_repeat = false, actions = acts }; } else {};
@@ -228,7 +316,10 @@ pro (GestureEngine[mut, bor])dispatch_active_layers(evdev: int, unshifted: int, 
     var[mut] si: int = n - 1;
     loop (si >= 0) {
         var al: ActiveLayer = self.layer_stack[si];
-        var lidx: int = self.find_layer_spec(al.name);
+        var lidx: int = -1;
+        if (al.owner_screen_id == 0 or al.owner_screen_id == screen_id) {
+            lidx = self.find_layer_spec_for(al.name, al.owner_screen_id);
+        } else {};
         if (lidx >= 0) {
             var ls: LayerSpec = self.layers[lidx];
             var[mut] ki: int = 0;
@@ -237,7 +328,11 @@ pro (GestureEngine[mut, bor])dispatch_active_layers(evdev: int, unshifted: int, 
                 var mod_ok: bol = kb.mods == clean_mods;
                 var key_ok: bol = (kb.evdev > 0 and kb.evdev == evdev) or (kb.cp > 0 and kb.cp == unshifted);
                 if (mod_ok and key_ok) {
-                    if (kb.cb_id > 0) {
+                    if (kb.osc_ev) {
+                        var[mut] kdesc: str = kb.desc;
+                        if (.len(kdesc) == 0) { kdesc = inp::evdev_to_key_name(evdev); } else {};
+                        acts.push(make_osc44700_ev_action(ls.name, "layer_key", "layer=" + ls.name + ";key=" + kdesc, ls.osc_bel));
+                    } else if (kb.cb_id > 0) {
                         var[mut] a: GestureAction = empty_gesture_action(GACT_INVOKE_LUA);
                         a.cb_id = kb.cb_id;
                         a.spec_id = ls.name;

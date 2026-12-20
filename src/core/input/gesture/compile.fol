@@ -86,7 +86,8 @@ fun[exp] is_gesture_dsl_lhs(raw_lhs: str): bol = {
     if (std::strn::contains(lo, "hold(") or std::strn::contains(lo, "combo(")) { return true; } else {};
     if (std::strn::starts_with(lo, "tap:") or std::strn::contains(lo, "/tap:")) { return true; } else {};
     if (std::strn::contains(lo, "2x:") or std::strn::contains(lo, "3x:") or std::strn::contains(lo, "4x:")) { return true; } else {};
-    if (std::strn::contains(lo, "2x+hold(") or std::strn::contains(lo, "3x+hold(")) { return true; } else {};
+    if (std::strn::contains(lo, "2x+hold(") or std::strn::contains(lo, "3x+hold(") or std::strn::contains(lo, "4x+hold(")) { return true; } else {};
+    if (std::strn::contains(lo, ">")) { return true; } else {};
     return false;
 };
 
@@ -124,6 +125,7 @@ fun parse_subkey_expr(expr: str, act: inp::KeybindMatch, lua_cb: int): SubKeyBin
         param = act.param,
         param_int = act.param_int,
         cb_id = lua_cb,
+        osc_ev = false,
         remap_evdev = 0,
         remap_mods = 0,
         desc = expr,
@@ -410,17 +412,19 @@ pro[exp] (GestureEngine[mut, bor])rebuild_index(): non = {
     loop (i < .len(self.specs)) {
         var sp: GestureSpec = self.specs[i];
         pa.push(true);
-        if (sp.guard.lua_pred_cb > 0) { self.has_lua_preds = true; } else {};
-        var[mut] k: int = 0;
-        loop (k < .len(sp.trigger_evdevs)) {
-            self.mark_evdev_watched(sp.trigger_evdevs[k]);
-            k = k + 1;
-        };
-        var[mut] si: int = 0;
-        loop (si < .len(sp.seq_steps)) {
-            self.mark_evdev_watched(sp.seq_steps[si].evdev);
-            si = si + 1;
-        };
+        if (sp.enabled) {
+            if (sp.guard.lua_pred_cb > 0) { self.has_lua_preds = true; } else {};
+            var[mut] k: int = 0;
+            loop (k < .len(sp.trigger_evdevs)) {
+                self.mark_evdev_watched(sp.trigger_evdevs[k]);
+                k = k + 1;
+            };
+            var[mut] si: int = 0;
+            loop (si < .len(sp.seq_steps)) {
+                self.mark_evdev_watched(sp.seq_steps[si].evdev);
+                si = si + 1;
+            };
+        } else {};
         i = i + 1;
     };
     self.pred_allowed = pa;
@@ -431,7 +435,7 @@ pro[exp] (GestureEngine[mut, bor])register_spec(spec_in: GestureSpec): non = {
     var[mut] list: vec[GestureSpec] = self.specs;
     var[mut] i: int = 0;
     loop (i < .len(list)) {
-        if (.len(spec_in.id) > 0 and list[i].id == spec_in.id) {
+        if (.len(spec_in.id) > 0 and list[i].id == spec_in.id and list[i].owner_screen_id == spec_in.owner_screen_id) {
             list[i] = spec_in;
             self.specs = list;
             self.rebuild_index();
@@ -460,11 +464,102 @@ pro[exp] (GestureEngine[mut, bor])remove_spec(id: str): bol = {
     return removed;
 };
 
+pro[exp] (GestureEngine[mut, bor])remove_spec_for_owner(owner_screen_id: int, osc_id: str): bol = {
+    var[mut] kept: vec[GestureSpec] = {};
+    var[mut] removed: bol = false;
+    var[mut] i: int = 0;
+    loop (i < .len(self.specs)) {
+        var sp: GestureSpec = self.specs[i];
+        if (sp.owner_screen_id == owner_screen_id and (sp.osc_id == osc_id or sp.id == osc_id)) {
+            removed = true;
+        } else {
+            kept.push(sp);
+        };
+        i = i + 1;
+    };
+    if (removed) {
+        self.specs = kept;
+        self.active_holds = {};
+        self.pending_taps = {};
+        self.deferred = {};
+        self.seq_prog = {};
+        self.rebuild_index();
+    } else {};
+    return removed;
+};
+
+pro[exp] (GestureEngine[mut, bor])set_spec_enabled(owner_screen_id: int, osc_id: str, en: bol): bol = {
+    var[mut] list: vec[GestureSpec] = self.specs;
+    var[mut] changed: bol = false;
+    var[mut] i: int = 0;
+    loop (i < .len(list)) {
+        if (list[i].owner_screen_id == owner_screen_id and (list[i].osc_id == osc_id or list[i].id == osc_id)) {
+            if (list[i].enabled != en) {
+                var[mut] sp: GestureSpec = list[i];
+                sp.enabled = en;
+                list[i] = sp;
+                changed = true;
+            } else {};
+        } else {};
+        i = i + 1;
+    };
+    if (changed) {
+        self.specs = list;
+        self.rebuild_index();
+    } else {};
+    return changed;
+};
+
+pro[exp] (GestureEngine[mut, bor])clear_specs_for_owner(owner_screen_id: int, prefix: str, alt_only: bol): non = {
+    var[mut] kept_s: vec[GestureSpec] = {};
+    var[mut] removed_any: bol = false;
+    var[mut] i: int = 0;
+    loop (i < .len(self.specs)) {
+        var sp: GestureSpec = self.specs[i];
+        var match_own: bol = sp.owner_screen_id == owner_screen_id;
+        var match_pfx: bol = (.len(prefix) == 0) or std::strn::starts_with(sp.osc_id, prefix) or std::strn::starts_with(sp.id, prefix);
+        var match_alt: bol = (not alt_only) or sp.owner_scope_alt;
+        if (match_own and match_pfx and match_alt) {
+            removed_any = true;
+        } else {
+            kept_s.push(sp);
+        };
+        i = i + 1;
+    };
+    self.specs = kept_s;
+
+    var[mut] kept_l: vec[LayerSpec] = {};
+    var[mut] li: int = 0;
+    loop (li < .len(self.layers)) {
+        var ls: LayerSpec = self.layers[li];
+        var l_own: bol = ls.owner_screen_id == owner_screen_id;
+        var l_pfx: bol = (.len(prefix) == 0) or std::strn::starts_with(ls.name, prefix);
+        if (l_own and l_pfx) {
+            removed_any = true;
+        } else {
+            kept_l.push(ls);
+        };
+        li = li + 1;
+    };
+    self.layers = kept_l;
+
+    if (removed_any) {
+        var _cl: vec[GestureAction] = self.clear_layers_for_owner(owner_screen_id);
+        self.active_holds = {};
+        self.pending_taps = {};
+        self.deferred = {};
+        self.seq_prog = {};
+        self.virtual_mods = 0;
+        self.rebuild_index();
+    } else {};
+    return;
+};
+
 pro[exp] (GestureEngine[mut, bor])register_layer(ls: LayerSpec): non = {
     var[mut] list: vec[LayerSpec] = self.layers;
     var[mut] i: int = 0;
     loop (i < .len(list)) {
-        if (list[i].name == ls.name) {
+        if (list[i].name == ls.name and list[i].owner_screen_id == ls.owner_screen_id) {
             list[i] = ls;
             self.layers = list;
             return;

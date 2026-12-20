@@ -171,7 +171,15 @@ pro (GestureEngine[mut, bor])emit_slot_tap(
     now_ms: int,
 ): vec[GestureAction] = {
     var[mut] acts: vec[GestureAction] = {};
-    if (slot.tap_cb > 0) {
+    if (slot.tap_osc_ev and sp.owner_screen_id > 0) {
+        var[mut] ekind: str = "tap";
+        if (sp.kind == GEST_COMBO) { ekind = "combo"; }
+        else if (sp.kind == GEST_SEQUENCE) { ekind = "sequence"; }
+        else {};
+        var ex: str = "key=" + inp::evdev_to_key_name(evdev) + ";taps=" + std::fmt::int_to_str(slot.tap_count);
+        acts.push(make_osc44700_ev_action(sp.osc_id, ekind, ex, sp.osc_bel));
+        self.drop_deferred_for(sp.id);
+    } else if (slot.tap_cb > 0) {
         var[mut] a: GestureAction = empty_gesture_action(GACT_INVOKE_LUA);
         a.cb_id = slot.tap_cb;
         a.spec_id = sp.id;
@@ -190,7 +198,7 @@ pro (GestureEngine[mut, bor])emit_slot_tap(
             self.drop_deferred_for(sp.id);
         } else {
             if (.len(slot.tap_layer) > 0) {
-                var la: vec[GestureAction] = self.push_layer(slot.tap_layer, slot.tap_layer_kind, evdev, 0, now_ms);
+                var la: vec[GestureAction] = self.push_layer_owned(slot.tap_layer, sp.owner_screen_id, slot.tap_layer_kind, evdev, 0, now_ms);
                 append_actions([mut, bor]acts, [bor]la);
                 self.drop_deferred_for(sp.id);
             } else {
@@ -251,11 +259,17 @@ pro (GestureEngine[mut, bor])emit_slot_hold(
     if (.len(slot.hold_layer) > 0) {
         ah.hold_layer = slot.hold_layer;
         ah.triggered = true;
-        var la: vec[GestureAction] = self.push_layer(slot.hold_layer, LAYER_MOMENTARY, ah.trigger_evdev, 0, now_ms);
+        var la: vec[GestureAction] = self.push_layer_owned(slot.hold_layer, sp.owner_screen_id, LAYER_MOMENTARY, ah.trigger_evdev, 0, now_ms);
         append_actions([mut, bor]acts, [bor]la);
     } else {};
     if (slot.arm_on_hold or .len(sp.subkeys) > 0) {
         ah.armed = true;
+        if (sp.owner_screen_id > 0) {
+            var aex: str = "key=" + inp::evdev_to_key_name(ah.trigger_evdev)
+                + ";held=" + std::fmt::int_to_str(elapsed_ms)
+                + ";taps=" + std::fmt::int_to_str(ah.tap_count);
+            acts.push(make_osc44700_ev_action(sp.osc_id, "arm", aex, sp.osc_bel));
+        } else {};
         if (sp.on_arm_cb > 0) {
             var[mut] aa: GestureAction = empty_gesture_action(GACT_INVOKE_LUA);
             aa.cb_id = sp.on_arm_cb;
@@ -279,7 +293,12 @@ pro (GestureEngine[mut, bor])emit_slot_hold(
     ah.triggered = true;
     var[mut] trig_cb: int = slot.hold_cb;
     if (trig_cb <= 0) { trig_cb = sp.on_trigger_cb; } else {};
-    if (trig_cb > 0) {
+    if (slot.hold_osc_ev and sp.owner_screen_id > 0) {
+        var hex: str = "key=" + inp::evdev_to_key_name(ah.trigger_evdev)
+            + ";held=" + std::fmt::int_to_str(elapsed_ms)
+            + ";taps=" + std::fmt::int_to_str(ah.tap_count);
+        acts.push(make_osc44700_ev_action(sp.osc_id, "hold", hex, sp.osc_bel));
+    } else if (trig_cb > 0) {
         var[mut] a: GestureAction = empty_gesture_action(GACT_INVOKE_LUA);
         a.cb_id = trig_cb;
         a.spec_id = sp.id;
@@ -444,7 +463,16 @@ pro (GestureEngine[mut, bor])try_armed_subkey(evdev: int, unshifted: int, mods: 
                 if (not sp.multi_subkey) { ah.armed = false; } else {};
                 holds[i] = ah;
                 self.active_holds = holds;
-                if (sk.cb_id > 0) {
+                if (sk.osc_ev and sp.owner_screen_id > 0) {
+                    var[mut] skn: str = sk.desc;
+                    if (.len(skn) == 0) {
+                        if (evdev >= 1000) { skn = ptr_code_to_name(evdev); } else { skn = inp::evdev_to_key_name(evdev); };
+                    } else {};
+                    var skex: str = "key=" + inp::evdev_to_key_name(ah.trigger_evdev)
+                        + ";subkey=" + skn
+                        + ";held=" + std::fmt::int_to_str(now_ms - ah.started_ms);
+                    acts.push(make_osc44700_ev_action(sp.osc_id, "subkey", skex, sp.osc_bel));
+                } else if (sk.cb_id > 0) {
                     var[mut] a: GestureAction = empty_gesture_action(GACT_INVOKE_LUA);
                     a.cb_id = sk.cb_id;
                     a.spec_id = sp.id;
@@ -520,6 +548,8 @@ pro (GestureEngine[mut, bor])try_armed_subkey(evdev: int, unshifted: int, mods: 
 };
 
 fun spec_matches_press(sp[bor]: GestureSpec, evdev: int, unshifted: int, mods: int, cur_layer: str, ctx: GestureContext): bol = {
+    if (not sp.enabled) { return false; } else {};
+    if (sp.owner_screen_id > 0 and sp.owner_screen_id != ctx.screen_id) { return false; } else {};
     if (.len(sp.layer) > 0 and sp.layer != cur_layer) { return false; } else {};
     if (not eval_context_guard([bor]sp.guard, ctx)) { return false; } else {};
     if (sp.kind == GEST_COMBO) {
@@ -649,14 +679,19 @@ pro[exp] (GestureEngine[mut, bor])on_key_press(
             // Different key pressed: immediately flush/resolve the unrelated pending tap!
             if (pt.spec_idx >= 0 and pt.spec_idx < .len(self.specs)) {
                 var sp_pt: GestureSpec = self.specs[pt.spec_idx];
-                var sl_pt: int = find_tap_slot([bor]sp_pt, pt.tap_count);
-                if (sl_pt >= 0) {
-                    var sl_ptv: TapSlot = sp_pt.taps[sl_pt];
-                    var pta: vec[GestureAction] = self.emit_slot_tap([bor]sp_pt, sl_ptv, pt.evdev, pt.unshifted, pt.utf32, pt.mods, now_ms);
-                    append_actions([mut, bor]acts, [bor]pta);
+                if (sp_pt.kind == GEST_SEQUENCE) {
+                    var fl_sq: vec[GestureAction] = self.flush_deferred_for(sp_pt.id);
+                    append_actions([mut, bor]acts, [bor]fl_sq);
                 } else {
-                    var fl_pt: vec[GestureAction] = self.flush_deferred_for(sp_pt.id);
-                    append_actions([mut, bor]acts, [bor]fl_pt);
+                    var sl_pt: int = find_tap_slot([bor]sp_pt, pt.tap_count);
+                    if (sl_pt >= 0) {
+                        var sl_ptv: TapSlot = sp_pt.taps[sl_pt];
+                        var pta: vec[GestureAction] = self.emit_slot_tap([bor]sp_pt, sl_ptv, pt.evdev, pt.unshifted, pt.utf32, pt.mods, now_ms);
+                        append_actions([mut, bor]acts, [bor]pta);
+                    } else {
+                        var fl_pt: vec[GestureAction] = self.flush_deferred_for(sp_pt.id);
+                        append_actions([mut, bor]acts, [bor]fl_pt);
+                    };
                 };
             } else {};
         };
@@ -666,6 +701,18 @@ pro[exp] (GestureEngine[mut, bor])on_key_press(
 
     if (resumed_pt and res_spec_idx >= 0 and res_spec_idx < .len(self.specs)) {
         var sp_r: GestureSpec = self.specs[res_spec_idx];
+        var[mut] r_sstep: int = -1;
+        if (sp_r.kind == GEST_SEQUENCE) {
+            r_sstep = 0;
+            var[mut] sqi: int = 0;
+            loop (sqi < .len(self.seq_prog)) {
+                if (self.seq_prog[sqi].spec_idx == res_spec_idx) {
+                    r_sstep = self.seq_prog[sqi].step_idx;
+                    break;
+                } else {};
+                sqi = sqi + 1;
+            };
+        } else {};
         var[mut] ah_r: ActiveHold = {
             spec_idx = res_spec_idx, spec_id = sp_r.id,
             trigger_evdev = evdev, trigger_evdevs = sp_r.trigger_evdevs,
@@ -673,6 +720,7 @@ pro[exp] (GestureEngine[mut, bor])on_key_press(
             armed = false, triggered = false, subkey_fired = false,
             stage_idx = -1, last_progress_ms = now_ms, intervening_key = false,
             sub_chord = {}, hold_layer = "", hold_mod = 0, is_combo = false, combo_locked = false,
+            seq_step_idx = r_sstep,
         };
         var[mut] ah_list: vec[ActiveHold] = self.active_holds;
         ah_list.push(ah_r);
@@ -683,7 +731,7 @@ pro[exp] (GestureEngine[mut, bor])on_key_press(
 
     // 4. Active layer key dispatch (if a layer is pushed).
     if (.len(self.layer_stack) > 0) {
-        var lr: GestureStepOut = self.dispatch_active_layers(evdev, unshifted, mods);
+        var lr: GestureStepOut = self.dispatch_active_layers(evdev, unshifted, mods, ctx.screen_id);
         if (lr.consumed) {
             append_actions([mut, bor]acts, [bor]lr.actions);
             return { consumed = true, suppress_repeat = lr.suppress_repeat, actions = acts };
@@ -696,20 +744,68 @@ pro[exp] (GestureEngine[mut, bor])on_key_press(
         return { consumed = false, suppress_repeat = false, actions = acts };
     } else {};
 
-    // 6. Match gesture specs (preferring combos first, then specific layer, then base).
+    // 6. Match gesture specs (user specs > app specs; within same owner: combos > layer > base).
     var cur_layer: str = self.active_layer_name();
     var[mut] match_idx: int = -1;
+    var[mut] seq_step_match: int = -1;
     var[mut] si: int = 0;
     loop (si < .len(self.specs)) {
         var sp_m: GestureSpec = self.specs[si];
         var pred_ok: bol = (si >= .len(self.pred_allowed)) or self.pred_allowed[si];
         if (pred_ok and spec_matches_press([bor]sp_m, evdev, unshifted, mods, cur_layer, ctx)) {
-            if (match_idx < 0 or sp_m.kind == GEST_COMBO or (.len(sp_m.layer) > 0 and .len(self.specs[match_idx].layer) == 0)) {
+            if (match_idx < 0) {
                 match_idx = si;
-            } else {};
+            } else {
+                var cur_owner: int = self.specs[match_idx].owner_screen_id;
+                if (cur_owner > 0 and sp_m.owner_screen_id == 0) {
+                    match_idx = si;
+                } else if ((cur_owner == 0) == (sp_m.owner_screen_id == 0)) {
+                    if (sp_m.kind == GEST_COMBO or (.len(sp_m.layer) > 0 and .len(self.specs[match_idx].layer) == 0)) {
+                        match_idx = si;
+                    } else {};
+                } else {};
+            };
         } else {};
         si = si + 1;
     };
+
+    // 6b. If no direct spec matched, check active sequence continuations then sequence starts.
+    if (match_idx < 0) {
+        var clean_m: int = .bit_and(mods, 207);
+        var[mut] sqp: int = 0;
+        loop (sqp < .len(self.seq_prog)) {
+            var pr: SeqProgress = self.seq_prog[sqp];
+            if (now_ms <= pr.expires_ms and pr.spec_idx >= 0 and pr.spec_idx < .len(self.specs)) {
+                var sp_q: GestureSpec = self.specs[pr.spec_idx];
+                if (sp_q.enabled and (sp_q.owner_screen_id == 0 or sp_q.owner_screen_id == ctx.screen_id) and pr.step_idx < .len(sp_q.seq_steps)) {
+                    var st_q: SeqStep = sp_q.seq_steps[pr.step_idx];
+                    if (st_q.evdev == evdev and st_q.mods == clean_m) {
+                        match_idx = pr.spec_idx;
+                        seq_step_match = pr.step_idx;
+                        break;
+                    } else {};
+                } else {};
+            } else {};
+            sqp = sqp + 1;
+        };
+        if (match_idx < 0) {
+            var[mut] sqs: int = 0;
+            loop (sqs < .len(self.specs)) {
+                var sp_s0: GestureSpec = self.specs[sqs];
+                if (sp_s0.kind == GEST_SEQUENCE and sp_s0.enabled and (sp_s0.owner_screen_id == 0 or sp_s0.owner_screen_id == ctx.screen_id)
+                    and (.len(sp_s0.layer) == 0 or sp_s0.layer == cur_layer)
+                    and eval_context_guard([bor]sp_s0.guard, ctx) and .len(sp_s0.seq_steps) >= 2) {
+                    var st_0: SeqStep = sp_s0.seq_steps[0];
+                    if (st_0.evdev == evdev and st_0.mods == clean_m) {
+                        match_idx = sqs;
+                        seq_step_match = 0;
+                        if (sp_s0.owner_screen_id == 0) { break; } else {};
+                    } else {};
+                } else {};
+                sqs = sqs + 1;
+            };
+        } else {};
+    } else {};
 
     if (match_idx < 0) {
         if (not inp::is_modifier_evdev(evdev)) { self.last_typing_ms = now_ms; } else {};
@@ -747,6 +843,7 @@ pro[exp] (GestureEngine[mut, bor])on_key_press(
         hold_mod = 0,
         is_combo = (sp.kind == GEST_COMBO),
         combo_locked = false,
+        seq_step_idx = seq_step_match,
     };
     // Instant quasi-mode: hold_ms == 0 with subkeys arms immediately.
     if (sp.kind != GEST_COMBO and spec_primary_hold_ms([bor]sp, 1) == 0 and .len(sp.subkeys) > 0) {
@@ -845,7 +942,13 @@ pro[exp] (GestureEngine[mut, bor])on_key_release(
                     append_actions([mut, bor]acts, [bor]fl_c);
                 } else {
                     if (sp.kind == GEST_BARE_MOD and ah.intervening_key) {
-                        if (sp.on_cancel_cb > 0) {
+                        if (sp.owner_screen_id > 0) {
+                var cex: str = "key=" + inp::evdev_to_key_name(ah.trigger_evdev)
+                    + ";held=" + std::fmt::int_to_str(.max(0, now_ms - ah.started_ms))
+                    + ";reason=focus_lost";
+                acts.push(make_osc44700_ev_action(sp.osc_id, "cancel", cex, sp.osc_bel));
+            } else {};
+            if (sp.on_cancel_cb > 0) {
                             var[mut] ca: GestureAction = empty_gesture_action(GACT_INVOKE_LUA);
                             ca.cb_id = sp.on_cancel_cb;
                             ca.spec_id = sp.id;
@@ -904,12 +1007,54 @@ pro[exp] (GestureEngine[mut, bor])on_key_release(
                                 var sa_h: vec[GestureAction] = self.advance_sequences(ah.trigger_evdev, mods, ah.tap_count, elapsed, now_ms, ctx);
                                 append_actions([mut, bor]acts, [bor]sa_h);
                             } else {
+                                if (ah.seq_step_idx >= 0 and ah.seq_step_idx < .len(sp.seq_steps)) {
+                                    var sq_st: SeqStep = sp.seq_steps[ah.seq_step_idx];
+                                    if (sq_st.hold_ms > 0) {
+                                        var fl_sh: vec[GestureAction] = self.flush_deferred_for(sp.id);
+                                        append_actions([mut, bor]acts, [bor]fl_sh);
+                                    } else if (ah.tap_count < sq_st.tap_count) {
+                                        var[mut] pts_sq: vec[PendingTap] = self.pending_taps;
+                                        pts_sq.push({
+                                            spec_idx = ah.spec_idx, spec_id = sp.id,
+                                            evdev = evdev, unshifted = unshifted, utf32 = utf32, mods = mods,
+                                            tap_count = ah.tap_count, released_ms = now_ms,
+                                            expires_ms = now_ms + sp.tap_window_ms,
+                                        });
+                                        self.pending_taps = pts_sq;
+                                    } else {
+                                        self.drop_deferred_for(sp.id);
+                                        var nxt_sq: int = ah.seq_step_idx + 1;
+                                        if (nxt_sq >= .len(sp.seq_steps)) {
+                                            if (.len(sp.taps) > 0) {
+                                                var sl_sq0: TapSlot = sp.taps[0];
+                                                var ta_sq: vec[GestureAction] = self.emit_slot_tap([bor]sp, sl_sq0, evdev, unshifted, utf32, mods, now_ms);
+                                                append_actions([mut, bor]acts, [bor]ta_sq);
+                                            } else {};
+                                            self.seq_prog = {};
+                                        } else {
+                                            var[mut] nprog: vec[SeqProgress] = {};
+                                            nprog.push({
+                                                spec_idx = ah.spec_idx,
+                                                step_idx = nxt_sq,
+                                                started_ms = now_ms,
+                                                expires_ms = now_ms + sp.seq_timeout_ms,
+                                            });
+                                            self.seq_prog = nprog;
+                                        };
+                                    };
+                                } else {
                                 // Check release-triggered hold / highest-stage-on-release.
                                 var[mut] fired_rel_hold: bol = false;
                                 if (sp.stage_highest_on_release and ah.stage_idx >= 0 and ah.stage_idx < .len(sp.stages)) {
                                     var stg: HoldStage = sp.stages[ah.stage_idx];
                                     fired_rel_hold = true;
-                                    if (stg.cb_id > 0) {
+                                    if (stg.osc_ev and sp.owner_screen_id > 0) {
+                                        var[mut] sexr: str = "key=" + inp::evdev_to_key_name(evdev)
+                                            + ";held=" + std::fmt::int_to_str(elapsed)
+                                            + ";stage=" + std::fmt::int_to_str(ah.stage_idx);
+                                        if (.len(stg.label) > 0) { sexr = sexr + ";label=" + stg.label; } else {};
+                                        acts.push(make_osc44700_ev_action(sp.osc_id, "stage", sexr, sp.osc_bel));
+                                    } else if (stg.cb_id > 0) {
                                         var[mut] sa: GestureAction = empty_gesture_action(GACT_INVOKE_LUA);
                                         sa.cb_id = stg.cb_id;
                                         sa.spec_id = sp.id;
@@ -989,6 +1134,7 @@ pro[exp] (GestureEngine[mut, bor])on_key_release(
                                         append_actions([mut, bor]acts, [bor]sa_t);
                                     };
                                 };
+                                };
                             };
                         };
                     };
@@ -1019,6 +1165,12 @@ pro[exp] (GestureEngine[mut, bor])reset_on_focus_loss(now_ms: int): vec[GestureA
         var ah: ActiveHold = self.active_holds[i];
         if (ah.spec_idx >= 0 and ah.spec_idx < .len(self.specs)) {
             var sp: GestureSpec = self.specs[ah.spec_idx];
+            if (sp.owner_screen_id > 0) {
+                var cex: str = "key=" + inp::evdev_to_key_name(ah.trigger_evdev)
+                    + ";held=" + std::fmt::int_to_str(.max(0, now_ms - ah.started_ms))
+                    + ";reason=focus_lost";
+                acts.push(make_osc44700_ev_action(sp.osc_id, "cancel", cex, sp.osc_bel));
+            } else {};
             if (sp.on_cancel_cb > 0) {
                 var[mut] ca: GestureAction = empty_gesture_action(GACT_INVOKE_LUA);
                 ca.cb_id = sp.on_cancel_cb;

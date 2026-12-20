@@ -1,0 +1,418 @@
+// OSC 44700 command compiler and dispatcher for GestureEngine.
+
+use osc: loc = {"../../screen/osc"};
+
+fun osc_parse_flavor(s: str, fallback: int): int = {
+    var lo: str = std::strn::to_lower(std::strn::trim(s));
+    if (lo == "balanced") { return FLAVOR_BALANCED; } else {};
+    if (lo == "hold_preferred") { return FLAVOR_HOLD_PREFERRED; } else {};
+    if (lo == "tap_preferred") { return FLAVOR_TAP_PREFERRED; } else {};
+    if (lo == "eager") { return FLAVOR_EAGER; } else {};
+    return fallback;
+};
+
+fun osc_parse_layer_mode(s: str): int = {
+    var lo: str = std::strn::to_lower(std::strn::trim(s));
+    if (lo == "momentary") { return LAYER_MOMENTARY; } else {};
+    if (lo == "oneshot" or lo == "one_shot") { return LAYER_ONESHOT; } else {};
+    return LAYER_LOCKED;
+};
+
+fun osc_parse_mod_bit(s: str): int = {
+    var lo: str = std::strn::to_lower(std::strn::trim(s));
+    if (lo == "shift") { return 1; } else {};
+    if (lo == "alt" or lo == "meta") { return 2; } else {};
+    if (lo == "ctrl" or lo == "control") { return 4; } else {};
+    if (lo == "super" or lo == "gui" or lo == "cmd") { return 8; } else {};
+    return 0;
+};
+
+pro osc_merge_tap_slot(slots[mut, bor]: vec[TapSlot], slot_in: TapSlot): non = {
+    var[mut] i: int = 0;
+    loop (i < .len(slots)) {
+        if (slots[i].tap_count == slot_in.tap_count) {
+            var[mut] cur: TapSlot = slots[i];
+            if (slot_in.tap_osc_ev) { cur.tap_osc_ev = true; cur.tap_passthrough = false; } else {};
+            if (slot_in.tap_passthrough and not cur.tap_osc_ev) { cur.tap_passthrough = true; } else {};
+            if (.len(slot_in.tap_layer) > 0) {
+                cur.tap_layer = slot_in.tap_layer;
+                cur.tap_layer_kind = slot_in.tap_layer_kind;
+            } else {};
+            if (slot_in.hold_ms > 0) { cur.hold_ms = slot_in.hold_ms; } else {};
+            if (slot_in.hold_fire_on_release) { cur.hold_fire_on_release = true; } else {};
+            if (slot_in.hold_osc_ev) { cur.hold_osc_ev = true; } else {};
+            if (.len(slot_in.hold_layer) > 0) { cur.hold_layer = slot_in.hold_layer; } else {};
+            if (slot_in.hold_mod > 0) { cur.hold_mod = slot_in.hold_mod; } else {};
+            if (slot_in.arm_on_hold) { cur.arm_on_hold = true; } else {};
+            slots[i] = cur;
+            return;
+        } else {};
+        i = i + 1;
+    };
+    slots.push(slot_in);
+    return;
+};
+
+// Parse comma-separated tap slot specs (e.g. "1:pass,2:ev,3:ev,2+hold(400ms):ev,1+hold(250ms)+arm").
+pro osc_parse_taps_spec(raw: str): vec[TapSlot] = {
+    var[mut] out: vec[TapSlot] = {};
+    if (.len(std::strn::trim(raw)) == 0) { return out; } else {};
+    var items: vec[str] = split_top_char(raw, 44);
+    var[mut] i: int = 0;
+    loop (i < .len(items)) {
+        var it: str = std::strn::trim(items[i]);
+        if (.len(it) > 0) {
+            var lo: str = std::strn::to_lower(it);
+            var hp: int = std::strn::find(lo, "+hold(");
+            if (hp > 0) {
+                var tc: int = std::strn::to_int(std::strn::sub(lo, 0, hp), 1);
+                var rest: str = std::strn::sub(it, hp + 6, .len(it) - hp - 6);
+                var rp: int = std::strn::find(rest, ")");
+                if (rp > 0) {
+                    var dur: int = parse_duration_ms(std::strn::sub(rest, 0, rp), 300);
+                    var tail: str = std::strn::sub(rest, rp + 1, .len(rest) - rp - 1);
+                    var[mut] sl: TapSlot = empty_tap_slot(tc);
+                    sl.hold_ms = dur;
+                    sl.hold_osc_ev = true;
+                    var flags: vec[str] = split_top_char(tail, 43);
+                    var[mut] fi: int = 0;
+                    loop (fi < .len(flags)) {
+                        var fl: str = std::strn::trim(flags[fi]);
+                        var flo: str = std::strn::to_lower(fl);
+                        if (std::strn::starts_with(flo, ":")) { fl = std::strn::sub(fl, 1, .len(fl) - 1); flo = std::strn::to_lower(fl); } else {};
+                        if (flo == "release" or flo == "on_release") { sl.hold_fire_on_release = true; }
+                        else if (flo == "arm") { sl.arm_on_hold = true; sl.hold_osc_ev = false; }
+                        else if (std::strn::starts_with(flo, "layer=")) {
+                            sl.hold_layer = std::strn::sub(fl, 6, .len(fl) - 6);
+                            sl.hold_osc_ev = false;
+                        }
+                        else if (std::strn::starts_with(flo, "mod=")) {
+                            sl.hold_mod = osc_parse_mod_bit(std::strn::sub(fl, 4, .len(fl) - 4));
+                            sl.hold_osc_ev = false;
+                        }
+                        else {};
+                        fi = fi + 1;
+                    };
+                    osc_merge_tap_slot([mut, bor]out, sl);
+                } else {};
+            } else {
+                var col: int = std::strn::find(it, ":");
+                if (col > 0) {
+                    var tc: int = std::strn::to_int(std::strn::sub(it, 0, col), 1);
+                    var act_s: str = std::strn::trim(std::strn::sub(it, col + 1, .len(it) - col - 1));
+                    var alo: str = std::strn::to_lower(act_s);
+                    var[mut] sl: TapSlot = empty_tap_slot(tc);
+                    if (alo == "pass" or alo == "passthrough") {
+                        sl.tap_passthrough = true;
+                    } else if (std::strn::starts_with(alo, "layer=")) {
+                        var lv: str = std::strn::sub(act_s, 6, .len(act_s) - 6);
+                        var lcol: int = std::strn::find(lv, ":");
+                        if (lcol > 0) {
+                            sl.tap_layer = std::strn::sub(lv, 0, lcol);
+                            sl.tap_layer_kind = osc_parse_layer_mode(std::strn::sub(lv, lcol + 1, .len(lv) - lcol - 1));
+                        } else {
+                            sl.tap_layer = lv;
+                            sl.tap_layer_kind = LAYER_ONESHOT;
+                        };
+                    } else {
+                        sl.tap_osc_ev = true;
+                    };
+                    osc_merge_tap_slot([mut, bor]out, sl);
+                } else {};
+            };
+        } else {};
+        i = i + 1;
+    };
+    return out;
+};
+
+// Parse comma-separated stage specs (e.g. "200ms:preview,500ms:arm:ready").
+fun osc_parse_stages_spec(raw: str): vec[HoldStage] = {
+    var[mut] out: vec[HoldStage] = {};
+    if (.len(std::strn::trim(raw)) == 0) { return out; } else {};
+    var items: vec[str] = split_top_char(raw, 44);
+    var[mut] i: int = 0;
+    loop (i < .len(items)) {
+        var it: str = std::strn::trim(items[i]);
+        if (.len(it) > 0) {
+            var parts: vec[str] = split_top_char(it, 58);
+            var dur: int = parse_duration_ms(parts[0], 300);
+            var[mut] arm_f: bol = false;
+            var[mut] lbl: str = "";
+            var[mut] pi: int = 1;
+            loop (pi < .len(parts)) {
+                var p: str = std::strn::trim(parts[pi]);
+                if (std::strn::to_lower(p) == "arm") { arm_f = true; } else { lbl = p; };
+                pi = pi + 1;
+            };
+            out.push({
+                threshold_ms = dur,
+                label = lbl,
+                arm = arm_f,
+                action = 0, param = "", param_int = 0, cb_id = 0,
+                osc_ev = not arm_f,
+            });
+        } else {};
+        i = i + 1;
+    };
+    return out;
+};
+
+// Parse comma-separated subkey specs (e.g. "h,j,k,l,wheel_up,wheel_down,g>t").
+fun osc_parse_subkeys_spec(raw: str): vec[SubKeyBind] = {
+    var[mut] out: vec[SubKeyBind] = {};
+    if (.len(std::strn::trim(raw)) == 0) { return out; } else {};
+    var items: vec[str] = split_top_char(raw, 44);
+    var empty_act: inp::KeybindMatch = { kind = 0, action = 0, param = "", param_int = 0, flags = 0 };
+    var[mut] i: int = 0;
+    loop (i < .len(items)) {
+        var expr: str = std::strn::trim(items[i]);
+        if (.len(expr) > 0) {
+            var[mut] sk: SubKeyBind = parse_subkey_expr(expr, empty_act, 0);
+            if (sk.trigger_evdev > 0 or sk.trigger_cp > 0) {
+                sk.osc_ev = true;
+                out.push(sk);
+            } else {};
+        } else {};
+        i = i + 1;
+    };
+    return out;
+};
+
+// Convert a parsed DSL GestureSpec to emit OSC 44700 events instead of built-in actions.
+pro mark_spec_osc_events(sp[mut, bor]: GestureSpec): non = {
+    var[mut] ts: vec[TapSlot] = sp.taps;
+    var[mut] i: int = 0;
+    loop (i < .len(ts)) {
+        var[mut] sl: TapSlot = ts[i];
+        if (sl.tap_action > 0 or sl.tap_cb > 0) {
+            sl.tap_action = 0;
+            sl.tap_cb = 0;
+            sl.tap_osc_ev = true;
+        } else {};
+        if (sl.hold_action > 0 or sl.hold_cb > 0) {
+            sl.hold_action = 0;
+            sl.hold_cb = 0;
+            sl.hold_osc_ev = true;
+        } else {};
+        ts[i] = sl;
+        i = i + 1;
+    };
+    sp.taps = ts;
+
+    var[mut] sks: vec[SubKeyBind] = sp.subkeys;
+    var[mut] si: int = 0;
+    loop (si < .len(sks)) {
+        var[mut] sk: SubKeyBind = sks[si];
+        sk.action = 0;
+        sk.cb_id = 0;
+        sk.osc_ev = true;
+        sks[si] = sk;
+        si = si + 1;
+    };
+    sp.subkeys = sks;
+    return;
+};
+
+// Compile an OSC 44700 bind command into a GestureSpec owned by screen_id.
+pro[exp] compile_osc44700_bind(cmd: osc::OscGestureCmd, screen_id: int): GestureDslResult = {
+    var empty: GestureSpec = empty_gesture_spec("", GEST_HOLD);
+    if (.len(cmd.id) == 0) {
+        return { ok = false, is_gesture = true, spec = empty, err = "missing id" };
+    } else {};
+    var internal_id: str = "osc:" + std::fmt::int_to_str(screen_id) + ":" + cmd.id;
+    var[mut] sp: GestureSpec = empty_gesture_spec(internal_id, GEST_HOLD);
+
+    if (.len(cmd.dsl) > 0) {
+        var dr: GestureDslResult = parse_gesture_dsl(cmd.dsl, "", 1);
+        if (not dr.ok) {
+            return { ok = false, is_gesture = true, spec = empty, err = dr.err };
+        } else {};
+        sp = dr.spec;
+        sp.id = internal_id;
+        mark_spec_osc_events([mut, bor]sp);
+    } else if (.len(cmd.key) > 0) {
+        var st: inp::KeyStroke = inp::parse_key_stroke(cmd.key);
+        var ev: int = stroke_evdev_of(st);
+        if (ev <= 0) {
+            return { ok = false, is_gesture = true, spec = empty, err = "invalid key: " + cmd.key };
+        } else {};
+        var[mut] gk: int = GEST_HOLD;
+        if (inp::is_modifier_evdev(ev) and st.mods == 0) { gk = GEST_BARE_MOD; sp.defer = false; } else {};
+        sp.kind = gk;
+        sp.trigger_evdevs = { ev };
+        sp.trigger_mods = st.mods;
+        if (st.match_kind == inp::KEY_MATCH_CP) { sp.trigger_cp = st.key_code; } else {};
+    } else {
+        return { ok = false, is_gesture = true, spec = empty, err = "missing dsl or key" };
+    };
+
+    sp.owner_screen_id = screen_id;
+    sp.owner_scope_alt = cmd.scope_alt;
+    sp.enabled = cmd.enabled;
+    sp.osc_id = cmd.id;
+    sp.osc_bel = cmd.use_bel;
+    if (.len(cmd.layer) > 0) { sp.layer = cmd.layer; } else {};
+    if (.len(cmd.flavor) > 0) { sp.flavor = osc_parse_flavor(cmd.flavor, sp.flavor); } else {};
+    if (cmd.has_tap_window) { sp.tap_window_ms = cmd.tap_window_ms; } else {};
+    if (cmd.has_combo_window) { sp.combo_window_ms = cmd.combo_window_ms; } else {};
+    if (cmd.has_quick_tap) { sp.quick_tap_ms = cmd.quick_tap_ms; } else {};
+    if (cmd.has_prior_idle) { sp.prior_idle_ms = cmd.prior_idle_ms; } else {};
+    if (cmd.has_seq_timeout) { sp.seq_timeout_ms = cmd.seq_timeout_ms; } else {};
+    if (cmd.has_progress and cmd.progress_ms > 0) {
+        sp.progress_interval_ms = cmd.progress_ms;
+        sp.osc_want_progress = true;
+    } else {};
+    if (cmd.has_defer) { sp.defer = cmd.defer_key; } else {};
+    if (cmd.has_physical) { sp.physical = cmd.physical; } else {};
+    if (cmd.has_multi_subkey) { sp.multi_subkey = cmd.multi_subkey; } else {};
+    if (cmd.has_stage_highest) { sp.stage_highest_on_release = cmd.stage_highest; } else {};
+    if (cmd.has_fallback_swallow) { sp.fallback_swallow = cmd.fallback_swallow; } else {};
+
+    if (.len(cmd.taps_spec) > 0) {
+        var parsed_taps: vec[TapSlot] = osc_parse_taps_spec(cmd.taps_spec);
+        if (.len(parsed_taps) > 0) {
+            sp.taps = parsed_taps;
+            if (.len(parsed_taps) > 1 and sp.kind == GEST_HOLD) {
+                sp.kind = GEST_TAP_DANCE;
+            } else if (.len(parsed_taps) == 1 and parsed_taps[0].tap_passthrough and (parsed_taps[0].hold_mod > 0 or .len(parsed_taps[0].hold_layer) > 0)) {
+                sp.kind = GEST_TAP_HOLD;
+            } else {};
+        } else {};
+    } else {};
+    if (.len(cmd.stages_spec) > 0) {
+        sp.stages = osc_parse_stages_spec(cmd.stages_spec);
+    } else {};
+    if (.len(cmd.subkeys_spec) > 0) {
+        sp.subkeys = osc_parse_subkeys_spec(cmd.subkeys_spec);
+    } else {};
+
+    return { ok = true, is_gesture = true, spec = sp, err = "" };
+};
+
+// Compile an OSC 44700 layer definition owned by screen_id.
+fun[exp] compile_osc44700_layer(cmd: osc::OscGestureCmd, screen_id: int): LayerSpec = {
+    var[mut] lks: vec[LayerKeyBind] = {};
+    if (.len(cmd.keys_spec) > 0) {
+        var items: vec[str] = split_top_char(cmd.keys_spec, 44);
+        var[mut] i: int = 0;
+        loop (i < .len(items)) {
+            var it: str = std::strn::trim(items[i]);
+            if (.len(it) > 0) {
+                var[mut] exit_l: bol = false;
+                var[mut] kexpr: str = it;
+                if (std::strn::ends_with(std::strn::to_lower(it), ":exit")) {
+                    exit_l = true;
+                    kexpr = std::strn::trim(std::strn::sub(it, 0, .len(it) - 5));
+                } else {};
+                var st: inp::KeyStroke = inp::parse_key_stroke(kexpr);
+                var kev: int = stroke_evdev_of(st);
+                var[mut] kcp: int = 0;
+                if (st.match_kind == inp::KEY_MATCH_CP) { kcp = st.key_code; } else {};
+                if (kev > 0 or kcp > 0) {
+                    lks.push({
+                        evdev = kev, mods = st.mods, cp = kcp,
+                        action = 0, param = "", param_int = 0, cb_id = 0,
+                        osc_ev = true, remap_evdev = 0, remap_mods = 0,
+                        exit_layer = exit_l, desc = kexpr,
+                    });
+                } else {};
+            } else {};
+            i = i + 1;
+        };
+    } else {};
+    var[mut] transp: bol = true;
+    if (cmd.has_transparent) { transp = cmd.transparent; } else {};
+    var[mut] tms: int = 0;
+    if (cmd.has_timeout) { tms = cmd.timeout_ms; } else {};
+    return {
+        name = cmd.layer,
+        owner_screen_id = screen_id,
+        osc_bel = cmd.use_bel,
+        transparent = transp,
+        timeout_ms = tms,
+        on_enter_cb = 0,
+        on_exit_cb = 0,
+        keys = lks,
+    };
+};
+
+// Apply one queued OSC 44700 raw op string from Screen onto the GestureEngine.
+pro[exp] (GestureEngine[mut, bor])apply_osc_gesture_raw(
+    raw_op: str,
+    screen_id: int,
+    now_ms: int,
+): vec[GestureAction] = {
+    if (raw_op == "C") {
+        self.clear_specs_for_owner(screen_id, "", false);
+        return {};
+    } else if (raw_op == "A") {
+        self.clear_specs_for_owner(screen_id, "", true);
+        return {};
+    } else {};
+    var[mut] bel: bol = false;
+    var[mut] body: str = raw_op;
+    if (std::strn::starts_with(raw_op, "B;")) {
+        bel = true;
+        body = std::strn::sub(raw_op, 2, .len(raw_op) - 2);
+    } else if (std::strn::starts_with(raw_op, "S;")) {
+        body = std::strn::sub(raw_op, 2, .len(raw_op) - 2);
+    } else {};
+    var cmd: osc::OscGestureCmd = osc::parse_osc44700(body, bel);
+    return self.apply_osc_gesture_cmd(cmd, screen_id, now_ms);
+};
+
+// Apply one parsed OSC 44700 command onto the GestureEngine.
+pro[exp] (GestureEngine[mut, bor])apply_osc_gesture_cmd(
+    cmd: osc::OscGestureCmd,
+    screen_id: int,
+    now_ms: int,
+): vec[GestureAction] = {
+    var[mut] acts: vec[GestureAction] = {};
+    if (cmd.cmd == osc::GEST_CMD_BIND) {
+        var r: GestureDslResult = compile_osc44700_bind(cmd, screen_id);
+        if (r.ok) { self.register_spec(r.spec); } else {};
+        return acts;
+    } else if (cmd.cmd == osc::GEST_CMD_UNBIND) {
+        if (.len(cmd.id) > 0) { var _rm: bol = self.remove_spec_for_owner(screen_id, cmd.id); } else {};
+        return acts;
+    } else if (cmd.cmd == osc::GEST_CMD_ENABLE) {
+        if (.len(cmd.id) > 0) {
+            var ids: vec[str] = split_top_char(cmd.id, 44);
+            var[mut] i: int = 0;
+            loop (i < .len(ids)) {
+                var tid: str = std::strn::trim(ids[i]);
+                if (.len(tid) > 0) { var _ch: bol = self.set_spec_enabled(screen_id, tid, cmd.enabled); } else {};
+                i = i + 1;
+            };
+        } else {};
+        return acts;
+    } else if (cmd.cmd == osc::GEST_CMD_CLEAR) {
+        self.clear_specs_for_owner(screen_id, cmd.prefix, false);
+        return acts;
+    } else if (cmd.cmd == osc::GEST_CMD_CLEAR_ALT) {
+        self.clear_specs_for_owner(screen_id, "", true);
+        return acts;
+    } else if (cmd.cmd == osc::GEST_CMD_LAYER) {
+        if (.len(cmd.layer) > 0) {
+            var ls: LayerSpec = compile_osc44700_layer(cmd, screen_id);
+            self.register_layer(ls);
+        } else {};
+        return acts;
+    } else if (cmd.cmd == osc::GEST_CMD_PUSH) {
+        if (.len(cmd.layer) > 0) {
+            var lmode: int = osc_parse_layer_mode(cmd.mode);
+            var[mut] tms: int = 0;
+            if (cmd.has_timeout) { tms = cmd.timeout_ms; } else {};
+            acts = self.push_layer_owned(cmd.layer, screen_id, lmode, 0, tms, now_ms);
+        } else {};
+        return acts;
+    } else if (cmd.cmd == osc::GEST_CMD_POP) {
+        acts = self.pop_layer_for_owner(screen_id);
+        return acts;
+    } else if (cmd.cmd == osc::GEST_CMD_CLEAR_LAYERS) {
+        acts = self.clear_layers_for_owner(screen_id);
+        return acts;
+    } else {};
+    return acts;
+};
