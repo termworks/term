@@ -1,10 +1,20 @@
 # Changelog
 
+## [0.11.0] - 2026-12-20
+
+### <!-- 0 -->⛰️  Features
+
+- Fast extended RPC and mux cleanup
+
 ## [0.10.7] - 2026-12-20
 
 ### <!-- 0 -->⛰️  Features
 
 - Add window padding_flex suspension
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.10.7
 
 ## [0.10.6] - 2026-12-20
 
