@@ -1,10 +1,20 @@
 # Changelog
 
+## [0.11.1] - 2026-12-20
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Keep layers synced on padding flex
+
 ## [0.11.0] - 2026-12-20
 
 ### <!-- 0 -->⛰️  Features
 
 - Fast extended RPC and mux cleanup
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.11.0
 
 ## [0.10.7] - 2026-12-20
 
