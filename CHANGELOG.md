@@ -1,10 +1,20 @@
 # Changelog
 
+## [0.10.2] - 2026-12-20
+
+### <!-- 2 -->🚜 Refactor
+
+- Own osc 44600 role padding in term
+
 ## [0.10.1] - 2026-12-19
 
 ### <!-- 1 -->🐛 Bug Fixes
 
 - Cover all glass layers in z0 blur rect
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.10.1
 
 ## [0.10.0] - 2026-12-19
 
