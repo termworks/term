@@ -1,10 +1,20 @@
 # Changelog
 
+## [0.10.7] - 2026-12-20
+
+### <!-- 0 -->⛰️  Features
+
+- Add window padding_flex suspension
+
 ## [0.10.6] - 2026-12-20
 
 ### <!-- 0 -->⛰️  Features
 
 - Add osc 44700 gesture protocol
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.10.6
 
 ## [0.10.5] - 2026-12-20
 
