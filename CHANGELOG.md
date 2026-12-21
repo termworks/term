@@ -1,10 +1,20 @@
 # Changelog
 
+## [0.11.7] - 2026-12-21
+
+### <!-- 0 -->⛰️  Features
+
+- Add stacking contexts and z planes
+
 ## [0.11.6] - 2026-12-21
 
 ### <!-- 4 -->⚡ Performance
 
 - Cache uikit frame and layer styles
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.11.6
 
 ## [0.11.5] - 2026-12-21
 
