@@ -1,10 +1,20 @@
 # Changelog
 
+## [0.11.5] - 2026-12-21
+
+### <!-- 0 -->⛰️  Features
+
+- Unify fg and bg layer transparency
+
 ## [0.11.4] - 2026-12-21
 
 ### <!-- 0 -->⛰️  Features
 
 - Resolve palette tokens in osc 44600
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.11.4
 
 ## [0.11.3] - 2026-12-21
 
@@ -12,11 +22,19 @@
 
 - Expose window padding in osc 44600
 
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.11.3
+
 ## [0.11.2] - 2026-12-20
 
 ### <!-- 1 -->🐛 Bug Fixes
 
 - Stop blinking steady cursors in compute
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.11.2
 
 ## [0.11.1] - 2026-12-20
 
