@@ -1,0 +1,802 @@
+// OSC 44104 vertical cell slice / half-row bands (layer-bound, sparse O(1) store with horizontal run coalescing).
+
+con[exp] MAX_SLICE_CELLS: int = 65536;
+con[exp] SLICE_STACK_MAX: int = 16;
+
+con[exp] SLICE_TAG_INHERIT_SGR_BG: int = 260;
+
+typ[exp] CellSlice: rec = {
+    layer: int,
+    row: int,
+    col: int,
+    pos: int,
+    h_pct: int,
+    top_pct: int,
+    bot_pct: int,
+    color: int,
+    color_tag: int,
+    color_ns: int,
+    bot_color: int,
+    bot_tag: int,
+    bot_ns: int,
+    alpha: int,
+};
+
+typ[exp] SlicePen: rec = {
+    active: bol,
+    pos: int,
+    h_pct: int,
+    top_pct: int,
+    bot_pct: int,
+    bg_tok: osc::ColorTok,
+    top_bg_tok: osc::ColorTok,
+    bot_bg_tok: osc::ColorTok,
+    alpha: int,
+};
+
+typ[exp] SliceStore: rec = {
+    entries: vec[CellSlice],
+    hkeys: vec[int],
+    hvals: vec[int],
+    hcap: int,
+    layer_counts: vec[int],
+    dirty: bol,
+};
+
+typ[exp] VisibleSliceRun: rec = {
+    layer: int,
+    vis_row: int,
+    col_start: int,
+    col_len: int,
+    pin: bol,
+    pos: int,
+    h_pct: int,
+    top_pct: int,
+    bot_pct: int,
+    rgb: int,
+    a_u8: int,
+    bot_rgb: int,
+    bot_a_u8: int,
+};
+
+fun[exp] empty_slice_pen(): SlicePen = {
+    return {
+        active = false, pos = osc::SLICE_POS_FULL, h_pct = 50, top_pct = 35, bot_pct = 35,
+        bg_tok = osc::empty_color_tok(), top_bg_tok = osc::empty_color_tok(), bot_bg_tok = osc::empty_color_tok(),
+        alpha = 100,
+    };
+};
+
+fun[exp] new_slice_store(): SliceStore = {
+    var[mut] counts: vec[int] = {};
+    var[mut] i: int = 0;
+    loop (i < MAX_LAYERS) { counts.push(0); i = i + 1; };
+    return { entries = {}, hkeys = {}, hvals = {}, hcap = 0, layer_counts = counts, dirty = false };
+};
+
+pro (SliceStore[mut, bor])rebuild_hash(new_cap: int): non = {
+    var[mut] cap: int = 64;
+    loop (cap < new_cap) { cap = cap * 2; };
+    var[mut] hk: vec[int] = {};
+    var[mut] hv: vec[int] = {};
+    var[mut] i: int = 0;
+    loop (i < cap) { hk.push(0); hv.push(0 - 1); i = i + 1; };
+    var mask: int = cap - 1;
+    var n: int = .len(self.entries);
+    var[mut] ei: int = 0;
+    loop (ei < n) {
+        var e: CellSlice = self.entries[ei];
+        var k: int = pack_layer_key(e.layer, e.row, e.col);
+        var[mut] s: int = layer_hash_slot(k, mask);
+        loop (hk[s] != 0) { s = .bit_and(s + 1, mask); };
+        hk[s] = k;
+        hv[s] = ei;
+        ei = ei + 1;
+    };
+    self.hkeys = hk;
+    self.hvals = hv;
+    self.hcap = cap;
+    return;
+};
+
+fun[exp] (SliceStore[bor])find_idx(layer: int, row: int, col: int): int = {
+    if (self.hcap <= 0 or row < 0 or col < 0 or layer < 0 or layer >= MAX_LAYERS) { return 0 - 1; } else {};
+    var k: int = pack_layer_key(layer, row, col);
+    var mask: int = self.hcap - 1;
+    var[mut] s: int = layer_hash_slot(k, mask);
+    loop (true) {
+        var cur: int = self.hkeys[s];
+        if (cur == 0) { return 0 - 1; } else {};
+        if (cur == k) { return self.hvals[s]; } else {};
+        s = .bit_and(s + 1, mask);
+    };
+    return 0 - 1;
+};
+
+pro (SliceStore[mut, bor])recount_and_rehash(): non = {
+    var[mut] counts: vec[int] = {};
+    var[mut] i: int = 0;
+    loop (i < MAX_LAYERS) { counts.push(0); i = i + 1; };
+    var n: int = .len(self.entries);
+    var[mut] ei: int = 0;
+    loop (ei < n) {
+        var l: int = self.entries[ei].layer;
+        if (l >= 0 and l < MAX_LAYERS) { counts[l] = counts[l] + 1; } else {};
+        ei = ei + 1;
+    };
+    self.layer_counts = counts;
+    if (n == 0) {
+        self.hkeys = {};
+        self.hvals = {};
+        self.hcap = 0;
+    } else {
+        var[mut] cap: int = 64;
+        loop (cap * 6 <= n * 10) { cap = cap * 2; };
+        self.rebuild_hash(cap);
+    };
+    self.dirty = true;
+    return;
+};
+
+pro (SliceStore[mut, bor])put_slice(s: CellSlice): non = {
+    if (s.layer < 0 or s.layer >= MAX_LAYERS or s.row < 0 or s.col < 0) { return; } else {};
+    if (s.pos == osc::SLICE_POS_FULL or s.alpha <= 0) {
+        self.del_slice(s.layer, s.row, s.col);
+        return;
+    } else {};
+    var idx: int = self.find_idx(s.layer, s.row, s.col);
+    if (idx >= 0) {
+        self.entries[idx] = s;
+        self.dirty = true;
+        return;
+    } else {};
+    var n: int = .len(self.entries);
+    if (n >= MAX_SLICE_CELLS) { return; } else {};
+    if (self.hcap == 0 or (n + 1) * 10 >= self.hcap * 6) {
+        var[mut] next_cap: int = self.hcap * 2;
+        if (next_cap < 64) { next_cap = 64; } else {};
+        self.rebuild_hash(next_cap);
+    } else {};
+    self.entries.push(s);
+    var k: int = pack_layer_key(s.layer, s.row, s.col);
+    var mask: int = self.hcap - 1;
+    var[mut] sl: int = layer_hash_slot(k, mask);
+    loop (self.hkeys[sl] != 0) { sl = .bit_and(sl + 1, mask); };
+    self.hkeys[sl] = k;
+    self.hvals[sl] = n;
+    self.layer_counts[s.layer] = self.layer_counts[s.layer] + 1;
+    self.dirty = true;
+    return;
+};
+
+pro (SliceStore[mut, bor])del_slice(layer: int, row: int, col: int): non = {
+    if (self.hcap <= 0 or row < 0 or col < 0 or layer < 0 or layer >= MAX_LAYERS) { return; } else {};
+    if (self.layer_counts[layer] <= 0) { return; } else {};
+    var idx: int = self.find_idx(layer, row, col);
+    if (idx < 0) { return; } else {};
+    var last: int = .len(self.entries) - 1;
+    if (idx != last) {
+        self.entries[idx] = self.entries[last];
+    } else {};
+    self.entries.pop();
+    self.recount_and_rehash();
+    return;
+};
+
+pro (SliceStore[mut, bor])clear_layer(layer: int): bol = {
+    if (layer < 0 or layer >= MAX_LAYERS) { return false; } else {};
+    if (self.layer_counts[layer] <= 0) { return false; } else {};
+    var[mut] next: vec[CellSlice] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(self.entries)) {
+        if (self.entries[i].layer != layer) { next.push(self.entries[i]); } else {};
+        i = i + 1;
+    };
+    self.entries = next;
+    self.recount_and_rehash();
+    return true;
+};
+
+pro (SliceStore[mut, bor])clear_all(): bol = {
+    if (.len(self.entries) == 0) { return false; } else {};
+    self.entries = {};
+    self.recount_and_rehash();
+    return true;
+};
+
+fun[exp] (Screen[bor])has_visible_slices(): bol = {
+    if (self.in_alt) { return .len(self.slices_alt.entries) > 0; } else {};
+    return .len(self.slices_main.entries) > 0;
+};
+
+fun[exp] (Screen[bor])slices_layer_has(layer: int): bol = {
+    if (layer < 0 or layer >= MAX_LAYERS) { return false; } else {};
+    if (self.in_alt) { return self.slices_alt.layer_counts[layer] > 0; } else {};
+    return self.slices_main.layer_counts[layer] > 0;
+};
+
+fun (Screen[bor])slice_color_from_tok(tok: osc::ColorTok, inherit_sgr_bg: bol): vec[int] = {
+    var ns: int = self.ns_pal.cur_ns;
+    if (tok.kind == osc::COL_TOK_RGB) { return { tok.rgb, COLOR_TAG_RGB, ns }; } else {};
+    if (tok.kind == osc::COL_TOK_IDX) { return { self.resolve_palette(tok.idx), tok.idx + 1, ns }; } else {};
+    if (tok.kind == osc::COL_TOK_FG) { return { self.default_fg, BORDER_TAG_INHERIT_FG, ns }; } else {};
+    if (tok.kind == osc::COL_TOK_BG) { return { self.default_bg, BORDER_TAG_INHERIT_BG, ns }; } else {};
+    if (tok.kind == osc::COL_TOK_DEF) { return { self.default_bg, BORDER_TAG_INHERIT_BG, ns }; } else {};
+    if (inherit_sgr_bg) {
+        return { self.cur_bg, self.cur_bg_pal, ns };
+    } else {};
+    return { self.default_fg, BORDER_TAG_INHERIT_FG, ns };
+};
+
+fun (Screen[bor])resolve_slice_rgb(color: int, tag: int, ns: int): int = {
+    if (tag == BORDER_TAG_INHERIT_FG) { return self.default_fg; } else {};
+    if (tag == BORDER_TAG_INHERIT_BG or tag == COLOR_TAG_DEFAULT) { return self.default_bg; } else {};
+    if (tag >= 1 and tag <= 256) { return self.ns_resolve_pal(ns, tag - 1); } else {};
+    return color;
+};
+
+pro (Screen[mut, bor])slice_put_at(layer: int, vis_row: int, col: int, s_in: CellSlice): non = {
+    if (vis_row < 0 or vis_row >= self.rows or col < 0 or col >= self.cols) { return; } else {};
+    if (layer < 0 or layer >= MAX_LAYERS) { return; } else {};
+    var[mut] s: CellSlice = s_in;
+    s.layer = layer;
+    s.row = self.layer_storage_row(layer, vis_row);
+    s.col = col;
+    if (self.in_alt) {
+        self.slices_alt.put_slice(s);
+    } else {
+        self.slices_main.put_slice(s);
+    };
+    if (layer == 0) {
+        if (vis_row >= 0 and vis_row < .len(self.dirty)) { self.dirty[vis_row] = 1; } else {};
+    } else {
+        self.mark_layer_dirty(self.layer_is_underlay(layer));
+    };
+    return;
+};
+
+pro (Screen[mut, bor])slices_on_print(vis_row: int, col: int): non = {
+    if (not self.slice_pen.active) { return; } else {};
+    var pen: SlicePen = self.slice_pen;
+    var layer: int = self.active_layer;
+    var eff_a: int = (pen.alpha * self.opacity.cur_bg_op + 50) / 100;
+    if (eff_a <= 0) { return; } else {};
+    if (pen.pos != osc::SLICE_POS_SPLIT and pen.bg_tok.kind == osc::COL_TOK_NONE
+        and self.cur_bg_pal == COLOR_TAG_DEFAULT and self.cur_bg == self.default_bg)
+    {
+        self.slices_on_overwrite(layer, vis_row, col);
+        return;
+    } else {};
+    var[mut] c1: vec[int] = self.slice_color_from_tok(pen.bg_tok, true);
+    var[mut] c2: vec[int] = c1;
+    if (pen.pos == osc::SLICE_POS_SPLIT) {
+        c1 = self.slice_color_from_tok(pen.top_bg_tok, true);
+        c2 = self.slice_color_from_tok(pen.bot_bg_tok, true);
+    } else {};
+    self.slice_put_at(layer, vis_row, col, {
+        layer = layer, row = 0, col = col,
+        pos = pen.pos, h_pct = pen.h_pct, top_pct = pen.top_pct, bot_pct = pen.bot_pct,
+        color = c1[0], color_tag = c1[1], color_ns = c1[2],
+        bot_color = c2[0], bot_tag = c2[1], bot_ns = c2[2],
+        alpha = eff_a,
+    });
+    return;
+};
+
+pro (Screen[mut, bor])slices_on_overwrite(layer: int, vis_row: int, col: int): non = {
+    if (not self.slices_layer_has(layer)) { return; } else {};
+    var srow: int = self.layer_storage_row(layer, vis_row);
+    if (self.in_alt) {
+        self.slices_alt.del_slice(layer, srow, col);
+    } else {
+        self.slices_main.del_slice(layer, srow, col);
+    };
+    return;
+};
+
+pro (Screen[mut, bor])slices_on_erase_line(row: int, c0: int, c1: int): non = {
+    if (not self.slices_layer_has(0)) { return; } else {};
+    var srow: int = self.layer_storage_row(0, row);
+    var[mut] st: SliceStore = self.slices_main;
+    if (self.in_alt) { st = self.slices_alt; } else {};
+    var[mut] next: vec[CellSlice] = {};
+    var[mut] changed: bol = false;
+    var[mut] i: int = 0;
+    loop (i < .len(st.entries)) {
+        var e: CellSlice = st.entries[i];
+        if (e.layer == 0 and e.row == srow and e.col >= c0 and e.col <= c1) {
+            changed = true;
+        } else {
+            next.push(e);
+        };
+        i = i + 1;
+    };
+    if (changed) {
+        st.entries = next;
+        st.recount_and_rehash();
+        if (self.in_alt) { self.slices_alt = st; } else { self.slices_main = st; };
+        if (row >= 0 and row < .len(self.dirty)) { self.dirty[row] = 1; } else {};
+    } else {};
+    return;
+};
+
+pro (Screen[mut, bor])slices_on_erase_display(mode: int): non = {
+    if (not self.slices_layer_has(0)) { return; } else {};
+    var base_abs: int = self.layer_base_abs();
+    var[mut] st: SliceStore = self.slices_main;
+    if (self.in_alt) { st = self.slices_alt; } else {};
+    var[mut] next: vec[CellSlice] = {};
+    var[mut] changed: bol = false;
+    var[mut] i: int = 0;
+    loop (i < .len(st.entries)) {
+        var e: CellSlice = st.entries[i];
+        var[mut] drop: bol = false;
+        if (e.layer == 0) {
+            var vr: int = e.row - base_abs;
+            if (mode == 2 or mode == 3) {
+                if (vr >= 0 or mode == 3) { drop = true; } else {};
+            } else if (mode == 0) {
+                if (vr > self.cur_row or (vr == self.cur_row and e.col >= self.cur_col)) { drop = true; } else {};
+            } else if (mode == 1) {
+                if (vr >= 0 and (vr < self.cur_row or (vr == self.cur_row and e.col <= self.cur_col))) { drop = true; } else {};
+            } else {};
+        } else {};
+        if (drop) { changed = true; } else { next.push(e); };
+        i = i + 1;
+    };
+    if (changed) {
+        st.entries = next;
+        st.recount_and_rehash();
+        if (self.in_alt) { self.slices_alt = st; } else { self.slices_main = st; };
+        self.mark_all_dirty();
+    } else {};
+    return;
+};
+
+pro (Screen[mut, bor])slices_on_clear_layer(layer: int): non = {
+    var[mut] changed: bol = false;
+    if (self.in_alt) {
+        changed = self.slices_alt.clear_layer(layer);
+    } else {
+        changed = self.slices_main.clear_layer(layer);
+    };
+    if (changed) {
+        if (layer == 0) { self.mark_all_dirty(); }
+        else { self.mark_layer_dirty(self.layer_is_underlay(layer)); };
+    } else {};
+    return;
+};
+
+pro (Screen[mut, bor])slices_on_clear_upper(): non = {
+    var[mut] l: int = 1;
+    loop (l < MAX_LAYERS) {
+        self.slices_on_clear_layer(l);
+        l = l + 1;
+    };
+    return;
+};
+
+pro (Screen[mut, bor])slices_on_pin_change(layer: int, now_pin: bol): non = {
+    if (layer < 1 or layer >= MAX_LAYERS or not self.slices_layer_has(layer)) { return; } else {};
+    var base_abs: int = self.layer_base_abs();
+    var[mut] st: SliceStore = self.slices_main;
+    if (self.in_alt) { st = self.slices_alt; } else {};
+    var[mut] next: vec[CellSlice] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(st.entries)) {
+        var[mut] e: CellSlice = st.entries[i];
+        if (e.layer == layer) {
+            if (now_pin) {
+                var vr: int = e.row - base_abs;
+                if (vr >= 0 and vr < self.rows) { e.row = vr; next.push(e); } else {};
+            } else {
+                e.row = base_abs + e.row;
+                next.push(e);
+            };
+        } else {
+            next.push(e);
+        };
+        i = i + 1;
+    };
+    st.entries = next;
+    st.recount_and_rehash();
+    if (self.in_alt) { self.slices_alt = st; } else { self.slices_main = st; };
+    return;
+};
+
+pro (Screen[mut, bor])slices_on_layer_erase_rect(layer: int, r0: int, r1: int, c0: int, c1: int): non = {
+    if (not self.slices_layer_has(layer)) { return; } else {};
+    var sr0: int = self.layer_storage_row(layer, r0);
+    var sr1: int = self.layer_storage_row(layer, r1);
+    var[mut] st: SliceStore = self.slices_main;
+    if (self.in_alt) { st = self.slices_alt; } else {};
+    var[mut] next: vec[CellSlice] = {};
+    var[mut] changed: bol = false;
+    var[mut] i: int = 0;
+    loop (i < .len(st.entries)) {
+        var e: CellSlice = st.entries[i];
+        if (e.layer == layer and e.row >= sr0 and e.row <= sr1 and e.col >= c0 and e.col <= c1) {
+            changed = true;
+        } else {
+            next.push(e);
+        };
+        i = i + 1;
+    };
+    if (changed) {
+        st.entries = next;
+        st.recount_and_rehash();
+        if (self.in_alt) { self.slices_alt = st; } else { self.slices_main = st; };
+    } else {};
+    return;
+};
+
+pro (Screen[mut, bor])slices_on_layer_scroll(layer: int, x: int, y: int, w: int, h: int, dx: int, dy: int): non = {
+    if (not self.slices_layer_has(layer) or (dx == 0 and dy == 0)) { return; } else {};
+    var base_abs: int = self.layer_base_abs();
+    var is_pin: bol = layer >= 1 and self.layer_is_pinned(layer);
+    var[mut] st: SliceStore = self.slices_main;
+    if (self.in_alt) { st = self.slices_alt; } else {};
+    var[mut] next: vec[CellSlice] = {};
+    var[mut] changed: bol = false;
+    var[mut] i: int = 0;
+    loop (i < .len(st.entries)) {
+        var[mut] e: CellSlice = st.entries[i];
+        if (e.layer == layer) {
+            var[mut] vr: int = e.row;
+            if (not is_pin) { vr = e.row - base_abs; } else {};
+            if (vr >= y and vr < y + h and e.col >= x and e.col < x + w) {
+                changed = true;
+                var nvr: int = vr + dy;
+                var nc: int = e.col + dx;
+                if (nvr >= y and nvr < y + h and nc >= x and nc < x + w) {
+                    e.row = e.row + dy;
+                    e.col = nc;
+                    next.push(e);
+                } else {};
+            } else {
+                next.push(e);
+            };
+        } else {
+            next.push(e);
+        };
+        i = i + 1;
+    };
+    if (changed) {
+        st.entries = next;
+        st.recount_and_rehash();
+        if (self.in_alt) { self.slices_alt = st; } else { self.slices_main = st; };
+    } else {};
+    return;
+};
+
+pro (Screen[mut, bor])slices_on_scroll_up(top: int, bottom: int, count: int, push_sb: bol): non = {
+    if (count <= 0 or not self.has_visible_slices()) { return; } else {};
+    if (push_sb and not self.in_alt and top == 0 and bottom == self.rows - 1) { return; } else {};
+    var base_abs: int = self.layer_base_abs();
+    var[mut] st: SliceStore = self.slices_main;
+    if (self.in_alt) { st = self.slices_alt; } else {};
+    var[mut] next: vec[CellSlice] = {};
+    var[mut] changed: bol = false;
+    var[mut] i: int = 0;
+    loop (i < .len(st.entries)) {
+        var[mut] e: CellSlice = st.entries[i];
+        if (e.layer >= 1 and self.layer_is_pinned(e.layer)) {
+            next.push(e);
+        } else {
+            var vr: int = e.row - base_abs;
+            if (vr >= top and vr <= bottom) {
+                changed = true;
+                if (vr - count >= top) { e.row = e.row - count; next.push(e); } else {};
+            } else {
+                next.push(e);
+            };
+        };
+        i = i + 1;
+    };
+    if (changed) { st.entries = next; st.recount_and_rehash(); } else {};
+    if (self.in_alt) { self.slices_alt = st; } else { self.slices_main = st; };
+    return;
+};
+
+pro (Screen[mut, bor])slices_on_scroll_down(top: int, bottom: int, count: int): non = {
+    if (count <= 0 or not self.has_visible_slices()) { return; } else {};
+    var base_abs: int = self.layer_base_abs();
+    var[mut] st: SliceStore = self.slices_main;
+    if (self.in_alt) { st = self.slices_alt; } else {};
+    var[mut] next: vec[CellSlice] = {};
+    var[mut] changed: bol = false;
+    var[mut] i: int = 0;
+    loop (i < .len(st.entries)) {
+        var[mut] e: CellSlice = st.entries[i];
+        if (e.layer >= 1 and self.layer_is_pinned(e.layer)) {
+            next.push(e);
+        } else {
+            var vr: int = e.row - base_abs;
+            if (vr >= top and vr <= bottom) {
+                changed = true;
+                if (vr + count <= bottom) { e.row = e.row + count; next.push(e); } else {};
+            } else {
+                next.push(e);
+            };
+        };
+        i = i + 1;
+    };
+    if (changed) { st.entries = next; st.recount_and_rehash(); } else {};
+    if (self.in_alt) { self.slices_alt = st; } else { self.slices_main = st; };
+    return;
+};
+
+pro (Screen[mut, bor])slices_on_scrollback_drop(dropped: int): non = {
+    if (dropped <= 0 or .len(self.slices_main.entries) == 0) { return; } else {};
+    var[mut] st: SliceStore = self.slices_main;
+    var[mut] next: vec[CellSlice] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(st.entries)) {
+        var[mut] e: CellSlice = st.entries[i];
+        if (e.layer >= 1 and self.layers_main.meta[e.layer].pin) {
+            next.push(e);
+        } else {
+            e.row = e.row - dropped;
+            if (e.row >= 0) { next.push(e); } else {};
+        };
+        i = i + 1;
+    };
+    st.entries = next;
+    st.recount_and_rehash();
+    self.slices_main = st;
+    return;
+};
+
+pro (Screen[mut, bor])slices_on_unscroll(new_sb_rows: int): non = {
+    if (.len(self.slices_main.entries) == 0) { return; } else {};
+    var max_abs: int = new_sb_rows + self.rows;
+    var[mut] st: SliceStore = self.slices_main;
+    var[mut] next: vec[CellSlice] = {};
+    var[mut] changed: bol = false;
+    var[mut] i: int = 0;
+    loop (i < .len(st.entries)) {
+        var e: CellSlice = st.entries[i];
+        if ((e.layer >= 1 and self.layers_main.meta[e.layer].pin) or e.row < max_abs) {
+            next.push(e);
+        } else {
+            changed = true;
+        };
+        i = i + 1;
+    };
+    if (changed) { st.entries = next; st.recount_and_rehash(); } else {};
+    self.slices_main = st;
+    return;
+};
+
+pro (Screen[mut, bor])slices_on_resize(nc: int, nr: int): non = {
+    if (not self.has_visible_slices()) { return; } else {};
+    var[mut] st: SliceStore = self.slices_main;
+    if (self.in_alt) { st = self.slices_alt; } else {};
+    var[mut] next: vec[CellSlice] = {};
+    var[mut] changed: bol = false;
+    var[mut] i: int = 0;
+    loop (i < .len(st.entries)) {
+        var e: CellSlice = st.entries[i];
+        if (e.layer >= 1 and self.layer_is_pinned(e.layer) and (e.col >= nc or e.row >= nr)) {
+            changed = true;
+        } else {
+            next.push(e);
+        };
+        i = i + 1;
+    };
+    if (changed) { st.entries = next; st.recount_and_rehash(); } else {};
+    if (self.in_alt) { self.slices_alt = st; } else { self.slices_main = st; };
+    return;
+};
+
+// Dispatch an incoming OSC 44104 command onto the Screen.
+pro (Screen[mut, bor])apply_osc44104(body: str): non = {
+    var[mut] cmd: osc::Osc44104Cmd = osc::parse_osc44104(body);
+    if (cmd.kind == osc::SLICE_CMD_NONE) { return; } else {};
+    if (cmd.kind == osc::SLICE_CMD_ASK) {
+        self.push_reply(osc::format_osc44104_have(self.osc_term_bel));
+        return;
+    } else {};
+
+    if (.len(cmd.layer_ref) > 0) {
+        var res_l: int = self.resolve_layer_ref(cmd.layer_ref, true);
+        if (res_l < 0) { return; } else {};
+        cmd.layer = res_l;
+    } else {};
+
+    if (cmd.kind == osc::SLICE_CMD_CLEAR) {
+        if (cmd.all_layers or cmd.layer < 0) {
+            var[mut] ch: bol = false;
+            if (self.in_alt) { ch = self.slices_alt.clear_all(); } else { ch = self.slices_main.clear_all(); };
+            if (ch) { self.mark_all_dirty(); } else {};
+        } else {
+            self.slices_on_clear_layer(cmd.layer);
+        };
+        return;
+    } else {};
+
+    if (cmd.kind == osc::SLICE_CMD_RESET) {
+        self.slice_pen = empty_slice_pen();
+        self.slice_pen_stack = {};
+        return;
+    } else {};
+
+    if (cmd.kind == osc::SLICE_CMD_END) {
+        var sn: int = .len(self.slice_pen_stack);
+        if (sn > 0) {
+            self.slice_pen = self.slice_pen_stack[sn - 1];
+            self.slice_pen_stack.pop();
+        } else {
+            self.slice_pen = empty_slice_pen();
+        };
+        return;
+    } else {};
+
+    if (cmd.kind == osc::SLICE_CMD_USE or cmd.kind == osc::SLICE_CMD_SELECT) {
+        if (cmd.kind == osc::SLICE_CMD_USE) {
+            if (.len(self.slice_pen_stack) < SLICE_STACK_MAX) {
+                self.slice_pen_stack.push(self.slice_pen);
+            } else {};
+        } else {};
+        if (cmd.pos == osc::SLICE_POS_FULL) {
+            self.slice_pen = empty_slice_pen();
+        } else {
+            self.slice_pen = {
+                active = true,
+                pos = cmd.pos,
+                h_pct = cmd.h_pct,
+                top_pct = cmd.top_pct,
+                bot_pct = cmd.bot_pct,
+                bg_tok = cmd.bg,
+                top_bg_tok = cmd.top_bg,
+                bot_bg_tok = cmd.bot_bg,
+                alpha = cmd.alpha,
+            };
+        };
+        return;
+    } else {};
+
+    if (cmd.kind == osc::SLICE_CMD_DEL) {
+        var[mut] x0: int = self.cur_col;
+        var[mut] y0: int = self.cur_row;
+        if (cmd.has_x) { x0 = cmd.x; } else {};
+        if (cmd.has_y) { y0 = cmd.y; } else {};
+        var[mut] w: int = self.cols - x0;
+        if (cmd.has_len) { w = cmd.len; } else {};
+        var c1: int = .min(self.cols - 1, x0 + w - 1);
+        var r1: int = .min(self.rows - 1, y0 + cmd.rows - 1);
+        var[mut] r: int = y0;
+        loop (r <= r1) {
+            var[mut] c: int = x0;
+            loop (c <= c1) {
+                self.slices_on_overwrite(cmd.layer, r, c);
+                c = c + 1;
+            };
+            r = r + 1;
+        };
+        if (cmd.layer == 0) { self.mark_all_dirty(); }
+        else { self.mark_layer_dirty(self.layer_is_underlay(cmd.layer)); };
+        return;
+    } else {};
+
+    if (cmd.kind == osc::SLICE_CMD_SPAN) {
+        var[mut] x0: int = 0;
+        var[mut] y0: int = self.cur_row;
+        if (cmd.has_x) { x0 = cmd.x; } else {};
+        if (cmd.has_y) { y0 = cmd.y; } else {};
+        var[mut] span_len: int = self.cols - x0;
+        if (cmd.has_len) { span_len = cmd.len; } else {};
+        var c1: int = .min(self.cols - 1, x0 + span_len - 1);
+        var r1: int = .min(self.rows - 1, y0 + cmd.rows - 1);
+        if (r1 < y0 or c1 < x0) { return; } else {};
+        var[mut] c1_v: vec[int] = self.slice_color_from_tok(cmd.bg, true);
+        var[mut] c2_v: vec[int] = c1_v;
+        if (cmd.pos == osc::SLICE_POS_SPLIT) {
+            c1_v = self.slice_color_from_tok(cmd.top_bg, true);
+            c2_v = self.slice_color_from_tok(cmd.bot_bg, true);
+        } else {};
+        var tmpl: CellSlice = {
+            layer = cmd.layer, row = 0, col = 0,
+            pos = cmd.pos, h_pct = cmd.h_pct, top_pct = cmd.top_pct, bot_pct = cmd.bot_pct,
+            color = c1_v[0], color_tag = c1_v[1], color_ns = c1_v[2],
+            bot_color = c2_v[0], bot_tag = c2_v[1], bot_ns = c2_v[2],
+            alpha = cmd.alpha,
+        };
+        var[mut] r: int = y0;
+        loop (r <= r1) {
+            var[mut] c: int = x0;
+            loop (c <= c1) {
+                self.slice_put_at(cmd.layer, r, c, tmpl);
+                c = c + 1;
+            };
+            r = r + 1;
+        };
+        return;
+    } else {};
+    return;
+};
+
+// Collect visible OSC 44104 slice runs for one layer, coalescing adjacent columns with identical style.
+fun[exp] (Screen[bor])visible_slice_runs_for(layer: int, opacity_pct: int, allow_overscan: bol): vec[VisibleSliceRun] = {
+    var[mut] out: vec[VisibleSliceRun] = {};
+    if (layer < 0 or layer >= MAX_LAYERS or opacity_pct <= 0) { return out; } else {};
+    if (not self.slices_layer_has(layer)) { return out; } else {};
+    var[mut] st: SliceStore = self.slices_main;
+    var[mut] is_pin: bol = false;
+    if (self.in_alt) {
+        st = self.slices_alt;
+        if (layer >= 1) {
+            if (not self.layers_alt.meta[layer].visible) { return out; } else {};
+            is_pin = self.layers_alt.meta[layer].pin;
+        } else {};
+    } else {
+        if (layer >= 1) {
+            if (not self.layers_main.meta[layer].visible) { return out; } else {};
+            is_pin = self.layers_main.meta[layer].pin;
+        } else {};
+    };
+    var base_abs: int = self.layer_base_abs();
+    var view_top: int = base_abs - self.view_offset;
+    var[mut] rows_seen: vec[VisibleSliceRun] = {};
+    var n: int = .len(st.entries);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var e: CellSlice = st.entries[i];
+        if (e.layer == layer) {
+            var[mut] vr: int = e.row;
+            if (not is_pin) { vr = e.row - view_top; } else {};
+            var row_ok: bol = allow_overscan or (vr >= 0 and vr < self.rows);
+            if (row_ok and e.col >= 0 and e.col < self.cols) {
+                var a_eff: int = (((e.alpha * opacity_pct) / 100) * 255 + 50) / 100;
+                if (a_eff > 0) {
+                    var rgb1: int = self.resolve_slice_rgb(e.color, e.color_tag, e.color_ns);
+                    var rgb2: int = self.resolve_slice_rgb(e.bot_color, e.bot_tag, e.bot_ns);
+                    rows_seen.push({
+                        layer = layer, vis_row = vr, col_start = e.col, col_len = 1,
+                        pin = is_pin, pos = e.pos, h_pct = e.h_pct, top_pct = e.top_pct, bot_pct = e.bot_pct,
+                        rgb = rgb1, a_u8 = a_eff, bot_rgb = rgb2, bot_a_u8 = a_eff,
+                    });
+                } else {};
+            } else {};
+        } else {};
+        i = i + 1;
+    };
+    var rn: int = .len(rows_seen);
+    if (rn <= 1) { return rows_seen; } else {};
+    // Insertion sort by (vis_row, col_start) so adjacent cells coalesce cleanly into horizontal runs.
+    var[mut] si: int = 1;
+    loop (si < rn) {
+        var cur: VisibleSliceRun = rows_seen[si];
+        var[mut] sj: int = si - 1;
+        loop (sj >= 0) {
+            var pv: VisibleSliceRun = rows_seen[sj];
+            if (pv.vis_row > cur.vis_row or (pv.vis_row == cur.vis_row and pv.col_start > cur.col_start)) {
+                rows_seen[sj + 1] = pv;
+                sj = sj - 1;
+            } else {
+                break;
+            };
+        };
+        rows_seen[sj + 1] = cur;
+        si = si + 1;
+    };
+    var[mut] acc: VisibleSliceRun = rows_seen[0];
+    var[mut] mi: int = 1;
+    loop (mi < rn) {
+        var nxt: VisibleSliceRun = rows_seen[mi];
+        if (nxt.vis_row == acc.vis_row and nxt.col_start == acc.col_start + acc.col_len
+            and nxt.pos == acc.pos and nxt.h_pct == acc.h_pct
+            and nxt.top_pct == acc.top_pct and nxt.bot_pct == acc.bot_pct
+            and nxt.rgb == acc.rgb and nxt.a_u8 == acc.a_u8
+            and nxt.bot_rgb == acc.bot_rgb and nxt.bot_a_u8 == acc.bot_a_u8)
+        {
+            acc.col_len = acc.col_len + nxt.col_len;
+        } else {
+            out.push(acc);
+            acc = nxt;
+        };
+        mi = mi + 1;
+    };
+    out.push(acc);
+    return out;
+};

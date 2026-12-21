@@ -1230,6 +1230,179 @@ fun[exp] format_osc1336_have(use_bel: bol): str = {
     return .byte_to_str(27) + "]44103;have;1;trbl,box,line,grid,styles,dp,layer" + osc_term(use_bel);
 };
 
+// OSC 44104 vertical cell slice / half-row protocol parser.
+
+con[exp] SLICE_CMD_NONE: int = 0;
+con[exp] SLICE_CMD_ASK: int = 1;
+con[exp] SLICE_CMD_USE: int = 2;
+con[exp] SLICE_CMD_SELECT: int = 3;
+con[exp] SLICE_CMD_END: int = 4;
+con[exp] SLICE_CMD_RESET: int = 5;
+con[exp] SLICE_CMD_SPAN: int = 6;
+con[exp] SLICE_CMD_DEL: int = 7;
+con[exp] SLICE_CMD_CLEAR: int = 8;
+
+con[exp] SLICE_POS_FULL: int = 0;
+con[exp] SLICE_POS_TOP: int = 1;
+con[exp] SLICE_POS_BOTTOM: int = 2;
+con[exp] SLICE_POS_MID: int = 3;
+con[exp] SLICE_POS_SPLIT: int = 4;
+
+typ[exp] Osc44104Cmd: rec = {
+    kind: int,
+    layer: int,
+    layer_ref: str,
+    all_layers: bol,
+    has_x: bol,
+    x: int,
+    has_y: bol,
+    y: int,
+    has_len: bol,
+    len: int,
+    rows: int,
+    pos: int,
+    has_pos: bol,
+    h_pct: int,
+    has_h: bol,
+    top_pct: int,
+    bot_pct: int,
+    bg: ColorTok,
+    top_bg: ColorTok,
+    bot_bg: ColorTok,
+    alpha: int,
+};
+
+fun empty_osc44104(): Osc44104Cmd = {
+    return {
+        kind = SLICE_CMD_NONE, layer = 0, layer_ref = "", all_layers = false,
+        has_x = false, x = 0, has_y = false, y = 0, has_len = false, len = 1, rows = 1,
+        pos = SLICE_POS_BOTTOM, has_pos = false, h_pct = 50, has_h = false,
+        top_pct = 35, bot_pct = 35,
+        bg = empty_color_tok(), top_bg = empty_color_tok(), bot_bg = empty_color_tok(),
+        alpha = 100,
+    };
+};
+
+fun parse_slice_pos(raw: str): int = {
+    var s: str = ascii_lower(std::strn::trim(raw));
+    if (s == "full" or s == "none" or s == "off") { return SLICE_POS_FULL; } else {};
+    if (s == "top" or s == "up" or s == "upper" or s == "t") { return SLICE_POS_TOP; } else {};
+    if (s == "bottom" or s == "bot" or s == "down" or s == "lower" or s == "b") { return SLICE_POS_BOTTOM; } else {};
+    if (s == "mid" or s == "middle" or s == "center" or s == "m") { return SLICE_POS_MID; } else {};
+    if (s == "split" or s == "dual" or s == "both" or s == "s") { return SLICE_POS_SPLIT; } else {};
+    return 0 - 1;
+};
+
+fun[exp] parse_osc44104(body: str): Osc44104Cmd = {
+    var parts: vec[str] = split_by(body, ";");
+    var n: int = .len(parts);
+    if (n == 0) { return empty_osc44104(); } else {};
+    var verb: str = ascii_lower(std::strn::trim(parts[0]));
+    var[mut] cmd: Osc44104Cmd = empty_osc44104();
+    if (verb == "ask" or verb == "?") { cmd.kind = SLICE_CMD_ASK; return cmd; }
+    else if (verb == "end" or verb == "pop") { cmd.kind = SLICE_CMD_END; return cmd; }
+    else if (verb == "reset") { cmd.kind = SLICE_CMD_RESET; return cmd; }
+    else if (verb == "use" or verb == "set") { cmd.kind = SLICE_CMD_USE; }
+    else if (verb == "select") { cmd.kind = SLICE_CMD_SELECT; }
+    else if (verb == "span" or verb == "row") { cmd.kind = SLICE_CMD_SPAN; }
+    else if (verb == "del" or verb == "erase") { cmd.kind = SLICE_CMD_DEL; }
+    else if (verb == "clear") { cmd.kind = SLICE_CMD_CLEAR; cmd.layer = 0 - 1; }
+    else {
+        var sp: int = parse_slice_pos(verb);
+        if (sp >= 0) {
+            cmd.kind = SLICE_CMD_USE;
+            cmd.pos = sp;
+            cmd.has_pos = true;
+        } else {
+            return empty_osc44104();
+        };
+    };
+
+    var[mut] i: int = 1;
+    loop (i < n) {
+        var tok: str = parts[i];
+        var eq: int = std::strn::find(tok, "=");
+        if (eq < 0) {
+            var tv: str = ascii_lower(std::strn::trim(tok));
+            if (tv == "all" or tv == "*") {
+                cmd.all_layers = true;
+            } else {
+                var pv_pos: int = parse_slice_pos(tv);
+                if (pv_pos >= 0 and not cmd.has_pos) {
+                    cmd.pos = pv_pos;
+                    cmd.has_pos = true;
+                } else if (cmd.kind == SLICE_CMD_CLEAR and cmd.layer < 0) {
+                    var lv0: int = parse_uint_strict(tv);
+                    if (lv0 >= 0 and lv0 <= 127) { cmd.layer = lv0; } else {};
+                } else {};
+            };
+        } else {
+            var k: str = ascii_lower(std::strn::trim(std::strn::sub(tok, 0, eq)));
+            var v: str = std::strn::sub(tok, eq + 1, .len(tok) - eq - 1);
+            if (k == "layer" or k == "l") {
+                var vt: str = std::strn::trim(v);
+                if (ascii_lower(vt) == "all" or vt == "*") {
+                    cmd.all_layers = true;
+                } else {
+                    var lv: int = parse_uint_strict(vt);
+                    if (lv >= 0 and lv <= 127) {
+                        cmd.layer = lv;
+                        cmd.layer_ref = vt;
+                    } else if (is_valid_layer_name(vt)) {
+                        cmd.layer = 0 - 1;
+                        cmd.layer_ref = vt;
+                    } else { return empty_osc44104(); };
+                };
+            } else if (k == "pos" or k == "p") {
+                var sp2: int = parse_slice_pos(v);
+                if (sp2 >= 0) { cmd.pos = sp2; cmd.has_pos = true; } else { return empty_osc44104(); };
+            } else if (k == "h" or k == "height") {
+                var hv: int = parse_uint_strict(v);
+                if (hv >= 1 and hv <= 100) { cmd.h_pct = hv; cmd.has_h = true; } else { return empty_osc44104(); };
+            } else if (k == "top" or k == "t") {
+                var tv2: int = parse_uint_strict(v);
+                if (tv2 >= 1 and tv2 <= 50) { cmd.top_pct = tv2; } else { return empty_osc44104(); };
+            } else if (k == "bot" or k == "bottom" or k == "b") {
+                var bv: int = parse_uint_strict(v);
+                if (bv >= 1 and bv <= 50) { cmd.bot_pct = bv; } else { return empty_osc44104(); };
+            } else if (k == "bg" or k == "color" or k == "c") {
+                var ct: ColorTok = parse_color_token(v);
+                if (ct.kind != COL_TOK_NONE) { cmd.bg = ct; } else { return empty_osc44104(); };
+            } else if (k == "top_bg" or k == "tbg") {
+                var ct: ColorTok = parse_color_token(v);
+                if (ct.kind != COL_TOK_NONE) { cmd.top_bg = ct; } else { return empty_osc44104(); };
+            } else if (k == "bot_bg" or k == "bbg") {
+                var ct: ColorTok = parse_color_token(v);
+                if (ct.kind != COL_TOK_NONE) { cmd.bot_bg = ct; } else { return empty_osc44104(); };
+            } else if (k == "a" or k == "alpha") {
+                var av: int = parse_uint_strict(v);
+                if (av >= 0 and av <= 100) { cmd.alpha = av; } else { return empty_osc44104(); };
+            } else if (k == "x") {
+                var xv: int = parse_uint_strict(v);
+                if (xv >= 0) { cmd.has_x = true; cmd.x = xv; } else { return empty_osc44104(); };
+            } else if (k == "y") {
+                var yv: int = parse_uint_strict(v);
+                if (yv >= 0) { cmd.has_y = true; cmd.y = yv; } else { return empty_osc44104(); };
+            } else if (k == "len" or k == "w") {
+                var wv: int = parse_uint_strict(v);
+                if (wv >= 1) { cmd.has_len = true; cmd.len = wv; } else { return empty_osc44104(); };
+            } else if (k == "rows" or k == "rh") {
+                var rv: int = parse_uint_strict(v);
+                if (rv >= 1) { cmd.rows = rv; } else { return empty_osc44104(); };
+            } else {};
+        };
+        i = i + 1;
+    };
+    if (cmd.pos == SLICE_POS_MID and not cmd.has_h) {
+        cmd.h_pct = 15;
+    } else {};
+    return cmd;
+};
+
+fun[exp] format_osc44104_have(use_bel: bol): str = {
+    return .byte_to_str(27) + "]44104;have;1;top,bottom,mid,split,h,bg,a,layer" + osc_term(use_bel);
+};
+
 con[exp] QRY_CMD_NONE: int = 0;
 con[exp] QRY_CMD_ASK: int = 1;
 con[exp] QRY_CMD_GET: int = 2;

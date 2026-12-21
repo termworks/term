@@ -60,7 +60,7 @@ Configure permanently via `term.quick` in `init.lua`.
 
 ## DRM/KMS Console Backend (`--kms`, `src/backend/kms/`)
 
-`term --kms` runs directly on bare-metal Linux DRM/KMS without X11 or Wayland — with full GPU acceleration (`GBM + EGL + GLES3`), FreeType/`buzz` shaping, OSC 44200–44204 v2 multi-layer compositing (including 13-tap Gaussian backdrop blur), OSC 44103/44300, OSC 66, and Kitty Graphics Protocol.
+`term --kms` runs directly on bare-metal Linux DRM/KMS without X11 or Wayland — with full GPU acceleration (`GBM + EGL + GLES3`), FreeType/`buzz` shaping, OSC 44200–44204 v2 multi-layer compositing (including 13-tap Gaussian backdrop blur), OSC 44103/44104/44300, OSC 66, and Kitty Graphics Protocol.
 
 ### Four Clean Operating Modes
 

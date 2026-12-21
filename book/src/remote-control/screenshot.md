@@ -29,7 +29,7 @@ term +screenshot --cols 90 --rows 24 --font-size 14 --no-cursor --cmd ./demo.sh 
 printf '\033]66;s=2;Scaled Heading\033\\\n' | term +screenshot --cols 60 --rows 8 out.png
 ```
 
-Supports full `buzz` typography, Kitty Graphics, Sixel Graphics, UAX #9 BiDi, `OSC 66` text sizing, `OSC 44200–44204` multi-layer compositing, `OSC 44103` pixel borders, and `OSC 44300` vector primitives.
+Supports full `buzz` typography, Kitty Graphics, Sixel Graphics, UAX #9 BiDi, `OSC 66` text sizing, `OSC 44200–44204` multi-layer compositing, `OSC 44103` pixel borders, `OSC 44104` vertical cell slices, and `OSC 44300` vector primitives.
 
 ## Lua API
 

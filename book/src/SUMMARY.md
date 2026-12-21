@@ -94,6 +94,7 @@
   - [OSC 44101 — Per-Cell Opacity](osc/osc-44101.md)
   - [OSC 44102 — Stretch Lines](osc/osc-44102.md)
   - [OSC 44103 — Per-Cell Pixel Borders](osc/osc-44103.md)
+  - [OSC 44104 — Vertical Cell Slices & Half-Row Bands](osc/osc-44104.md)
   - [OSC 44200–44204 — Multi-Layer Cell Compositing](osc/osc-44200.md)
     - [Transforms, Units, Anchors & Scaling](osc/osc-44200/transforms.md)
     - [Regions, Clipping, Local Coords & Stream Mode](osc/osc-44200/regions.md)
