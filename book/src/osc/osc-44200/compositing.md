@@ -36,6 +36,8 @@ Give any layer region a polished card surface in a single `cfg` call — no spac
 | --- | --- | --- |
 | `panel_bg` | `#RRGGBB`, `idx:N`, `default` | Background color of the layer's region box. |
 | `panel_a` | `0..100` | Opacity of the panel background (defaults to `100` when `panel_bg` is set). |
+| `fg_a` | `0..100`, `auto` | Optional foreground/glyph transparency override for cells on this layer (including text, half-blocks, and powerline caps). When omitted or `auto`, foreground glyphs inherit the layer's unified transparency/frosted glass together with cell backgrounds. |
+| `bg_a` | `0..100`, `auto` | Optional cell-background transparency override for cells on this layer. When omitted or `auto`, cell backgrounds share the layer's unified transparency/frosted glass together with foreground glyphs. |
 | `border` / `border_rgb` | `#RRGGBB`, `idx:N`, `default` | Rounded SDF border color drawn around the outer panel frame. |
 | `border_a` / `bda` | `0..100` | Opacity of the panel border (defaults to `100` when `border` is set). |
 | `border_w` / `bdw` | `0..16` px | Stroke width of the panel border (defaults to `1` when `border` is set). |
