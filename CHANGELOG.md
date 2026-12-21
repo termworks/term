@@ -1,10 +1,20 @@
 # Changelog
 
+## [0.11.8] - 2026-12-21
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Opt-in isolate stacking contexts
+
 ## [0.11.7] - 2026-12-21
 
 ### <!-- 0 -->⛰️  Features
 
 - Add stacking contexts and z planes
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.11.7
 
 ## [0.11.6] - 2026-12-21
 
