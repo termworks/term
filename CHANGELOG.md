@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.11.4] - 2026-12-21
+
+### <!-- 0 -->⛰️  Features
+
+- Resolve palette tokens in osc 44600
+
 ## [0.11.3] - 2026-12-21
 
 ### <!-- 0 -->⛰️  Features
