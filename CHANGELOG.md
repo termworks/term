@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.11.9] - 2026-12-21
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Resolve parent chain for exit ghosts
+
 ## [0.11.8] - 2026-12-21
 
 ### <!-- 1 -->🐛 Bug Fixes
