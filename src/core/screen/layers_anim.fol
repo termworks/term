@@ -3,6 +3,7 @@
 typ[exp] ResolvedLayerPass: rec = {
     layer: int,
     z: int,
+    depth: int,
     visible: bol,
     pin: bol,
     opacity_pct: int,
@@ -128,7 +129,7 @@ fun anchor_offset_y(anchor: int, parent_h: flt, box_h: flt): flt = {
 
 fun empty_resolved_pass(layer: int): ResolvedLayerPass = {
     return {
-        layer = layer, z = layer, visible = false, pin = false, opacity_pct = 0,
+        layer = layer, z = layer, depth = 0, visible = false, pin = false, opacity_pct = 0,
         tx_px = 0.0, ty_px = 0.0, panel_x = 0.0, panel_y = 0.0, panel_w = 0.0, panel_h = 0.0,
         sx = 1.0, sy = 1.0, has_clip = false, clip_x = 0, clip_y = 0, clip_w = 0, clip_h = 0,
         radius_px = 0, blend = osc::BLEND_OVER,
@@ -332,6 +333,7 @@ fun[exp] (Screen[bor])resolve_single_layer_pass(
     return {
         layer = layer,
         z = leaf.z,
+        depth = .max(0, .len(chain) - 1),
         visible = acc_vis and op_i > 0,
         pin = leaf.pin,
         opacity_pct = op_i,
@@ -387,6 +389,65 @@ fun[exp] (Screen[bor])resolve_single_layer_pass(
     };
 };
 
+// Build stacking-context chain from root down to `layer` (stops when a layer sets `isolate=0`).
+fun layer_stack_chain(st[bor]: LayerStore, layer: int): vec[int] = {
+    var[mut] rev: vec[int] = {};
+    var[mut] cur: int = layer;
+    var[mut] depth: int = 0;
+    loop (cur >= 1 and cur < MAX_LAYERS and depth < 8) {
+        var[mut] seen: bol = false;
+        var[mut] si: int = 0;
+        loop (si < .len(rev)) {
+            if (rev[si] == cur) { seen = true; break; } else {};
+            si = si + 1;
+        };
+        if (seen) { break; } else {};
+        rev.push(cur);
+        var m: LayerMeta = st.meta[cur];
+        if (not m.isolate or m.parent < 1 or m.parent >= MAX_LAYERS) { break; } else {};
+        cur = m.parent;
+        depth = depth + 1;
+    };
+    var[mut] out: vec[int] = {};
+    var[mut] i: int = .len(rev) - 1;
+    loop (i >= 0) {
+        out.push(rev[i]);
+        i = i - 1;
+    };
+    return out;
+};
+
+fun layer_stack_is_underlay(st[bor]: LayerStore, layer: int): bol = {
+    var chain: vec[int] = layer_stack_chain(st, layer);
+    if (.len(chain) == 0) { return false; } else {};
+    return st.meta[chain[0]].z < 0;
+};
+
+// Return true if layer `a` renders strictly after layer `b` under CSS-style stacking contexts.
+fun layer_stack_after(st[bor]: LayerStore, a: int, b: int): bol = {
+    if (a == b) { return false; } else {};
+    var ca: vec[int] = layer_stack_chain(st, a);
+    var cb: vec[int] = layer_stack_chain(st, b);
+    var la: int = .len(ca);
+    var lb: int = .len(cb);
+    var lim: int = .min(la, lb);
+    var[mut] d: int = 0;
+    loop (d < lim) {
+        if (ca[d] != cb[d]) {
+            var za: int = st.meta[ca[d]].z;
+            var zb: int = st.meta[cb[d]].z;
+            if (za != zb) { return za > zb; } else {};
+            return ca[d] > cb[d];
+        } else {};
+        d = d + 1;
+    };
+    if (la == lb) { return false; } else {};
+    if (la > lb) {
+        return st.meta[ca[lb]].z >= 0;
+    } else {};
+    return st.meta[cb[la]].z < 0;
+};
+
 fun (Screen[bor])resolve_layer_passes_from(
     st[bor]: LayerStore,
     bst[bor]: BorderStore,
@@ -403,7 +464,7 @@ fun (Screen[bor])resolve_layer_passes_from(
     var[mut] l: int = 1;
     loop (l < MAX_LAYERS) {
         var m: LayerMeta = st.meta[l];
-        var is_u: bol = m.z < 0;
+        var is_u: bol = layer_stack_is_underlay(st, l);
         if (is_u == underlays) {
             var has_content: bol = st.layer_counts[l] > 0 or bst.layer_counts[l] > 0
                 or m.panel_a > 0 or m.backdrop_a > 0 or m.backdrop_dim > 0 or m.backdrop_blur > 0
@@ -428,8 +489,7 @@ fun (Screen[bor])resolve_layer_passes_from(
         var[mut] j: int = i - 1;
         loop (j >= 0) {
             var cur: ResolvedLayerPass = out[j];
-            var after: bol = (cur.z > key.z) or (cur.z == key.z and cur.layer > key.layer);
-            if (not after) { break; } else {};
+            if (not layer_stack_after(st, cur.layer, key.layer)) { break; } else {};
             out[j + 1] = cur;
             j = j - 1;
         };
@@ -439,7 +499,7 @@ fun (Screen[bor])resolve_layer_passes_from(
     return out;
 };
 
-// Return all active/visible layers sorted by (z ASC, layer ASC), filtered by underlay (z < 0) vs overlay (z >= 0).
+// Return all active/visible layers sorted by stacking-context path, filtered by underlay vs overlay band.
 fun[exp] (Screen[bor])resolve_layer_passes(
     pad_l: int,
     pad_t: int,
@@ -459,7 +519,7 @@ fun (Screen[bor])has_underlay_layers_from(st[bor]: LayerStore, bst[bor]: BorderS
     var[mut] l: int = 1;
     loop (l < MAX_LAYERS) {
         var m: LayerMeta = st.meta[l];
-        if (m.z < 0 and m.visible and m.opacity > 0) {
+        if (layer_stack_is_underlay(st, l) and m.visible and m.opacity > 0) {
             if (st.layer_counts[l] > 0 or bst.layer_counts[l] > 0 or m.panel_a > 0
                 or m.backdrop_a > 0 or m.backdrop_dim > 0 or m.backdrop_blur > 0
                 or (m.shadow_a > 0 and m.shadow_blur > 0)

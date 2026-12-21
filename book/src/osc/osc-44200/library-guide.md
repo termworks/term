@@ -12,26 +12,27 @@ Check `$TERM_EXT_OSC` (zero latency) or send `44200;ask` once at startup:
 
 ```text
 Send:  ESC ] 44200 ; ask ST
-Reply: ESC ] 44200 ; have ; 2 ; max=63,z,name,parent,shift,anchor,scale,region,clip,local,scroll,cursor,ops,blend,backdrop,chrome,anim,hit,grapheme,pin,vis,alpha,offset,stream,select ST
+Reply: ESC ] 44200 ; have ; 1 ; max=127,z,name,parent,stack-ctx,plane,shift,anchor,scale,region,clip,local,scroll,cursor,ops,blend,backdrop,chrome,anim,hit,grapheme,pin,vis,alpha,offset,stream,select,media,cursor-render,border,pad,sel-layer,link-layer,cur,panel-grad ST
 ```
 
-If version `>= 2`, your library can rely on named layers, `LengthExpr` shifts, underlays, local clipped regions, bulk ops, animations, and hit-testing across both KMS and Wayland.
+Check for `stack-ctx` and `plane` in the capability list to know that `parent=` isolates child Z-order into CSS-style stacking contexts and `plane=` presets are available.
 
 ---
 
-## 2. Recommended Z-Order Bands for a Widget Framework
+## 2. Semantic Planes & Local Subtree Z-Order
 
-Because `z` is any signed integer, reserve clean bands so components never fight over z-order:
+Prefer **semantic `plane=` roots** plus **small relative `z` on `parent=` children** over inventing large global Z numbers:
 
-| Band | `z` Range | Usage |
-| --- | --- | --- |
-| Underlays | `-100 .. -1` | Selection highlights, diff bands, indent guides, watermarks (drawn behind base text) |
-| Base grid | `0` | Normal terminal output (layer `0`) |
-| Inline overlays | `1 .. 99` | Inline diagnostics, ghost text, overstrike glyphs, code lens badges |
-| Floating panels | `100 .. 499` | Hover popups, autocomplete menus, floating split panes |
-| Drawers & sidebars | `500 .. 699` | Sliding navigation drawers, command palettes |
-| Modals | `700 .. 899` | Centered dialogs with `backdrop_dim` + `pointer=capture` |
-| Toasts & HUD | `900 .. 999` | Corner notifications, live FPS/status HUDs (`pointer=none`) |
+| Plane (`plane=`) | Baseline `z` | Typical Usage |
+| --- | :---: | --- |
+| `underlay` | `-10` | Selection highlights, command block cards, prompt chrome (behind base text) |
+| `content` | `0` | Split/pane clipping roots (`hexe.pane.<id>`) aligned with `layer 0` |
+| `overlay` | `10` | In-pane sticky headers, inline popovers, autocomplete menus |
+| `float` | `20` | Floating windows and panes (MRU stack `20, 21, 22, ...`) |
+| `hud` / `bar` | `40` | Status bars, HUD strips |
+| `modal` / `toast` | `50` | Blocking modals (`backdrop_dim` + `pointer=capture`), notifications |
+
+Inside any parent root (e.g., a float card at `plane=float`), keep child `z` small and local (`z=1` cells, `z=2` title pill, `z=-1` inner underlay). Because `isolate=1` is the default, your widget never collides with sibling floats or outer multiplexers like `hexe`.
 
 ---
 

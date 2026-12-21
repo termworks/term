@@ -83,7 +83,7 @@ Attach `dur=` (`0..10000ms`, e.g. `200ms`, `0.3s`) and `ease=` (`linear`, `ease`
 
 | Capability | KMS GPU (`GBM + EGL + GLES3`) | KMS Dumb-Buffer (`CPU mmap`) | Wayland GPU | Wayland SHM | `+screenshot` |
 | --- | :---: | :---: | :---: | :---: | :---: |
-| 63 layers, signed `z`, underlays (`z < 0`) | Full | Full | Full | Full | Full |
+| 127 layers, CSS stacking contexts (`parent=`, `isolate=`), semantic `plane=`, signed `z` | Full | Full | Full | Full | Full |
 | `LengthExpr` shifts (`%`, `c`, `vw`, `vh`, `pw`, `ph`, `px`, `dp`) & anchors | Full | Full | Full | Full | Full |
 | Layer scaling (`10%..400%`) | Full | Full | Full | Full | Full |
 | Clipped regions, rounded SDF corners, `local=1`, sub-pixel scroll | Full | Full | Full | Full | Full |
@@ -108,11 +108,13 @@ Attach `dur=` (`0..10000ms`, e.g. `200ms`, `0.3s`) and `ease=` (`linear`, `ease`
 
 Multiplexers (`hexe`) and editors (Neovim) can keep 100% of PTY ownership, scrollback, key routing, and focus state in their own process while delegating floating pane compositing to `term` via `OSC 44200–44204`:
 
-1. **Probe once** at startup with `ESC ] 44200 ; ask ST` and check `have;1;...` for `media,cursor-render,border,pad,sel-layer,link-layer`. If unsupported, fall back cleanly to in-grid box drawing.
-2. **Allocate & configure** a floating surface with integer cell-aligned `(rx, ry, rw, rh)` and outward pixel padding (`pad_x`, `pad_y`) so mouse events sent to the float map 1:1 to cell coordinates:
+1. **Probe once** at startup with `ESC ] 44200 ; ask ST` and check `have;1;...` for `stack-ctx,plane,media,cursor-render,border,pad,sel-layer,link-layer`. If unsupported, fall back cleanly to in-grid box drawing.
+2. **Allocate & configure** a floating surface as a stacking-context root (`plane=float` or MRU `z=20 + stack_idx`) with integer cell-aligned `(rx, ry, rw, rh)` and outward pixel padding (`pad_x`, `pad_y`), then parent its cell overlay (`z=2`), blocks (`z=1`), and title pill (`z=10`) to the float card so nested apps running inside the float are automatically isolated beneath higher floats and the status bar:
    ```bash
-   printf '\033]44200;alloc;name=float_1;z=50;pin=1\033\\'
-   printf '\033]44200;cfg;layer=float_1;rx=10c;ry=4c;rw=50c;rh=16c;clip=1;local=1;own_cursor=1;panel_bg=#1a1b26;panel_a=92;backdrop_blur=10;border=#7aa2f7;border_a=90;border_w=2;pad_x=10;pad_y=8;radius=10;shadow=16;shadow_dy=6;cursor_vis=1;cursor_shape=bar\033\\'
+   printf '\033]44200;alloc;name=float_1;plane=float;pin=1\033\\'
+   printf '\033]44200;cfg;layer=float_1;rx=10c;ry=4c;rw=50c;rh=16c;panel_bg=#1a1b26;panel_a=92;backdrop_blur=10;border=#7aa2f7;border_a=90;border_w=2;pad_x=10;pad_y=8;radius=10;shadow=16;shadow_dy=6\033\\'
+   printf '\033]44200;alloc;name=float_1.cells;parent=float_1;z=2;pin=1\033\\'
+   printf '\033]44200;cfg;layer=float_1.cells;parent=float_1;rx=0c;ry=0c;rw=50c;rh=16c;clip=1;local=1;own_cursor=1;cursor_vis=1;cursor_shape=bar\033\\'
    ```
 3. **Stream pane content** inside `44201;use` … `44201;end` — standard VT text, SGR, `OSC 8` hyperlinks, `DECTCEM`/`DECSCUSR` cursor state, and Kitty/Sixel/iTerm2 inline images all bind automatically to `float_1` without disturbing layer `0`:
    ```bash

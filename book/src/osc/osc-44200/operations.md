@@ -76,16 +76,16 @@ Reply: ESC ] 44204 ; list ; id=1 ; name=modal ; z=50 ; parent=0 ; vis=1 ; a=100 
 ```
 
 ### `info`
-Returns full resolved state for one layer (accepts ID or name):
+Returns full resolved state for one layer (accepts ID or name), including its stacking-context `depth` (`0` for roots, `1+` for nested isolated children) and `isolate` flag:
 
 ```text
 Send:  ESC ] 44204 ; info ; layer=modal ST
-Reply: ESC ] 44204 ; info ; id=1 ; name=modal ; z=50 ; parent=0 ; vis=1 ; a=100 ; pin=1 ; tx_px=120 ; ty_px=60 ; sx=100 ; sy=100 ; anchor=cc ; clip=1 ; local=1 ; blend=over ; count=24 ; anim=0 ST
+Reply: ESC ] 44204 ; info ; id=1 ; name=modal ; z=50 ; parent=0 ; vis=1 ; a=100 ; pin=1 ; tx_px=120 ; ty_px=60 ; sx=100 ; sy=100 ; anchor=cc ; clip=1 ; local=1 ; blend=over ; count=24 ; anim=0 ; depth=0 ; isolate=1 ST
 ```
 
 *(If the layer does not exist, replies `ESC ] 44204 ; info ; err=ENOENT <term>`.)*
 
-[OSC 44001](../osc-44001.md) (`44001;get` / `44001;rect`) also accepts named `layer=<name>` references and `0..63` numeric IDs.
+[OSC 44001](../osc-44001.md) (`44001;get` / `44001;rect`) also accepts named `layer=<name>` references and `0..127` numeric IDs.
 
 ---
 
