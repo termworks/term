@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.11.3] - 2026-12-21
+
+### <!-- 0 -->⛰️  Features
+
+- Expose window padding in osc 44600
+
 ## [0.11.2] - 2026-12-20
 
 ### <!-- 1 -->🐛 Bug Fixes
