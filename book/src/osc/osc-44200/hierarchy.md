@@ -30,7 +30,7 @@ Rather than hardcoding arbitrary numbers across independent tools, `alloc` and `
 | `modal` | `toast` | `50` | Blocking modals, command palettes, corner toasts |
 
 - When both `plane=` and `z=` appear on the same command, explicit **`z=` takes precedence**.
-- Capability discovery (`44200;ask`) advertises `stack-ctx,plane` in `44200;have;1;max=127,...`.
+- Capability discovery (`44200;ask`) advertises `iso-stack,plane` in `44200;have;1;max=127,...`.
 
 ---
 
@@ -38,47 +38,47 @@ Rather than hardcoding arbitrary numbers across independent tools, `alloc` and `
 
 Flat global Z integers break down as soon as a **multiplexer (`hexe`) hosts a TUI (`magi`, `oslo`, `trek`) that opens its own floating layers**: two tools both pick `z=28` or `z=35`, or a nested modal inside an unfocused float bleeds through a focused float sitting above it.
 
-`term` solves this with **CSS-style stacking contexts**:
+`term` solves this with **CSS-style stacking contexts (`isolation: isolate`)**:
 
-1. **Isolated by default (`isolate=1`)**: Every layer with `parent=<id|name>` participates in its parent's stacking context by default. Its `z` is evaluated **only relative to its siblings inside that parent**.
-2. **Lexicographical ancestor-path sort**: Each layer builds an isolated ancestor chain from its stacking root down to itself:
+1. **Opt-in on containers (`isolate=1`)**: Setting `isolate=1` (or `stack=1`) on a container layer establishes a stacking context for all of its descendants. Any descendant's `z` is evaluated **only relative to its siblings inside that isolated ancestor**. By default (`isolate=0`), `parent=` inherits geometry, opacity, clip, and glass alpha without trapping Z-order — preserving full backwards compatibility with legacy `parent=` clients.
+2. **Lexicographical ancestor-path sort**: Each layer builds a stacking chain consisting of every ancestor marked `isolate=1` from outermost down to the layer itself:
    ```text
-   chain(L) = [root.z, ..., parent.z, L.z]
+   chain(L) = [isolated_root.z, ..., isolated_ancestor.z, L.z]
    ```
    Two layers `A` and `B` are ordered by comparing their chains element-by-element from index `0`:
    - At the first differing index `i`, smaller `z` paints first (`A[i] < B[i]`).
-   - If one chain is a prefix of the other (an ancestor `P` vs a descendant `C` whose first step below `P` is `C[len(P)]`):
+   - If one chain is a prefix of the other (an isolated container `P` vs a descendant `C` whose first step below `P` is `C[len(P)]`):
      - `C[len(P)] < 0` → `C` paints **before** `P` (behind `P`'s cells, while remaining in `P`'s band!).
      - `C[len(P)] >= 0` → `P` paints **before** `C` (in front of `P`).
    - Ties break by shorter chain first, then ascending `layer_id`.
-3. **Underlay vs Overlay band follows the stacking root**: A child with `z = -10` inside a float (`root.z = 20`) has chain `[20, -10]` and stays in the **overlay band** (above `layer 0` splits, right behind its parent's cells!). It never leaks down behind `layer 0`.
-4. **Opt-out (`isolate=0` / `stack=0`)**: Setting `isolate=0` on a child keeps coordinate/opacity/clip/animation inheritance from `parent=` while letting its `z` sort in the **global** Z space (useful for a global tooltip or escape-hatch badge that must rise above sibling containers).
+3. **Underlay vs Overlay band follows the stacking root**: A child with `z = -10` inside an isolated float (`root.z = 20, isolate=1`) has chain `[20, -10]` and stays in the **overlay band** (above `layer 0` splits, right behind its container's cells!). It never leaks down behind `layer 0`.
+4. **Flat legacy compatibility (`isolate=0`, default)**: When no ancestor sets `isolate=1`, `chain(L) = [L.z]`, so legacy `parent=` layers continue sorting in flat global `z` order while still inheriting position, opacity, clipping, and glass alpha.
 
 ### Worked Example: Nested `magi` Float Inside Stacked `hexe` Floats
 
 ```text
-Layer                            parent            z    Stacking Chain     Paint Order
-──────────────────────────────   ───────────────  ───   ────────────────   ───────────
-layer 0 (splits)                 —                 0    [0]                1. Base grid
-hexe.pane.s1 (split container)   —                 0    [0]                2. Split clip root
-  └─ oslo.prompt.right           hexe.pane.s1     15    [0, 15]            3. Split overlay (< Float A)
-hexe.float.A (unfocused card)    —                20    [20]               4. Float A glass card
-  ├─ hexe.blk.A.1                hexe.float.A      1    [20, 1]            5. Float A command block
-  ├─ hexe.fcells.A               hexe.float.A      2    [20, 2]            7. Float A cells (magi TUI)
-  │    ├─ magi.float             hexe.fcells.A    -1    [20, 2, -1]        6. magi card (behind cells, above Float A card)
-  │    └─ magi.ftitle            hexe.fcells.A    15    [20, 2, 15]        8. magi title pill (above magi cells)
-  └─ hexe.ftitle.A               hexe.float.A     10    [20, 10]           9. Float A title pill (above magi)
-hexe.float.B (focused card)      —                21    [21]              10. Float B covers all of Float A
-  ├─ hexe.fcells.B               hexe.float.B      2    [21, 2]           11. Float B cells
-  └─ hexe.ftitle.B               hexe.float.B     10    [21, 10]          12. Float B title pill
-hexe.status                      —                38    [38]              13. Status bar glass
-hexe.status.left                 —                40    [40]              14. Status bar islands
+Layer                            parent          iso  z    Stacking Chain     Paint Order
+──────────────────────────────   ──────────────  ─── ───   ────────────────   ───────────
+layer 0 (splits)                 —                0   0    [0]                1. Base grid
+hexe.pane.s1 (split container)   —                1   0    [0]                2. Split clip root
+  └─ oslo.prompt.right           hexe.pane.s1     0  15    [0, 15]            3. Split overlay (< Float A)
+hexe.float.A (unfocused card)    —                1  20    [20]               4. Float A glass card
+  ├─ hexe.blk.A.1                hexe.float.A     0   1    [20, 1]            5. Float A command block
+  ├─ hexe.fcells.A               hexe.float.A     1   2    [20, 2]            7. Float A cells (magi TUI)
+  │    ├─ magi.float             hexe.fcells.A    0  -1    [20, 2, -1]        6. magi card (behind cells, above Float A card)
+  │    └─ magi.ftitle            hexe.fcells.A    0  15    [20, 2, 15]        8. magi title pill (above magi cells)
+  └─ hexe.ftitle.A               hexe.float.A     0  10    [20, 10]           9. Float A title pill (above magi)
+hexe.float.B (focused card)      —                1  21    [21]              10. Float B covers all of Float A
+  ├─ hexe.fcells.B               hexe.float.B     1   2    [21, 2]           11. Float B cells
+  └─ hexe.ftitle.B               hexe.float.B     0  10    [21, 10]          12. Float B title pill
+hexe.status                      —                0  38    [38]              13. Status bar glass
+hexe.status.left                 —                0  40    [40]              14. Status bar islands
 ```
 
 Notice the mathematical guarantee:
 - `[20, 1]` < `[20, 2, -1]` < `[20, 2]` < `[20, 2, 15]` < `[20, 10]` < `[21]` < `[38]`.
 - Even if a nested app inside Float A sets `z=999`, its chain `[20, 2, 999]` is still strictly `< [20, 10]` (`hexe.ftitle.A`) and `< [21]` (`hexe.float.B`).
-- Standalone `magi` (outside `hexe`) uses `magi.float` (`plane=float` → `z=20`), `magi.fcells` (`parent=magi.float;z=1`), `magi.ftitle` (`parent=magi.float;z=2`) — clean relative Z with zero hardcoded collisions.
+- Standalone `magi` (outside `hexe`) sets `isolate=1` on `magi.float` (`plane=float` → `z=20`), with `magi.fcells` (`parent=magi.float;z=1`) and `magi.ftitle` (`parent=magi.float;z=2`) — clean relative Z with zero hardcoded collisions.
 
 ### Exact Frame Draw Order (All 5 Backends)
 1. Terminal clear / wallpaper / Kitty graphics tier 0 (`z < -2^30`)
@@ -123,7 +123,7 @@ Attach any layer to a parent layer (`parent=<id|name>`, or `parent=0`/`parent=no
 
 | Inherited Property | Composition Rule |
 | --- | --- |
-| Stacking Context (`isolate=1`) | Child `z` is scoped inside parent's subtree (`[root.z, ..., self.z]`). Set `isolate=0` to sort in global Z while keeping geometry inheritance. |
+| Stacking Context (`isolate=1`) | Set `isolate=1` on a container to trap descendants in its Z subtree (`[isolated_root.z, ..., self.z]`). Defaults to `isolate=0` (flat global Z with geometry inheritance). |
 | Visibility (`vis`) | Child is visible only if **every** ancestor is visible. |
 | Opacity (`a`) | Multiplied down the chain: `eff_a = parent.a * child.a / 100`. |
 | Transform (`tx`, `ty`) | Summed along the chain; moving/animating a parent moves all children in lockstep. |
@@ -134,8 +134,8 @@ Attach any layer to a parent layer (`parent=<id|name>`, or `parent=0`/`parent=no
 | Cascade `free` | `free;layer=parent` recursively frees all descendant layers, their borders, and attached vectors. |
 
 ```bash
-# Parent dialog (`plane=float` -> z=20) + child title badge (relative z=2) that moves & fades together
-printf '\033]44200;alloc;name=dlg;plane=float;pin=1\033\\'
+# Parent dialog (`plane=float;isolate=1` -> z=20) + child title badge (relative z=2) that moves & fades together
+printf '\033]44200;alloc;name=dlg;plane=float;isolate=1;pin=1\033\\'
 printf '\033]44200;alloc;name=dlg.badge;parent=dlg;z=2;pin=1\033\\'
 printf '\033]44200;cfg;layer=dlg;rw=32c;rh=8c;anchor=cc;panel_bg=#1e1e2e;panel_a=95;radius=10\033\\'
 printf '\033]44200;cfg;layer=dlg.badge;rw=8c;rh=1c;anchor=tr;rx=-1c;ry=-50%%;local=1\033\\'

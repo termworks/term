@@ -12,10 +12,10 @@ Check `$TERM_EXT_OSC` (zero latency) or send `44200;ask` once at startup:
 
 ```text
 Send:  ESC ] 44200 ; ask ST
-Reply: ESC ] 44200 ; have ; 1 ; max=127,z,name,parent,stack-ctx,plane,shift,anchor,scale,region,clip,local,scroll,cursor,ops,blend,backdrop,chrome,anim,hit,grapheme,pin,vis,alpha,offset,stream,select,media,cursor-render,border,pad,sel-layer,link-layer,cur,panel-grad ST
+Reply: ESC ] 44200 ; have ; 1 ; max=127,z,name,parent,iso-stack,plane,shift,anchor,scale,region,clip,local,scroll,cursor,ops,blend,backdrop,chrome,anim,hit,grapheme,pin,vis,alpha,offset,stream,select,media,cursor-render,border,pad,sel-layer,link-layer,cur,panel-grad ST
 ```
 
-Check for `stack-ctx` and `plane` in the capability list to know that `parent=` isolates child Z-order into CSS-style stacking contexts and `plane=` presets are available.
+Check for `iso-stack` and `plane` in the capability list to know that opt-in `isolate=1` CSS-style stacking contexts and `plane=` presets are available.
 
 ---
 
@@ -32,7 +32,7 @@ Prefer **semantic `plane=` roots** plus **small relative `z` on `parent=` childr
 | `hud` / `bar` | `40` | Status bars, HUD strips |
 | `modal` / `toast` | `50` | Blocking modals (`backdrop_dim` + `pointer=capture`), notifications |
 
-Inside any parent root (e.g., a float card at `plane=float`), keep child `z` small and local (`z=1` cells, `z=2` title pill, `z=-1` inner underlay). Because `isolate=1` is the default, your widget never collides with sibling floats or outer multiplexers like `hexe`.
+Inside any isolated container root (e.g., a float card with `plane=float;isolate=1`), keep child `z` small and local (`z=1` cells, `z=2` title pill, `z=-1` inner underlay). Because `isolate=1` traps descendants in that container's subtree, your widget never collides with sibling floats or outer multiplexers like `hexe`.
 
 ---
 

@@ -108,7 +108,7 @@ Attach `dur=` (`0..10000ms`, e.g. `200ms`, `0.3s`) and `ease=` (`linear`, `ease`
 
 Multiplexers (`hexe`) and editors (Neovim) can keep 100% of PTY ownership, scrollback, key routing, and focus state in their own process while delegating floating pane compositing to `term` via `OSC 44200–44204`:
 
-1. **Probe once** at startup with `ESC ] 44200 ; ask ST` and check `have;1;...` for `stack-ctx,plane,media,cursor-render,border,pad,sel-layer,link-layer`. If unsupported, fall back cleanly to in-grid box drawing.
+1. **Probe once** at startup with `ESC ] 44200 ; ask ST` and check `have;1;...` for `iso-stack,plane,media,cursor-render,border,pad,sel-layer,link-layer`. If unsupported, fall back cleanly to in-grid box drawing.
 2. **Allocate & configure** a floating surface as a stacking-context root (`plane=float` or MRU `z=20 + stack_idx`) with integer cell-aligned `(rx, ry, rw, rh)` and outward pixel padding (`pad_x`, `pad_y`), then parent its cell overlay (`z=2`), blocks (`z=1`), and title pill (`z=10`) to the float card so nested apps running inside the float are automatically isolated beneath higher floats and the status bar:
    ```bash
    printf '\033]44200;alloc;name=float_1;plane=float;pin=1\033\\'
