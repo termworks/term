@@ -1,10 +1,20 @@
 # Changelog
 
+## [0.11.6] - 2026-12-21
+
+### <!-- 4 -->⚡ Performance
+
+- Cache uikit frame and layer styles
+
 ## [0.11.5] - 2026-12-21
 
 ### <!-- 0 -->⛰️  Features
 
 - Unify fg and bg layer transparency
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Bump version to 0.11.5
 
 ## [0.11.4] - 2026-12-21
 
