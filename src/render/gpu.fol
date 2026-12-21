@@ -290,17 +290,19 @@ pro draw_single_layer_pass_gpu(
     has_batch_blur_in: bol,
     drawn_rects[mut, bor]: vec[int],
     rp: grid::ResolvedLayerPass,
+    uikit_ctx[bor]: UiFrameCtx,
+    lr[bor]: UiLayerResolved,
+    uk_now_ms: int,
 ): bol = {
     var[mut] has_batch_blur: bol = has_batch_blur_in;
-    var gpcts: vec[int] = uikit_layer_glass_pcts(cfg, screen, rp.layer, rp.backdrop_blur, rp.panel_a);
     var[mut] bg_glass: int = 0;
     var[mut] fg_glass: int = 0;
     if (has_z0_blur) {
-        bg_glass = gpcts[0];
-        fg_glass = gpcts[1];
+        bg_glass = lr.bg_glass;
+        fg_glass = lr.fg_glass;
     } else {};
-    var bg_cell_a: int = gpcts[2];
-    var fg_cell_a: int = gpcts[3];
+    var bg_cell_a: int = lr.bg_cell_a;
+    var fg_cell_a: int = lr.fg_cell_a;
     var ldp: pgpu::LayerDrawParams = {
         tx_px = rp.tx_px,
         ty_px = rp.ty_px,
@@ -317,11 +319,10 @@ pro draw_single_layer_pass_gpu(
         bg_glass_pct = bg_glass,
         fg_glass_pct = fg_glass,
     };
-    var pr_i: vec[int] = uikit_layer_panel_rect(cfg, screen, rp);
-    var px_i: int = pr_i[0];
-    var py_i: int = pr_i[1] + row_off_px;
-    var pw_i: int = pr_i[2];
-    var ph_i: int = pr_i[3];
+    var px_i: int = lr.px;
+    var py_i: int = lr.py + row_off_px;
+    var pw_i: int = lr.pw;
+    var ph_i: int = lr.ph;
     var[mut] layer_sc_y: int = 0;
     if (not rp.pin) { layer_sc_y = .flt_to_int(gpu.ext.scroll_px_y); } else {};
     var by_i: int = py_i + layer_sc_y;
@@ -333,10 +334,10 @@ pro draw_single_layer_pass_gpu(
         var gh_fb: int = gpu.height;
         pgpu::draw_rect_blend(gpu, 0, 0, gw_fb, gh_fb, rp.backdrop_rgb, ba_u8);
     } else {};
-    var rp_blur: int = uikit_layer_blur(cfg, screen, rp.layer, rp.backdrop_blur);
+    var rp_blur: int = lr.blur;
     var did_blur: bol = not skip_solid_underlay_blur and rp_blur > 0 and pw_i > 1 and ph_i > 1;
     if (did_blur) {
-        var eff_blur_rad: int = uikit_layer_radius(cfg, screen, rp.layer, rp.radius_px);
+        var eff_blur_rad: int = lr.radius;
         var[mut] overlaps_prev: bol = false;
         var[mut] di: int = 0;
         loop (di + 3 < .len(drawn_rects)) {
@@ -379,7 +380,7 @@ pro draw_single_layer_pass_gpu(
     } else {};
 
     // 2. Panel chrome (OSC 44600 themed frame when bound to this layer, else 44200 panel chrome).
-    var uikit_bound: bol = draw_uikit_layer_chrome_gpu(gpu, slot, cfg, screen, rp.layer, px_i, by_i, pw_i, ph_i, did_blur);
+    var uikit_bound: bol = draw_uikit_layer_chrome_gpu_ctx(gpu, slot, uikit_ctx, cfg, screen, lr, rp.layer, px_i, by_i, pw_i, ph_i, uk_now_ms, did_blur);
     if (not uikit_bound and (rp.panel_a > 0 or (rp.shadow_a > 0 and rp.shadow_blur > 0) or (rp.border_a > 0 and rp.border_w > 0)) and pw_i > 0 and ph_i > 0) {
         var pa_u8: int = (rp.panel_a * 255 + 50) / 100;
         var bda_u8: int = (rp.border_a * 255 + 50) / 100;
@@ -636,6 +637,10 @@ pro draw_layer_band_gpu(
     now_ms: int,
     underlays: bol,
     z0_blur_key: int,
+    uikit_ctx[bor]: UiFrameCtx,
+    clip_sc: bol,
+    clip_y0: int,
+    clip_y1: int,
 ): non = {
     if (not underlays) {
         draw_base_borders_gpu(gpu, row_off, screen, scale_120);
@@ -646,6 +651,14 @@ pro draw_layer_band_gpu(
     var np: int = .len(passes);
     if (np == 0) { return; } else {};
     var row_off_px: int = row_off * ch;
+    var[mut] uk_now_ms: int = now_ms;
+    if (uikit_ctx.valid and uk_now_ms == 0) { uk_now_ms = std::time::now_ms(); } else {};
+    var[mut] resolved: vec[UiLayerResolved] = {};
+    var[mut] ri: int = 0;
+    loop (ri < np) {
+        resolved.push(resolve_uikit_layer_pass(uikit_ctx, screen, passes[ri]));
+        ri = ri + 1;
+    };
     var skip_solid_underlay_blur: bol = underlays and pgpu::has_bg_image(gpu) == 0 and .len(draws) == 0;
     var[mut] blur_cnt: int = 0;
     var[mut] bux0: int = gpu.width;
@@ -658,11 +671,11 @@ pro draw_layer_band_gpu(
         var[mut] bi: int = 0;
         loop (bi < np) {
             var bp: grid::ResolvedLayerPass = passes[bi];
-            var bpr: vec[int] = uikit_layer_panel_rect(cfg, screen, bp);
-            var bpx: int = bpr[0];
-            var[mut] bpy: int = bpr[1] + row_off_px;
-            var bpw: int = bpr[2];
-            var bph: int = bpr[3];
+            var blr: UiLayerResolved = resolved[bi];
+            var bpx: int = blr.px;
+            var[mut] bpy: int = blr.py + row_off_px;
+            var bpw: int = blr.pw;
+            var bph: int = blr.ph;
             if (not bp.pin) { bpy = bpy + .flt_to_int(gpu.ext.scroll_px_y); } else {};
             var[mut] ov_pre: bol = false;
             if (bpw > 0 and bph > 0) {
@@ -675,11 +688,10 @@ pro draw_layer_band_gpu(
                     pri = pri + 4;
                 };
             } else {};
-            var bp_blur: int = uikit_layer_blur(cfg, screen, bp.layer, bp.backdrop_blur);
+            var bp_blur: int = blr.blur;
             var[mut] bp_glass: int = 0;
             if (not underlays) {
-                var bgp: vec[int] = uikit_layer_glass_pcts(cfg, screen, bp.layer, bp.backdrop_blur, bp.panel_a);
-                if (bgp[0] > 0 or bgp[1] > 0) { bp_glass = .max(bgp[0], bgp[1]); } else {};
+                if (blr.bg_glass > 0 or blr.fg_glass > 0) { bp_glass = .max(blr.bg_glass, blr.fg_glass); } else {};
             } else {};
             var want_blur: bol = (not underlays and (bp_blur > 0 or bp_glass > 0)) or (underlays and not ov_pre and bp_blur > 0);
             if (want_blur and bpw > 1 and bph > 1) {
@@ -723,49 +735,65 @@ pro draw_layer_band_gpu(
     loop (pi < np) {
         if (not pass_done[pi]) {
             var rp: grid::ResolvedLayerPass = passes[pi];
-            if (uikit_layer_parent_is_entering(cfg, screen, rp.layer)) {
+            var lr: UiLayerResolved = resolved[pi];
+            var[mut] cull_pass: bol = false;
+            if (underlays and clip_sc and rp.backdrop_a == 0 and lr.pw > 0 and lr.ph > 0) {
+                var[mut] u_py0: int = lr.py + row_off_px;
+                if (not rp.pin) { u_py0 = u_py0 + .flt_to_int(gpu.ext.scroll_px_y); } else {};
+                var u_pad: int = .max(rp.shadow_blur, lr.style.shadow_blur) + .max(rp.border_w, lr.style.border_w) + 6;
+                var u_y0: int = u_py0 - u_pad;
+                var u_y1: int = u_py0 + lr.ph + u_pad + .max(0, rp.shadow_dy);
+                if (u_y1 <= clip_y0 or u_y0 >= clip_y1) { cull_pass = true; } else {};
+            } else {};
+            if (cull_pass) {
+                pass_done[pi] = true;
+            } else if (uikit_layer_parent_is_entering_ctx(uikit_ctx, cfg, screen, rp.layer, uk_now_ms)) {
                 pass_done[pi] = true;
             } else {
-                var ce: UiCompEnter = uikit_layer_comp_enter(cfg, screen, rp.layer);
+                var ce: UiCompEnter = uikit_layer_comp_enter_ctx(uikit_ctx, cfg, screen, rp.layer, uk_now_ms);
                 if (ce.active and ce.comp_mode != pgpu::UK_COMP_NONE and pgpu::begin_layer_fx(gpu)) {
                     has_batch_blur = draw_single_layer_pass_gpu(
                         gpu, face, slot, pad_l, pad_t, cw, ch, row_off, row_off_px,
                         cfg, screen, store, draws, eff_cur_rgb, scale_120, blink_on,
                         skip_solid_underlay_blur, has_z0_blur, has_batch_blur, [mut, bor]drawn_rects, rp,
+                        uikit_ctx, [bor]lr, uk_now_ms,
                     );
                     pass_done[pi] = true;
                     var[mut] fci: int = pi + 1;
                     loop (fci < np) {
                         if (not pass_done[fci] and gpu_layer_parent(screen, passes[fci].layer) == rp.layer) {
+                            var flr: UiLayerResolved = resolved[fci];
                             has_batch_blur = draw_single_layer_pass_gpu(
                                 gpu, face, slot, pad_l, pad_t, cw, ch, row_off, row_off_px,
                                 cfg, screen, store, draws, eff_cur_rgb, scale_120, blink_on,
                                 skip_solid_underlay_blur, has_z0_blur, has_batch_blur, [mut, bor]drawn_rects, passes[fci],
+                                uikit_ctx, [bor]flr, uk_now_ms,
                             );
                             pass_done[fci] = true;
                         } else {};
                         fci = fci + 1;
                     };
-                    var cpr: vec[int] = uikit_layer_panel_rect(cfg, screen, rp);
-                    var cpx: int = cpr[0];
-                    var[mut] cpy: int = cpr[1] + row_off_px;
+                    var cpx: int = lr.px;
+                    var[mut] cpy: int = lr.py + row_off_px;
                     if (not rp.pin) { cpy = cpy + .flt_to_int(gpu.ext.scroll_px_y); } else {};
-                    var cpw: int = cpr[2];
-                    var cph: int = cpr[3];
+                    var cpw: int = lr.pw;
+                    var cph: int = lr.ph;
                     pgpu::end_uikit_anim_composite(
                         gpu, slot, ce.comp_mode, cpx, cpy, cpw, cph,
                         ce.raw_t, ce.eased_t, ce.radius, ce.accent,
                     );
                     if (ce.show_curtain) {
-                        var pal_c: app::UiPalette = app::resolve_ui_palette(cfg);
-                        draw_ui_themed_curtain_gpu(gpu, face, pal_c, ui_comp_curtain_frame(ce), ce.role, cw, ch, cpx, cpy, cpw, cph, ce.accent);
+                        draw_ui_themed_curtain_gpu(gpu, face, uikit_ctx.pal, ui_comp_curtain_frame(ce), ce.role, cw, ch, cpx, cpy, cpw, cph, ce.accent);
                     } else {};
+                    if (underlays and clip_sc) { pgpu::set_frame_scissor(gpu, clip_y0, clip_y1); } else {};
                 } else {
                     has_batch_blur = draw_single_layer_pass_gpu(
                         gpu, face, slot, pad_l, pad_t, cw, ch, row_off, row_off_px,
                         cfg, screen, store, draws, eff_cur_rgb, scale_120, blink_on,
                         skip_solid_underlay_blur, has_z0_blur, has_batch_blur, [mut, bor]drawn_rects, rp,
+                        uikit_ctx, [bor]lr, uk_now_ms,
                     );
+                    if (underlays and clip_sc) { pgpu::set_frame_scissor(gpu, clip_y0, clip_y1); } else {};
                     pass_done[pi] = true;
                 };
             };
@@ -774,21 +802,22 @@ pro draw_layer_band_gpu(
     };
     if (has_batch_blur) { pgpu::end_backdrop_blur_batch(gpu); } else {};
     // Post-pass: draw active OSC 44600 curtains, glints, scanlines, and hover reticles OVER all layer cells.
-    if (screen.osc_uikit_active()) {
+    if (uikit_ctx.valid and uikit_has_active_layer_curtain_fx(cfg, screen, uk_now_ms)) {
         var[mut] fxi: int = 0;
         loop (fxi < np) {
             var frp: grid::ResolvedLayerPass = passes[fxi];
-            var fpr: vec[int] = uikit_layer_panel_rect(cfg, screen, frp);
-            var fpx: int = fpr[0];
-            var[mut] fpy: int = fpr[1] + row_off_px;
+            var flr2: UiLayerResolved = resolved[fxi];
+            var fpx: int = flr2.px;
+            var[mut] fpy: int = flr2.py + row_off_px;
             if (not frp.pin) { fpy = fpy + .flt_to_int(gpu.ext.scroll_px_y); } else {};
-            var fpw: int = fpr[2];
-            var fph: int = fpr[3];
+            var fpw: int = flr2.pw;
+            var fph: int = flr2.ph;
             if (fpw >= 4 and fph >= 4) {
-                draw_uikit_layer_curtain_gpu(gpu, face, cfg, screen, frp.layer, cw, ch, fpx, fpy, fpw, fph);
+                draw_uikit_layer_curtain_gpu_ctx(gpu, face, uikit_ctx, cfg, screen, frp.layer, cw, ch, fpx, fpy, fpw, fph, uk_now_ms);
             } else {};
             fxi = fxi + 1;
         };
+        if (underlays and clip_sc) { pgpu::set_frame_scissor(gpu, clip_y0, clip_y1); } else {};
     } else {};
     return;
 };
@@ -1186,10 +1215,12 @@ pro[exp] draw_screen_gpu_ui_clipped(
     var[mut] layer_now_ms: int = 0;
     if (screen.has_active_layer_anims()) { layer_now_ms = std::time::now_ms(); } else {};
     var use_two_pass: bol = .len(draws) > 0 or has_vecs or has_underlays or pgpu::has_bg_image(gpu) != 0 or trail_pass;
-    var allow_scissor: bol = not use_two_pass and not has_bottom_bar and not screen.inspector.active
-    and not screen.palette.active and not screen.has_visible_layers() and not screen.osc_menu_active() and not screen.osc_toasts_active() and not screen.osc_popover_active() and not screen.osc_pills_active() and bell_start_ms == 0 and resize_ov_start_ms == 0
+    var base_scissor_ok: bol = not has_bottom_bar and not screen.inspector.active
+    and not screen.palette.active and not screen.osc_menu_active() and not screen.osc_toasts_active() and not screen.osc_popover_active() and not screen.osc_pills_active() and bell_start_ms == 0 and resize_ov_start_ms == 0
     and screen.progress_state == 0 and .len(ui_st.overlays) == 0 and not ui_st.toast.active and ui_st.modal.kind == lui::MODAL_NONE and not ui_st.info.active and toast_row < 0
     and not screen.has_active_layer_anims() and .len(screen.extra_cursors) == 0 and not gpu.ext.kms_ptr_vis;
+    var allow_scissor: bol = not use_two_pass and base_scissor_ok and not screen.has_visible_layers();
+    var allow_underlay_scissor: bol = has_underlays and .len(draws) == 0 and not has_vecs and pgpu::has_bg_image(gpu) == 0 and not trail_pass and base_scissor_ok;
     var[mut] scissored: bol = false;
     pgpu::set_gpu_renderer_mode(gpu, cfg.instance.gpu_renderer);
     var sb_delta: int = screen.lifecycle.scroll_blit_delta;
@@ -1197,7 +1228,7 @@ pro[exp] draw_screen_gpu_ui_clipped(
         scissored = pgpu::begin_frame_scroll_blit(gpu, slot, clear_bg, cfg.opacity, sb_delta, scr_pr.top);
     } else {};
     if (not scissored) {
-        if (allow_scissor and clip_y1 > clip_y0 and (clip_y1 - clip_y0) < fb_h) {
+        if ((allow_scissor or allow_underlay_scissor) and clip_y1 > clip_y0 and (clip_y1 - clip_y0) < fb_h) {
             scissored = pgpu::begin_frame_scissored(gpu, slot, clear_bg, cfg.opacity, clip_y0, clip_y1);
         } else {
             pgpu::begin_frame(gpu, slot, clear_bg, cfg.opacity);
@@ -1208,12 +1239,13 @@ pro[exp] draw_screen_gpu_ui_clipped(
         z0_cur_k = (draw_cur_row * 4096 + draw_cur_col) * 32 + cur_mode;
     } else {};
     var z0_blur_key: int = ((screen.lifecycle.z0_gen * 131071) + (view_off * 1009) + z0_cur_k) * 31 + screen.lifecycle.pal_gen;
+    var uikit_ctx: UiFrameCtx = build_uikit_frame_ctx(cfg, screen);
     if (not use_two_pass) {
         pgpu::draw_cells_pass(
             gpu, draw_cur_col, draw_cur_row, cur_rgb, cur_mode, 2,
         );
         if (scissored) { pgpu::end_frame_scissor(gpu); } else {};
-        draw_layer_band_gpu(gpu, face, slot, scr_pr.left, scr_pr.top, cw, ch, row_off, cfg, screen, store, [bor]draws, cur_rgb, scale_120, blink_on, layer_now_ms, false, z0_blur_key);
+        draw_layer_band_gpu(gpu, face, slot, scr_pr.left, scr_pr.top, cw, ch, row_off, cfg, screen, store, [bor]draws, cur_rgb, scale_120, blink_on, layer_now_ms, false, z0_blur_key, [bor]uikit_ctx, false, 0, 0);
         draw_sized_spans_gpu(gpu, face, scr_pr, cw, ch, cfg, screen);
     } else {
         var[mut] has_tier0: bol = pgpu::has_bg_image(gpu) != 0;
@@ -1229,7 +1261,7 @@ pro[exp] draw_screen_gpu_ui_clipped(
         if (has_tier0) { bg_pass = 0; } else {};
         draw_kitty_tier(gpu, store, [bor]draws, 0, scr_pr.left, scr_pr.top, vp_w, vp_h);
         if (has_underlays) {
-            draw_layer_band_gpu(gpu, face, slot, scr_pr.left, scr_pr.top, cw, ch, row_off, cfg, screen, store, [bor]draws, cur_rgb, scale_120, blink_on, layer_now_ms, true, z0_blur_key);
+            draw_layer_band_gpu(gpu, face, slot, scr_pr.left, scr_pr.top, cw, ch, row_off, cfg, screen, store, [bor]draws, cur_rgb, scale_120, blink_on, layer_now_ms, true, z0_blur_key, [bor]uikit_ctx, scissored, clip_y0, clip_y1);
         } else {};
         pgpu::draw_cells_pass(
             gpu, draw_cur_col, draw_cur_row, cur_rgb, cur_mode, bg_pass,
@@ -1239,13 +1271,14 @@ pro[exp] draw_screen_gpu_ui_clipped(
         pgpu::draw_cells_pass(
             gpu, draw_cur_col, draw_cur_row, cur_rgb, cur_mode, 1,
         );
+        if (scissored) { pgpu::end_frame_scissor(gpu); } else {};
         draw_sized_spans_gpu(gpu, face, scr_pr, cw, ch, cfg, screen);
         if (has_vecs) { draw_vectors_gpu(gpu, scr_pr.left, scr_pr.top, cw, ch, screen, false); } else {};
         var[mut] t2_vp_h: int = vp_h;
         if (has_bottom_bar) { t2_vp_h = .min(t2_vp_h, .max(0, (rows - 1) * ch)); } else {};
         if (screen.inspector.active) { t2_vp_h = .min(t2_vp_h, .max(0, screen.inspector_split_row() * ch)); } else {};
         draw_kitty_tier(gpu, store, [bor]draws, 2, scr_pr.left, scr_pr.top, vp_w, t2_vp_h);
-        draw_layer_band_gpu(gpu, face, slot, scr_pr.left, scr_pr.top, cw, ch, row_off, cfg, screen, store, [bor]draws, cur_rgb, scale_120, blink_on, layer_now_ms, false, z0_blur_key);
+        draw_layer_band_gpu(gpu, face, slot, scr_pr.left, scr_pr.top, cw, ch, row_off, cfg, screen, store, [bor]draws, cur_rgb, scale_120, blink_on, layer_now_ms, false, z0_blur_key, [bor]uikit_ctx, false, 0, 0);
         if (screen.palette.active) {
             var pg: vec[int] = grid::palette_box_geom(cols, rows);
             pgpu::draw_cells_scissored(
