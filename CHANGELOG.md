@@ -1,16 +1,30 @@
 # Changelog
 
+## [0.11.10] - 2026-12-21
+
+### <!-- 0 -->⛰️  Features
+
+- Add OSC 44104 vertical cell slices
+
 ## [0.11.9] - 2026-12-21
 
 ### <!-- 1 -->🐛 Bug Fixes
 
 - Resolve parent chain for exit ghosts
 
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- V0.11.9
+
 ## [0.11.8] - 2026-12-21
 
 ### <!-- 1 -->🐛 Bug Fixes
 
 - Opt-in isolate stacking contexts
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- V0.11.8
 
 ## [0.11.7] - 2026-12-21
 
