@@ -1,0 +1,158 @@
+// Cross-machine Knot DnD unit tests: OSC 44401 session stack, URI codec, path resolution, MIME priority, route classification.
+
+pro[] run_knot_dnd_tests(): int = {
+    var[mut] bad: int = 0;
+    var esc: str = .byte_to_str(27);
+
+    // 1. OSC 44401 knot.session push/update/pop/RIS-clear on Screen.
+    var[mut] scr: grid::Screen = grid::new_screen(80, 24, 16777215, 0);
+    var enter_nova: str = esc + "]44401;event;knot.session;{\"active\":true,\"peer\":\"nova\",\"did\":\"did:key:z6MkNova\",\"home\":\"/home/nova\"}" + esc + "\\";
+    var enter_lama: str = esc + "]44401;event;knot.session;{\"active\":true,\"peer\":\"lama\",\"did\":\"did:key:z6MkLama\",\"home\":\"/home/lama\"}" + esc + "\\";
+    var exit_sess: str = esc + "]44401;event;knot.session;{\"active\":false}" + esc + "\\";
+    var b_nova: vec[int] = sbytes(enter_nova);
+    var b_lama: vec[int] = sbytes(enter_lama);
+    var b_exit: vec[int] = sbytes(exit_sess);
+    scr.feed([bor]b_nova);
+    var p1: str = scr.knot_peer();
+    var d1: str = scr.knot_did();
+    var h1: str = scr.knot_home();
+    scr.feed([bor]b_lama);
+    var p2: str = scr.knot_peer();
+    var d2: str = scr.knot_did();
+    scr.feed([bor]b_exit);
+    var p3: str = scr.knot_peer();
+    scr.feed([bor]b_exit);
+    bad = bad + expect_true(
+        "OSC 44401 knot.session maintains nested push/pop stack on Screen",
+        p1 == "nova" and d1 == "did:key:z6MkNova" and h1 == "/home/nova"
+        and p2 == "lama" and d2 == "did:key:z6MkLama"
+        and p3 == "nova" and not scr.has_knot_session()
+    );
+
+    // 2. Remote path resolution against knot home + OSC 7 cwd + file_path_at().
+    scr.feed([bor]b_nova);
+    var b_cwd: vec[int] = sbytes(esc + "]7;file://nova/home/nova/work" + esc + "\\");
+    var b_txt: vec[int] = sbytes("~/tmp/file.png");
+    scr.feed([bor]b_cwd);
+    scr.feed([bor]b_txt);
+    var fp_tilde: str = scr.file_path_at(2, 0, "/home/local");
+    var fp_rel: str = osc::resolve_knot_path("./out.tar.gz", "/home/nova/work", "/home/nova");
+    var fp_uri: str = osc::resolve_knot_path("file://nova/home/nova/my%20pic.png", "/home/nova/work", "/home/nova");
+    bad = bad + expect_true(
+        "file_path_at and resolve_knot_path resolve tilde, relative, and file:// remote paths",
+        fp_tilde == "/home/nova/tmp/file.png"
+        and fp_rel == "/home/nova/work/out.tar.gz"
+        and fp_uri == "/home/nova/my pic.png"
+    );
+
+    // 3. Knot URI list encode/decode round-trip and staging basename sanitization.
+    var kpaths: vec[str] = { "/home/nova/tmp/my file.png", "/home/nova/docs/a.txt" };
+    var klist: str = osc::format_knot_uri_list("nova", "did:key:z6MkNova", [bor]kpaths);
+    var parsed: vec[osc::DndUriItem] = osc::parse_uri_list_items(klist);
+    bad = bad + expect_true(
+        "knot URI list encodes and parses percent-encoded DID and paths",
+        .len(parsed) == 2
+        and parsed[0].is_knot and parsed[0].did == "did:key:z6MkNova" and parsed[0].path == "/home/nova/tmp/my file.png"
+        and parsed[1].is_knot and parsed[1].path == "/home/nova/docs/a.txt"
+    );
+    bad = bad + expect_true(
+        "sanitize_staging_name strips dirs and rejects traversal names",
+        osc::sanitize_staging_name("/home/u/tmp/file.png") == "file.png"
+        and osc::sanitize_staging_name("/a/b/..") == "dropped_file"
+        and osc::sanitize_staging_name("/") == "dropped_file"
+    );
+
+    // 4. 4-way route classification matrix.
+    var r_local: int = osc::classify_dnd_route(false, "", false, "");
+    var r_same: int = osc::classify_dnd_route(true, "did:key:z6MkNova", true, "did:key:z6MkNova");
+    var r_l2r: int = osc::classify_dnd_route(false, "", true, "did:key:z6MkNova");
+    var r_r2l: int = osc::classify_dnd_route(true, "did:key:z6MkNova", false, "");
+    var r_r2r: int = osc::classify_dnd_route(true, "did:key:z6MkNova", true, "did:key:z6MkLama");
+    bad = bad + expect_true(
+        "classify_dnd_route distinguishes local, same-remote, local->remote, remote->local, remote->remote",
+        r_local == osc::DND_ROUTE_LOCAL
+        and r_same == osc::DND_ROUTE_SAME_REMOTE
+        and r_l2r == osc::DND_ROUTE_LOCAL_TO_REMOTE
+        and r_r2l == osc::DND_ROUTE_REMOTE_TO_LOCAL
+        and r_r2r == osc::DND_ROUTE_REMOTE_TO_REMOTE
+    );
+
+    // 5. Wayland DnD MIME priority prefers application/x-remote-uri-list over knot/text URI lists.
+    var[mut] wc: wayland::Client = wayland::new_test_client();
+    wc.data_dev_id = 30;
+    var[mut] w_offer: wayland::WireBuf = wayland::wire_buf();
+    w_offer.u32(91);
+    var _o1: bol = wc.dispatch_data_wire(30, 0, [bor]w_offer.bytes);
+    var[mut] w_m1: wayland::WireBuf = wayland::wire_buf();
+    w_m1.text("text/uri-list");
+    var _o2: bol = wc.dispatch_data_wire(91, 0, [bor]w_m1.bytes);
+    var[mut] w_m2: wayland::WireBuf = wayland::wire_buf();
+    w_m2.text("application/x-knot-uri-list");
+    var _o3: bol = wc.dispatch_data_wire(91, 0, [bor]w_m2.bytes);
+    var[mut] w_m3: wayland::WireBuf = wayland::wire_buf();
+    w_m3.text("application/x-remote-uri-list");
+    var _o3b: bol = wc.dispatch_data_wire(91, 0, [bor]w_m3.bytes);
+    var[mut] w_enter: wayland::WireBuf = wayland::wire_buf();
+    w_enter.u32(7);
+    w_enter.u32(1);
+    w_enter.u32(0);
+    w_enter.u32(0);
+    w_enter.u32(91);
+    var _o4: bol = wc.dispatch_data_wire(30, 1, [bor]w_enter.bytes);
+    var[mut] w_mot: wayland::WireBuf = wayland::wire_buf();
+    w_mot.u32(100);
+    w_mot.u32(250 * 256);
+    w_mot.u32(140 * 256);
+    var _o5: bol = wc.dispatch_data_wire(30, 3, [bor]w_mot.bytes);
+    bad = bad + expect_true(
+        "Wayland DnD prefers application/x-remote-uri-list and tracks pixel hover motion",
+        wc.dnd_offer_id == 91 and wc.dnd_mime == "application/x-remote-uri-list" and wc.dnd_accepted
+        and wc.dnd_hover_active and wc.pointer_x == 250 and wc.pointer_y == 140
+    );
+
+    // 6. Transport-agnostic remote.session + replace:true + strict injection rejection.
+    var enter_ssh: str = esc + "]44401;event;remote.session;{\"active\":true,\"replace\":true,\"scheme\":\"ssh\",\"host\":\"alice@box\",\"label\":\"box\",\"home\":\"/home/alice\"}" + esc + "\\";
+    var clear_rep: str = esc + "]44401;event;remote.session;{\"active\":false,\"replace\":true}" + esc + "\\";
+    var b_ssh: vec[int] = sbytes(enter_ssh);
+    var b_clr: vec[int] = sbytes(clear_rep);
+    scr.feed([bor]b_ssh);
+    var s_sch: str = scr.knot_scheme();
+    var s_host: str = scr.knot_did();
+    var s_lbl: str = scr.knot_peer();
+    scr.feed([bor]b_clr);
+    var ev_flag: osc::KnotSessionEvent = osc::parse_knot_session_json("{\"active\":true,\"scheme\":\"ssh\",\"host\":\"--proxy=evil\"}");
+    var ev_bad_did: osc::KnotSessionEvent = osc::parse_knot_session_json("{\"active\":true,\"scheme\":\"knot\",\"host\":\"not-a-did\"}");
+    var bad_uris: vec[osc::DndUriItem] = osc::parse_uri_list_items("ssh://--flag/tmp/a\r\nssh://ok/tmp/a%0db\r\nssh://alice@box/home/alice/x.txt\r\n");
+    bad = bad + expect_true(
+        "remote.session supports ssh + replace:true and rejects flag/control injection",
+        s_sch == "ssh" and s_host == "alice@box" and s_lbl == "box"
+        and not scr.has_knot_session()
+        and not ev_flag.valid and not ev_bad_did.valid
+        and .len(bad_uris) == 1 and bad_uris[0].scheme == "ssh" and bad_uris[0].did == "alice@box" and bad_uris[0].path == "/home/alice/x.txt"
+    );
+
+    // 7. Kitty OSC 72 spec alignment: t=A unregisters, 0-based coords, t=P:x=-1 triggers drag_ready.
+    var[mut] dnd72: osc::DndState = osc::new_dnd_state();
+    var _r1: str = dnd72.feed_osc72("t=a;text/uri-list", false);
+    var en_after_a: bol = dnd72.drop_enabled;
+    var _r2: str = dnd72.feed_osc72("t=A", false);
+    var en_after_cap_a: bol = dnd72.drop_enabled;
+    var _r3: str = dnd72.feed_osc72("t=o:x=0:o=3;text/uri-list", false);
+    var _r4: str = dnd72.feed_osc72("t=p:x=0:m=1;ZmlsZTovLy90bXAvYS50eHQ=", false);
+    var _r5: str = dnd72.feed_osc72("t=P:x=-1", false);
+    var m0: vec[str] = { "text/uri-list" };
+    var mv0: str = osc::format_dnd_move(0, 0, 0, 0, [bor]m0, false, false);
+    bad = bad + expect_true(
+        "OSC 72 t=A unregisters, format_dnd_move is 0-based, and t=P:x=-1 triggers drag_ready",
+        en_after_a and not en_after_cap_a and dnd72.drag_ready and std::strn::contains(mv0, "x=0:y=0:")
+    );
+
+    // 8. OSC 44600 escape-aware splitting preserves filenames with semicolons.
+    var ucmd: osc::OscUiKitCmd = osc::parse_osc44600("set;id=chip1;role=card;px=1;x=10;y=20;w=200;h=50;title=a\\;b.txt;badge=OK");
+    bad = bad + expect_true(
+        "OSC 44600 preserves escaped semicolons in card titles",
+        ucmd.cmd == osc::UIKIT_CMD_SET and ucmd.id == "chip1" and ucmd.title == "a;b.txt" and ucmd.badge == "OK"
+    );
+
+    return bad;
+};

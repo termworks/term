@@ -39,6 +39,27 @@ fun isqrt_i(n: int): int = {
     return x;
 };
 
+typ PendingKnotSend: rec = {
+    pfd: int,
+    mime: str,
+    child_hs: vec[int],
+    staging_uri: str,
+    label: str,
+    started_ms: int,
+};
+
+typ PendingKnotDrop: rec = {
+    child_hs: vec[int],
+    dst_paths: vec[str],
+    col: int,
+    row: int,
+    px_x: int,
+    px_y: int,
+    use_osc72: bol,
+    label: str,
+    started_ms: int,
+};
+
 typ InputState: rec = {
     blink_on: bol,
     repeat_key: int,
@@ -107,6 +128,13 @@ typ InputState: rec = {
     toggle_info_req: bol,
     kb_state: input::KeybindState,
     touch: TouchState,
+    file_drag_armed: bol,
+    file_drag_path: str,
+    file_drag_x: int,
+    file_drag_y: int,
+    knot_sends: vec[PendingKnotSend],
+    knot_drops: vec[PendingKnotDrop],
+    knot_xfer_seq: int,
 };
 
 fun new_input_state(focused: bol): InputState = {
@@ -178,6 +206,13 @@ fun new_input_state(focused: bol): InputState = {
         toggle_info_req = false,
         kb_state = input::new_keybind_state(),
         touch = new_touch_state(),
+        file_drag_armed = false,
+        file_drag_path = "",
+        file_drag_x = 0,
+        file_drag_y = 0,
+        knot_sends = {},
+        knot_drops = {},
+        knot_xfer_seq = 0,
     };
 };
 
@@ -224,6 +259,22 @@ pro (InputState[mut, bor])set_drag_origin(x: int, y: int, passed: bol): non = {
     return;
 };
 pro (InputState[mut, bor])mark_drag_passed(): non = { self.drag_passed_thresh = true; return; };
+pro (InputState[mut, bor])arm_file_drag(path: str, x: int, y: int): non = {
+    self.file_drag_armed = true;
+    self.file_drag_path = path;
+    self.file_drag_x = x;
+    self.file_drag_y = y;
+    return;
+};
+pro (InputState[mut, bor])clear_file_drag(): non = {
+    self.file_drag_armed = false;
+    self.file_drag_path = "";
+    return;
+};
+pro (InputState[mut, bor])next_knot_xfer_seq(): int = {
+    self.knot_xfer_seq = self.knot_xfer_seq + 1;
+    return self.knot_xfer_seq;
+};
 pro (InputState[mut, bor])set_repeat(k: int, m: int): non = { self.repeat_key = k; self.repeat_mods = m; return; };
 pro (InputState[mut, bor])invalidate_slots(): non = {
     self.slot0_valid = false;
@@ -499,14 +550,14 @@ pro (WaylandCtx[bor])build_info_overlay(cfg: app::Config, rpc_sock: str): lui::I
         };
     } else {};
     var size_s: str = std::fmt::int_to_str(self.screen.cols) + "x" + std::fmt::int_to_str(self.screen.rows)
-        + "  (" + std::fmt::int_to_str(self.client.width) + "x" + std::fmt::int_to_str(self.client.height)
-        + "px, " + scale_s + "x, cell " + std::fmt::int_to_str(cfg.cell_w) + "x" + std::fmt::int_to_str(cfg.cell_h) + ")";
+    + "  (" + std::fmt::int_to_str(self.client.width) + "x" + std::fmt::int_to_str(self.client.height)
+    + "px, " + scale_s + "x, cell " + std::fmt::int_to_str(cfg.cell_w) + "x" + std::fmt::int_to_str(cfg.cell_h) + ")";
     var font_s: str = cfg.font_family + " " + std::fmt::int_to_str(cfg.font_size) + "px";
     var hz: int = self.client.pres_refresh_hz();
     var[mut] hz_s: str = "";
     if (hz > 0) { hz_s = "  " + std::fmt::int_to_str(hz) + "Hz"; } else {};
     var bk_s: str = "wayland / " + self.st.gpu_fb.backend_name(cfg.instance.gpu_contention_fallback)
-        + " / io:" + self.st.io_backend + hz_s;
+    + " / io:" + self.st.io_backend + hz_s;
     var[mut] pid_s: str = std::fmt::int_to_str(self_pid);
     if (shell_pid > 0) { pid_s = pid_s + "  (shell: " + std::fmt::int_to_str(shell_pid) + ")"; } else {};
     var id_s: str = std::fmt::int_to_str(win_id) + "  (tab " + std::fmt::int_to_str(tab_num) + "/" + std::fmt::int_to_str(tab_cnt) + ")";
@@ -698,119 +749,119 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                                 self.handle_replay_key(a, b, rpu32, cfg);
                             } else {
                                 var unsh: int = xkb.key_level(a, 0);
-                                    var now_ms: int = std::time::now_ms();
-                                    var[mut] key_ev: int = a;
-                                    var[mut] key_mods: int = lua_live.gestures.effective_mods(b);
-                                    var[mut] consumed: bol = false;
-                                    var[mut] suppress_rep: bol = false;
-                                    if (self.watchers.lua_rt.active and .len(self.st.kb_state.active_table) > 0) {
-                                        var lu32: int = xkb.key_utf32(key_ev, key_mods);
-                                        var mname: str = self.st.kb_state.active_table;
-                                        var mout: lapi::ModeKeyOut = lapi::dispatch_lua_mode_key([mut, bor]self.watchers.lua_rt.vm, mname, key_ev, key_mods, lu32);
-                                        if (mout.handled) {
+                                var now_ms: int = std::time::now_ms();
+                                var[mut] key_ev: int = a;
+                                var[mut] key_mods: int = lua_live.gestures.effective_mods(b);
+                                var[mut] consumed: bol = false;
+                                var[mut] suppress_rep: bol = false;
+                                if (self.watchers.lua_rt.active and .len(self.st.kb_state.active_table) > 0) {
+                                    var lu32: int = xkb.key_utf32(key_ev, key_mods);
+                                    var mname: str = self.st.kb_state.active_table;
+                                    var mout: lapi::ModeKeyOut = lapi::dispatch_lua_mode_key([mut, bor]self.watchers.lua_rt.vm, mname, key_ev, key_mods, lu32);
+                                    if (mout.handled) {
+                                        consumed = true;
+                                        if (mout.exit_mode) { self.st.deactivate_kb_table(); } else {};
+                                        self.st.set_pending_lua_tx(true);
+                                    } else {};
+                                } else {};
+                                if (not consumed and self.watchers.lua_rt.active) {
+                                    var ku32: int = xkb.key_utf32(key_ev, key_mods);
+                                    if (lapi::has_extra_hooks([bor]self.watchers.lua_rt.vm, "key")) {
+                                        lapi::sync_held_and_layers_to_vm([mut, bor]self.watchers.lua_rt.vm, [bor]lua_live.gestures, now_ms);
+                                        var cur_ly: str = lua_live.gestures.active_layer_name();
+                                        var kout: lapi::KeyInterceptOut = lapi::intercept_key_stream([mut, bor]self.watchers.lua_rt.vm, key_ev, unsh, key_mods, ku32, input::KEY_EV_PRESS, 0, now_ms, cur_ly);
+                                        if (kout.vetoed) {
                                             consumed = true;
-                                            if (mout.exit_mode) { self.st.deactivate_kb_table(); } else {};
-                                            self.st.set_pending_lua_tx(true);
-                                        } else {};
-                                    } else {};
-                                    if (not consumed and self.watchers.lua_rt.active) {
-                                        var ku32: int = xkb.key_utf32(key_ev, key_mods);
-                                        if (lapi::has_extra_hooks([bor]self.watchers.lua_rt.vm, "key")) {
-                                            lapi::sync_held_and_layers_to_vm([mut, bor]self.watchers.lua_rt.vm, [bor]lua_live.gestures, now_ms);
-                                            var cur_ly: str = lua_live.gestures.active_layer_name();
-                                            var kout: lapi::KeyInterceptOut = lapi::intercept_key_stream([mut, bor]self.watchers.lua_rt.vm, key_ev, unsh, key_mods, ku32, input::KEY_EV_PRESS, 0, now_ms, cur_ly);
-                                            if (kout.vetoed) {
-                                                consumed = true;
-                                                if (.len(kout.reply) > 0) {
-                                                    var kr_u8: vec[u8] = .str_bytes(kout.reply);
-                                                    var kr: vec[int] = wl_u8_to_ints([bor]kr_u8);
-                                                    self.scroll_bottom_on_input();
-                                                    write_all_pty(master, [bor]kr);
-                                                } else {};
-                                                self.st.set_pending_lua_tx(true);
-                                            } else {
-                                                if (kout.remap_evdev > 0) {
-                                                    key_ev = kout.remap_evdev;
-                                                    key_mods = kout.remap_mods;
-                                                    unsh = xkb.key_level(key_ev, 0);
-                                                    self.st.set_pending_lua_tx(true);
-                                                } else {};
-                                            };
-                                        } else {};
-                                    } else {};
-                                    if (not consumed) {
-                                        var gu32: int = xkb.key_utf32(key_ev, key_mods);
-                                        var gctx: gest::GestureContext = self.build_gesture_ctx([bor]lua_live);
-                                        if (self.watchers.lua_rt.active and lua_live.gestures.has_lua_preds) {
-                                            lapi::eval_gesture_lua_preds([mut, bor]self.watchers.lua_rt.vm, [mut, bor]lua_live.gestures, key_ev, gctx);
-                                        } else {};
-                                        var gstep: gest::GestureStepOut = lua_live.gestures.on_key_press(key_ev, unsh, gu32, key_mods, gctx, now_ms);
-                                        if (gstep.suppress_repeat) { suppress_rep = true; } else {};
-                                        if (.len(gstep.actions) > 0) {
-                                            self.exec_gesture_actions([bor]gstep.actions, lua_live, xkb, master, cfg, base_font_size, base_opacity, allow_zoom_search, now_ms);
-                                        } else {};
-                                        if (gstep.consumed) { consumed = true; } else {};
-                                        lua_live.arm_next_timer(now_ms);
-                                        key_mods = lua_live.gestures.effective_mods(b);
-                                    } else {};
-                                    if (not consumed) {
-                                        var kbm: input::KeybindMatch = self.st.kb_state.match_key(
-                                            [bor]self.kb_table, key_ev, unsh, key_mods, now_ms, cfg.chord_timeout_ms,
-                                        );
-                                        if (kbm.kind == input::KB_MATCH_PENDING) {
-                                            consumed = true;
-                                            if (self.watchers.lua_rt.active) {
-                                                var csteps: vec[input::KeyStroke] = self.st.kb_state.chord_steps;
-                                                var kb_copy: input::KeybindTable = self.kb_table;
-                                                lapi::fire_legacy_chord_pending([mut, bor]self.watchers.lua_rt.vm, [bor]kb_copy, [bor]csteps, cfg.chord_timeout_ms);
-                                                self.st.set_pending_lua_tx(true);
+                                            if (.len(kout.reply) > 0) {
+                                                var kr_u8: vec[u8] = .str_bytes(kout.reply);
+                                                var kr: vec[int] = wl_u8_to_ints([bor]kr_u8);
+                                                self.scroll_bottom_on_input();
+                                                write_all_pty(master, [bor]kr);
                                             } else {};
+                                            self.st.set_pending_lua_tx(true);
                                         } else {
-                                            if (kbm.kind == input::KB_MATCH_ACTION) {
-                                                var performed: bol = self.execute_action(
-                                                    kbm, master, cfg, base_font_size, base_opacity, allow_zoom_search,
-                                                );
-                                                var uncons: bol = .bit_and(kbm.flags, input::KB_FLAG_UNCONSUMED) != 0;
-                                                var perf_only: bol = .bit_and(kbm.flags, input::KB_FLAG_PERFORMABLE) != 0;
-                                                if (not uncons and (not perf_only or performed)) {
-                                                    consumed = true;
-                                                } else {};
+                                            if (kout.remap_evdev > 0) {
+                                                key_ev = kout.remap_evdev;
+                                                key_mods = kout.remap_mods;
+                                                unsh = xkb.key_level(key_ev, 0);
+                                                self.st.set_pending_lua_tx(true);
                                             } else {};
                                         };
                                     } else {};
-                                    if (not consumed) {
-                                        var encoded: vec[int] = encode_xkb_key(xkb, [bor]self.screen, key_ev, key_mods, input::KEY_EV_PRESS);
-                                        if (.len(encoded) > 0) {
-                                            if (self.screen.inspector.active) {
-                                                self.screen.inspector_log_key(key_ev, key_mods, [bor]encoded);
-                                            } else {};
-                                            if (cfg.selection_clear_on_typing and self.screen.sel_active) {
-                                                self.screen.clear_selection();
-                                            } else {};
-                                            if (cfg.mouse_hide_while_typing or cfg.beh.mouse_hide_wait_ms < 0) {
-                                                self.st.set_pointer_hidden_typing(true);
-                                                self.sync_pointer_shape(cfg);
-                                            } else {};
-                                            self.st.set_last_typing_ms(now_ms);
-                                            self.scroll_bottom_on_input();
-                                            write_all_pty(master, [bor]encoded);
-                                            if (not suppress_rep) {
-                                                self.st.set_repeat(key_ev, key_mods);
-                                                if (repeat_fd >= 0 and self.client.repeat_rate > 0) {
-                                                    var interval: int = .max(1, 1000 / self.client.repeat_rate);
-                                                    var arm_r: int = std::unix::timerfd_arm(repeat_fd, self.client.repeat_delay, interval);
-                                                } else {};
-                                            } else {};
-                                            var was_blink_off: bol = not self.st.blink_on;
-                                            self.st.set_blink(true);
-                                            if (blink_fd >= 0 and cfg.vis.cursor_blink_ms > 0) {
-                                                var arm_b: int = std::unix::timerfd_arm(blink_fd, cfg.vis.cursor_blink_ms, cfg.vis.cursor_blink_ms);
-                                            } else {};
-                                            if (was_blink_off) {
-                                                self.screen.mark_row(self.screen.cur_row);
+                                } else {};
+                                if (not consumed) {
+                                    var gu32: int = xkb.key_utf32(key_ev, key_mods);
+                                    var gctx: gest::GestureContext = self.build_gesture_ctx([bor]lua_live);
+                                    if (self.watchers.lua_rt.active and lua_live.gestures.has_lua_preds) {
+                                        lapi::eval_gesture_lua_preds([mut, bor]self.watchers.lua_rt.vm, [mut, bor]lua_live.gestures, key_ev, gctx);
+                                    } else {};
+                                    var gstep: gest::GestureStepOut = lua_live.gestures.on_key_press(key_ev, unsh, gu32, key_mods, gctx, now_ms);
+                                    if (gstep.suppress_repeat) { suppress_rep = true; } else {};
+                                    if (.len(gstep.actions) > 0) {
+                                        self.exec_gesture_actions([bor]gstep.actions, lua_live, xkb, master, cfg, base_font_size, base_opacity, allow_zoom_search, now_ms);
+                                    } else {};
+                                    if (gstep.consumed) { consumed = true; } else {};
+                                    lua_live.arm_next_timer(now_ms);
+                                    key_mods = lua_live.gestures.effective_mods(b);
+                                } else {};
+                                if (not consumed) {
+                                    var kbm: input::KeybindMatch = self.st.kb_state.match_key(
+                                        [bor]self.kb_table, key_ev, unsh, key_mods, now_ms, cfg.chord_timeout_ms,
+                                    );
+                                    if (kbm.kind == input::KB_MATCH_PENDING) {
+                                        consumed = true;
+                                        if (self.watchers.lua_rt.active) {
+                                            var csteps: vec[input::KeyStroke] = self.st.kb_state.chord_steps;
+                                            var kb_copy: input::KeybindTable = self.kb_table;
+                                            lapi::fire_legacy_chord_pending([mut, bor]self.watchers.lua_rt.vm, [bor]kb_copy, [bor]csteps, cfg.chord_timeout_ms);
+                                            self.st.set_pending_lua_tx(true);
+                                        } else {};
+                                    } else {
+                                        if (kbm.kind == input::KB_MATCH_ACTION) {
+                                            var performed: bol = self.execute_action(
+                                                kbm, master, cfg, base_font_size, base_opacity, allow_zoom_search,
+                                            );
+                                            var uncons: bol = .bit_and(kbm.flags, input::KB_FLAG_UNCONSUMED) != 0;
+                                            var perf_only: bol = .bit_and(kbm.flags, input::KB_FLAG_PERFORMABLE) != 0;
+                                            if (not uncons and (not perf_only or performed)) {
+                                                consumed = true;
                                             } else {};
                                         } else {};
+                                    };
+                                } else {};
+                                if (not consumed) {
+                                    var encoded: vec[int] = encode_xkb_key(xkb, [bor]self.screen, key_ev, key_mods, input::KEY_EV_PRESS);
+                                    if (.len(encoded) > 0) {
+                                        if (self.screen.inspector.active) {
+                                            self.screen.inspector_log_key(key_ev, key_mods, [bor]encoded);
+                                        } else {};
+                                        if (cfg.selection_clear_on_typing and self.screen.sel_active) {
+                                            self.screen.clear_selection();
+                                        } else {};
+                                        if (cfg.mouse_hide_while_typing or cfg.beh.mouse_hide_wait_ms < 0) {
+                                            self.st.set_pointer_hidden_typing(true);
+                                            self.sync_pointer_shape(cfg);
+                                        } else {};
+                                        self.st.set_last_typing_ms(now_ms);
+                                        self.scroll_bottom_on_input();
+                                        write_all_pty(master, [bor]encoded);
+                                        if (not suppress_rep) {
+                                            self.st.set_repeat(key_ev, key_mods);
+                                            if (repeat_fd >= 0 and self.client.repeat_rate > 0) {
+                                                var interval: int = .max(1, 1000 / self.client.repeat_rate);
+                                                var arm_r: int = std::unix::timerfd_arm(repeat_fd, self.client.repeat_delay, interval);
+                                            } else {};
+                                        } else {};
+                                        var was_blink_off: bol = not self.st.blink_on;
+                                        self.st.set_blink(true);
+                                        if (blink_fd >= 0 and cfg.vis.cursor_blink_ms > 0) {
+                                            var arm_b: int = std::unix::timerfd_arm(blink_fd, cfg.vis.cursor_blink_ms, cfg.vis.cursor_blink_ms);
+                                        } else {};
+                                        if (was_blink_off) {
+                                            self.screen.mark_row(self.screen.cur_row);
+                                        } else {};
                                     } else {};
+                                } else {};
                             };
                         } else {};
                     };
@@ -896,107 +947,107 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                                 self.flush_screen_io(master);
                                 self.client.mark_dirty();
                             } else {
-                            var[mut] wh_cons: bol = false;
-                            if (self.screen.osc_popover_active() and b == 0) {
-                                var[mut] pwd: int = 1;
-                                if (a < 0) { pwd = 0 - 1; } else {};
-                                if (self.screen.osc_popover_handle_wheel(
-                                    self.client.pointer_x, self.client.pointer_y, pwd,
-                                    self.client.width, self.client.height, cfg.padding, cfg.padding,
-                                    cfg.cell_w, cfg.cell_h,
-                                )) {
-                                    wh_cons = true;
-                                    self.client.mark_dirty();
-                                } else {};
-                            } else {};
-                            if (not wh_cons and .len(lua_live.gestures.active_holds) > 0) {
-                                var[mut] wcode: int = gest::PTR_WHEEL_DOWN;
-                                if (a < 0) { wcode = gest::PTR_WHEEL_UP; } else {};
-                                var wnow: int = std::time::now_ms();
-                                var wstep: gest::GestureStepOut = lua_live.gestures.on_pointer(wcode, self.client.mods, wnow);
-                                if (wstep.consumed) {
-                                    wh_cons = true;
-                                    self.exec_gesture_actions([bor]wstep.actions, lua_live, xkb, master, cfg, base_font_size, base_opacity, allow_zoom_search, wnow);
-                                } else {};
-                            } else {};
-                            if (not wh_cons) {
-                                self.st.set_last_mouse_ms(std::time::now_ms());
-                                self.st.set_pointer_hidden_typing(false);
-                                self.sync_pointer_shape(cfg);
-                                var pr: app::PadRect = app::compute_padding_ex(
-                                    self.client.width, self.client.height, cfg.padding, cfg.cell_w, cfg.cell_h,
-                                    self.screen.cols, self.screen.rows, cfg.window_padding_balance, cfg.vis,
-                                );
-                                var px: int = self.client.pointer_x;
-                                var py: int = self.client.pointer_y;
-                                var mods: int = self.client.mods;
-                                var shift_byp: bol = cfg.mouse_shift_capture and input::has_shift(mods);
-                                var is_tui_scroll: bol = (self.screen.mouse_mode > 0 and not shift_byp) or self.screen.in_alt;
-                                var es_w: int = .max(60, self.client.effective_scale_120());
-                                if (b == 0) {
-                                    var[mut] mult10: int = cfg.beh.touch_scroll_mult_x10;
-                                    if (ev_c == 0) { mult10 = cfg.beh.wheel_scroll_mult_x10; } else {};
-                                    var scaled_a: int = (a * mult10) / 10;
-                                    if (not is_tui_scroll and cfg.instance.kinetic_scroll) {
-                                        var delta_px_k: flt = (0.0 - .int_to_flt(scaled_a * es_w)) / (256.0 * 120.0);
-                                        var wnow_k: int = std::time::now_ms();
-                                        var rdelta_k: int = self.st.kinetic.on_scroll_px(delta_px_k, cfg.cell_h, wnow_k, ev_c != 0);
-                                        if (rdelta_k != 0) {
-                                            var prev_vo_k: int = self.screen.view_offset;
-                                            self.screen.scroll_view(rdelta_k);
-                                            if (self.screen.view_offset == prev_vo_k) {
-                                                var _kc_b: bol = self.st.kinetic.cancel();
-                                            } else {
-                                                self.st.set_full_upload(true);
-                                            };
-                                        } else {};
-                                        if (self.screen.view_offset == 0 and self.st.kinetic.sub_px < 0.0) {
-                                            self.st.kinetic.sub_px = 0.0;
-                                            self.st.kinetic.vel_px_s = 0.0;
-                                        } else {};
-                                        if (self.screen.view_offset >= self.screen.sb_rows and self.st.kinetic.sub_px > 0.0) {
-                                            self.st.kinetic.sub_px = 0.0;
-                                            self.st.kinetic.vel_px_s = 0.0;
-                                        } else {};
-                                        self.st.scroll_anim_px = self.st.kinetic.visual_offset_px();
+                                var[mut] wh_cons: bol = false;
+                                if (self.screen.osc_popover_active() and b == 0) {
+                                    var[mut] pwd: int = 1;
+                                    if (a < 0) { pwd = 0 - 1; } else {};
+                                    if (self.screen.osc_popover_handle_wheel(
+                                            self.client.pointer_x, self.client.pointer_y, pwd,
+                                            self.client.width, self.client.height, cfg.padding, cfg.padding,
+                                            cfg.cell_w, cfg.cell_h,
+                                    )) {
+                                        wh_cons = true;
                                         self.client.mark_dirty();
-                                    } else {
-                                        var[mut] acc_px: int = self.st.wheel_accum_px + scaled_a;
-                                        var[mut] step_px: int = .max(256, (cfg.cell_h * 120 * 256) / es_w);
-                                        if (is_tui_scroll) { step_px = .max(4096, (step_px * 3) / 2); } else {};
-                                        var[mut] wnow_s: int = 0;
-                                        var max_anim: flt = .int_to_flt(cfg.cell_h * 3);
-                                        loop (acc_px >= step_px or acc_px <= 0 - step_px) {
-                                            var[mut] sdir: int = 1;
-                                            if (acc_px < 0) { sdir = 0 - 1; acc_px = acc_px + step_px; } else { acc_px = acc_px - step_px; };
-                                            if (is_tui_scroll) {
-                                                var _sd_t: int = handle_wheel(master, [bor]self.screen, cfg, pr.left, pr.top, px, py, sdir, b, mods);
-                                            } else {
-                                                var prev_vo: int = self.screen.view_offset;
-                                                var[mut] line_d: int = 0 - sdir;
-                                                self.screen.scroll_view(line_d);
-                                                var actual_d: int = self.screen.view_offset - prev_vo;
-                                                if (actual_d != 0) {
-                                                    if (wnow_s == 0) { wnow_s = std::time::now_ms(); } else {};
-                                                    self.st.add_scroll_anim_px(.int_to_flt(0 - (actual_d * cfg.cell_h)), max_anim, wnow_s);
+                                    } else {};
+                                } else {};
+                                if (not wh_cons and .len(lua_live.gestures.active_holds) > 0) {
+                                    var[mut] wcode: int = gest::PTR_WHEEL_DOWN;
+                                    if (a < 0) { wcode = gest::PTR_WHEEL_UP; } else {};
+                                    var wnow: int = std::time::now_ms();
+                                    var wstep: gest::GestureStepOut = lua_live.gestures.on_pointer(wcode, self.client.mods, wnow);
+                                    if (wstep.consumed) {
+                                        wh_cons = true;
+                                        self.exec_gesture_actions([bor]wstep.actions, lua_live, xkb, master, cfg, base_font_size, base_opacity, allow_zoom_search, wnow);
+                                    } else {};
+                                } else {};
+                                if (not wh_cons) {
+                                    self.st.set_last_mouse_ms(std::time::now_ms());
+                                    self.st.set_pointer_hidden_typing(false);
+                                    self.sync_pointer_shape(cfg);
+                                    var pr: app::PadRect = app::compute_padding_ex(
+                                        self.client.width, self.client.height, cfg.padding, cfg.cell_w, cfg.cell_h,
+                                        self.screen.cols, self.screen.rows, cfg.window_padding_balance, cfg.vis,
+                                    );
+                                    var px: int = self.client.pointer_x;
+                                    var py: int = self.client.pointer_y;
+                                    var mods: int = self.client.mods;
+                                    var shift_byp: bol = cfg.mouse_shift_capture and input::has_shift(mods);
+                                    var is_tui_scroll: bol = (self.screen.mouse_mode > 0 and not shift_byp) or self.screen.in_alt;
+                                    var es_w: int = .max(60, self.client.effective_scale_120());
+                                    if (b == 0) {
+                                        var[mut] mult10: int = cfg.beh.touch_scroll_mult_x10;
+                                        if (ev_c == 0) { mult10 = cfg.beh.wheel_scroll_mult_x10; } else {};
+                                        var scaled_a: int = (a * mult10) / 10;
+                                        if (not is_tui_scroll and cfg.instance.kinetic_scroll) {
+                                            var delta_px_k: flt = (0.0 - .int_to_flt(scaled_a * es_w)) / (256.0 * 120.0);
+                                            var wnow_k: int = std::time::now_ms();
+                                            var rdelta_k: int = self.st.kinetic.on_scroll_px(delta_px_k, cfg.cell_h, wnow_k, ev_c != 0);
+                                            if (rdelta_k != 0) {
+                                                var prev_vo_k: int = self.screen.view_offset;
+                                                self.screen.scroll_view(rdelta_k);
+                                                if (self.screen.view_offset == prev_vo_k) {
+                                                    var _kc_b: bol = self.st.kinetic.cancel();
+                                                } else {
                                                     self.st.set_full_upload(true);
-                                                    self.client.mark_dirty();
-                                                } else {};
+                                                };
+                                            } else {};
+                                            if (self.screen.view_offset == 0 and self.st.kinetic.sub_px < 0.0) {
+                                                self.st.kinetic.sub_px = 0.0;
+                                                self.st.kinetic.vel_px_s = 0.0;
+                                            } else {};
+                                            if (self.screen.view_offset >= self.screen.sb_rows and self.st.kinetic.sub_px > 0.0) {
+                                                self.st.kinetic.sub_px = 0.0;
+                                                self.st.kinetic.vel_px_s = 0.0;
+                                            } else {};
+                                            self.st.scroll_anim_px = self.st.kinetic.visual_offset_px();
+                                            self.client.mark_dirty();
+                                        } else {
+                                            var[mut] acc_px: int = self.st.wheel_accum_px + scaled_a;
+                                            var[mut] step_px: int = .max(256, (cfg.cell_h * 120 * 256) / es_w);
+                                            if (is_tui_scroll) { step_px = .max(4096, (step_px * 3) / 2); } else {};
+                                            var[mut] wnow_s: int = 0;
+                                            var max_anim: flt = .int_to_flt(cfg.cell_h * 3);
+                                            loop (acc_px >= step_px or acc_px <= 0 - step_px) {
+                                                var[mut] sdir: int = 1;
+                                                if (acc_px < 0) { sdir = 0 - 1; acc_px = acc_px + step_px; } else { acc_px = acc_px - step_px; };
+                                                if (is_tui_scroll) {
+                                                    var _sd_t: int = handle_wheel(master, [bor]self.screen, cfg, pr.left, pr.top, px, py, sdir, b, mods);
+                                                } else {
+                                                    var prev_vo: int = self.screen.view_offset;
+                                                    var[mut] line_d: int = 0 - sdir;
+                                                    self.screen.scroll_view(line_d);
+                                                    var actual_d: int = self.screen.view_offset - prev_vo;
+                                                    if (actual_d != 0) {
+                                                        if (wnow_s == 0) { wnow_s = std::time::now_ms(); } else {};
+                                                        self.st.add_scroll_anim_px(.int_to_flt(0 - (actual_d * cfg.cell_h)), max_anim, wnow_s);
+                                                        self.st.set_full_upload(true);
+                                                        self.client.mark_dirty();
+                                                    } else {};
+                                                };
                                             };
+                                            self.st.set_wheel_accum_px(acc_px);
                                         };
-                                        self.st.set_wheel_accum_px(acc_px);
+                                    } else {
+                                        var[mut] acc_h: int = self.st.wheel_accum_h_px + a;
+                                        var step_h: int = 6144;
+                                        loop (acc_h >= step_h or acc_h <= 0 - step_h) {
+                                            var[mut] hdir: int = 1;
+                                            if (acc_h < 0) { hdir = 0 - 1; acc_h = acc_h + step_h; } else { acc_h = acc_h - step_h; };
+                                            var _sd_h: int = handle_wheel(master, [bor]self.screen, cfg, pr.left, pr.top, px, py, hdir, b, mods);
+                                        };
+                                        self.st.set_wheel_accum_h_px(acc_h);
                                     };
-                                } else {
-                                    var[mut] acc_h: int = self.st.wheel_accum_h_px + a;
-                                    var step_h: int = 6144;
-                                    loop (acc_h >= step_h or acc_h <= 0 - step_h) {
-                                        var[mut] hdir: int = 1;
-                                        if (acc_h < 0) { hdir = 0 - 1; acc_h = acc_h + step_h; } else { acc_h = acc_h - step_h; };
-                                        var _sd_h: int = handle_wheel(master, [bor]self.screen, cfg, pr.left, pr.top, px, py, hdir, b, mods);
-                                    };
-                                    self.st.set_wheel_accum_h_px(acc_h);
-                                };
-                            } else {};
+                                } else {};
                             };
                         } else {
                             if (kind == wayland::EV_MOUSE_WHEEL_120) {
@@ -1015,102 +1066,102 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                                     self.flush_screen_io(master);
                                     self.client.mark_dirty();
                                 } else {
-                                var[mut] wh120_cons: bol = false;
-                                if (.len(lua_live.gestures.active_holds) > 0 and (a >= 120 or a <= 0 - 120)) {
-                                    var[mut] wcode2: int = gest::PTR_WHEEL_DOWN;
-                                    if (a < 0) { wcode2 = gest::PTR_WHEEL_UP; } else {};
-                                    var wnow2: int = std::time::now_ms();
-                                    var wstep2: gest::GestureStepOut = lua_live.gestures.on_pointer(wcode2, self.client.mods, wnow2);
-                                    if (wstep2.consumed) {
-                                        wh120_cons = true;
-                                        self.exec_gesture_actions([bor]wstep2.actions, lua_live, xkb, master, cfg, base_font_size, base_opacity, allow_zoom_search, wnow2);
+                                    var[mut] wh120_cons: bol = false;
+                                    if (.len(lua_live.gestures.active_holds) > 0 and (a >= 120 or a <= 0 - 120)) {
+                                        var[mut] wcode2: int = gest::PTR_WHEEL_DOWN;
+                                        if (a < 0) { wcode2 = gest::PTR_WHEEL_UP; } else {};
+                                        var wnow2: int = std::time::now_ms();
+                                        var wstep2: gest::GestureStepOut = lua_live.gestures.on_pointer(wcode2, self.client.mods, wnow2);
+                                        if (wstep2.consumed) {
+                                            wh120_cons = true;
+                                            self.exec_gesture_actions([bor]wstep2.actions, lua_live, xkb, master, cfg, base_font_size, base_opacity, allow_zoom_search, wnow2);
+                                        } else {};
                                     } else {};
-                                } else {};
-                                if (not wh120_cons) {
-                                    self.st.set_last_mouse_ms(std::time::now_ms());
-                                    self.st.set_pointer_hidden_typing(false);
-                                    self.sync_pointer_shape(cfg);
-                                    var next_acc: int = self.st.wheel_accum_120 + a;
-                                    var[mut] rem: int = next_acc;
-                                    var pr120: app::PadRect = app::compute_padding_ex(
-                                        self.client.width, self.client.height, cfg.padding, cfg.cell_w, cfg.cell_h,
-                                        self.screen.cols, self.screen.rows, cfg.window_padding_balance, cfg.vis,
-                                    );
-                                    var px120: int = self.client.pointer_x;
-                                    var py120: int = self.client.pointer_y;
-                                    var mods120: int = self.client.mods;
-                                    var shift_byp120: bol = cfg.mouse_shift_capture and input::has_shift(mods120);
-                                    var is_tui120: bol = (self.screen.mouse_mode > 0 and not shift_byp120) or self.screen.in_alt or b != 0;
-                                    if (is_tui120) {
-                                        loop (rem >= 120 or rem <= 0 - 120) {
-                                            var[mut] step_d: int = 120;
-                                            if (rem < 0) { step_d = 0 - 120; rem = rem + 120; } else { rem = rem - 120; };
-                                            var sd120: int = handle_wheel(master, [bor]self.screen, cfg, pr120.left, pr120.top, px120, py120, step_d, b, mods120);
-                                            if (sd120 != 0) {
-                                                self.screen.scroll_view(sd120);
-                                                self.st.set_full_upload(true);
-                                                self.client.mark_dirty();
-                                            } else {};
-                                        };
-                                    } else {
-                                        var raw_m120: int = cfg.beh.wheel_scroll_mult_x10;
-                                        var neg120: bol = raw_m120 < 0;
-                                        var[mut] abs_m120: int = raw_m120;
-                                        if (neg120) { abs_m120 = 0 - abs_m120; } else {};
-                                        var[mut] mult120: int = .max(cfg.beh.wheel_scroll_min_lines, (abs_m120 + 5) / 10);
-                                        if (mult120 < 1) { mult120 = .max(1, cfg.mouse_scroll_multiplier); } else {};
-                                        if (cfg.instance.kinetic_scroll) {
-                                            var[mut] sign120: flt = 0.0 - 1.0;
-                                            if (neg120) { sign120 = 1.0; } else {};
-                                            var dpx120: flt = (sign120 * .int_to_flt(a * mult120 * cfg.cell_h)) / 120.0;
-                                            var rdk120: int = self.st.kinetic.on_scroll_px(dpx120, cfg.cell_h, std::time::now_ms(), false);
-                                            if (rdk120 != 0) {
-                                                var prev_vo120: int = self.screen.view_offset;
-                                                self.screen.scroll_view(rdk120);
-                                                if (self.screen.view_offset == prev_vo120) {
-                                                    var _kc120: bol = self.st.kinetic.cancel();
-                                                } else {
-                                                    self.st.set_full_upload(true);
-                                                };
-                                            } else {};
-                                            if (self.screen.view_offset == 0 and self.st.kinetic.sub_px < 0.0) {
-                                                self.st.kinetic.sub_px = 0.0;
-                                            } else {};
-                                            if (self.screen.view_offset >= self.screen.sb_rows and self.st.kinetic.sub_px > 0.0) {
-                                                self.st.kinetic.sub_px = 0.0;
-                                            } else {};
-                                            self.st.scroll_anim_px = self.st.kinetic.visual_offset_px();
-                                            self.client.mark_dirty();
-                                            rem = 0;
-                                        } else {
-                                            var line_step120: int = .max(1, 120 / mult120);
-                                            var max_anim120: flt = .int_to_flt(cfg.cell_h * 4);
-                                            var[mut] wnow120: int = 0;
-                                            loop (rem >= line_step120 or rem <= 0 - line_step120) {
-                                                var[mut] up120: bol = false;
-                                                if (rem < 0) {
-                                                    up120 = not neg120;
-                                                    rem = rem + line_step120;
-                                                } else {
-                                                    up120 = neg120;
-                                                    rem = rem - line_step120;
-                                                };
-                                                var prev_vo120: int = self.screen.view_offset;
-                                                var[mut] ldelta: int = 0 - 1;
-                                                if (up120) { ldelta = 1; } else {};
-                                                self.screen.scroll_view(ldelta);
-                                                var act120: int = self.screen.view_offset - prev_vo120;
-                                                if (act120 != 0) {
-                                                    if (wnow120 == 0) { wnow120 = std::time::now_ms(); } else {};
-                                                    self.st.add_scroll_anim_px(.int_to_flt(0 - (act120 * cfg.cell_h)), max_anim120, wnow120);
+                                    if (not wh120_cons) {
+                                        self.st.set_last_mouse_ms(std::time::now_ms());
+                                        self.st.set_pointer_hidden_typing(false);
+                                        self.sync_pointer_shape(cfg);
+                                        var next_acc: int = self.st.wheel_accum_120 + a;
+                                        var[mut] rem: int = next_acc;
+                                        var pr120: app::PadRect = app::compute_padding_ex(
+                                            self.client.width, self.client.height, cfg.padding, cfg.cell_w, cfg.cell_h,
+                                            self.screen.cols, self.screen.rows, cfg.window_padding_balance, cfg.vis,
+                                        );
+                                        var px120: int = self.client.pointer_x;
+                                        var py120: int = self.client.pointer_y;
+                                        var mods120: int = self.client.mods;
+                                        var shift_byp120: bol = cfg.mouse_shift_capture and input::has_shift(mods120);
+                                        var is_tui120: bol = (self.screen.mouse_mode > 0 and not shift_byp120) or self.screen.in_alt or b != 0;
+                                        if (is_tui120) {
+                                            loop (rem >= 120 or rem <= 0 - 120) {
+                                                var[mut] step_d: int = 120;
+                                                if (rem < 0) { step_d = 0 - 120; rem = rem + 120; } else { rem = rem - 120; };
+                                                var sd120: int = handle_wheel(master, [bor]self.screen, cfg, pr120.left, pr120.top, px120, py120, step_d, b, mods120);
+                                                if (sd120 != 0) {
+                                                    self.screen.scroll_view(sd120);
                                                     self.st.set_full_upload(true);
                                                     self.client.mark_dirty();
                                                 } else {};
                                             };
+                                        } else {
+                                            var raw_m120: int = cfg.beh.wheel_scroll_mult_x10;
+                                            var neg120: bol = raw_m120 < 0;
+                                            var[mut] abs_m120: int = raw_m120;
+                                            if (neg120) { abs_m120 = 0 - abs_m120; } else {};
+                                            var[mut] mult120: int = .max(cfg.beh.wheel_scroll_min_lines, (abs_m120 + 5) / 10);
+                                            if (mult120 < 1) { mult120 = .max(1, cfg.mouse_scroll_multiplier); } else {};
+                                            if (cfg.instance.kinetic_scroll) {
+                                                var[mut] sign120: flt = 0.0 - 1.0;
+                                                if (neg120) { sign120 = 1.0; } else {};
+                                                var dpx120: flt = (sign120 * .int_to_flt(a * mult120 * cfg.cell_h)) / 120.0;
+                                                var rdk120: int = self.st.kinetic.on_scroll_px(dpx120, cfg.cell_h, std::time::now_ms(), false);
+                                                if (rdk120 != 0) {
+                                                    var prev_vo120: int = self.screen.view_offset;
+                                                    self.screen.scroll_view(rdk120);
+                                                    if (self.screen.view_offset == prev_vo120) {
+                                                        var _kc120: bol = self.st.kinetic.cancel();
+                                                    } else {
+                                                        self.st.set_full_upload(true);
+                                                    };
+                                                } else {};
+                                                if (self.screen.view_offset == 0 and self.st.kinetic.sub_px < 0.0) {
+                                                    self.st.kinetic.sub_px = 0.0;
+                                                } else {};
+                                                if (self.screen.view_offset >= self.screen.sb_rows and self.st.kinetic.sub_px > 0.0) {
+                                                    self.st.kinetic.sub_px = 0.0;
+                                                } else {};
+                                                self.st.scroll_anim_px = self.st.kinetic.visual_offset_px();
+                                                self.client.mark_dirty();
+                                                rem = 0;
+                                            } else {
+                                                var line_step120: int = .max(1, 120 / mult120);
+                                                var max_anim120: flt = .int_to_flt(cfg.cell_h * 4);
+                                                var[mut] wnow120: int = 0;
+                                                loop (rem >= line_step120 or rem <= 0 - line_step120) {
+                                                    var[mut] up120: bol = false;
+                                                    if (rem < 0) {
+                                                        up120 = not neg120;
+                                                        rem = rem + line_step120;
+                                                    } else {
+                                                        up120 = neg120;
+                                                        rem = rem - line_step120;
+                                                    };
+                                                    var prev_vo120: int = self.screen.view_offset;
+                                                    var[mut] ldelta: int = 0 - 1;
+                                                    if (up120) { ldelta = 1; } else {};
+                                                    self.screen.scroll_view(ldelta);
+                                                    var act120: int = self.screen.view_offset - prev_vo120;
+                                                    if (act120 != 0) {
+                                                        if (wnow120 == 0) { wnow120 = std::time::now_ms(); } else {};
+                                                        self.st.add_scroll_anim_px(.int_to_flt(0 - (act120 * cfg.cell_h)), max_anim120, wnow120);
+                                                        self.st.set_full_upload(true);
+                                                        self.client.mark_dirty();
+                                                    } else {};
+                                                };
+                                            };
                                         };
-                                    };
-                                    self.st.set_wheel_accum_120(rem);
-                                } else {};
+                                        self.st.set_wheel_accum_120(rem);
+                                    } else {};
                                 };
                             } else {
                                 if (kind == wayland::EV_MOUSE_WHEEL_STOP) {

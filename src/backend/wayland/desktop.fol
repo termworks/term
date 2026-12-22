@@ -262,9 +262,403 @@ pro (WaylandCtx[mut, bor])sync_osc5522_and_5113(cfg: app::Config): non = {
     return;
 };
 
+fun screen_dnd_accepts_mime(dnd[bor]: osc::DndState, mime: str): bol = {
+    if (not dnd.drop_enabled) { return false; } else {};
+    var n: int = .len(dnd.drop_mimes);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (dnd.drop_mimes[i] == mime) { return true; } else {};
+        i = i + 1;
+    };
+    return false;
+};
+
+fun format_posix_quoted_paths(paths[bor]: vec[str]): str = {
+    var[mut] out: str = "";
+    var n: int = .len(paths);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        if (i > 0) { out = out + " "; } else {};
+        out = out + wayland::shell_quote_posix(paths[i]);
+        i = i + 1;
+    };
+    return out;
+};
+
+con KNOT_XFER_TIMEOUT_MS: int = 60000;
+
+fun split_cmd_tokens(s: str): vec[str] = {
+    var bs: vec[u8] = .str_bytes(s);
+    var n: int = .len(bs);
+    var[mut] out: vec[str] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        loop (i < n) {
+            var b0: int = .widen(bs[i]);
+            if (b0 != 32 and b0 != 9) { break; } else {};
+            i = i + 1;
+        };
+        var start: int = i;
+        loop (i < n) {
+            var b1: int = .widen(bs[i]);
+            if (b1 == 32 or b1 == 9) { break; } else {};
+            i = i + 1;
+        };
+        if (i > start) {
+            out.push(std::strn::sub(s, start, i - start));
+        } else {};
+    };
+    return out;
+};
+
+pro spawn_remote_cp(src_scheme: str, dst_scheme: str, src_spec: str, dst_spec: str): int = {
+    var custom: str = std::os::env("TERM_REMOTE_CP");
+    if (.len(custom) > 0) {
+        var toks: vec[str] = split_cmd_tokens(custom);
+        if (.len(toks) > 0) {
+            var[mut] argv: vec[str] = {};
+            var[mut] i: int = 1;
+            loop (i < .len(toks)) { argv.push(toks[i]); i = i + 1; };
+            argv.push("--");
+            argv.push(src_spec);
+            argv.push(dst_spec);
+            return std::os::spawn(toks[0], argv);
+        } else {};
+    } else {};
+    var s_low: str = std::strn::to_lower(src_scheme);
+    var d_low: str = std::strn::to_lower(dst_scheme);
+    if (s_low == "ssh" or s_low == "sftp" or d_low == "ssh" or d_low == "sftp") {
+        return std::os::spawn("scp", { "-r", "--", src_spec, dst_spec });
+    } else {};
+    var[mut] bin: str = std::os::env("KNOT_BIN");
+    if (.len(bin) == 0) { bin = "knot"; } else {};
+    return std::os::spawn(bin, { "p", "cp", "-r", "--json", "--", src_spec, dst_spec });
+};
+
+pro make_local_knot_staging_dir(seq: int): str = {
+    var rt: str = std::os::env("XDG_RUNTIME_DIR");
+    var[mut] base: str = "/tmp/remote-dnd";
+    if (.len(rt) > 0 and .is_dir(rt)) {
+        base = std::path::join(rt, "remote-dnd");
+    } else {};
+    var id_s: str = std::fmt::int_to_str(std::time::now_ms()) + "_" + std::fmt::int_to_str(seq);
+    var dir: str = std::path::join(base, id_s);
+    var h: int = std::os::spawn("mkdir", { "-p", "-m", "0700", "--", dir });
+    if (h >= 0) { var _rc: int = std::os::await_child(h); } else {};
+    return dir;
+};
+
+pro make_subdir_0700(dir: str): non = {
+    var h: int = std::os::spawn("mkdir", { "-p", "-m", "0700", "--", dir });
+    if (h >= 0) { var _rc: int = std::os::await_child(h); } else {};
+    return;
+};
+
+pro knot_children_running(hs[bor]: vec[int]): bol = {
+    var[mut] i: int = 0;
+    loop (i < .len(hs)) {
+        if (std::os::child_running(hs[i])) { return true; } else {};
+        i = i + 1;
+    };
+    return false;
+};
+
+pro knot_kill_and_await_all(hs[bor]: vec[int]): non = {
+    var[mut] i: int = 0;
+    loop (i < .len(hs)) {
+        if (std::os::child_running(hs[i])) {
+            var _sg: int = std::os::signal_child(hs[i], std::os::SIGTERM);
+        } else {};
+        var _rc: int = std::os::await_child(hs[i]);
+        i = i + 1;
+    };
+    return;
+};
+
+pro knot_await_all(hs[bor]: vec[int]): int = {
+    var[mut] rc: int = 0;
+    var[mut] i: int = 0;
+    loop (i < .len(hs)) {
+        var r: int = std::os::await_child(hs[i]);
+        if (r != 0 and rc == 0) { rc = r; } else {};
+        i = i + 1;
+    };
+    return rc;
+};
+
+fun knot_uikit_escape(s: str): str = {
+    var bs: vec[u8] = .str_bytes(s);
+    var[mut] out: vec[u8] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(bs)) {
+        var b: int = .widen(bs[i]);
+        if (b == 59 or b == 92) {
+            out.push(92);
+            out.push(bs[i]);
+        } else if (b == 10 or b == 13 or b < 32 or b == 127) {
+            out.push(32);
+        } else {
+            out.push(bs[i]);
+        };
+        i = i + 1;
+    };
+    return .str_from_bytes(out);
+};
+
+pro (WaylandCtx[mut, bor])poll_knot_dnd_transfers(master: int): non = {
+    var send_fds: vec[int] = self.client.take_pending_drag_send_fds();
+    var send_mimes: vec[str] = self.client.take_pending_drag_send_mimes();
+    var sn: int = .len(send_fds);
+    var[mut] si: int = 0;
+    loop (si < sn and si < .len(send_mimes)) {
+        var pfd: int = send_fds[si];
+        var smime: str = send_mimes[si];
+        var scheme: str = self.client.ext.drag_knot_scheme;
+        var did: str = self.client.ext.drag_knot_did;
+        var peer: str = self.client.ext.drag_knot_peer;
+        var paths: vec[str] = self.client.ext.drag_knot_paths;
+        if (.len(did) == 0 or .len(paths) == 0) {
+            var _c0: int = std::unix::close(pfd);
+        } else {
+            var seq: int = self.st.next_knot_xfer_seq();
+            var sdir: str = make_local_knot_staging_dir(seq);
+            var[mut] chs: vec[int] = {};
+            var[mut] st_paths: vec[str] = {};
+            var[mut] first_bn: str = "";
+            var[mut] spawn_errs: int = 0;
+            var[mut] pi: int = 0;
+            loop (pi < .len(paths)) {
+                var src_p: str = paths[pi];
+                var bname: str = osc::sanitize_staging_name(src_p);
+                if (pi == 0) { first_bn = bname; } else {};
+                var[mut] dst_dir: str = sdir;
+                if (.len(paths) > 1) {
+                    dst_dir = std::path::join(sdir, std::fmt::int_to_str(pi));
+                    make_subdir_0700(dst_dir);
+                } else {};
+                var dst_local: str = std::path::join(dst_dir, bname);
+                var src_spec: str = did + ":" + src_p;
+                var ch: int = spawn_remote_cp(scheme, "file", src_spec, dst_local);
+                if (ch >= 0) {
+                    chs.push(ch);
+                    st_paths.push(dst_local);
+                } else {
+                    spawn_errs = spawn_errs + 1;
+                };
+                pi = pi + 1;
+            };
+            if (.len(chs) == 0 or spawn_errs > 0) {
+                knot_kill_and_await_all([bor]chs);
+                var _c1: int = std::unix::close(pfd);
+                self.screen.push_hud_toast("remote-dnd", "Remote DnD", "Failed to spawn transfer helper", 2, 4000);
+            } else {
+                var[mut] payload_s: str = osc::format_file_uri_list([bor]st_paths);
+                if (smime != "text/uri-list") { payload_s = st_paths[0]; } else {};
+                var[mut] lbl: str = first_bn;
+                if (.len(st_paths) > 1) {
+                    lbl = first_bn + " (+" + std::fmt::int_to_str(.len(st_paths) - 1) + ")";
+                } else {};
+                self.st.knot_sends.push({
+                    pfd = pfd,
+                    mime = smime,
+                    child_hs = chs,
+                    staging_uri = payload_s,
+                    label = lbl,
+                    started_ms = std::time::now_ms(),
+                });
+                var[mut] plbl: str = peer;
+                if (.len(plbl) == 0) { plbl = "remote"; } else {};
+                self.screen.push_hud_toast("remote-dnd", "Remote DnD", "Pulling " + lbl + " from " + plbl + "…", 0, 5000);
+                self.client.mark_dirty();
+            };
+        };
+        si = si + 1;
+    };
+
+    var now_ms: int = std::time::now_ms();
+    if (.len(self.st.knot_sends) > 0) {
+        var[mut] keep_s: vec[PendingKnotSend] = {};
+        var[mut] ki: int = 0;
+        loop (ki < .len(self.st.knot_sends)) {
+            var item: PendingKnotSend = self.st.knot_sends[ki];
+            if (knot_children_running([bor]item.child_hs)) {
+                if ((now_ms - item.started_ms) > KNOT_XFER_TIMEOUT_MS) {
+                    knot_kill_and_await_all([bor]item.child_hs);
+                    var _ct: int = std::unix::close(item.pfd);
+                    self.screen.push_hud_toast("remote-dnd", "Remote DnD", "Pull timed out: " + item.label, 2, 4000);
+                    self.client.mark_dirty();
+                } else {
+                    keep_s.push(item);
+                };
+            } else {
+                var rc: int = knot_await_all([bor]item.child_hs);
+                if (rc == 0) {
+                    wayland::write_fd_str(item.pfd, item.staging_uri);
+                    self.screen.push_hud_toast("remote-dnd", "Remote DnD", "Pulled " + item.label, 0, 2500);
+                } else {
+                    self.screen.push_hud_toast("remote-dnd", "Remote DnD", "Pull failed: " + item.label, 2, 4000);
+                };
+                var _cf: int = std::unix::close(item.pfd);
+                self.client.mark_dirty();
+            };
+            ki = ki + 1;
+        };
+        self.st.knot_sends = keep_s;
+    } else {};
+
+    if (.len(self.st.knot_drops) > 0) {
+        var[mut] keep_d: vec[PendingKnotDrop] = {};
+        var[mut] di: int = 0;
+        loop (di < .len(self.st.knot_drops)) {
+            var d: PendingKnotDrop = self.st.knot_drops[di];
+            if (knot_children_running([bor]d.child_hs)) {
+                if ((now_ms - d.started_ms) > KNOT_XFER_TIMEOUT_MS) {
+                    knot_kill_and_await_all([bor]d.child_hs);
+                    self.screen.push_hud_toast("remote-dnd", "Remote DnD", "Transfer timed out: " + d.label, 2, 4000);
+                    self.client.mark_dirty();
+                } else {
+                    keep_d.push(d);
+                };
+            } else {
+                var rc_d: int = knot_await_all([bor]d.child_hs);
+                if (rc_d == 0) {
+                    if (d.use_osc72 and self.screen.dnd.drop_enabled) {
+                        var uri_s: str = osc::format_file_uri_list([bor]d.dst_paths);
+                        var u8_d: vec[u8] = .str_bytes(uri_s);
+                        var raw_i: vec[int] = wl_u8_to_ints([bor]u8_d);
+                        var _ok_d: bol = self.screen.dnd_deliver_drop(d.col, d.row, d.px_x, d.px_y, "text/uri-list", [bor]raw_i);
+                    } else {
+                        var qtxt: str = format_posix_quoted_paths([bor]d.dst_paths);
+                        var pasted: vec[int] = input::wrap_paste(qtxt, self.screen.bracketed_paste);
+                        self.scroll_bottom_on_input();
+                        write_all_pty(master, [bor]pasted);
+                    };
+                    self.screen.push_hud_toast("remote-dnd", "Remote DnD", "Transferred " + d.label, 0, 2500);
+                } else {
+                    self.screen.push_hud_toast("remote-dnd", "Remote DnD", "Transfer failed: " + d.label, 2, 4000);
+                };
+                self.client.mark_dirty();
+            };
+            di = di + 1;
+        };
+        self.st.knot_drops = keep_d;
+    } else {};
+    return;
+};
+
+pro (WaylandCtx[mut, bor])sync_dnd_drag_layer(cfg: app::Config): non = {
+    if (not self.client.take_dnd_hover_dirty()) { return; } else {};
+    var esc: str = .byte_to_str(27);
+    var st: str = esc + "\\";
+    if (not self.client.dnd_hover_active) {
+        if (self.screen.dnd.drop_enabled) {
+            var _ol: bol = self.screen.dnd_deliver_hover(0 - 1, 0 - 1, 0 - 1, 0 - 1, "");
+        } else {};
+        var clr: str = esc + "]44600;del;id=knot_drag_chip" + st;
+        var cu8: vec[u8] = .str_bytes(clr);
+        self.screen.feed_u8([bor]cu8);
+        self.client.mark_dirty();
+        return;
+    } else {};
+    var pr_h: app::PadRect = app::compute_padding_ex(
+        self.client.width, self.client.height, cfg.padding, cfg.cell_w, cfg.cell_h,
+        self.screen.cols, self.screen.rows, cfg.window_padding_balance, cfg.vis,
+    );
+    var hc: int = app::clamp_cursor((self.client.pointer_x - pr_h.left) / cfg.cell_w, self.screen.cols);
+    var hr: int = app::clamp_cursor((self.client.pointer_y - pr_h.top) / cfg.cell_h, self.screen.rows);
+    if (self.screen.dnd.drop_enabled and .len(self.client.dnd_mime) > 0) {
+        var _oh: bol = self.screen.dnd_deliver_hover(hc, hr, self.client.pointer_x, self.client.pointer_y, self.client.dnd_mime);
+    } else {};
+    var[mut] title_s: str = "Drop file";
+    var[mut] sub_s: str = "drop onto target";
+    var[mut] badge_s: str = "LOCAL";
+    var[mut] icon_s: str = "◆";
+    var[mut] intent_s: str = "primary";
+    var src_is_knot: bol = self.client.ext.drag_is_lazy_knot and .len(self.client.ext.drag_knot_paths) > 0;
+    var dst_is_knot: bol = self.screen.has_knot_session();
+    var dst_peer: str = self.screen.knot_peer();
+    if (src_is_knot) {
+        var bn: str = osc::sanitize_staging_name(self.client.ext.drag_knot_paths[0]);
+        title_s = bn;
+        if (.len(self.client.ext.drag_knot_paths) > 1) {
+            title_s = bn + " (+" + std::fmt::int_to_str(.len(self.client.ext.drag_knot_paths) - 1) + ")";
+        } else {};
+        var sp: str = self.client.ext.drag_knot_peer;
+        if (.len(sp) == 0) { sp = "remote"; } else {};
+        if (dst_is_knot) {
+            if (self.client.ext.drag_knot_did == self.screen.knot_did() and self.client.ext.drag_knot_scheme == self.screen.knot_scheme()) {
+                icon_s = "✦";
+                badge_s = "SAME HOST";
+                sub_s = sp + " · 0 B network";
+            } else {
+                var[mut] dp: str = dst_peer;
+                if (.len(dp) == 0) { dp = "remote"; } else {};
+                icon_s = "⇄";
+                badge_s = "RAM RELAY";
+                sub_s = sp + " → " + dp + " · 0 B disk";
+            };
+            intent_s = "ok";
+        } else {
+            icon_s = "⇣";
+            badge_s = "LAZY PULL";
+            sub_s = sp + " → local · on-drop fetch";
+        };
+    } else if (self.client.dnd_mime == osc::REMOTE_URI_MIME or self.client.dnd_mime == osc::KNOT_URI_MIME) {
+        title_s = "Remote item";
+        if (dst_is_knot) {
+            var[mut] dp2: str = dst_peer;
+            if (.len(dp2) == 0) { dp2 = "remote"; } else {};
+            icon_s = "⇄";
+            badge_s = "RAM RELAY";
+            sub_s = "remote → " + dp2;
+            intent_s = "ok";
+        } else {
+            icon_s = "⇣";
+            badge_s = "LAZY PULL";
+            sub_s = "remote → local";
+        };
+    } else if (dst_is_knot) {
+        var[mut] dp3: str = dst_peer;
+        if (.len(dp3) == 0) { dp3 = "remote"; } else {};
+        icon_s = "⇡";
+        badge_s = "PUSH";
+        sub_s = "local → " + dp3 + " · direct stream";
+        intent_s = "ok";
+    } else {};
+    var cw_eff: int = .max(7, cfg.cell_w);
+    var ch_eff: int = .max(14, cfg.cell_h);
+    var text_cols: int = .max(.len(title_s) + .len(badge_s) + 10, .len(sub_s) + 4);
+    var pw: int = .min(460, .max(236, text_cols * cw_eff + 42));
+    var ph: int = .max(66, ch_eff * 3 + 18);
+    var max_x: int = .max(8, self.client.width - pw - 8);
+    var max_y: int = .max(8, self.client.height - ph - 8);
+    var tx: int = .min(max_x, .max(8, self.client.pointer_x + 16));
+    var ty: int = .min(max_y, .max(8, self.client.pointer_y + 18));
+    var seq: str =
+        esc + "]44600;set;id=knot_drag_chip;role=card;px=1;x=" + std::fmt::int_to_str(tx)
+        + ";y=" + std::fmt::int_to_str(ty)
+        + ";w=" + std::fmt::int_to_str(pw)
+        + ";h=" + std::fmt::int_to_str(ph)
+        + ";z=99;pad_x=12;pad_y=7;blur=10;shadow=14;intent=" + intent_s
+        + ";icon=" + icon_s + ";title=" + knot_uikit_escape(title_s)
+        + ";badge=" + knot_uikit_escape(badge_s)
+        + ";text=" + knot_uikit_escape(sub_s)
+        + ";clickable=0;anim=0" + st;
+    var su8: vec[u8] = .str_bytes(seq);
+    self.screen.feed_u8([bor]su8);
+    self.client.mark_dirty();
+    return;
+};
+
 pro (WaylandCtx[mut, bor])sync_desktop_io(db[mut, bor]: dbus::DbusClient, master: int, cfg: app::Config): non = {
+    self.poll_knot_dnd_transfers(master);
+    self.sync_dnd_drag_layer(cfg);
+
     if (.len(self.client.dnd_drop_out) > 0) {
         var[mut] dropped: str = self.client.take_dnd_drop();
+        var drop_mime: str = self.client.take_dnd_drop_mime();
+        var drop_raw: str = self.client.take_dnd_drop_raw();
+        var _drop_act: int = self.client.take_dnd_drop_action();
         if (.len(dropped) > 0) {
             var pr_d: app::PadRect = app::compute_padding_ex(
                 self.client.width, self.client.height, cfg.padding, cfg.cell_w, cfg.cell_h,
@@ -280,15 +674,154 @@ pro (WaylandCtx[mut, bor])sync_desktop_io(db[mut, bor]: dbus::DbusClient, master
                 if (dout.rewritten) { dropped = dout.text; } else {};
             } else {};
             if (not drop_vetoed and .len(dropped) > 0) {
-                if (self.screen.dnd.drop_enabled) {
-                    var raw_u8: vec[u8] = .str_bytes(dropped);
-                    var raw_i: vec[int] = wl_u8_to_ints([bor]raw_u8);
-                    var ok_d: bol = self.screen.dnd_deliver_drop(dc, dr, self.client.pointer_x, self.client.pointer_y, "text/uri-list", [bor]raw_i);
-                } else {
-                    var pasted: vec[int] = input::wrap_paste(dropped, self.screen.bracketed_paste);
-                    self.scroll_bottom_on_input();
-                    write_all_pty(master, [bor]pasted);
-                };
+                var[mut] handled_knot: bol = false;
+                var is_knot_drop: bol = drop_mime == osc::REMOTE_URI_MIME or drop_mime == osc::KNOT_URI_MIME;
+                var is_uri_drop: bol = is_knot_drop or drop_mime == "text/uri-list";
+                if (is_uri_drop and (is_knot_drop or self.screen.has_knot_session())) {
+                    var[mut] passthru_mime: str = "";
+                    if (is_knot_drop and screen_dnd_accepts_mime([bor]self.screen.dnd, drop_mime)) {
+                        passthru_mime = drop_mime;
+                    } else if (is_knot_drop and screen_dnd_accepts_mime([bor]self.screen.dnd, osc::REMOTE_URI_MIME)) {
+                        passthru_mime = osc::REMOTE_URI_MIME;
+                    } else if (is_knot_drop and screen_dnd_accepts_mime([bor]self.screen.dnd, osc::KNOT_URI_MIME)) {
+                        passthru_mime = osc::KNOT_URI_MIME;
+                    } else {};
+                    if (.len(passthru_mime) > 0) {
+                        var kr_u8: vec[u8] = .str_bytes(drop_raw);
+                        var kr_i: vec[int] = wl_u8_to_ints([bor]kr_u8);
+                        var _ok_hk: bol = self.screen.dnd_deliver_drop(dc, dr, self.client.pointer_x, self.client.pointer_y, passthru_mime, [bor]kr_i);
+                        handled_knot = true;
+                    } else {
+                        var items: vec[osc::DndUriItem] = osc::parse_uri_list_items(drop_raw);
+                        if (.len(items) > 0) {
+                            var first: osc::DndUriItem = items[0];
+                            var[mut] mixed_origin: bol = false;
+                            var[mut] ci: int = 1;
+                            loop (ci < .len(items)) {
+                                if (items[ci].is_knot != first.is_knot or items[ci].scheme != first.scheme or items[ci].did != first.did) {
+                                    mixed_origin = true;
+                                    break;
+                                } else {};
+                                ci = ci + 1;
+                            };
+                            var dst_has_k: bol = self.screen.has_knot_session();
+                            var dst_scheme: str = self.screen.knot_scheme();
+                            var dst_kdid: str = self.screen.knot_did();
+                            var dst_khome: str = self.screen.knot_home();
+                            var[mut] route: int = osc::classify_dnd_route(first.is_knot, first.did, dst_has_k, dst_kdid);
+                            if (route == osc::DND_ROUTE_SAME_REMOTE and first.scheme != dst_scheme) {
+                                route = osc::DND_ROUTE_REMOTE_TO_REMOTE;
+                            } else {};
+                            if (mixed_origin) {
+                                self.screen.push_hud_toast("remote-dnd", "Remote DnD", "Rejected mixed-origin drop", 2, 4000);
+                                handled_knot = true;
+                            } else if (route == osc::DND_ROUTE_SAME_REMOTE) {
+                                var[mut] same_paths: vec[str] = {};
+                                var[mut] spi: int = 0;
+                                loop (spi < .len(items)) { same_paths.push(items[spi].path); spi = spi + 1; };
+                                if (self.screen.dnd.drop_enabled) {
+                                    var su: str = osc::format_file_uri_list([bor]same_paths);
+                                    var su8: vec[u8] = .str_bytes(su);
+                                    var si_i: vec[int] = wl_u8_to_ints([bor]su8);
+                                    var _ok_sr: bol = self.screen.dnd_deliver_drop(dc, dr, self.client.pointer_x, self.client.pointer_y, "text/uri-list", [bor]si_i);
+                                } else {
+                                    var sq: str = format_posix_quoted_paths([bor]same_paths);
+                                    var sp_p: vec[int] = input::wrap_paste(sq, self.screen.bracketed_paste);
+                                    self.scroll_bottom_on_input();
+                                    write_all_pty(master, [bor]sp_p);
+                                };
+                                handled_knot = true;
+                            } else if (route == osc::DND_ROUTE_REMOTE_TO_LOCAL or route == osc::DND_ROUTE_LOCAL_TO_REMOTE or route == osc::DND_ROUTE_REMOTE_TO_REMOTE) {
+                                var seq_d: int = self.st.next_knot_xfer_seq();
+                                var[mut] chs_d: vec[int] = {};
+                                var[mut] dst_paths_d: vec[str] = {};
+                                var[mut] first_bn_d: str = "";
+                                var[mut] base_dir_d: str = "";
+                                if (route == osc::DND_ROUTE_REMOTE_TO_LOCAL) {
+                                    base_dir_d = make_local_knot_staging_dir(seq_d);
+                                } else {
+                                    base_dir_d = "/tmp/remote-dnd/" + std::fmt::int_to_str(std::time::now_ms()) + "_" + std::fmt::int_to_str(seq_d);
+                                    if (not self.screen.dnd.drop_enabled and .len(self.screen.cwd) > 0) {
+                                        var rcwd: str = osc::resolve_knot_path(self.screen.cwd, "", dst_khome);
+                                        if (.len(rcwd) > 0) { base_dir_d = rcwd; } else {};
+                                    } else {};
+                                };
+                                var[mut] spawn_errs_d: int = 0;
+                                var[mut] ii: int = 0;
+                                loop (ii < .len(items)) {
+                                    var it_d: osc::DndUriItem = items[ii];
+                                    var bname_d: str = osc::sanitize_staging_name(it_d.path);
+                                    if (ii == 0) { first_bn_d = bname_d; } else {};
+                                    var[mut] src_spec_d: str = it_d.path;
+                                    if (it_d.is_knot) { src_spec_d = it_d.did + ":" + it_d.path; } else {};
+                                    var[mut] dst_local_path: str = "";
+                                    var[mut] dst_spec_d: str = "";
+                                    if (route == osc::DND_ROUTE_REMOTE_TO_LOCAL) {
+                                        var[mut] item_dir: str = base_dir_d;
+                                        if (.len(items) > 1) {
+                                            item_dir = std::path::join(base_dir_d, std::fmt::int_to_str(ii));
+                                            make_subdir_0700(item_dir);
+                                        } else {};
+                                        dst_local_path = std::path::join(item_dir, bname_d);
+                                        dst_spec_d = dst_local_path;
+                                    } else {
+                                        if (std::strn::ends_with(base_dir_d, "/")) {
+                                            dst_local_path = base_dir_d + bname_d;
+                                        } else {
+                                            dst_local_path = base_dir_d + "/" + bname_d;
+                                        };
+                                        dst_spec_d = dst_kdid + ":" + dst_local_path;
+                                    };
+                                    var[mut] target_sch: str = "file";
+                                    if (route != osc::DND_ROUTE_REMOTE_TO_LOCAL) { target_sch = dst_scheme; } else {};
+                                    var ch_d: int = spawn_remote_cp(it_d.scheme, target_sch, src_spec_d, dst_spec_d);
+                                    if (ch_d >= 0) {
+                                        chs_d.push(ch_d);
+                                        dst_paths_d.push(dst_local_path);
+                                    } else {
+                                        spawn_errs_d = spawn_errs_d + 1;
+                                    };
+                                    ii = ii + 1;
+                                };
+                                if (.len(chs_d) > 0 and spawn_errs_d == 0) {
+                                    var[mut] lbl_d: str = first_bn_d;
+                                    if (.len(dst_paths_d) > 1) {
+                                        lbl_d = first_bn_d + " (+" + std::fmt::int_to_str(.len(dst_paths_d) - 1) + ")";
+                                    } else {};
+                                    self.st.knot_drops.push({
+                                        child_hs = chs_d,
+                                        dst_paths = dst_paths_d,
+                                        col = dc,
+                                        row = dr,
+                                        px_x = self.client.pointer_x,
+                                        px_y = self.client.pointer_y,
+                                        use_osc72 = self.screen.dnd.drop_enabled,
+                                        label = lbl_d,
+                                        started_ms = std::time::now_ms(),
+                                    });
+                                    self.screen.push_hud_toast("remote-dnd", "Remote DnD", "Transferring " + lbl_d + "…", 0, 5000);
+                                } else {
+                                    knot_kill_and_await_all([bor]chs_d);
+                                    self.screen.push_hud_toast("remote-dnd", "Remote DnD", "Failed to spawn transfer helper", 2, 4000);
+                                };
+                                handled_knot = true;
+                            } else {};
+                        } else {};
+                    };
+                } else {};
+                if (not handled_knot) {
+                    if (self.screen.dnd.drop_enabled) {
+                        var[mut] deliver_raw: str = dropped;
+                        if (drop_mime == "text/uri-list" and .len(drop_raw) > 0) { deliver_raw = drop_raw; } else {};
+                        var raw_u8: vec[u8] = .str_bytes(deliver_raw);
+                        var raw_i: vec[int] = wl_u8_to_ints([bor]raw_u8);
+                        var ok_d: bol = self.screen.dnd_deliver_drop(dc, dr, self.client.pointer_x, self.client.pointer_y, "text/uri-list", [bor]raw_i);
+                    } else {
+                        var pasted: vec[int] = input::wrap_paste(dropped, self.screen.bracketed_paste);
+                        self.scroll_bottom_on_input();
+                        write_all_pty(master, [bor]pasted);
+                    };
+                } else {};
                 self.client.mark_dirty();
             } else {};
         } else {};
@@ -298,7 +831,39 @@ pro (WaylandCtx[mut, bor])sync_desktop_io(db[mut, bor]: dbus::DbusClient, master
         var dm: vec[str] = self.screen.dnd.drag_mimes;
         var dd: vec[vec[int]] = self.screen.dnd.drag_datas;
         var dop: int = self.screen.dnd.drag_ops;
-        var started: bol = self.client.start_drag_multi([bor]dm, [bor]dd, dop);
+        var[mut] started_knot: bol = false;
+        if (self.screen.has_knot_session()) {
+            var[mut] ui_idx: int = 0 - 1;
+            var[mut] mi: int = 0;
+            loop (mi < .len(dm)) {
+                if (dm[mi] == "text/uri-list") { ui_idx = mi; break; } else {};
+                mi = mi + 1;
+            };
+            if (ui_idx >= 0 and ui_idx < .len(dd)) {
+                var u_raw: vec[int] = dd[ui_idx];
+                var[mut] u_u8: vec[u8] = {};
+                var[mut] bi: int = 0;
+                loop (bi < .len(u_raw)) {
+                    var ub: u8 = .narrow(.bit_and(u_raw[bi], 255)) || 0;
+                    u_u8.push(ub);
+                    bi = bi + 1;
+                };
+                var u_items: vec[osc::DndUriItem] = osc::parse_uri_list_items(.str_from_bytes(u_u8));
+                if (.len(u_items) > 0) {
+                    var ksch_o: str = self.screen.knot_scheme();
+                    var kpeer_o: str = self.screen.knot_peer();
+                    var kdid_o: str = self.screen.knot_did();
+                    var[mut] kpaths: vec[str] = {};
+                    var[mut] pi: int = 0;
+                    loop (pi < .len(u_items)) { kpaths.push(u_items[pi].path); pi = pi + 1; };
+                    var kuri_o: str = osc::format_remote_uri_list(ksch_o, kpeer_o, kdid_o, [bor]kpaths);
+                    started_knot = self.client.start_knot_drag(ksch_o, kpeer_o, kdid_o, [bor]kpaths, kuri_o, dop);
+                } else {};
+            } else {};
+        } else {};
+        if (not started_knot) {
+            var started: bol = self.client.start_drag_multi([bor]dm, [bor]dd, dop);
+        } else {};
         self.screen.dnd_clear_drag_ready();
     } else {};
 

@@ -1,0 +1,475 @@
+// Remote cross-machine DnD session metadata (remote.session / knot.session), URI encoding, and route classification.
+
+con[exp] KNOT_URI_MIME: str = "application/x-knot-uri-list";
+con[exp] REMOTE_URI_MIME: str = "application/x-remote-uri-list";
+con[exp] MAX_KNOT_SESSION_DEPTH: int = 8;
+
+con[exp] DND_ROUTE_LOCAL: int = 0;
+con[exp] DND_ROUTE_SAME_REMOTE: int = 1;
+con[exp] DND_ROUTE_LOCAL_TO_REMOTE: int = 2;
+con[exp] DND_ROUTE_REMOTE_TO_LOCAL: int = 3;
+con[exp] DND_ROUTE_REMOTE_TO_REMOTE: int = 4;
+
+typ[exp] KnotSession: rec = {
+    scheme: str,
+    peer: str,
+    did: str,
+    home: str,
+};
+
+typ[exp] KnotSessionEvent: rec = {
+    valid: bol,
+    active: bol,
+    replace: bol,
+    scheme: str,
+    peer: str,
+    did: str,
+    home: str,
+};
+
+typ[exp] DndUriItem: rec = {
+    is_knot: bol,
+    scheme: str,
+    did: str,
+    path: str,
+};
+
+fun[exp] empty_knot_session(): KnotSession = {
+    return { scheme = "knot", peer = "", did = "", home = "" };
+};
+
+fun knot_hex_digit(v: int): u8 = {
+    if (v >= 0 and v <= 9) {
+        var d0: u8 = .narrow(48 + v) || 0;
+        return d0;
+    } else {};
+    var d1: u8 = .narrow(65 + (v - 10)) || 0;
+    return d1;
+};
+
+fun knot_hex_val(b: int): int = {
+    if (b >= 48 and b <= 57) { return b - 48; } else {};
+    if (b >= 97 and b <= 102) { return b - 87; } else {};
+    if (b >= 65 and b <= 70) { return b - 55; } else {};
+    return 0 - 1;
+};
+
+fun knot_is_uri_safe(b: int, allow_slash: bol): bol = {
+    if ((b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122)) { return true; } else {};
+    if (b == 45 or b == 46 or b == 95 or b == 126) { return true; } else {};
+    if (allow_slash and b == 47) { return true; } else {};
+    return false;
+};
+
+fun[exp] knot_valid_scheme(s: str): bol = {
+    var bs: vec[u8] = .str_bytes(s);
+    var n: int = .len(bs);
+    if (n == 0 or n > 32) { return false; } else {};
+    var c0: int = .widen(bs[0]);
+    if (not ((c0 >= 65 and c0 <= 90) or (c0 >= 97 and c0 <= 122))) { return false; } else {};
+    var[mut] i: int = 1;
+    loop (i < n) {
+        var b: int = .widen(bs[i]);
+        var ok: bol = (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+            or (b >= 48 and b <= 57) or b == 43 or b == 45 or b == 46;
+        if (not ok) { return false; } else {};
+        i = i + 1;
+    };
+    return true;
+};
+
+fun knot_u8i(v: u8): int = {
+    var r: int = .widen(v);
+    return r;
+};
+
+fun[exp] knot_valid_host(scheme: str, host: str): bol = {
+    var bs: vec[u8] = .str_bytes(host);
+    var n: int = .len(bs);
+    if (n == 0 or n > 256) { return false; } else {};
+    if (knot_u8i(bs[0]) == 45) { return false; } else {};
+    var ls: str = std::strn::to_lower(scheme);
+    if (ls == "knot" and not std::strn::starts_with(host, "did:key:")) { return false; } else {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var b: int = .widen(bs[i]);
+        var ok: bol = (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+            or (b >= 48 and b <= 57) or b == 58 or b == 46 or b == 95 or b == 45 or b == 64 or b == 43;
+        if (not ok) { return false; } else {};
+        i = i + 1;
+    };
+    return true;
+};
+
+fun[exp] knot_percent_encode(s: str, allow_slash: bol): str = {
+    var bytes: vec[u8] = .str_bytes(s);
+    var n: int = .len(bytes);
+    var[mut] out: vec[u8] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var b: int = .widen(bytes[i]);
+        if (knot_is_uri_safe(b, allow_slash)) {
+            out.push(bytes[i]);
+        } else {
+            out.push(37);
+            out.push(knot_hex_digit((b / 16) % 16));
+            out.push(knot_hex_digit(b % 16));
+        };
+        i = i + 1;
+    };
+    return .str_from_bytes(out);
+};
+
+// Strict percent decode: rejects any decoded null byte or ASCII control character (< 32, 127).
+fun[exp] knot_percent_decode(s: str): str = {
+    var bytes: vec[u8] = .str_bytes(s);
+    var n: int = .len(bytes);
+    var[mut] out: vec[u8] = {};
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var[mut] val: int = .widen(bytes[i]);
+        if (val == 37 and i + 2 < n) {
+            var hi: int = knot_hex_val(.widen(bytes[i + 1]));
+            var lo: int = knot_hex_val(.widen(bytes[i + 2]));
+            if (hi >= 0 and lo >= 0) {
+                val = (hi * 16) + lo;
+                i = i + 3;
+            } else {
+                i = i + 1;
+            };
+        } else {
+            i = i + 1;
+        };
+        if (val < 32 or val == 127) { return ""; } else {};
+        var db: u8 = .narrow(.bit_and(val, 255)) || 0;
+        out.push(db);
+    };
+    return .str_from_bytes(out);
+};
+
+// Locate the value start index of a top-level JSON object key while skipping string values.
+fun json_top_val_pos(bytes[bor]: vec[u8], want_key: str): int = {
+    var n: int = .len(bytes);
+    var[mut] i: int = 0;
+    loop (i < n and knot_u8i(bytes[i]) != 123) { i = i + 1; };
+    if (i >= n) { return 0 - 1; } else {};
+    i = i + 1;
+    var[mut] depth: int = 1;
+    loop (i < n and depth > 0) {
+        var b: int = knot_u8i(bytes[i]);
+        if (b == 32 or b == 9 or b == 10 or b == 13 or b == 44) {
+            i = i + 1;
+        } else if (b == 125) {
+            depth = depth - 1;
+            i = i + 1;
+        } else if (b == 123 or b == 91) {
+            depth = depth + 1;
+            i = i + 1;
+        } else if (b == 93) {
+            depth = depth - 1;
+            i = i + 1;
+        } else if (b == 34 and depth == 1) {
+            i = i + 1;
+            var[mut] kbuf: vec[u8] = {};
+            loop (i < n) {
+                var kb: int = knot_u8i(bytes[i]);
+                if (kb == 34) { i = i + 1; break; } else {};
+                if (kb == 92 and i + 1 < n) {
+                    kbuf.push(bytes[i + 1]);
+                    i = i + 2;
+                } else {
+                    kbuf.push(bytes[i]);
+                    i = i + 1;
+                };
+            };
+            var kstr: str = .str_from_bytes(kbuf);
+            loop (i < n and (knot_u8i(bytes[i]) == 32 or knot_u8i(bytes[i]) == 9)) { i = i + 1; };
+            if (i < n and knot_u8i(bytes[i]) == 58) {
+                i = i + 1;
+                loop (i < n and (knot_u8i(bytes[i]) == 32 or knot_u8i(bytes[i]) == 9)) { i = i + 1; };
+                if (kstr == want_key) { return i; } else {};
+                if (i < n and knot_u8i(bytes[i]) == 34) {
+                    i = i + 1;
+                    loop (i < n) {
+                        var vb: int = knot_u8i(bytes[i]);
+                        if (vb == 34) { i = i + 1; break; } else {};
+                        if (vb == 92 and i + 1 < n) { i = i + 2; } else { i = i + 1; };
+                    };
+                } else {
+                    loop (i < n) {
+                        var vb2: int = knot_u8i(bytes[i]);
+                        if (vb2 == 44 or vb2 == 125) { break; } else {};
+                        if (vb2 == 123 or vb2 == 91) { depth = depth + 1; }
+                        else if (vb2 == 93) { depth = depth - 1; } else {};
+                        i = i + 1;
+                    };
+                };
+            } else {};
+        } else {
+            i = i + 1;
+        };
+    };
+    return 0 - 1;
+};
+
+fun json_read_str_at(bytes[bor]: vec[u8], pos: int, max_len: int): str = {
+    var n: int = .len(bytes);
+    if (pos < 0 or pos >= n or knot_u8i(bytes[pos]) != 34) { return ""; } else {};
+    var[mut] out: vec[u8] = {};
+    var[mut] i: int = pos + 1;
+    loop (i < n) {
+        var b: int = knot_u8i(bytes[i]);
+        if (b == 34) { break; } else {};
+        if (b == 92 and i + 1 < n) {
+            var nx: int = knot_u8i(bytes[i + 1]);
+            if ((nx == 34 or nx == 92 or nx == 47) and .len(out) < max_len) {
+                out.push(bytes[i + 1]);
+            } else {};
+            i = i + 2;
+        } else {
+            if (b >= 32 and b != 127 and .len(out) < max_len) {
+                out.push(bytes[i]);
+            } else {};
+            i = i + 1;
+        };
+    };
+    return .str_from_bytes(out);
+};
+
+fun json_read_bool_at(bytes[bor]: vec[u8], pos: int): int = {
+    var n: int = .len(bytes);
+    if (pos < 0 or pos >= n) { return 0 - 1; } else {};
+    if (pos + 4 <= n and knot_u8i(bytes[pos]) == 116 and knot_u8i(bytes[pos + 1]) == 114 and knot_u8i(bytes[pos + 2]) == 117 and knot_u8i(bytes[pos + 3]) == 101) {
+        return 1;
+    } else {};
+    if (pos + 5 <= n and knot_u8i(bytes[pos]) == 102 and knot_u8i(bytes[pos + 1]) == 97 and knot_u8i(bytes[pos + 2]) == 108 and knot_u8i(bytes[pos + 3]) == 115 and knot_u8i(bytes[pos + 4]) == 101) {
+        return 0;
+    } else {};
+    return 0 - 1;
+};
+
+fun[exp] parse_knot_session_json(payload: str): KnotSessionEvent = {
+    var miss: KnotSessionEvent = { valid = false, active = false, replace = false, scheme = "knot", peer = "", did = "", home = "" };
+    if (.len(payload) == 0 or .len(payload) > 4096) { return miss; } else {};
+    var bytes: vec[u8] = .str_bytes(payload);
+    var act_pos: int = json_top_val_pos([bor]bytes, "active");
+    var act_b: int = json_read_bool_at([bor]bytes, act_pos);
+    if (act_b < 0) { return miss; } else {};
+    var rep_pos: int = json_top_val_pos([bor]bytes, "replace");
+    var clr_pos: int = json_top_val_pos([bor]bytes, "clear");
+    var is_rep: bol = json_read_bool_at([bor]bytes, rep_pos) == 1 or json_read_bool_at([bor]bytes, clr_pos) == 1;
+    if (act_b == 0) {
+        return { valid = true, active = false, replace = is_rep, scheme = "knot", peer = "", did = "", home = "" };
+    } else {};
+    var sch_pos: int = json_top_val_pos([bor]bytes, "scheme");
+    var[mut] scheme: str = json_read_str_at([bor]bytes, sch_pos, 32);
+    if (.len(scheme) == 0) { scheme = "knot"; } else { scheme = std::strn::to_lower(scheme); };
+    if (not knot_valid_scheme(scheme)) { return miss; } else {};
+    var host_pos: int = json_top_val_pos([bor]bytes, "host");
+    var[mut] host: str = json_read_str_at([bor]bytes, host_pos, 256);
+    if (.len(host) == 0) {
+        var did_pos: int = json_top_val_pos([bor]bytes, "did");
+        host = json_read_str_at([bor]bytes, did_pos, 256);
+    } else {};
+    if (not knot_valid_host(scheme, host)) { return miss; } else {};
+    var lbl_pos: int = json_top_val_pos([bor]bytes, "label");
+    var[mut] label: str = json_read_str_at([bor]bytes, lbl_pos, 128);
+    if (.len(label) == 0) {
+        var peer_pos: int = json_top_val_pos([bor]bytes, "peer");
+        label = json_read_str_at([bor]bytes, peer_pos, 128);
+    } else {};
+    var home_pos: int = json_top_val_pos([bor]bytes, "home");
+    var home: str = json_read_str_at([bor]bytes, home_pos, 512);
+    return { valid = true, active = true, replace = is_rep, scheme = scheme, peer = label, did = host, home = home };
+};
+
+fun[exp] format_remote_uri(scheme: str, host: str, abs_path: str): str = {
+    if (.len(scheme) == 0 or .len(host) == 0 or .len(abs_path) == 0) { return ""; } else {};
+    var[mut] norm: str = abs_path;
+    if (not std::strn::starts_with(norm, "/")) {
+        norm = "/" + norm;
+    } else {};
+    return scheme + "://" + knot_percent_encode(host, false) + knot_percent_encode(norm, true);
+};
+
+fun[exp] format_knot_uri(did: str, abs_path: str): str = {
+    return format_remote_uri("knot", did, abs_path);
+};
+
+fun[exp] format_remote_uri_list(scheme: str, peer: str, did: str, paths[bor]: vec[str]): str = {
+    var[mut] out: str = "";
+    if (.len(peer) > 0) {
+        out = "# peer=" + peer + "\r\n";
+    } else {};
+    var n: int = .len(paths);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var u: str = format_remote_uri(scheme, did, paths[i]);
+        if (.len(u) > 0) {
+            out = out + u + "\r\n";
+        } else {};
+        i = i + 1;
+    };
+    return out;
+};
+
+fun[exp] format_knot_uri_list(peer: str, did: str, paths[bor]: vec[str]): str = {
+    return format_remote_uri_list("knot", peer, did, [bor]paths);
+};
+
+fun[exp] format_file_uri_list(paths[bor]: vec[str]): str = {
+    var[mut] out: str = "";
+    var n: int = .len(paths);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var p: str = paths[i];
+        if (.len(p) > 0) {
+            if (std::strn::starts_with(p, "file://")) {
+                out = out + p + "\r\n";
+            } else {
+                out = out + "file://" + knot_percent_encode(p, true) + "\r\n";
+            };
+        } else {};
+        i = i + 1;
+    };
+    return out;
+};
+
+fun[exp] parse_uri_list_items(raw: str): vec[DndUriItem] = {
+    var lines: vec[str] = std::strn::lines(raw);
+    var[mut] out: vec[DndUriItem] = {};
+    var n: int = .len(lines);
+    var[mut] i: int = 0;
+    loop (i < n) {
+        var[mut] line: str = lines[i];
+        if (.len(line) > 0 and std::strn::ends_with(line, "\r")) {
+            line = std::strn::sub(line, 0, .len(line) - 1);
+        } else {};
+        if (.len(line) > 0 and not std::strn::starts_with(line, "#")) {
+            if (std::strn::starts_with(line, "file://")) {
+                var rest_f: str = std::strn::sub(line, 7, .len(line) - 7);
+                var[mut] path_f: str = "";
+                if (std::strn::starts_with(rest_f, "/")) {
+                    path_f = knot_percent_decode(rest_f);
+                } else {
+                    var sl_f: int = std::strn::find(rest_f, "/");
+                    if (sl_f >= 0) {
+                        path_f = knot_percent_decode(std::strn::sub(rest_f, sl_f, .len(rest_f) - sl_f));
+                    } else {};
+                };
+                if (.len(path_f) > 0 and std::strn::starts_with(path_f, "/")) {
+                    out.push({ is_knot = false, scheme = "file", did = "", path = path_f });
+                } else {};
+            } else if (std::strn::starts_with(line, "/")) {
+                var clean_l: str = knot_percent_decode(line);
+                if (.len(clean_l) > 0) {
+                    out.push({ is_knot = false, scheme = "file", did = "", path = clean_l });
+                } else {};
+            } else {
+                var sep: int = std::strn::find(line, "://");
+                if (sep > 0) {
+                    var sch: str = std::strn::to_lower(std::strn::sub(line, 0, sep));
+                    if (knot_valid_scheme(sch) and sch != "http" and sch != "https") {
+                        var rest: str = std::strn::sub(line, sep + 3, .len(line) - sep - 3);
+                        var sl: int = std::strn::find(rest, "/");
+                        if (sl > 0) {
+                            var host: str = knot_percent_decode(std::strn::sub(rest, 0, sl));
+                            var path: str = knot_percent_decode(std::strn::sub(rest, sl, .len(rest) - sl));
+                            if (knot_valid_host(sch, host) and .len(path) > 0 and std::strn::starts_with(path, "/")) {
+                                out.push({ is_knot = true, scheme = sch, did = host, path = path });
+                            } else {};
+                        } else {};
+                    } else {};
+                } else {};
+            };
+        } else {};
+        i = i + 1;
+    };
+    return out;
+};
+
+fun[exp] resolve_knot_path(raw: str, cwd: str, home: str): str = {
+    if (.len(raw) == 0) { return ""; } else {};
+    var[mut] p: str = raw;
+    if (std::strn::starts_with(p, "file://")) {
+        var rest: str = std::strn::sub(p, 7, .len(p) - 7);
+        if (std::strn::starts_with(rest, "/")) {
+            p = knot_percent_decode(rest);
+        } else {
+            var sl: int = std::strn::find(rest, "/");
+            if (sl >= 0) {
+                p = knot_percent_decode(std::strn::sub(rest, sl, .len(rest) - sl));
+            } else {
+                return "";
+            };
+        };
+    } else {};
+    if (.len(p) == 0) { return ""; } else {};
+    if (p == "~") {
+        if (.len(home) > 0) { return home; } else { return ""; };
+    } else {};
+    if (std::strn::starts_with(p, "~/")) {
+        if (.len(home) == 0) { return ""; } else {};
+        var tail: str = std::strn::sub(p, 1, .len(p) - 1);
+        if (std::strn::ends_with(home, "/")) {
+            return std::strn::sub(home, 0, .len(home) - 1) + tail;
+        } else {};
+        return home + tail;
+    } else {};
+    if (std::strn::starts_with(p, "/")) { return p; } else {};
+    if (.len(cwd) > 0) {
+        var[mut] rel: str = p;
+        if (std::strn::starts_with(rel, "./")) {
+            rel = std::strn::sub(rel, 2, .len(rel) - 2);
+        } else {};
+        if (std::strn::ends_with(cwd, "/")) { return cwd + rel; } else {};
+        return cwd + "/" + rel;
+    } else {};
+    return "";
+};
+
+fun[exp] sanitize_staging_name(path: str): str = {
+    var bytes: vec[u8] = .str_bytes(path);
+    var n: int = .len(bytes);
+    var[mut] end: int = n;
+    loop (end > 0) {
+        var eb: int = .widen(bytes[end - 1]);
+        if (eb != 47) { break; } else {};
+        end = end - 1;
+    };
+    var[mut] start: int = end;
+    loop (start > 0) {
+        var sb: int = .widen(bytes[start - 1]);
+        if (sb == 47) { break; } else {};
+        start = start - 1;
+    };
+    var[mut] out: vec[u8] = {};
+    var[mut] i: int = start;
+    loop (i < end and .len(out) < 200) {
+        var b: int = .widen(bytes[i]);
+        if (b >= 32 and b != 127 and b != 47 and b != 92) {
+            out.push(bytes[i]);
+        } else {};
+        i = i + 1;
+    };
+    var name: str = .str_from_bytes(out);
+    if (.len(name) == 0 or name == "." or name == "..") {
+        return "dropped_file";
+    } else {};
+    return name;
+};
+
+fun[exp] classify_dnd_route(
+    src_is_knot: bol,
+    src_did: str,
+    dst_is_knot: bol,
+    dst_did: str,
+): int = {
+    if (not src_is_knot and not dst_is_knot) { return DND_ROUTE_LOCAL; } else {};
+    if (src_is_knot and dst_is_knot) {
+        if (src_did == dst_did) { return DND_ROUTE_SAME_REMOTE; } else {};
+        return DND_ROUTE_REMOTE_TO_REMOTE;
+    } else {};
+    if (dst_is_knot) { return DND_ROUTE_LOCAL_TO_REMOTE; } else {};
+    return DND_ROUTE_REMOTE_TO_LOCAL;
+};

@@ -113,7 +113,24 @@ fun[exp] format_dnd_uris(raw: str): str = {
     return out;
 };
 
+fun is_remote_uri_mime(mime: str): bol = {
+    return mime == "application/x-remote-uri-list" or mime == "application/x-knot-uri-list";
+};
+
+fun has_mime_in_list(list[bor]: vec[str], target: str): bol = {
+    var[mut] i: int = 0;
+    loop (i < .len(list)) {
+        if (list[i] == target) { return true; } else {};
+        i = i + 1;
+    };
+    return false;
+};
+
 fun (Client[bor])choose_pending_dnd_mime(): str = {
+    if (has_mime_in_list([bor]self.pending_data_mimes, "application/x-remote-uri-list")) {
+        return "application/x-remote-uri-list";
+    } else {};
+    if (self.pending_data_has_knot_uri) { return "application/x-knot-uri-list"; } else {};
     if (self.pending_data_has_uri) { return "text/uri-list"; } else {};
     return self.pending_data_text_mime;
 };
@@ -156,6 +173,7 @@ pro (Client[mut, bor])handle_data_device_event_buf(buf[bor]: vec[int], opcode: i
             var s: int = send_msg(self.sock, self.pending_data_offer_id, 2, [bor]empty);
         } else {};
         self.pending_data_offer_id = oid;
+        self.pending_data_has_knot_uri = false;
         self.pending_data_has_uri = false;
         self.pending_data_text_mime = "";
         self.pending_data_mimes = {};
@@ -163,7 +181,14 @@ pro (Client[mut, bor])handle_data_device_event_buf(buf[bor]: vec[int], opcode: i
     } else {};
     if (opcode == 1 and body_len >= 20) {
         var serial: int = read_u32(buf, body_off);
+        var fx: int = read_i32(buf, body_off + 8);
+        var fy: int = read_i32(buf, body_off + 12);
         var offer_id: int = read_u32(buf, body_off + 16);
+        var es: int = self.effective_scale_120();
+        self.pointer_logical_x = fx / 256;
+        self.pointer_logical_y = fy / 256;
+        self.pointer_x = scale_fixed_px(fx, es);
+        self.pointer_y = scale_fixed_px(fy, es);
         if (self.dnd_offer_id != 0 and self.dnd_offer_id != offer_id and self.sock >= 0) {
             var empty: vec[int] = {};
             var s: int = send_msg(self.sock, self.dnd_offer_id, 2, [bor]empty);
@@ -172,6 +197,7 @@ pro (Client[mut, bor])handle_data_device_event_buf(buf[bor]: vec[int], opcode: i
         if (self.pending_data_offer_id == offer_id and offer_id != 0) {
             chosen = self.choose_pending_dnd_mime();
             self.pending_data_offer_id = 0;
+            self.pending_data_has_knot_uri = false;
             self.pending_data_has_uri = false;
             self.pending_data_text_mime = "";
         } else {};
@@ -180,6 +206,9 @@ pro (Client[mut, bor])handle_data_device_event_buf(buf[bor]: vec[int], opcode: i
         self.dnd_mime = chosen;
         self.dnd_action = 0;
         self.dnd_accepted = .len(chosen) > 0;
+        self.dnd_hover_active = offer_id != 0;
+        self.dnd_hover_dirty = true;
+        self.dirty = true;
         if (offer_id != 0) {
             self.send_dnd_accept(offer_id, serial, chosen);
         } else {};
@@ -194,9 +223,22 @@ pro (Client[mut, bor])handle_data_device_event_buf(buf[bor]: vec[int], opcode: i
         self.dnd_mime = "";
         self.dnd_action = 0;
         self.dnd_accepted = false;
+        self.dnd_hover_active = false;
+        self.dnd_hover_dirty = true;
+        self.dirty = true;
         return;
     } else {};
     if (opcode == 3 and body_len >= 12) {
+        var mfx: int = read_i32(buf, body_off + 4);
+        var mfy: int = read_i32(buf, body_off + 8);
+        var mes: int = self.effective_scale_120();
+        self.pointer_logical_x = mfx / 256;
+        self.pointer_logical_y = mfy / 256;
+        self.pointer_x = scale_fixed_px(mfx, mes);
+        self.pointer_y = scale_fixed_px(mfy, mes);
+        self.dnd_hover_active = self.dnd_offer_id != 0;
+        self.dnd_hover_dirty = true;
+        self.dirty = true;
         if (self.dnd_offer_id != 0 and self.dnd_accepted and .len(self.dnd_mime) > 0) {
             self.send_dnd_accept(self.dnd_offer_id, self.dnd_serial, self.dnd_mime);
         } else {};
@@ -215,6 +257,9 @@ pro (Client[mut, bor])handle_data_device_event_buf(buf[bor]: vec[int], opcode: i
                 if (sent >= 0) {
                     var raw: str = read_fd_pipe(rfd);
                     if (.len(raw) > 0) {
+                        self.dnd_drop_mime = self.dnd_mime;
+                        self.dnd_drop_raw = raw;
+                        self.dnd_drop_action = self.dnd_action;
                         if (self.dnd_mime == "text/uri-list") {
                             self.dnd_drop_out = self.dnd_drop_out + format_dnd_uris(raw);
                         } else {
@@ -239,6 +284,9 @@ pro (Client[mut, bor])handle_data_device_event_buf(buf[bor]: vec[int], opcode: i
         self.dnd_mime = "";
         self.dnd_action = 0;
         self.dnd_accepted = false;
+        self.dnd_hover_active = false;
+        self.dnd_hover_dirty = true;
+        self.dirty = true;
         return;
     } else {};
     if (opcode == 5 and body_len >= 4) {
@@ -251,6 +299,7 @@ pro (Client[mut, bor])handle_data_device_event_buf(buf[bor]: vec[int], opcode: i
             self.sel_offer_mime = self.choose_pending_sel_mime();
             self.sel_offer_mimes = self.pending_data_mimes;
             self.pending_data_offer_id = 0;
+            self.pending_data_has_knot_uri = false;
             self.pending_data_has_uri = false;
             self.pending_data_text_mime = "";
             self.pending_data_mimes = {};
@@ -260,6 +309,7 @@ pro (Client[mut, bor])handle_data_device_event_buf(buf[bor]: vec[int], opcode: i
                 var s2: int = send_msg(self.sock, self.pending_data_offer_id, 2, [bor]empty2);
             } else {};
             self.pending_data_offer_id = 0;
+            self.pending_data_has_knot_uri = false;
             self.pending_data_has_uri = false;
             self.pending_data_text_mime = "";
             self.pending_data_mimes = {};
@@ -286,17 +336,26 @@ pro (Client[mut, bor])handle_data_offer_event_buf(buf[bor]: vec[int], obj_id: in
         var mime: str = read_wl_string(buf, body_off);
         if (is_pend) {
             self.pending_data_mimes = append_unique_mime(self.pending_data_mimes, mime);
+            if (is_remote_uri_mime(mime)) { self.pending_data_has_knot_uri = true; } else {};
             if (mime == "text/uri-list") { self.pending_data_has_uri = true; } else {};
             if (mime_text_prio(mime) > mime_text_prio(self.pending_data_text_mime)) {
                 self.pending_data_text_mime = mime;
             } else {};
         } else {
-            if (mime == "text/uri-list" and self.dnd_mime != "text/uri-list") {
+            if (mime == "application/x-remote-uri-list" and self.dnd_mime != "application/x-remote-uri-list") {
+                self.dnd_mime = mime;
+                self.dnd_accepted = true;
+                self.send_dnd_accept(self.dnd_offer_id, self.dnd_serial, mime);
+            } else if (mime == "application/x-knot-uri-list" and not is_remote_uri_mime(self.dnd_mime)) {
+                self.dnd_mime = mime;
+                self.dnd_accepted = true;
+                self.send_dnd_accept(self.dnd_offer_id, self.dnd_serial, mime);
+            } else if (mime == "text/uri-list" and not is_remote_uri_mime(self.dnd_mime) and self.dnd_mime != "text/uri-list") {
                 self.dnd_mime = mime;
                 self.dnd_accepted = true;
                 self.send_dnd_accept(self.dnd_offer_id, self.dnd_serial, mime);
             } else {
-                if (self.dnd_mime != "text/uri-list" and mime_text_prio(mime) > mime_text_prio(self.dnd_mime)) {
+                if (not is_remote_uri_mime(self.dnd_mime) and self.dnd_mime != "text/uri-list" and mime_text_prio(mime) > mime_text_prio(self.dnd_mime)) {
                     self.dnd_mime = mime;
                     self.dnd_accepted = true;
                     self.send_dnd_accept(self.dnd_offer_id, self.dnd_serial, mime);

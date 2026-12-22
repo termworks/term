@@ -52,6 +52,14 @@ typ[exp] WaylandExtState: rec = {
     drag_src_id: int,
     drag_mimes: vec[str],
     drag_datas: vec[vec[int]],
+    drag_is_lazy_knot: bol,
+    drag_knot_scheme: str,
+    drag_knot_peer: str,
+    drag_knot_did: str,
+    drag_knot_paths: vec[str],
+    drag_knot_uri_list: str,
+    pending_send_fds: vec[int],
+    pending_send_mimes: vec[str],
     cm_mgr_id: int,
     cm_surf_id: int,
     cm_active_desc_id: int,
@@ -131,6 +139,8 @@ fun[exp] new_wayland_ext_state(): WaylandExtState = {
         ptr_v120_v = 0, ptr_v120_h = 0,
         ptr_has_v120_v = false, ptr_has_v120_h = false,
         drag_src_id = 0, drag_mimes = {}, drag_datas = {},
+        drag_is_lazy_knot = false, drag_knot_scheme = "knot", drag_knot_peer = "", drag_knot_did = "", drag_knot_paths = {}, drag_knot_uri_list = "",
+        pending_send_fds = {}, pending_send_mimes = {},
         cm_mgr_id = 0, cm_surf_id = 0, cm_active_desc_id = 0, cm_pending_desc_id = 0,
         cm_pending_gamut = 0, cm_active_gamut = 0,
         cm_has_parametric = false, cm_has_intent_perceptual = false,
@@ -451,10 +461,24 @@ pro[exp] (Client[mut, bor])create_subsurface(surf_id: int, parent_id: int): int 
     return sub_id;
 };
 
+pro (Client[mut, bor])close_pending_drag_send_fds(): non = {
+    var[mut] i: int = 0;
+    loop (i < .len(self.ext.pending_send_fds)) {
+        if (self.ext.pending_send_fds[i] >= 0) {
+            var _c: int = std::unix::close(self.ext.pending_send_fds[i]);
+        } else {};
+        i = i + 1;
+    };
+    self.ext.pending_send_fds = {};
+    self.ext.pending_send_mimes = {};
+    return;
+};
+
 pro[exp] (Client[mut, bor])start_drag_multi(mimes[bor]: vec[str], datas[bor]: vec[vec[int]], actions: int): bol = {
     if (self.sock < 0 or self.data_mgr_id == 0 or self.data_dev_id == 0 or self.surface_id == 0) {
         return false;
     } else {};
+    self.close_pending_drag_send_fds();
     var src_id: int = self.alloc_id();
     var[mut] cr: WireBuf = wire_buf();
     cr.u32(src_id);
@@ -480,7 +504,43 @@ pro[exp] (Client[mut, bor])start_drag_multi(mimes[bor]: vec[str], datas[bor]: ve
     self.ext.drag_src_id = src_id;
     self.ext.drag_mimes = mimes;
     self.ext.drag_datas = datas;
+    self.ext.drag_is_lazy_knot = false;
+    self.ext.drag_knot_scheme = "knot";
+    self.ext.drag_knot_peer = "";
+    self.ext.drag_knot_did = "";
+    self.ext.drag_knot_paths = {};
+    self.ext.drag_knot_uri_list = "";
     return true;
+};
+
+pro[exp] (Client[mut, bor])start_knot_drag(
+    scheme: str,
+    peer: str,
+    did: str,
+    paths[bor]: vec[str],
+    knot_uri_list: str,
+    actions: int,
+): bol = {
+    var mimes: vec[str] = { "application/x-remote-uri-list", "application/x-knot-uri-list", "text/uri-list", "text/plain;charset=utf-8" };
+    var empty_datas: vec[vec[int]] = {};
+    if (not self.start_drag_multi([bor]mimes, [bor]empty_datas, actions)) { return false; } else {};
+    self.ext.drag_is_lazy_knot = true;
+    if (.len(scheme) > 0) { self.ext.drag_knot_scheme = scheme; } else { self.ext.drag_knot_scheme = "knot"; };
+    self.ext.drag_knot_peer = peer;
+    self.ext.drag_knot_did = did;
+    var[mut] cp: vec[str] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(paths)) { cp.push(paths[i]); i = i + 1; };
+    self.ext.drag_knot_paths = cp;
+    self.ext.drag_knot_uri_list = knot_uri_list;
+    return true;
+};
+
+pro[exp] write_fd_str(fd: int, text: str): non = {
+    var u8s: vec[u8] = .str_bytes(text);
+    var ints: vec[int] = proto_u8_to_ints([bor]u8s);
+    write_all_fd(fd, [bor]ints);
+    return;
 };
 
 pro (Client[mut, bor])handle_ext_event(obj_id: int, opcode: int, body_off: int, body_len: int): bol = {
@@ -539,9 +599,19 @@ pro (Client[mut, bor])handle_ext_event(obj_id: int, opcode: int, body_off: int, 
             var pfd: int = self.pop_rx_fd();
             if (pfd >= 0) {
                 var req_mime: str = read_wl_string([bor]self.rx, body_off);
-                var raw: vec[int] = find_owned_mime_bytes([bor]self.ext.drag_mimes, [bor]self.ext.drag_datas, req_mime, "");
-                if (.len(raw) > 0) { write_all_fd(pfd, [bor]raw); } else {};
-                var cl: int = std::unix::close(pfd);
+                if (self.ext.drag_is_lazy_knot) {
+                    if (req_mime == "application/x-remote-uri-list" or req_mime == "application/x-knot-uri-list") {
+                        write_fd_str(pfd, self.ext.drag_knot_uri_list);
+                        var cl_k: int = std::unix::close(pfd);
+                    } else {
+                        self.ext.pending_send_fds.push(pfd);
+                        self.ext.pending_send_mimes.push(req_mime);
+                    };
+                } else {
+                    var raw: vec[int] = find_owned_mime_bytes([bor]self.ext.drag_mimes, [bor]self.ext.drag_datas, req_mime, "");
+                    if (.len(raw) > 0) { write_all_fd(pfd, [bor]raw); } else {};
+                    var cl: int = std::unix::close(pfd);
+                };
             } else {};
         } else {
             if (opcode == 2 or opcode == 5) {
@@ -550,6 +620,8 @@ pro (Client[mut, bor])handle_ext_event(obj_id: int, opcode: int, body_off: int, 
                 self.ext.drag_src_id = 0;
                 self.ext.drag_mimes = {};
                 self.ext.drag_datas = {};
+                self.ext.drag_is_lazy_knot = false;
+                self.close_pending_drag_send_fds();
             } else {};
         };
         return true;
@@ -564,6 +636,7 @@ pro (Client[mut, bor])handle_ext_event(obj_id: int, opcode: int, body_off: int, 
 };
 
 pro (Client[mut, bor])ext_protocols_close(): non = {
+    self.close_pending_drag_send_fds();
     if (self.sock < 0) { return; } else {};
     var empty: vec[int] = {};
     if (self.ext.bg_effect_surf_id != 0) {
