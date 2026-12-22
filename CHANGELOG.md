@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.11.11] - 2026-12-22
+
+### <!-- 0 -->⛰️  Features
+
+- Cross-host drag, RAM relay, and UI card
+
 ## [0.11.10] - 2026-12-21
 
 ### <!-- 0 -->⛰️  Features
