@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.12.1] - 2026-12-23
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Pair flags and render layer clusters
+
 ## [0.12.0] - 2026-12-23
 
 ### <!-- 1 -->🐛 Bug Fixes
