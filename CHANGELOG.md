@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.12.2] - 2026-12-23
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Clear wide lead on half overwrite
+
 ## [0.12.1] - 2026-12-23
 
 ### <!-- 1 -->🐛 Bug Fixes
