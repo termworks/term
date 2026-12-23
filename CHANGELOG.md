@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.12.0] - 2026-12-23
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Prevent alt-screen and hash panics
+
 ## [0.11.12] - 2026-12-22
 
 ### <!-- 0 -->⛰️  Features
