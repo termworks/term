@@ -587,6 +587,15 @@ fun (Screen[bor])layer_prev_ended_zwj(layer: int, srow: int, col: int): bol = {
     return false;
 };
 
+fun (Screen[bor])layer_prev_is_single_ri(layer: int, srow: int, col: int): bol = {
+    var[mut] pidx: int = 0 - 1;
+    if (self.in_alt) { pidx = self.layers_alt.find_idx(layer, srow, col); }
+    else { pidx = self.layers_main.find_idx(layer, srow, col); };
+    if (pidx < 0) { return false; } else {};
+    var e: LayerCell = self.active_layer_entry(pidx);
+    return is_regional_indicator(e.cp) and e.cluster_id == 0;
+};
+
 fun (Screen[bor])layer_base_abs(): int = {
     if (self.in_alt) { return 0; } else {};
     return self.sb_rows;
@@ -689,6 +698,27 @@ pro[exp] (Screen[mut, bor])layer_put_char(cp: int): non = {
             } else {};
             if (is_joiner_or_mark or after_zwj) {
                 if (self.append_layer_cluster_cp(layer, last_r, last_c, cp)) {
+                    self.mark_layer_dirty(self.layer_is_underlay(layer));
+                    return;
+                } else {};
+            } else if (is_regional_indicator(cp) and not self.wrap_next and self.cur_col == last_c + 1 and self.layer_prev_is_single_ri(layer, last_r, last_c)) {
+                var use_loc_ri: bol = self.layer_is_local_region(layer);
+                var[mut] rlim_ri: int = self.eff_right();
+                if (use_loc_ri) {
+                    var bnd_ri: vec[int] = self.layer_local_bounds(layer);
+                    rlim_ri = .max(0, bnd_ri[2] - 1);
+                } else if (self.cur_col > rlim_ri) {
+                    rlim_ri = self.cols - 1;
+                } else {};
+                if (last_c + 1 <= rlim_ri and self.append_layer_cluster_cp(layer, last_r, last_c, cp)) {
+                    self.layer_del_entry(layer, last_r, last_c + 1);
+                    self.sized_on_layer_overwrite(layer, last_r, last_c + 1);
+                    if (last_c + 2 > rlim_ri) {
+                        self.cur_col = rlim_ri;
+                        if (self.auto_wrap) { self.wrap_next = true; } else {};
+                    } else {
+                        self.cur_col = last_c + 2;
+                    };
                     self.mark_layer_dirty(self.layer_is_underlay(layer));
                     return;
                 } else {};
@@ -1555,14 +1585,24 @@ pro (Screen[mut, bor])apply_osc_layer(code: int, body: str): non = {
             var[mut] cx: int = x0;
             var[mut] prev_col: int = 0 - 1;
             var[mut] prev_was_zwj: bol = false;
+            var[mut] prev_is_single_ri: bol = false;
             var[mut] i: int = 0;
             loop (i < .len(cps) and cx < clim_p) {
                 var cp: int = cps[i];
                 var cw: int = char_width(cp);
                 var attach: bol = prev_col >= 0 and (cw == 0 or prev_was_zwj or is_skin_tone(cp) or is_extend_mark(cp));
+                var pair_ri: bol = prev_col >= 0 and prev_is_single_ri and is_regional_indicator(cp);
                 if (attach) {
                     var _ok: bol = self.append_layer_cluster_cp(pl, srow, prev_col, cp);
                     prev_was_zwj = is_zwj(cp);
+                    prev_is_single_ri = false;
+                    i = i + 1;
+                } else if (pair_ri) {
+                    var _ok_ri: bol = self.append_layer_cluster_cp(pl, srow, prev_col, cp);
+                    self.layer_del_entry(pl, srow, cx);
+                    cx = cx + 1;
+                    prev_was_zwj = false;
+                    prev_is_single_ri = false;
                     i = i + 1;
                 } else if (cw == 0) {
                     i = i + 1;
@@ -1581,6 +1621,7 @@ pro (Screen[mut, bor])apply_osc_layer(code: int, body: str): non = {
                     });
                     prev_col = cx;
                     prev_was_zwj = false;
+                    prev_is_single_ri = is_regional_indicator(cp);
                     if (is_w) { cx = cx + 2; } else { cx = cx + 1; };
                     i = i + 1;
                 };
