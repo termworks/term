@@ -1,10 +1,20 @@
 # Changelog
 
+## [0.12.3] - 2026-12-23
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Harden sixel, toast, get-cells, gpu, reset
+
 ## [0.12.2] - 2026-12-23
 
 ### <!-- 1 -->🐛 Bug Fixes
 
 - Clear wide lead on half overwrite
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- V0.12.2
 
 ## [0.12.1] - 2026-12-23
 
@@ -12,11 +22,19 @@
 
 - Pair flags and render layer clusters
 
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- V0.12.1
+
 ## [0.12.0] - 2026-12-23
 
 ### <!-- 1 -->🐛 Bug Fixes
 
 - Prevent alt-screen and hash panics
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- V0.12.0
 
 ## [0.11.12] - 2026-12-22
 
@@ -24,17 +42,29 @@
 
 - Add NO_OSC44XXX env var
 
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- V0.11.12
+
 ## [0.11.11] - 2026-12-22
 
 ### <!-- 0 -->⛰️  Features
 
 - Cross-host drag, RAM relay, and UI card
 
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- V0.11.11
+
 ## [0.11.10] - 2026-12-21
 
 ### <!-- 0 -->⛰️  Features
 
 - Add OSC 44104 vertical cell slices
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- V0.11.10
 
 ## [0.11.9] - 2026-12-21
 
