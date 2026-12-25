@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.12.4] - 2026-12-25
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Fix underlay blur and damage sync
+
 ## [0.12.3] - 2026-12-23
 
 ### <!-- 1 -->🐛 Bug Fixes
