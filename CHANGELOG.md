@@ -1,16 +1,30 @@
 # Changelog
 
+## [0.12.5] - 2026-12-25
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Preserve named images on layer clear
+
 ## [0.12.4] - 2026-12-25
 
 ### <!-- 1 -->🐛 Bug Fixes
 
 - Fix underlay blur and damage sync
 
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- V0.12.4
+
 ## [0.12.3] - 2026-12-23
 
 ### <!-- 1 -->🐛 Bug Fixes
 
 - Harden sixel, toast, get-cells, gpu, reset
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- V0.12.3
 
 ## [0.12.2] - 2026-12-23
 
