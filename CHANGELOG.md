@@ -1,10 +1,20 @@
 # Changelog
 
+## [0.13.0] - 2026-12-26
+
+### <!-- 0 -->⛰️  Features
+
+- Switch to fol 0.8.1 native backend
+
 ## [0.12.5] - 2026-12-25
 
 ### <!-- 1 -->🐛 Bug Fixes
 
 - Preserve named images on layer clear
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- V0.12.5
 
 ## [0.12.4] - 2026-12-25
 
