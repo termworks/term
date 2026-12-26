@@ -12,7 +12,7 @@
     nixpkgs.url = "github:NixOS/nixpkgs?rev=81aaf405385a4a2b475fa9983647adf5e057f87b";
     flake-utils.url = "github:numtide/flake-utils";
     nixgl.url = "github:nix-community/nixGL";
-    fol.url = "github:fol-lang/fol?rev=817858e27b507921fb442a6a8552a8007cb7e15c";
+    fol.url = "github:fol-lang/fol/v0.8.1";
     luna = {
       url = "github:fol-libs/luna?rev=2e7d75a9921b50b01e9f171b851d6fa10fc1db6b";
       flake = false;
@@ -130,7 +130,6 @@
             ' build.fol > build.fol.tmp
             mv build.fol.tmp build.fol
             tic -x -o share/terminfo share/terminfo/xterm-term.terminfo
-            export RUSTFLAGS="--remap-path-prefix=${folPkg}=/fol"
             fol code --profile release build
             runHook postBuild
           '';
