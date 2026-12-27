@@ -1,10 +1,20 @@
 # Changelog
 
+## [0.14.0] - 2026-12-27
+
+### <!-- 0 -->⛰️  Features
+
+- Add dynamic palette tones (OSC 44105)
+
 ## [0.13.0] - 2026-12-26
 
 ### <!-- 0 -->⛰️  Features
 
 - Switch to fol 0.8.1 native backend
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- V0.13.0
 
 ## [0.12.5] - 2026-12-25
 
