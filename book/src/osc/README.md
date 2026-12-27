@@ -14,7 +14,7 @@ ESC ] <code> ; <payload> <ST | BEL>
 - **Terminator**: Either `BEL` (`0x07`) or 7-bit String Terminator `ST` (`ESC \`, `0x1B 0x5C`).
 - **Reply terminator mirroring**: Synchronous replies mirror the terminator used by the caller (`BEL` -> `BEL`, `ST` -> `ST`). Asynchronous replies emitted later from D-Bus callbacks (such as OSC 99 click/close notifications) always terminate with `ST` (`ESC \`).
 - **Maximum payload size**: **`osc_buf` is capped at 256 KiB** (262,144 bytes). Sequences exceeding this limit are safely truncated/aborted without stalling the parser.
-- **Zero-round-trip discovery (`TERM_EXT_OSC`)**: `term` exports `TERM_EXT_OSC=44000:1,44001:1,44100:1,44101:1,44102:1,44103:1,44104:1,44200:1,44201:1,44202:1,44203:1,44204:1,44205:1,44300:1,44400:1,44401:1,44402:1,44500:1,44501:1,44502:1,44503:1,44600:1,44700:1` in the PTY environment so TUIs and shells can detect extended protocol versions without blocking on `ask` queries (and over SSH, `OSC 44000;ask` returns the exact same table).
+- **Zero-round-trip discovery (`TERM_EXT_OSC`)**: `term` exports `TERM_EXT_OSC=44000:1,44001:1,44100:1,44101:1,44102:1,44103:1,44104:1,44105:1,44200:1,44201:1,44202:1,44203:1,44204:1,44205:1,44300:1,44400:1,44401:1,44402:1,44500:1,44501:1,44502:1,44503:1,44600:1,44700:1` in the PTY environment so TUIs and shells can detect extended protocol versions without blocking on `ask` queries (and over SSH, `OSC 44000;ask` returns the exact same table).
 
 ## Universal Color Specification Parser (`osc::parse_hex_color`)
 
@@ -44,7 +44,7 @@ See [Hooks, Spatial VT Matchers & Interceptors](../lua-api/hooks-and-interceptor
 
 ---
 
-## Complete Index of Implemented OSCs (45 Native Codes)
+## Complete Index of Implemented OSCs (46 Native Codes)
 
 | Code | Name | Reply? | Category | Page |
 | --- | --- | --- | --- | --- |
@@ -82,6 +82,7 @@ See [Hooks, Spatial VT Matchers & Interceptors](../lua-api/hooks-and-interceptor
 | **44000** | Capability Discovery (`44xxx`) | Yes | Introspection | [OSC 44000](osc-44000.md) |
 | **44001** | Cell & Layer Introspection Query | Yes (gated) | Introspection | [OSC 44001](osc-44001.md) |
 | **44100** | Palette Namespaces (`0..31`) | On `ask` | Colors | [OSC 44100](osc-44100.md) |
+| **44105** | Dynamic Palette Tones (`colorN/0..255`) | On `ask` / `query` | Colors | [OSC 44105](osc-44105.md) |
 | **44101** | Per-Cell Opacity v2 (`fg`, `bg`) | On `ask` | Colors / GPU | [OSC 44101](osc-44101.md) |
 | **44102** | Stretch Lines (Dynamic Width Fill) | On `ask` | Layout / Text | [OSC 44102](osc-44102.md) |
 | **44103** | Independent Per-Cell Pixel Borders | On `ask` | Borders / GPU | [OSC 44103](osc-44103.md) |
@@ -109,6 +110,7 @@ Every screenshot and animation below was rendered directly by `term` using its b
 | [**OSC 44000**](osc-44000.md) — Capability Discovery | ![OSC 44000](images/osc-44000.png) |
 | [**OSC 44001**](osc-44001.md) — Cell & Layer Query | ![OSC 44001](images/osc-44001.png) |
 | [**OSC 44100**](osc-44100.md) — Palette Namespaces | ![OSC 44100](images/osc-44100.png) |
+| [**OSC 44105**](osc-44105.md) — Dynamic Palette Tones | ![OSC 44105](images/osc-44105.png) |
 | [**OSC 44101**](osc-44101.md) — Per-Cell Opacity | ![OSC 44101](images/osc-44101.png) |
 | [**OSC 44102**](osc-44102.md) — Stretch Lines | ![OSC 44102](images/osc-44102.png) |
 | [**OSC 44103**](osc-44103.md) — Per-Cell Pixel Borders | ![OSC 44103](images/osc-44103.png) |

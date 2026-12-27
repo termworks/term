@@ -91,6 +91,7 @@
   - [OSC 44000 — Capability Discovery (44xxx)](osc/osc-44000.md)
   - [OSC 44001 — Cell & Layer Introspection Query](osc/osc-44001.md)
   - [OSC 44100 — Palette Namespaces](osc/osc-44100.md)
+  - [OSC 44105 — Dynamic Palette Tones](osc/osc-44105.md)
   - [OSC 44101 — Per-Cell Opacity](osc/osc-44101.md)
   - [OSC 44102 — Stretch Lines](osc/osc-44102.md)
   - [OSC 44103 — Per-Cell Pixel Borders](osc/osc-44103.md)

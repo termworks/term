@@ -77,3 +77,5 @@ Applications can also inspect, modify, stack, and reset colors dynamically at ru
 - [`OSC 10`](../osc/osc-10.md), [`11`](../osc/osc-11.md), [`12`](../osc/osc-12.md), [`17`](../osc/osc-17.md), [`19`](../osc/osc-19.md) and resets [`110`](../osc/osc-110.md)–[`119`](../osc/osc-119.md)
 - [`OSC 21`](../osc/osc-21.md) — Kitty unified color control (including CSS Color 4 `oklch`/`oklab`/`lab`/`lch`/`display-p3` and transparent background slots)
 - [`OSC 30001`](../osc/osc-30001.md) / [`OSC 30101`](../osc/osc-30101.md) — Push/pop full color snapshots
+- [`OSC 44100`](../osc/osc-44100.md) — Palette namespaces (`0..31` isolated live-rethemable palettes)
+- [`OSC 44105`](../osc/osc-44105.md) — Dynamic palette tones (`colorN/0..255` via SGR colon syntax, scoped `OSC 44105`, and `/tone` color tokens — recalculated instantaneously across grid, scrollback, and GPU layers on every `pywal`/`lule`/`matugen`/`OSC 4`/`OSC 21` palette update)

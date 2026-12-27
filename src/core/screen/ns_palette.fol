@@ -44,17 +44,49 @@ fun[exp] new_opacity_state(): OpacityState = {
     return { cur_fg_op = 100, cur_bg_op = 100, stack_fg = {}, stack_bg = {}, layer_stack_fg = {}, layer_stack_bg = {} };
 };
 
-fun[exp] pack_color_meta_ext(fg_tag: int, bg_tag: int, ns: int, fg_trans: int, bg_trans: int): int = {
+fun[exp] pack_color_meta_full(
+    fg_tag: int,
+    bg_tag: int,
+    ns: int,
+    fg_trans: int,
+    bg_trans: int,
+    fg_tone: int,
+    bg_tone: int,
+    tone_mode: int,
+): int = {
     var base: int = .bit_and(fg_tag, 511) + .shl(.bit_and(bg_tag, 511), 9);
     var ns_bits: int = .shl(.bit_and(ns, 31), 18);
     var ft_bits: int = .shl(.bit_and(fg_trans, 127), 23);
     var bt_bits: int = .shl(.bit_and(bg_trans, 127), 30);
-    return base + ns_bits + ft_bits + bt_bits;
+    var ftn_bits: int = .shl(.bit_and(fg_tone, 511), 37);
+    var btn_bits: int = .shl(.bit_and(bg_tone, 511), 46);
+    var tm_bits: int = .shl(.bit_and(tone_mode, 3), 55);
+    return base + ns_bits + ft_bits + bt_bits + ftn_bits + btn_bits + tm_bits;
+};
+
+fun[exp] pack_color_meta_ext(fg_tag: int, bg_tag: int, ns: int, fg_trans: int, bg_trans: int): int = {
+    return pack_color_meta_full(fg_tag, bg_tag, ns, fg_trans, bg_trans, 0, 0, 0);
 };
 
 fun[exp] replace_color_tags(old_meta: int, fg_tag: int, bg_tag: int): int = {
     var hi: int = .bit_and(old_meta, .bit_not(262143));
     return hi + .bit_and(fg_tag, 511) + .shl(.bit_and(bg_tag, 511), 9);
+};
+
+fun[exp] color_meta_fg_tone(meta: int): int = {
+    var v: int = .bit_and(.shr(meta, 37), 511);
+    if (v > 256) { return 256; } else {};
+    return v;
+};
+
+fun[exp] color_meta_bg_tone(meta: int): int = {
+    var v: int = .bit_and(.shr(meta, 46), 511);
+    if (v > 256) { return 256; } else {};
+    return v;
+};
+
+fun[exp] color_meta_tone_mode(meta: int): int = {
+    return clamp_tone_mode(.bit_and(.shr(meta, 55), 3));
 };
 
 fun[exp] color_meta_ns(meta: int): int = {
@@ -118,26 +150,50 @@ fun[exp] (Screen[bor])resolve_cell_fg_ns(
 ): int = {
     var def_fg: int = self.default_fg;
     var ns: int = color_meta_ns(cell_meta);
-    if (ns == 0 and (.len(self.ns_pal.slots) == 0 or not self.ns_pal.slots[0].used)) {
-        return resolve_cell_fg_raw([bor]self.resolved_palette, def_fg, cell_fg, cell_flags, cell_meta, bold_is_bright, bold_color);
-    } else {};
+    var fg_tone: int = color_meta_fg_tone(cell_meta);
     var fg_tag: int = .bit_and(cell_meta, 511);
+    if (ns == 0 and (.len(self.ns_pal.slots) == 0 or not self.ns_pal.slots[0].used)) {
+        if (fg_tone == 0) {
+            return resolve_cell_fg_raw([bor]self.resolved_palette, def_fg, cell_fg, cell_flags, cell_meta, bold_is_bright, bold_color);
+        } else {};
+        var[mut] base_tag: int = fg_tag;
+        var[mut] base_rgb: int = cell_fg;
+        if (.bit_and(cell_flags, FLAG_BOLD) != 0 and bold_is_bright and .bit_and(cell_flags, FLAG_FG_ANSI8) != 0) {
+            var bidx: int = 8 + .bit_and(.shr(cell_flags, FLAG_FG_IDX_SHIFT), 7);
+            base_tag = bidx + 1;
+            base_rgb = resolve_palette_in([bor]self.resolved_palette, bidx);
+        } else if (.bit_and(cell_flags, FLAG_BOLD) != 0 and bold_color >= 0 and .bit_and(cell_flags, FLAG_FG_ANSI8) == 0 and (fg_tag == COLOR_TAG_DEFAULT or (fg_tag == 0 and cell_fg == def_fg))) {
+            base_tag = COLOR_TAG_RGB;
+            base_rgb = bold_color;
+        } else if (fg_tag == COLOR_TAG_DEFAULT) {
+            base_rgb = def_fg;
+        } else if (fg_tag >= 1 and fg_tag <= 256) {
+            base_rgb = resolve_palette_in([bor]self.resolved_palette, fg_tag - 1);
+        } else {};
+        return self.resolve_toned_rgb(base_rgb, base_tag, 0, false, fg_tone, color_meta_tone_mode(cell_meta));
+    } else {};
     var[mut] eff_def_fg: int = def_fg;
     if (ns >= 0 and ns < .len(self.ns_pal.slots) and self.ns_pal.slots[ns].used and self.ns_pal.slots[ns].fg >= 0) {
         eff_def_fg = self.ns_pal.slots[ns].fg;
     } else {};
-    if (.bit_and(cell_flags, FLAG_BOLD) != 0) {
-        if (bold_is_bright and .bit_and(cell_flags, FLAG_FG_ANSI8) != 0) {
-            var idx: int = .bit_and(.shr(cell_flags, FLAG_FG_IDX_SHIFT), 7);
-            return self.ns_resolve_pal(ns, 8 + idx);
-        } else {};
-        if (bold_color >= 0 and .bit_and(cell_flags, FLAG_FG_ANSI8) == 0 and (fg_tag == COLOR_TAG_DEFAULT or (fg_tag == 0 and cell_fg == def_fg))) {
-            return bold_color;
-        } else {};
+    var[mut] out_rgb: int = cell_fg;
+    var[mut] out_tag: int = fg_tag;
+    if (.bit_and(cell_flags, FLAG_BOLD) != 0 and bold_is_bright and .bit_and(cell_flags, FLAG_FG_ANSI8) != 0) {
+        var idx: int = 8 + .bit_and(.shr(cell_flags, FLAG_FG_IDX_SHIFT), 7);
+        out_tag = idx + 1;
+        out_rgb = self.ns_resolve_pal(ns, idx);
+    } else if (.bit_and(cell_flags, FLAG_BOLD) != 0 and bold_color >= 0 and .bit_and(cell_flags, FLAG_FG_ANSI8) == 0 and (fg_tag == COLOR_TAG_DEFAULT or (fg_tag == 0 and cell_fg == def_fg))) {
+        out_tag = COLOR_TAG_RGB;
+        out_rgb = bold_color;
+    } else if (fg_tag == COLOR_TAG_DEFAULT) {
+        out_rgb = eff_def_fg;
+    } else if (fg_tag >= 1 and fg_tag <= 256) {
+        out_rgb = self.ns_resolve_pal(ns, fg_tag - 1);
     } else {};
-    if (fg_tag == COLOR_TAG_DEFAULT) { return eff_def_fg; } else {};
-    if (fg_tag >= 1 and fg_tag <= 256) { return self.ns_resolve_pal(ns, fg_tag - 1); } else {};
-    return cell_fg;
+    if (fg_tone > 0) {
+        return self.resolve_toned_rgb(out_rgb, out_tag, ns, false, fg_tone, color_meta_tone_mode(cell_meta));
+    } else {};
+    return out_rgb;
 };
 
 fun[exp] (Screen[bor])resolve_cell_bg_ns(
@@ -146,17 +202,34 @@ fun[exp] (Screen[bor])resolve_cell_bg_ns(
 ): int = {
     var def_bg: int = self.default_bg;
     var ns: int = color_meta_ns(cell_meta);
-    if (ns == 0 and (.len(self.ns_pal.slots) == 0 or not self.ns_pal.slots[0].used)) {
-        return resolve_cell_bg_raw([bor]self.resolved_palette, def_bg, cell_bg, cell_meta);
-    } else {};
+    var bg_tone: int = color_meta_bg_tone(cell_meta);
     var bg_tag: int = .bit_and(.shr(cell_meta, 9), 511);
+    if (ns == 0 and (.len(self.ns_pal.slots) == 0 or not self.ns_pal.slots[0].used)) {
+        if (bg_tone == 0) {
+            return resolve_cell_bg_raw([bor]self.resolved_palette, def_bg, cell_bg, cell_meta);
+        } else {};
+        var[mut] base_rgb: int = cell_bg;
+        if (bg_tag == COLOR_TAG_DEFAULT) {
+            base_rgb = def_bg;
+        } else if (bg_tag >= 1 and bg_tag <= 256) {
+            base_rgb = resolve_palette_in([bor]self.resolved_palette, bg_tag - 1);
+        } else {};
+        return self.resolve_toned_rgb(base_rgb, bg_tag, 0, true, bg_tone, color_meta_tone_mode(cell_meta));
+    } else {};
     var[mut] eff_def_bg: int = def_bg;
     if (ns >= 0 and ns < .len(self.ns_pal.slots) and self.ns_pal.slots[ns].used and self.ns_pal.slots[ns].bg >= 0) {
         eff_def_bg = self.ns_pal.slots[ns].bg;
     } else {};
-    if (bg_tag == COLOR_TAG_DEFAULT) { return eff_def_bg; } else {};
-    if (bg_tag >= 1 and bg_tag <= 256) { return self.ns_resolve_pal(ns, bg_tag - 1); } else {};
-    return cell_bg;
+    var[mut] out_rgb: int = cell_bg;
+    if (bg_tag == COLOR_TAG_DEFAULT) {
+        out_rgb = eff_def_bg;
+    } else if (bg_tag >= 1 and bg_tag <= 256) {
+        out_rgb = self.ns_resolve_pal(ns, bg_tag - 1);
+    } else {};
+    if (bg_tone > 0) {
+        return self.resolve_toned_rgb(out_rgb, bg_tag, ns, true, bg_tone, color_meta_tone_mode(cell_meta));
+    } else {};
+    return out_rgb;
 };
 
 fun[exp] (Screen[bor])active_ns_cursor_rgb(): int = {

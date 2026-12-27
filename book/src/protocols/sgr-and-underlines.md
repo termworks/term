@@ -51,6 +51,10 @@ Both standard **colon** (ISO-8613-3) and legacy **semicolon** forms are supporte
 - **24-bit TrueColor RGB**:
   - `CSI 38:2::<r>:<g>:<b> m` (with optional colorspace ID) or `CSI 38:2:<r>:<g>:<b> m` or `CSI 38;2;<r>;<g>;<b> m`
   - `CSI 48:2::<r>:<g>:<b> m` or `CSI 48;2;<r>;<g>;<b> m`
+- **Dynamic Palette Tones (`0..255`, [OSC 44105](../osc/osc-44105.md))**:
+  - `CSI 38:5:<idx>:<tone>[:<mode>] m`, `CSI 48:5:<idx>:<tone>[:<mode>] m`, `CSI 58:5:<idx>:<tone>[:<mode>] m`
+  - `CSI <30..37|40..47|90..97|100..107>:<tone>[:<mode>] m` and `CSI 39:<tone>[:<mode>] m` / `CSI 49:<tone>[:<mode>] m`
+  - `<tone>` blends from `0` (pure white) through `128` (exact base color) to `255` (pure black), and optional `<mode>` selects `0` (`oklab`), `1` (`oklch`), or `2` (`srgb`). Live palette updates (`OSC 4`, `OSC 21`, `pywal`/`lule`/`matugen`) recalculate all toned cells automatically without redrawing; other terminals ignore the trailing `:tone` subparameter and fall back to plain `<idx>`.
 
 ### Independent Underline Color (`58` / `59`)
 
