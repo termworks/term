@@ -13,18 +13,18 @@
     flake-utils.url = "github:numtide/flake-utils";
     nixgl.url = "github:nix-community/nixGL";
     fol.url = "github:fol-lang/fol/v0.8.1";
-    luna = {
-      url = "github:fol-libs/luna?rev=2e7d75a9921b50b01e9f171b851d6fa10fc1db6b";
+    libluna = {
+      url = "github:fol-libs/libluna/v0.8.0";
       flake = false;
     };
-    buzz = {
-      url = "github:fol-libs/buzz?rev=824fe54d7c2ddb78f3606d674d003be1b88bde38";
+    libbuzz = {
+      url = "github:fol-libs/libbuzz/v0.1.0";
       flake = false;
     };
   };
 
   outputs =
-    { nixpkgs, flake-utils, nixgl, fol, luna, buzz, ... }:
+    { nixpkgs, flake-utils, nixgl, fol, libluna, libbuzz, ... }:
     flake-utils.lib.eachSystem [ "x86_64-linux" ] (
       system:
       let
@@ -114,16 +114,16 @@
             runHook preBuild
             export HOME="$TMPDIR/home"
             mkdir -p "$HOME"
-            cp -r ${luna} "$TMPDIR/luna"
-            chmod -R u+w "$TMPDIR/luna"
-            cp -r ${buzz} "$TMPDIR/buzz"
-            chmod -R u+w "$TMPDIR/buzz"
-            awk -v luna_t="$TMPDIR/luna" -v buzz_t="$TMPDIR/buzz" '
-              /alias = "luna",/ { dep = "luna" }
-              /alias = "buzz",/ { dep = "buzz" }
+            cp -r ${libluna} "$TMPDIR/libluna"
+            chmod -R u+w "$TMPDIR/libluna"
+            cp -r ${libbuzz} "$TMPDIR/libbuzz"
+            chmod -R u+w "$TMPDIR/libbuzz"
+            awk -v luna_t="$TMPDIR/libluna" -v buzz_t="$TMPDIR/libbuzz" '
+              /alias = "libluna",/ { dep = "libluna" }
+              /alias = "libbuzz",/ { dep = "libbuzz" }
               dep != "" && /source = "git",/ { sub(/source = "git",/, "source = \"loc\",") }
-              dep == "luna" && /target = / { sub(/target = "[^"]*",/, "target = \"" luna_t "\",") }
-              dep == "buzz" && /target = / { sub(/target = "[^"]*",/, "target = \"" buzz_t "\",") }
+              dep == "libluna" && /target = / { sub(/target = "[^"]*",/, "target = \"" luna_t "\",") }
+              dep == "libbuzz" && /target = / { sub(/target = "[^"]*",/, "target = \"" buzz_t "\",") }
               dep != "" && /version = / { next }
               dep != "" && /\}\);/ { dep = "" }
               { print }

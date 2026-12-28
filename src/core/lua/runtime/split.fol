@@ -20,15 +20,75 @@ typ[exp] HookTurnOut: rec = {
     deferred_csis: vec[str],
 };
 
+typ[exp] LiveTxStepOut: rec = {
+    eng: LuaLiveEngine,
+    tx_out: tx::HostTx,
+};
+
+typ[exp] HookTurnStepOut: rec = {
+    eng: LuaLiveEngine,
+    hout: HookTurnOut,
+};
+
+typ[exp] RuleTickStepOut: rec = {
+    eng: LuaLiveEngine,
+    rtick: RuleTickOut,
+};
+
+pro[exp] (LuaLiveEngine[mut, bor])assign_from(other: LuaLiveEngine): non = {
+    self.wreg = other.wreg;
+    self.treg = other.treg;
+    self.reng = other.reng;
+    self.hreg = other.hreg;
+    self.gestures = other.gestures;
+    self.pending_gacts = other.pending_gacts;
+    self.ui_st = other.ui_st;
+    self.layout_adj = other.layout_adj;
+    self.rpc_srv = other.rpc_srv;
+    self.pending_vm_rpcs = other.pending_vm_rpcs;
+    self.rpc_screen_dirty = other.rpc_screen_dirty;
+    self.async_jobs = other.async_jobs;
+    self.job_seq = other.job_seq;
+    self.last_proc = other.last_proc;
+    self.base_cfg = other.base_cfg;
+    self.timer_fd = other.timer_fd;
+    self.last_proc_ms = other.last_proc_ms;
+    self.last_tick_ms = other.last_tick_ms;
+    self.pid = other.pid;
+    self.active = other.active;
+    return;
+};
+
+pro[exp] dispatch_watch_fires_vm(
+    rt[mut, bor]: config::LuaRuntime,
+    fires: vec[lwatch::WatchFire],
+): non = {
+    if (not rt.active) { return; } else {};
+    var[mut] i: int = 0;
+    loop (i < .len(fires)) {
+        lapi::dispatch_watch_fire([mut, bor]rt.vm, fires[i]);
+        i = i + 1;
+    };
+    return;
+};
+
 pro[exp] (LuaLiveEngine[mut, bor])sync_screen_mask(screen[mut, bor]: grid::Screen): non = {
     self.hreg.sync_screen_hooks([mut, bor]screen.hooks);
     return;
 };
 
-pro[exp] (LuaLiveEngine[mut, bor])sync_vm_only(rt[mut, bor]: config::LuaRuntime, now_ms: int): non = {
+pro[exp] (LuaLiveEngine[mut, bor])matching_hook_callbacks(
+    ev: shooks::ProtoHookEvent,
+    fg_proc: str,
+    now_ms: int,
+): vec[int] = {
+    return self.hreg.matching_callbacks(ev, fg_proc, now_ms);
+};
+
+pro[exp] (LuaLiveEngine[mut, bor])sync_vm_only(rt[bor]: config::LuaRuntime, now_ms: int): non = {
     if (not rt.active) { return; } else {};
-    lapi::sync_watches_from_vm([mut, bor]rt.vm, [mut, bor]self.wreg);
-    lapi::sync_timers_from_vm([mut, bor]rt.vm, [mut, bor]self.treg, now_ms);
+    lapi::sync_watches_from_vm([bor]rt.vm, [mut, bor]self.wreg);
+    lapi::sync_timers_from_vm([bor]rt.vm, [mut, bor]self.treg, now_ms);
     lapi::sync_proto_hooks_from_vm([bor]rt.vm, [mut, bor]self.hreg);
     lapi::sync_rules_from_vm([bor]rt.vm, [mut, bor]self.reng);
     self.arm_next_timer(now_ms);
@@ -43,8 +103,47 @@ pro[exp] (LuaLiveEngine[mut, bor])fire_immediate_vm(rt[mut, bor]: config::LuaRun
         lapi::dispatch_watch_fire([mut, bor]rt.vm, fires[i]);
         i = i + 1;
     };
-    self.sync_vm_only(rt, now_ms);
+    self.sync_vm_only([bor]rt, now_ms);
+    lapi::clear_vm_timer_specs([mut, bor]rt.vm);
     return lapi::drain_tx_from_vm([mut, bor]rt.vm);
+};
+
+pro[exp] reload_vm_only_step(
+    eng_in: LuaLiveEngine,
+    rt[mut, bor]: config::LuaRuntime,
+    new_base: app::Config,
+    now_ms: int,
+): LiveTxStepOut = {
+    var[mut] eng: LuaLiveEngine = eng_in;
+    eng.wreg.close();
+    eng.wreg = lwatch::new_watch_registry();
+    eng.treg = lwatch::new_timer_registry();
+    eng.reng = lrules::new_rule_engine();
+    eng.hreg = lhooks::new_proto_hook_registry();
+    eng.gestures = gest::new_gesture_engine();
+    eng.pending_gacts = {};
+    eng.ui_st = lui::new_lua_ui_state();
+    eng.base_cfg = new_base;
+    eng.active = rt.active;
+    eng.rpc_srv.allow_input = new_base.instance.live_allow_input or read_live_bool_opt([bor]rt, "allow_input", false);
+    eng.rpc_srv.allow_dcs = new_base.instance.live_allow_dcs or read_live_bool_opt([bor]rt, "allow_dcs", false);
+    sync_rpc_state_to_vm(rt, eng.rpc_srv.sock_path);
+    if (rt.active) {
+        lapi::register_gesture_dsl_cbs([mut, bor]rt.vm);
+        lapi::register_rule_cbs([mut, bor]rt.vm);
+        eng.layout_adj = lapi::extract_layout_from_vm([bor]rt.vm);
+        lapi::sync_gestures_from_vm([bor]rt.vm, [mut, bor]eng.gestures);
+        eng.sync_vm_only([bor]rt, now_ms);
+        lapi::clear_vm_timer_specs([mut, bor]rt.vm);
+        var fires: vec[lwatch::WatchFire] = eng.wreg.collect_immediate();
+        dispatch_watch_fires_vm(rt, fires);
+        lapi::register_rule_cbs([mut, bor]rt.vm);
+        eng.sync_vm_only([bor]rt, now_ms);
+        lapi::clear_vm_timer_specs([mut, bor]rt.vm);
+        var tx_out: tx::HostTx = lapi::drain_tx_from_vm([mut, bor]rt.vm);
+        return { eng = eng, tx_out = tx_out };
+    } else {};
+    return { eng = eng, tx_out = tx::new_host_tx() };
 };
 
 pro[exp] (LuaLiveEngine[mut, bor])reload_vm_only(rt[mut, bor]: config::LuaRuntime, new_base: app::Config, now_ms: int): tx::HostTx = {
@@ -62,12 +161,106 @@ pro[exp] (LuaLiveEngine[mut, bor])reload_vm_only(rt[mut, bor]: config::LuaRuntim
     self.rpc_srv.allow_dcs = new_base.instance.live_allow_dcs or read_live_bool_opt([bor]rt, "allow_dcs", false);
     sync_rpc_state_to_vm(rt, self.rpc_srv.sock_path);
     if (rt.active) {
+        lapi::register_gesture_dsl_cbs([mut, bor]rt.vm);
+        lapi::register_rule_cbs([mut, bor]rt.vm);
         self.layout_adj = lapi::extract_layout_from_vm([bor]rt.vm);
-        lapi::sync_gestures_from_vm([mut, bor]rt.vm, [mut, bor]self.gestures);
-        self.sync_vm_only(rt, now_ms);
+        lapi::sync_gestures_from_vm([bor]rt.vm, [mut, bor]self.gestures);
+        self.sync_vm_only([bor]rt, now_ms);
+        lapi::clear_vm_timer_specs([mut, bor]rt.vm);
         return self.fire_immediate_vm(rt, now_ms);
     } else {};
     return tx::new_host_tx();
+};
+
+pro[exp] handle_fd_vm_step(
+    eng_in: LuaLiveEngine,
+    fd: int,
+    rt[mut, bor]: config::LuaRuntime,
+    snap: tx::HostSnapshot,
+    now_ms: int,
+): LiveTxStepOut = {
+    var[mut] eng: LuaLiveEngine = eng_in;
+    var[mut] out: tx::HostTx = tx::new_host_tx();
+    if (fd < 0) { return { eng = eng, tx_out = out }; } else {};
+
+    if (fd == eng.wreg.ino_fd) {
+        eng.wreg.drain_inotify(now_ms);
+        var ready_w: vec[lwatch::WatchFire] = eng.wreg.collect_ready(now_ms);
+        dispatch_watch_fires_vm(rt, ready_w);
+        if (rt.active) {
+            lapi::register_rule_cbs([mut, bor]rt.vm);
+            eng.sync_vm_only([bor]rt, now_ms);
+            lapi::clear_vm_timer_specs([mut, bor]rt.vm);
+            out = lapi::drain_tx_from_vm([mut, bor]rt.vm);
+        } else {};
+        eng.arm_next_timer(now_ms);
+        return { eng = eng, tx_out = out };
+    } else {};
+
+    if (fd == eng.timer_fd) {
+        var _ticks: int = std::unix::timerfd_read(eng.timer_fd);
+        var ready_w: vec[lwatch::WatchFire] = eng.wreg.collect_ready(now_ms);
+        dispatch_watch_fires_vm(rt, ready_w);
+        var due_t: vec[int] = eng.treg.collect_due(now_ms);
+        var empty_args: vec[lval::Value] = {};
+        var[mut] ti: int = 0;
+        loop (ti < .len(due_t)) {
+            if (rt.active) { var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, due_t[ti], empty_args); } else {};
+            ti = ti + 1;
+        };
+        var _tt: bol = eng.ui_st.tick_toast(now_ms);
+        eng.rpc_srv.reap_idle(now_ms);
+        var gctx: gest::GestureContext = {
+            alt_screen = snap.in_alt_screen,
+            in_mux = snap.proc.in_mux,
+            has_selection = snap.selection_active,
+            fg_proc = snap.proc.fg_name,
+            shell = snap.proc.shell_name,
+            cwd = snap.cwd,
+            screen_id = 0,
+        };
+        var gacts: vec[gest::GestureAction] = eng.gestures.tick(now_ms, gctx);
+        if (.len(gacts) > 0) {
+            var rem_g: vec[gest::GestureAction] = dispatch_gacts_to_vm(rt, eng.gestures, gacts, now_ms);
+            eng.push_pending_gacts(rem_g);
+        } else {};
+        eng.spawn_due_watch_cmds(now_ms);
+        if (.len(eng.async_jobs) > 0) {
+            var po: AsyncPollOut = poll_async_jobs_step(eng.async_jobs, eng.wreg, rt);
+            eng.async_jobs = po.kept;
+            eng.wreg = po.wreg;
+        } else {};
+        if (rt.active) {
+            lapi::register_rule_cbs([mut, bor]rt.vm);
+            eng.sync_vm_only([bor]rt, now_ms);
+            lapi::clear_vm_timer_specs([mut, bor]rt.vm);
+            var drained: tx::HostTx = lapi::drain_tx_from_vm([mut, bor]rt.vm);
+            var[mut] di: int = 0;
+            loop (di < .len(drained.ops)) {
+                out.push(drained.ops[di], drained.dirty);
+                di = di + 1;
+            };
+        } else {};
+        eng.arm_next_timer(now_ms);
+        return { eng = eng, tx_out = out };
+    } else {};
+
+    if (eng.rpc_srv.listen_fd >= 0 and fd == eng.rpc_srv.listen_fd) {
+        eng.rpc_srv.accept_pending(now_ms);
+        eng.arm_next_timer(now_ms);
+        return { eng = eng, tx_out = out };
+    } else {};
+
+    var rstep: RpcClientStepOut = handle_rpc_client_step(
+        eng.rpc_srv.clients, eng.rpc_srv.sock_path, eng.rpc_srv.allow_input,
+        eng.gestures, eng.ui_st, fd, rt, snap, now_ms,
+    );
+    eng.rpc_srv.clients = rstep.clients;
+    eng.gestures = rstep.gestures;
+    eng.ui_st = rstep.ui_st;
+    eng.push_pending_gacts(rstep.pending_gacts);
+    eng.arm_next_timer(now_ms);
+    return { eng = eng, tx_out = rstep.tx_out };
 };
 
 pro[exp] (LuaLiveEngine[mut, bor])handle_fd_vm(
@@ -88,7 +281,8 @@ pro[exp] (LuaLiveEngine[mut, bor])handle_fd_vm(
             wi = wi + 1;
         };
         if (rt.active) {
-            self.sync_vm_only(rt, now_ms);
+            self.sync_vm_only([bor]rt, now_ms);
+            lapi::clear_vm_timer_specs([mut, bor]rt.vm);
             out = lapi::drain_tx_from_vm([mut, bor]rt.vm);
         } else {};
         self.arm_next_timer(now_ms);
@@ -107,7 +301,7 @@ pro[exp] (LuaLiveEngine[mut, bor])handle_fd_vm(
         var empty_args: vec[lval::Value] = {};
         var[mut] ti: int = 0;
         loop (ti < .len(due_t)) {
-            if (rt.active) { var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, due_t[ti], [bor]empty_args); } else {};
+            if (rt.active) { var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, due_t[ti], empty_args); } else {};
             ti = ti + 1;
         };
         var _tt: bol = self.ui_st.tick_toast(now_ms);
@@ -123,16 +317,13 @@ pro[exp] (LuaLiveEngine[mut, bor])handle_fd_vm(
         };
         var gacts: vec[gest::GestureAction] = self.gestures.tick(now_ms, gctx);
         if (.len(gacts) > 0) {
-            self.dispatch_gacts_vm(rt, [bor]gacts, now_ms);
+            var rem_g: vec[gest::GestureAction] = dispatch_gacts_to_vm(rt, self.gestures, gacts, now_ms);
+            self.push_pending_gacts(rem_g);
         } else {};
-        var job_tx: tx::HostTx = self.poll_async_jobs_vm(rt, now_ms);
-        var[mut] ji: int = 0;
-        loop (ji < .len(job_tx.ops)) {
-            out.push(job_tx.ops[ji], job_tx.dirty);
-            ji = ji + 1;
-        };
         if (rt.active) {
-            self.sync_vm_only(rt, now_ms);
+            lapi::register_rule_cbs([mut, bor]rt.vm);
+            self.sync_vm_only([bor]rt, now_ms);
+            lapi::clear_vm_timer_specs([mut, bor]rt.vm);
             var drained: tx::HostTx = lapi::drain_tx_from_vm([mut, bor]rt.vm);
             var[mut] di: int = 0;
             loop (di < .len(drained.ops)) {
@@ -141,6 +332,12 @@ pro[exp] (LuaLiveEngine[mut, bor])handle_fd_vm(
             };
         } else {};
         self.arm_next_timer(now_ms);
+        var job_tx: tx::HostTx = self.poll_async_jobs_vm(rt, now_ms);
+        var[mut] ji: int = 0;
+        loop (ji < .len(job_tx.ops)) {
+            out.push(job_tx.ops[ji], job_tx.dirty);
+            ji = ji + 1;
+        };
         return out;
     } else {};
 
@@ -150,19 +347,66 @@ pro[exp] (LuaLiveEngine[mut, bor])handle_fd_vm(
         return out;
     } else {};
 
-    var rpc_out: tx::HostTx = self.handle_rpc_client_vm(fd, rt, snap, now_ms);
-    self.arm_next_timer(now_ms);
-    return rpc_out;
+    return self.handle_rpc_client_vm(fd, rt, snap, now_ms);
 };
 
-pro[exp] (LuaLiveEngine[mut, bor])handle_rpc_client_vm(
+typ RpcClientStepOut: rec = {
+    tx_out: tx::HostTx,
+    clients: vec[lrpc::LiveRpcClient],
+    gestures: gest::GestureEngine,
+    ui_st: lui::LuaUiState,
+    pending_gacts: vec[gest::GestureAction],
+};
+
+pro gesture_status_json_of(geng[bor]: gest::GestureEngine, now_ms: int): str = {
+    var[mut] hk_j: str = "{";
+    var[mut] i: int = 0;
+    loop (i < .len(geng.held_keys)) {
+        if (i > 0) { hk_j = hk_j + ","; } else {};
+        var hk: gest::HeldKeyEntry = geng.held_keys[i];
+        var dur: int = .max(0, now_ms - hk.pressed_ms);
+        hk_j = hk_j + "\"" + std::json::escape(input::evdev_to_key_name(hk.evdev)) + "\":" + std::fmt::int_to_str(dur);
+        i = i + 1;
+    };
+    hk_j = hk_j + "}";
+    var[mut] ly_j: str = "[";
+    i = 0;
+    loop (i < .len(geng.layer_stack)) {
+        if (i > 0) { ly_j = ly_j + ","; } else {};
+        ly_j = ly_j + "\"" + std::json::escape(geng.layer_stack[i].name) + "\"";
+        i = i + 1;
+    };
+    ly_j = ly_j + "]";
+    var[mut] armed_n: int = 0;
+    i = 0;
+    loop (i < .len(geng.active_holds)) {
+        if (geng.active_holds[i].armed) { armed_n = armed_n + 1; } else {};
+        i = i + 1;
+    };
+    return "{\"bindings_count\":" + std::fmt::int_to_str(.len(geng.specs))
+    + ",\"layers_count\":" + std::fmt::int_to_str(.len(geng.layers))
+    + ",\"active_holds\":" + std::fmt::int_to_str(.len(geng.active_holds))
+    + ",\"armed\":" + std::fmt::int_to_str(armed_n)
+    + ",\"held_keys\":" + hk_j
+    + ",\"active_layers\":" + ly_j + "}";
+};
+
+pro handle_rpc_client_step(
+    clients_in: vec[lrpc::LiveRpcClient],
+    sock_path: str,
+    allow_input: bol,
+    gestures_in: gest::GestureEngine,
+    ui_st_in: lui::LuaUiState,
     fd: int,
     rt[mut, bor]: config::LuaRuntime,
     snap: tx::HostSnapshot,
     now_ms: int,
-): tx::HostTx = {
+): RpcClientStepOut = {
     var[mut] out: tx::HostTx = tx::new_host_tx();
-    var[mut] cls: vec[lrpc::LiveRpcClient] = self.rpc_srv.clients;
+    var[mut] gestures: gest::GestureEngine = gestures_in;
+    var[mut] ui_st: lui::LuaUiState = ui_st_in;
+    var[mut] pending_gacts: vec[gest::GestureAction] = {};
+    var[mut] cls: vec[lrpc::LiveRpcClient] = clients_in;
     var[mut] kept: vec[lrpc::LiveRpcClient] = {};
     var[mut] ci: int = 0;
     loop (ci < .len(cls)) {
@@ -200,7 +444,7 @@ pro[exp] (LuaLiveEngine[mut, bor])handle_rpc_client_vm(
                 cl.last_active_ms = now_ms;
 
                 var req: lrpc::RpcRequest = lrpc::parse_rpc_request(.str_from_bytes(body_b));
-                var[mut] disp: lrpc::LiveRpcDispatchOut = lrpc::dispatch_live_verb_ex(req, snap, app::VERSION, self.rpc_srv.sock_path, self.rpc_srv.allow_input);
+                var[mut] disp: lrpc::LiveRpcDispatchOut = lrpc::dispatch_live_verb_ex(req, snap, app::VERSION, sock_path, allow_input);
                 if (req.ok and rt.active and req.call == "state") {
                     var[mut] sk: str = "";
                     if (.len(req.args_json) >= 1) {
@@ -230,28 +474,36 @@ pro[exp] (LuaLiveEngine[mut, bor])handle_rpc_client_vm(
                     disp.reply_json = lrpc::wire_ok_single("\"" + std::json::escape(txt_r) + "\"");
                 } else {};
                 if (req.ok and req.call == "keys") {
-                    var hjson: str = self.gesture_status_json(now_ms);
+                    var hjson: str = gesture_status_json_of([bor]gestures, now_ms);
                     disp.reply_json = lrpc::wire_ok_single(hjson);
                 } else {};
                 if (req.ok and req.call == "layer") {
                     if (.len(req.args_json) >= 1) {
                         var lraw: str = std::strn::trim(req.args_json[0]);
                         if (lraw == "null" or lraw == "\"\"") {
-                            var pl: vec[gest::GestureAction] = self.gestures.pop_layer();
-                            if (.len(pl) > 0) { self.dispatch_gacts_vm(rt, [bor]pl, now_ms); } else {};
+                            var pl: vec[gest::GestureAction] = gestures.pop_layer();
+                            if (.len(pl) > 0) {
+                                var rem_pl: vec[gest::GestureAction] = dispatch_gacts_to_vm(rt, gestures, pl, now_ms);
+                                var[mut] pi0: int = 0;
+                                loop (pi0 < .len(rem_pl)) { pending_gacts.push(rem_pl[pi0]); pi0 = pi0 + 1; };
+                            } else {};
                         } else {
                             var ldoc: std::jsondoc::Doc = std::jsondoc::parse(lraw);
                             var lroot: int = ldoc.root;
                             var[mut] lname: str = lraw;
                             if (lroot >= 0) { lname = std::jsondoc::text_of([bor]ldoc, lroot); } else {};
-                            var pl2: vec[gest::GestureAction] = self.gestures.push_layer(lname, gest::LAYER_LOCKED, 0, 0, now_ms);
-                            if (.len(pl2) > 0) { self.dispatch_gacts_vm(rt, [bor]pl2, now_ms); } else {};
+                            var pl2: vec[gest::GestureAction] = gestures.push_layer(lname, gest::LAYER_LOCKED, 0, 0, now_ms);
+                            if (.len(pl2) > 0) {
+                                var rem_pl2: vec[gest::GestureAction] = dispatch_gacts_to_vm(rt, gestures, pl2, now_ms);
+                                var[mut] pi1: int = 0;
+                                loop (pi1 < .len(rem_pl2)) { pending_gacts.push(rem_pl2[pi1]); pi1 = pi1 + 1; };
+                            } else {};
                         };
                     } else {};
-                    var aln: str = self.gestures.active_layer_name();
+                    var aln: str = gestures.active_layer_name();
                     disp.reply_json = lrpc::wire_ok_single("\"" + std::json::escape(aln) + "\"");
                 } else {};
-                if (req.ok and req.call == "send_key" and self.rpc_srv.allow_input) {
+                if (req.ok and req.call == "send_key" and allow_input) {
                     if (.len(req.args_json) >= 1) {
                         var kdoc: std::jsondoc::Doc = std::jsondoc::parse(req.args_json[0]);
                         var kroot: int = kdoc.root;
@@ -277,38 +529,40 @@ pro[exp] (LuaLiveEngine[mut, bor])handle_rpc_client_vm(
                         var[mut] cp_sk: int = 0;
                         if (st_sk.match_kind == input::KEY_MATCH_CP) { cp_sk = st_sk.key_code; } else {};
                         if (ev_sk > 0) {
-                            var[mut] modal_handled: bol = false;
-                            if (self.ui_st.modal.kind != lui::MODAL_NONE and (ph_s == "press" or ph_s == "tap") and rt.active) {
-                                modal_handled = self.handle_modal_key_queue(rt, ev_sk, cp_sk, now_ms);
-                                if (modal_handled) {
+                            if (ui_st.modal.kind != lui::MODAL_NONE and (ph_s == "press" or ph_s == "tap") and rt.active) {
+                                var mres: ModalKeyQueueOut = handle_modal_key_queue_step(ui_st, rt, ev_sk, cp_sk);
+                                ui_st = mres.ui_st;
+                                if (mres.handled) {
                                     out.push(tx::empty_host_op(0), tx::DIRTY_REDRAW);
                                 } else {};
-                            } else {};
-                            if (not modal_handled) {
+                            } else {
                                 var[mut] gest_fired: bol = false;
                                 if (ph_s == "press" or ph_s == "tap") {
-                                    if (rt.active and self.gestures.has_lua_preds) {
-                                        lapi::eval_gesture_lua_preds([mut, bor]rt.vm, [mut, bor]self.gestures, ev_sk, gctx_sk);
+                                    if (rt.active and gestures.has_lua_preds) {
+                                        gestures.pred_allowed = lapi::eval_gesture_lua_preds([mut, bor]rt.vm, gestures, ev_sk, gctx_sk);
                                     } else {};
-                                    var pr_sk: gest::GestureStepOut = self.gestures.on_key_press(ev_sk, cp_sk, cp_sk, st_sk.mods, gctx_sk, now_ms);
+                                    var pr_sk: gest::GestureStepOut = gestures.on_key_press(ev_sk, cp_sk, cp_sk, st_sk.mods, gctx_sk, now_ms);
                                     if (.len(pr_sk.actions) > 0) {
                                         gest_fired = true;
-                                        self.dispatch_gacts_vm(rt, [bor]pr_sk.actions, now_ms);
+                                        var rem_pr: vec[gest::GestureAction] = dispatch_gacts_to_vm(rt, gestures, pr_sk.actions, now_ms);
+                                        var[mut] pi2: int = 0;
+                                        loop (pi2 < .len(rem_pr)) { pending_gacts.push(rem_pr[pi2]); pi2 = pi2 + 1; };
                                     } else {};
                                 } else {};
                                 if (ph_s == "release" or ph_s == "tap") {
-                                    var rl_sk: gest::GestureStepOut = self.gestures.on_key_release(ev_sk, cp_sk, cp_sk, st_sk.mods, gctx_sk, now_ms);
+                                    var rl_sk: gest::GestureStepOut = gestures.on_key_release(ev_sk, cp_sk, cp_sk, st_sk.mods, gctx_sk, now_ms);
                                     if (.len(rl_sk.actions) > 0) {
                                         gest_fired = true;
-                                        self.dispatch_gacts_vm(rt, [bor]rl_sk.actions, now_ms);
+                                        var rem_rl: vec[gest::GestureAction] = dispatch_gacts_to_vm(rt, gestures, rl_sk.actions, now_ms);
+                                        var[mut] pi3: int = 0;
+                                        loop (pi3 < .len(rem_rl)) { pending_gacts.push(rem_rl[pi3]); pi3 = pi3 + 1; };
                                     } else {};
                                 } else {};
                                 if ((not gest_fired) and rt.active and (ph_s == "press" or ph_s == "tap")) {
                                     var ev_t: int = lheap::table_new([mut, bor]rt.vm, 0, 4);
                                     var _ok_kc: bol = lapi::invoke_key_closure([mut, bor]rt.vm, kspec, ev_t);
                                 } else {};
-                                self.arm_next_timer(now_ms);
-                            } else {};
+                            };
                         } else {};
                         if (rt.active) {
                             var dtx_sk: tx::HostTx = lapi::drain_tx_from_vm([mut, bor]rt.vm);
@@ -338,8 +592,157 @@ pro[exp] (LuaLiveEngine[mut, bor])handle_rpc_client_vm(
         };
         ci = ci + 1;
     };
-    self.rpc_srv.clients = kept;
-    return out;
+    return { tx_out = out, clients = kept, gestures = gestures, ui_st = ui_st, pending_gacts = pending_gacts };
+};
+
+pro[exp] (LuaLiveEngine[mut, bor])handle_rpc_client_vm(
+    fd: int,
+    rt[mut, bor]: config::LuaRuntime,
+    snap: tx::HostSnapshot,
+    now_ms: int,
+): tx::HostTx = {
+    var step: RpcClientStepOut = handle_rpc_client_step(
+        self.rpc_srv.clients, self.rpc_srv.sock_path, self.rpc_srv.allow_input,
+        self.gestures, self.ui_st, fd, rt, snap, now_ms,
+    );
+    self.rpc_srv.clients = step.clients;
+    self.gestures = step.gestures;
+    self.ui_st = step.ui_st;
+    self.push_pending_gacts(step.pending_gacts);
+    self.arm_next_timer(now_ms);
+    return step.tx_out;
+};
+
+pro[exp] process_screen_hooks_step(
+    eng_in: LuaLiveEngine,
+    rt[mut, bor]: config::LuaRuntime,
+    pevs: vec[shooks::ProtoHookEvent],
+    olines: vec[str],
+    orows: vec[int],
+    oabs: vec[int],
+    in_alt: bol,
+    def_fg: int,
+    def_bg: int,
+    cwd: str,
+    title: str,
+    cwd_ch: bol,
+    alt_ch: bol,
+    mode_ch: bol,
+    rst: bol,
+    rst_hard: bol,
+    now_ms: int,
+): HookTurnStepOut = {
+    var[mut] eng: LuaLiveEngine = eng_in;
+    var[mut] replies: vec[str] = {};
+    var[mut] def_oscs: vec[str] = {};
+    var[mut] def_dcs: vec[str] = {};
+    var[mut] def_apcs: vec[str] = {};
+    var[mut] def_csis: vec[str] = {};
+    if (not rt.active) {
+        var[mut] fi: int = 0;
+        loop (fi < .len(pevs)) {
+            var fp: shooks::ProtoHookEvent = pevs[fi];
+            if (fp.kind == shooks::HOOK_OSC) { def_oscs.push(fp.raw); } else {};
+            if (fp.kind == shooks::HOOK_DCS) { def_dcs.push(fp.raw); } else {};
+            if (fp.kind == shooks::HOOK_APC) { def_apcs.push(fp.raw); } else {};
+            if (fp.kind == shooks::HOOK_CSI) { def_csis.push(fp.raw); } else {};
+            fi = fi + 1;
+        };
+        return {
+            eng = eng,
+            hout = {
+                tx_out = tx::new_host_tx(), pty_replies = replies,
+                deferred_oscs = def_oscs, deferred_dcs = def_dcs,
+                deferred_apcs = def_apcs, deferred_csis = def_csis,
+            },
+        };
+    } else {};
+    var fg_name: str = eng.last_proc.fg_name;
+    var[mut] pi: int = 0;
+    loop (pi < .len(pevs)) {
+        var pev: shooks::ProtoHookEvent = pevs[pi];
+        var pcbs: vec[int] = eng.hreg.matching_callbacks(pev, fg_name, now_ms);
+        var out: shooks::ProtoHookOutcome = lapi::dispatch_proto_hook([mut, bor]rt.vm, pcbs, pev, fg_name);
+        if (.len(out.reply) > 0) { replies.push(out.reply); } else {};
+        if (out.decision != shooks::OUTCOME_SWALLOW) {
+            if (pev.kind == shooks::HOOK_OSC) {
+                if (out.decision == shooks::OUTCOME_REWRITE and .len(out.new_body) > 0) {
+                    def_oscs.push(std::fmt::int_to_str(pev.code) + ";" + out.new_body);
+                } else {
+                    def_oscs.push(pev.raw);
+                };
+            } else {};
+            if (pev.kind == shooks::HOOK_DCS) {
+                if (out.decision == shooks::OUTCOME_REWRITE and .len(out.new_body) > 0) {
+                    def_dcs.push(out.new_body);
+                } else {
+                    def_dcs.push(pev.raw);
+                };
+            } else {};
+            if (pev.kind == shooks::HOOK_APC) {
+                if (out.decision == shooks::OUTCOME_REWRITE and .len(out.new_body) > 0) {
+                    def_apcs.push(out.new_body);
+                } else {
+                    def_apcs.push(pev.raw);
+                };
+            } else {};
+            if (pev.kind == shooks::HOOK_CSI) {
+                if (out.decision == shooks::OUTCOME_REWRITE and .len(out.new_body) > 0) {
+                    def_csis.push(out.new_body);
+                } else {
+                    def_csis.push(pev.raw);
+                };
+            } else {};
+        } else {};
+        pi = pi + 1;
+    };
+    var[mut] oi: int = 0;
+    loop (oi < .len(olines)) {
+        var oev: shooks::ProtoHookEvent = {
+            kind = shooks::HOOK_OUTPUT, code = -1, prefix = "", final_byte = -1,
+            raw = olines[oi], body = olines[oi], terminator = "",
+            col = 0, row = orows[oi], abs_row = oabs[oi], in_alt_screen = in_alt,
+            cell_cp = 32, cell_fg = def_fg, cell_bg = def_bg, cell_flags = 0,
+            line_text = olines[oi], cwd = cwd, title = title,
+        };
+        var ocbs: vec[int] = eng.hreg.matching_callbacks(oev, fg_name, now_ms);
+        var oout: shooks::ProtoHookOutcome = lapi::dispatch_proto_hook([mut, bor]rt.vm, ocbs, oev, fg_name);
+        if (.len(oout.reply) > 0) { replies.push(oout.reply); } else {};
+        oi = oi + 1;
+    };
+    if (cwd_ch) {
+        var ev_t: int = lheap::table_new([mut, bor]rt.vm, 0, 4);
+        var sid: int = lheap::intern_str([mut, bor]rt.vm, cwd);
+        lheap::set_field_str([mut, bor]rt.vm, ev_t, "cwd", lval::Value::Str(sid));
+        var _o: shooks::ProtoHookOutcome = lapi::invoke_extra_hooks([mut, bor]rt.vm, "cwd", ev_t, false);
+    } else {};
+    if (alt_ch) {
+        var ev_t: int = lheap::table_new([mut, bor]rt.vm, 0, 4);
+        lheap::set_field_str([mut, bor]rt.vm, ev_t, "alt_screen", lval::Value::Bool(in_alt));
+        var _o: shooks::ProtoHookOutcome = lapi::invoke_extra_hooks([mut, bor]rt.vm, "alt_screen", ev_t, false);
+    } else {};
+    if (mode_ch) {
+        var ev_t: int = lheap::table_new([mut, bor]rt.vm, 0, 4);
+        lheap::set_field_str([mut, bor]rt.vm, ev_t, "alt_screen", lval::Value::Bool(in_alt));
+        var _o: shooks::ProtoHookOutcome = lapi::invoke_extra_hooks([mut, bor]rt.vm, "mode_change", ev_t, false);
+    } else {};
+    if (rst) {
+        var ev_t: int = lheap::table_new([mut, bor]rt.vm, 0, 4);
+        lheap::set_field_str([mut, bor]rt.vm, ev_t, "hard", lval::Value::Bool(rst_hard));
+        var _o: shooks::ProtoHookOutcome = lapi::invoke_extra_hooks([mut, bor]rt.vm, "reset", ev_t, false);
+    } else {};
+    lapi::register_rule_cbs([mut, bor]rt.vm);
+    eng.sync_vm_only([bor]rt, now_ms);
+    lapi::clear_vm_timer_specs([mut, bor]rt.vm);
+    var txo: tx::HostTx = lapi::drain_tx_from_vm([mut, bor]rt.vm);
+    return {
+        eng = eng,
+        hout = {
+            tx_out = txo, pty_replies = replies,
+            deferred_oscs = def_oscs, deferred_dcs = def_dcs,
+            deferred_apcs = def_apcs, deferred_csis = def_csis,
+        },
+    };
 };
 
 pro[exp] (LuaLiveEngine[mut, bor])process_screen_hooks_vm(
@@ -385,7 +788,8 @@ pro[exp] (LuaLiveEngine[mut, bor])process_screen_hooks_vm(
     var[mut] pi: int = 0;
     loop (pi < .len(pevs)) {
         var pev: shooks::ProtoHookEvent = pevs[pi];
-        var out: shooks::ProtoHookOutcome = lapi::dispatch_proto_hook([mut, bor]rt.vm, [mut, bor]self.hreg, pev, fg_name, now_ms);
+        var pcbs: vec[int] = self.hreg.matching_callbacks(pev, fg_name, now_ms);
+        var out: shooks::ProtoHookOutcome = lapi::dispatch_proto_hook([mut, bor]rt.vm, pcbs, pev, fg_name);
         if (.len(out.reply) > 0) { replies.push(out.reply); } else {};
         if (out.decision != shooks::OUTCOME_SWALLOW) {
             if (pev.kind == shooks::HOOK_OSC) {
@@ -441,7 +845,8 @@ pro[exp] (LuaLiveEngine[mut, bor])process_screen_hooks_vm(
             cwd = cwd,
             title = title,
         };
-        var oout: shooks::ProtoHookOutcome = lapi::dispatch_proto_hook([mut, bor]rt.vm, [mut, bor]self.hreg, oev, fg_name, now_ms);
+        var ocbs: vec[int] = self.hreg.matching_callbacks(oev, fg_name, now_ms);
+        var oout: shooks::ProtoHookOutcome = lapi::dispatch_proto_hook([mut, bor]rt.vm, ocbs, oev, fg_name);
         if (.len(oout.reply) > 0) { replies.push(oout.reply); } else {};
         oi = oi + 1;
     };
@@ -466,13 +871,127 @@ pro[exp] (LuaLiveEngine[mut, bor])process_screen_hooks_vm(
         lheap::set_field_str([mut, bor]rt.vm, ev_t, "hard", lval::Value::Bool(rst_hard));
         var _o: shooks::ProtoHookOutcome = lapi::invoke_extra_hooks([mut, bor]rt.vm, "reset", ev_t, false);
     } else {};
-    self.sync_vm_only(rt, now_ms);
+    self.sync_vm_only([bor]rt, now_ms);
+    lapi::clear_vm_timer_specs([mut, bor]rt.vm);
     var txo: tx::HostTx = lapi::drain_tx_from_vm([mut, bor]rt.vm);
     return {
         tx_out = txo, pty_replies = replies,
         deferred_oscs = def_oscs, deferred_dcs = def_dcs,
         deferred_apcs = def_apcs, deferred_csis = def_csis,
     };
+};
+
+pro[exp] tick_rules_step(
+    eng_in: LuaLiveEngine,
+    rt[mut, bor]: config::LuaRuntime,
+    pty_master: int,
+    shell_pid: int,
+    cwd: str,
+    title: str,
+    in_alt: bol,
+    at_prompt: bol,
+    focused: bol,
+    cols: int,
+    rows: int,
+    force: bol,
+    now_ms: int,
+): RuleTickStepOut = {
+    var[mut] eng: LuaLiveEngine = eng_in;
+    var empty_out: RuleTickOut = {
+        changed = false,
+        revert_base = false,
+        has_layout = false,
+        folded_layout = eng.layout_adj,
+        kv_keys = {},
+        kv_vals = {},
+        key_specs = {},
+        tx_out = tx::new_host_tx(),
+    };
+    if (not rt.active) { return { eng = eng, rtick = empty_out }; } else {};
+    var need_proc: bol = (.len(eng.reng.rules) > 0) or lapi::has_extra_hooks([bor]rt.vm, "process") or (eng.last_proc_ms == 0);
+    if (not force and not need_proc) { return { eng = eng, rtick = empty_out }; } else {};
+    if (not force and eng.last_proc_ms > 0 and (now_ms - eng.last_proc_ms) < 250) { return { eng = eng, rtick = empty_out }; } else {};
+    eng.last_proc_ms = now_ms;
+
+    var cur_p: proc::ProcSnapshot = proc::snapshot(pty_master, shell_pid, cwd);
+    var proc_changed: bol = (cur_p.fg_pid != eng.last_proc.fg_pid)
+    or (cur_p.fg_name != eng.last_proc.fg_name)
+    or (cur_p.in_mux != eng.last_proc.in_mux)
+    or (cur_p.in_ssh != eng.last_proc.in_ssh);
+    eng.last_proc = cur_p;
+    lapi::sync_proc_to_vm([mut, bor]rt.vm, cur_p);
+
+    if (proc_changed) {
+        var ev_t: int = lheap::table_new([mut, bor]rt.vm, 0, 8);
+        var s_fg: int = lheap::intern_str([mut, bor]rt.vm, cur_p.fg_name);
+        var s_sh: int = lheap::intern_str([mut, bor]rt.vm, cur_p.shell_name);
+        var s_mx: int = lheap::intern_str([mut, bor]rt.vm, cur_p.mux_name);
+        lheap::set_field_str([mut, bor]rt.vm, ev_t, "fg_pid", lval::Value::Int(cur_p.fg_pid));
+        lheap::set_field_str([mut, bor]rt.vm, ev_t, "fg_name", lval::Value::Str(s_fg));
+        lheap::set_field_str([mut, bor]rt.vm, ev_t, "shell", lval::Value::Str(s_sh));
+        lheap::set_field_str([mut, bor]rt.vm, ev_t, "in_mux", lval::Value::Bool(cur_p.in_mux));
+        lheap::set_field_str([mut, bor]rt.vm, ev_t, "mux_name", lval::Value::Str(s_mx));
+        lheap::set_field_str([mut, bor]rt.vm, ev_t, "in_ssh", lval::Value::Bool(cur_p.in_ssh));
+        var _o: shooks::ProtoHookOutcome = lapi::invoke_extra_hooks([mut, bor]rt.vm, "process", ev_t, false);
+    } else {};
+
+    var[mut] out: RuleTickOut = empty_out;
+    if (.len(eng.reng.rules) > 0) {
+        var[mut] cmd_joined: str = "";
+        var[mut] ci: int = 0;
+        loop (ci < .len(cur_p.fg_cmdline)) {
+            if (ci > 0) { cmd_joined = cmd_joined + " "; } else {};
+            cmd_joined = cmd_joined + cur_p.fg_cmdline[ci];
+            ci = ci + 1;
+        };
+        var rctx: tx::RuleContext = {
+            shell_name = cur_p.shell_name,
+            fg_name = cur_p.fg_name,
+            fg_cmdline = cmd_joined,
+            cwd = cwd,
+            title = title,
+            in_mux = cur_p.in_mux,
+            mux_name = cur_p.mux_name,
+            in_ssh = cur_p.in_ssh,
+            in_alt_screen = in_alt,
+            at_prompt = at_prompt,
+            focused = focused,
+            color_scheme = 0,
+            cols = cols,
+            rows = rows,
+        };
+        var rpreds: vec[int] = lapi::eval_rule_preds([mut, bor]rt.vm, eng.reng.rules, rctx);
+        var res: lrules::RuleEvalResult = eng.reng.evaluate_with_preds(rctx, [bor]rpreds);
+        if (res.changed) {
+            out.changed = true;
+            out.revert_base = true;
+            out.has_layout = res.has_layout;
+            out.folded_layout = res.effective_layout;
+            out.kv_keys = res.apply_keys;
+            out.kv_vals = res.apply_vals;
+            out.key_specs = res.apply_key_specs;
+            eng.layout_adj = lapi::extract_layout_from_vm([bor]rt.vm);
+            if (res.has_layout) {
+                eng.layout_adj = res.effective_layout;
+            } else {};
+            var empty_a: vec[lval::Value] = {};
+            var[mut] li: int = 0;
+            loop (li < .len(res.leave_cbs)) {
+                var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, res.leave_cbs[li], empty_a);
+                li = li + 1;
+            };
+            var[mut] ei: int = 0;
+            loop (ei < .len(res.enter_cbs)) {
+                var _r2: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, res.enter_cbs[ei], empty_a);
+                ei = ei + 1;
+            };
+        } else {};
+    } else {};
+    lapi::register_rule_cbs([mut, bor]rt.vm);
+    eng.sync_vm_only([bor]rt, now_ms);
+    lapi::clear_vm_timer_specs([mut, bor]rt.vm);
+    out.tx_out = lapi::drain_tx_from_vm([mut, bor]rt.vm);
+    return { eng = eng, rtick = out };
 };
 
 pro[exp] (LuaLiveEngine[mut, bor])tick_rules_vm(
@@ -552,7 +1071,8 @@ pro[exp] (LuaLiveEngine[mut, bor])tick_rules_vm(
             cols = cols,
             rows = rows,
         };
-        var res: lrules::RuleEvalResult = lapi::eval_rule_engine([mut, bor]rt.vm, [mut, bor]self.reng, rctx);
+        var rpreds: vec[int] = lapi::eval_rule_preds([mut, bor]rt.vm, self.reng.rules, rctx);
+        var res: lrules::RuleEvalResult = self.reng.evaluate_with_preds(rctx, [bor]rpreds);
         if (res.changed) {
             out.changed = true;
             out.revert_base = true;
@@ -568,17 +1088,18 @@ pro[exp] (LuaLiveEngine[mut, bor])tick_rules_vm(
             var empty_a: vec[lval::Value] = {};
             var[mut] li: int = 0;
             loop (li < .len(res.leave_cbs)) {
-                var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, res.leave_cbs[li], [bor]empty_a);
+                var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, res.leave_cbs[li], empty_a);
                 li = li + 1;
             };
             var[mut] ei: int = 0;
             loop (ei < .len(res.enter_cbs)) {
-                var _r2: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, res.enter_cbs[ei], [bor]empty_a);
+                var _r2: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, res.enter_cbs[ei], empty_a);
                 ei = ei + 1;
             };
         } else {};
     } else {};
-    self.sync_vm_only(rt, now_ms);
+    self.sync_vm_only([bor]rt, now_ms);
+    lapi::clear_vm_timer_specs([mut, bor]rt.vm);
     out.tx_out = lapi::drain_tx_from_vm([mut, bor]rt.vm);
     return out;
 };
@@ -650,16 +1171,18 @@ pro[exp] (LuaLiveEngine[mut, bor])handle_modal_key_vm(
             var cb: int = m.callback_id;
             self.ui_st.close_modal();
             var args: vec[lval::Value] = { lval::Value::Bool(true) };
-            var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, cb, [bor]args);
-            self.sync_vm_only(rt, now_ms);
+            var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, cb, args);
+            self.sync_vm_only([bor]rt, now_ms);
+            lapi::clear_vm_timer_specs([mut, bor]rt.vm);
             return lapi::drain_tx_from_vm([mut, bor]rt.vm);
         } else {};
         if (evdev == input::KEY_ESC or utf32 == 110 or utf32 == 78) {
             var cb: int = m.callback_id;
             self.ui_st.close_modal();
             var args: vec[lval::Value] = { lval::Value::Bool(false) };
-            var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, cb, [bor]args);
-            self.sync_vm_only(rt, now_ms);
+            var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, cb, args);
+            self.sync_vm_only([bor]rt, now_ms);
+            lapi::clear_vm_timer_specs([mut, bor]rt.vm);
             return lapi::drain_tx_from_vm([mut, bor]rt.vm);
         } else {};
         return tx::new_host_tx();
@@ -669,8 +1192,9 @@ pro[exp] (LuaLiveEngine[mut, bor])handle_modal_key_vm(
         var cb: int = m.callback_id;
         self.ui_st.close_modal();
         var args: vec[lval::Value] = { lval::Value::Nil };
-        var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, cb, [bor]args);
-        self.sync_vm_only(rt, now_ms);
+        var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, cb, args);
+        self.sync_vm_only([bor]rt, now_ms);
+        lapi::clear_vm_timer_specs([mut, bor]rt.vm);
         return lapi::drain_tx_from_vm([mut, bor]rt.vm);
     } else {};
 
@@ -681,8 +1205,9 @@ pro[exp] (LuaLiveEngine[mut, bor])handle_modal_key_vm(
             self.ui_st.close_modal();
             var sid: int = lheap::intern_str([mut, bor]rt.vm, txt);
             var args: vec[lval::Value] = { lval::Value::Str(sid) };
-            var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, cb, [bor]args);
-            self.sync_vm_only(rt, now_ms);
+            var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, cb, args);
+            self.sync_vm_only([bor]rt, now_ms);
+            lapi::clear_vm_timer_specs([mut, bor]rt.vm);
             return lapi::drain_tx_from_vm([mut, bor]rt.vm);
         } else {
             var[mut] chosen: lval::Value = lval::Value::Nil;
@@ -699,8 +1224,9 @@ pro[exp] (LuaLiveEngine[mut, bor])handle_modal_key_vm(
             } else {};
             self.ui_st.close_modal();
             var args: vec[lval::Value] = { chosen };
-            var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, cb, [bor]args);
-            self.sync_vm_only(rt, now_ms);
+            var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, cb, args);
+            self.sync_vm_only([bor]rt, now_ms);
+            lapi::clear_vm_timer_specs([mut, bor]rt.vm);
             return lapi::drain_tx_from_vm([mut, bor]rt.vm);
         };
     } else {};
@@ -729,51 +1255,56 @@ pro[exp] (LuaLiveEngine[mut, bor])handle_modal_key_vm(
     return tx::new_host_tx();
 };
 
-// Handle modal key and leave any emitted Lua ops in _TERM_TX_QUEUE for the host pump.
-pro[exp] (LuaLiveEngine[mut, bor])handle_modal_key_queue(
+typ[exp] ModalKeyQueueOut: rec = {
+    handled: bol,
+    ui_st: lui::LuaUiState,
+};
+
+pro[exp] handle_modal_key_queue_step(
+    ui_st_in: lui::LuaUiState,
     rt[mut, bor]: config::LuaRuntime,
     evdev: int,
     utf32: int,
-    now_ms: int,
-): bol = {
-    var m: lui::LuaModal = self.ui_st.modal;
-    if (m.kind == lui::MODAL_NONE) { return false; } else {};
+): ModalKeyQueueOut = {
+    var[mut] ui_st: lui::LuaUiState = ui_st_in;
+    var m: lui::LuaModal = ui_st.modal;
+    if (m.kind == lui::MODAL_NONE) { return { handled = false, ui_st = ui_st }; } else {};
 
     if (m.kind == lui::MODAL_CONFIRM) {
         if (evdev == input::KEY_ENTER or utf32 == 121 or utf32 == 89) {
             var cb: int = m.callback_id;
-            self.ui_st.close_modal();
+            ui_st.close_modal();
             var args: vec[lval::Value] = { lval::Value::Bool(true) };
-            var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, cb, [bor]args);
-            return true;
+            var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, cb, args);
+            return { handled = true, ui_st = ui_st };
         } else {};
         if (evdev == input::KEY_ESC or utf32 == 110 or utf32 == 78) {
             var cb: int = m.callback_id;
-            self.ui_st.close_modal();
+            ui_st.close_modal();
             var args: vec[lval::Value] = { lval::Value::Bool(false) };
-            var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, cb, [bor]args);
-            return true;
+            var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, cb, args);
+            return { handled = true, ui_st = ui_st };
         } else {};
-        return true;
+        return { handled = true, ui_st = ui_st };
     } else {};
 
     if (evdev == input::KEY_ESC) {
         var cb: int = m.callback_id;
-        self.ui_st.close_modal();
+        ui_st.close_modal();
         var args: vec[lval::Value] = { lval::Value::Nil };
-        var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, cb, [bor]args);
-        return true;
+        var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, cb, args);
+        return { handled = true, ui_st = ui_st };
     } else {};
 
     if (evdev == input::KEY_ENTER) {
         var cb: int = m.callback_id;
         if (m.kind == lui::MODAL_INPUT) {
             var txt: str = m.input_text;
-            self.ui_st.close_modal();
+            ui_st.close_modal();
             var sid: int = lheap::intern_str([mut, bor]rt.vm, txt);
             var args: vec[lval::Value] = { lval::Value::Str(sid) };
-            var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, cb, [bor]args);
-            return true;
+            var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, cb, args);
+            return { handled = true, ui_st = ui_st };
         } else {
             var[mut] chosen: lval::Value = lval::Value::Nil;
             if (m.selected >= 0 and m.selected < .len(m.filtered)) {
@@ -787,33 +1318,45 @@ pro[exp] (LuaLiveEngine[mut, bor])handle_modal_key_queue(
                 lheap::set_field_str([mut, bor]rt.vm, it_t, "value", lval::Value::Str(sv));
                 chosen = lval::Value::Table(it_t);
             } else {};
-            self.ui_st.close_modal();
+            ui_st.close_modal();
             var args: vec[lval::Value] = { chosen };
-            var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, cb, [bor]args);
-            return true;
+            var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, cb, args);
+            return { handled = true, ui_st = ui_st };
         };
     } else {};
 
     if (m.kind == lui::MODAL_CHOOSE) {
         if (evdev == input::KEY_DOWN and .len(m.filtered) > 0) {
-            self.ui_st.modal.selected = (m.selected + 1) % .len(m.filtered);
-            return true;
+            ui_st.modal.selected = (m.selected + 1) % .len(m.filtered);
+            return { handled = true, ui_st = ui_st };
         } else {};
         if (evdev == input::KEY_UP and .len(m.filtered) > 0) {
-            self.ui_st.modal.selected = (m.selected + .len(m.filtered) - 1) % .len(m.filtered);
-            return true;
+            ui_st.modal.selected = (m.selected + .len(m.filtered) - 1) % .len(m.filtered);
+            return { handled = true, ui_st = ui_st };
         } else {};
     } else {};
 
     if (evdev == input::KEY_BACKSPACE and .len(m.input_text) > 0) {
-        self.ui_st.modal.input_text = std::strn::sub(m.input_text, 0, .len(m.input_text) - 1);
-        if (m.kind == lui::MODAL_CHOOSE) { self.ui_st.refilter_choose(); } else {};
-        return true;
+        ui_st.modal.input_text = std::strn::sub(m.input_text, 0, .len(m.input_text) - 1);
+        if (m.kind == lui::MODAL_CHOOSE) { ui_st.refilter_choose(); } else {};
+        return { handled = true, ui_st = ui_st };
     } else {};
 
     if (utf32 >= 32 and utf32 < 127) {
-        self.ui_st.modal.input_text = m.input_text + .byte_to_str(utf32);
-        if (m.kind == lui::MODAL_CHOOSE) { self.ui_st.refilter_choose(); } else {};
+        ui_st.modal.input_text = m.input_text + .byte_to_str(utf32);
+        if (m.kind == lui::MODAL_CHOOSE) { ui_st.refilter_choose(); } else {};
     } else {};
-    return true;
+    return { handled = true, ui_st = ui_st };
+};
+
+// Handle modal key and leave any emitted Lua ops in _TERM_TX_QUEUE for the host pump.
+pro[exp] (LuaLiveEngine[mut, bor])handle_modal_key_queue(
+    rt[mut, bor]: config::LuaRuntime,
+    evdev: int,
+    utf32: int,
+    now_ms: int,
+): bol = {
+    var mres: ModalKeyQueueOut = handle_modal_key_queue_step(self.ui_st, rt, evdev, utf32);
+    self.ui_st = mres.ui_st;
+    return mres.handled;
 };

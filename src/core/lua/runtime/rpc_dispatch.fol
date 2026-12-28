@@ -1332,6 +1332,118 @@ pro[exp] (LuaLiveEngine[mut, bor])handle_rpc_fd_direct(
     return out;
 };
 
+// Phase B (owned-engine step): finish deferred Lua-VM RPC verbs without borrowing LuaLiveEngine into LuaRuntime.
+pro[exp] drain_rpc_vm_reqs_step(
+    eng_in: LuaLiveEngine,
+    rt[mut, bor]: config::LuaRuntime,
+    snap: tx::HostSnapshot,
+    now_ms: int,
+): LiveTxStepOut = {
+    var[mut] eng: LuaLiveEngine = eng_in;
+    var[mut] out: tx::HostTx = tx::new_host_tx();
+    if (.len(eng.pending_vm_rpcs) == 0) { return { eng = eng, tx_out = out }; } else {};
+    var reqs: vec[PendingVmRpc] = eng.pending_vm_rpcs;
+    eng.pending_vm_rpcs = {};
+    var[mut] ri: int = 0;
+    loop (ri < .len(reqs)) {
+        var pr: PendingVmRpc = reqs[ri];
+        var req: lrpc::RpcRequest = pr.req;
+        var[mut] reply: str = lrpc::wire_ok_single("null");
+
+        if (req.call == "state") {
+            if (rt.active) {
+                var[mut] sk: str = "";
+                if (.len(req.args_json) >= 1) {
+                    sk = lrpc::unquote_json_scalar(req.args_json[0]);
+                } else {};
+                var has_v: bol = .len(req.args_json) >= 2;
+                var[mut] vj: str = "null";
+                if (has_v) { vj = req.args_json[1]; } else {};
+                var res_j: str = lapi::rpc_handle_state([mut, bor]rt.vm, sk, has_v, vj);
+                reply = lrpc::wire_ok_single(res_j);
+                var dtx: tx::HostTx = lapi::drain_tx_from_vm([mut, bor]rt.vm);
+                var[mut] di: int = 0;
+                loop (di < .len(dtx.ops)) { out.push(dtx.ops[di], dtx.dirty); di = di + 1; };
+            } else {
+                reply = lrpc::wire_err("lua runtime is not active");
+            };
+        } else if (req.call == "send_key" and eng.rpc_srv.allow_input) {
+            var kspec: str = rpc_arg_str([bor]req, 0, "key", "");
+            var ph_s: str = rpc_arg_str([bor]req, 1, "phase", "tap");
+            var gctx_sk: gest::GestureContext = {
+                alt_screen = snap.in_alt_screen,
+                in_mux = snap.proc.in_mux,
+                has_selection = snap.selection_active,
+                fg_proc = snap.proc.fg_name,
+                shell = snap.proc.shell_name,
+                cwd = snap.cwd,
+                screen_id = 0,
+            };
+            var st_sk: input::KeyStroke = input::parse_key_stroke(kspec);
+            var ev_sk: int = gest::stroke_evdev_of(st_sk);
+            var[mut] cp_sk: int = 0;
+            if (st_sk.match_kind == input::KEY_MATCH_CP) { cp_sk = st_sk.key_code; } else {};
+            if (ev_sk > 0) {
+                var[mut] gest_fired: bol = false;
+                if (ph_s == "press" or ph_s == "tap" or ph_s == "gesture") {
+                    if (rt.active and eng.gestures.has_lua_preds) {
+                        eng.gestures.pred_allowed = lapi::eval_gesture_lua_preds([mut, bor]rt.vm, eng.gestures, ev_sk, gctx_sk);
+                    } else {};
+                    var pr_sk: gest::GestureStepOut = eng.gestures.on_key_press(ev_sk, cp_sk, cp_sk, st_sk.mods, gctx_sk, now_ms);
+                    if (.len(pr_sk.actions) > 0) {
+                        gest_fired = true;
+                        var rem_pr: vec[gest::GestureAction] = dispatch_gacts_to_vm(rt, eng.gestures, pr_sk.actions, now_ms);
+                        eng.push_pending_gacts(rem_pr);
+                    } else {};
+                } else {};
+                if (ph_s == "release" or ph_s == "tap" or ph_s == "gesture") {
+                    var rl_sk: gest::GestureStepOut = eng.gestures.on_key_release(ev_sk, cp_sk, cp_sk, st_sk.mods, gctx_sk, now_ms);
+                    if (.len(rl_sk.actions) > 0) {
+                        gest_fired = true;
+                        var rem_rl: vec[gest::GestureAction] = dispatch_gacts_to_vm(rt, eng.gestures, rl_sk.actions, now_ms);
+                        eng.push_pending_gacts(rem_rl);
+                    } else {};
+                } else {};
+                if ((not gest_fired) and rt.active and (ph_s == "press" or ph_s == "tap")) {
+                    var ev_t: int = lheap::table_new([mut, bor]rt.vm, 0, 4);
+                    var _ok_kc: bol = lapi::invoke_key_closure([mut, bor]rt.vm, kspec, ev_t);
+                } else {};
+                eng.arm_next_timer(now_ms);
+            } else {};
+            if (rt.active) {
+                var dtx_sk: tx::HostTx = lapi::drain_tx_from_vm([mut, bor]rt.vm);
+                var[mut] ski: int = 0;
+                loop (ski < .len(dtx_sk.ops)) { out.push(dtx_sk.ops[ski], dtx_sk.dirty); ski = ski + 1; };
+            } else {};
+            reply = lrpc::wire_ok_single("true");
+        } else {};
+
+        if (not pr.no_response) {
+            var[mut] cls: vec[lrpc::LiveRpcClient] = eng.rpc_srv.clients;
+            var[mut] kept: vec[lrpc::LiveRpcClient] = {};
+            var[mut] ci: int = 0;
+            loop (ci < .len(cls)) {
+                var[mut] cl: lrpc::LiveRpcClient = cls[ci];
+                if (cl.fd == pr.fd) {
+                    var before_l: int = .len(cl.out_buf);
+                    if (lrpc::queue_client_reply([mut, bor]cl, reply) and lrpc::flush_client_out([mut, bor]cl)) {
+                        eng.rpc_srv.bytes_out = eng.rpc_srv.bytes_out + (.len(cl.out_buf) - before_l);
+                        kept.push(cl);
+                    } else {
+                        var _cc: int = std::unix::close(cl.fd);
+                    };
+                } else {
+                    kept.push(cl);
+                };
+                ci = ci + 1;
+            };
+            eng.rpc_srv.clients = kept;
+        } else {};
+        ri = ri + 1;
+    };
+    return { eng = eng, tx_out = out };
+};
+
 // Phase B: finish any deferred Lua-VM RPC verbs (`state`, gesture-phase `send_key`) without borrowing Screen.
 pro[exp] (LuaLiveEngine[mut, bor])drain_rpc_vm_reqs(
     rt[mut, bor]: config::LuaRuntime,
@@ -1385,19 +1497,21 @@ pro[exp] (LuaLiveEngine[mut, bor])drain_rpc_vm_reqs(
                 var[mut] gest_fired: bol = false;
                 if (ph_s == "press" or ph_s == "tap" or ph_s == "gesture") {
                     if (rt.active and self.gestures.has_lua_preds) {
-                        lapi::eval_gesture_lua_preds([mut, bor]rt.vm, [mut, bor]self.gestures, ev_sk, gctx_sk);
+                        self.gestures.pred_allowed = lapi::eval_gesture_lua_preds([mut, bor]rt.vm, self.gestures, ev_sk, gctx_sk);
                     } else {};
                     var pr_sk: gest::GestureStepOut = self.gestures.on_key_press(ev_sk, cp_sk, cp_sk, st_sk.mods, gctx_sk, now_ms);
                     if (.len(pr_sk.actions) > 0) {
                         gest_fired = true;
-                        self.dispatch_gacts_vm(rt, [bor]pr_sk.actions, now_ms);
+                        var rem_pr: vec[gest::GestureAction] = dispatch_gacts_to_vm(rt, self.gestures, pr_sk.actions, now_ms);
+                        self.push_pending_gacts(rem_pr);
                     } else {};
                 } else {};
                 if (ph_s == "release" or ph_s == "tap" or ph_s == "gesture") {
                     var rl_sk: gest::GestureStepOut = self.gestures.on_key_release(ev_sk, cp_sk, cp_sk, st_sk.mods, gctx_sk, now_ms);
                     if (.len(rl_sk.actions) > 0) {
                         gest_fired = true;
-                        self.dispatch_gacts_vm(rt, [bor]rl_sk.actions, now_ms);
+                        var rem_rl: vec[gest::GestureAction] = dispatch_gacts_to_vm(rt, self.gestures, rl_sk.actions, now_ms);
+                        self.push_pending_gacts(rem_rl);
                     } else {};
                 } else {};
                 if ((not gest_fired) and rt.active and (ph_s == "press" or ph_s == "tap")) {

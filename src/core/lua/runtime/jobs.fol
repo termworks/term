@@ -91,12 +91,12 @@ pro[exp] (LuaLiveEngine[mut, bor])launch_effect_spawns(eff[bor]: BridgeEffects):
     return;
 };
 
-// Poll running async spawn jobs & due watch.command entries, delivering stdout/stderr/exit callbacks to Lua.
-pro[exp] (LuaLiveEngine[mut, bor])poll_async_jobs_vm(
-    rt[mut, bor]: config::LuaRuntime,
-    now_ms: int,
-): tx::HostTx = {
-    // 1. Schedule any due watch.command jobs.
+typ[exp] AsyncPollOut: rec = {
+    kept: vec[AsyncJob],
+    wreg: lwatch::WatchRegistry,
+};
+
+pro[exp] (LuaLiveEngine[mut, bor])spawn_due_watch_cmds(now_ms: int): non = {
     var due_cmds: vec[lwatch::WatchSpec] = self.wreg.collect_due_commands(now_ms);
     var[mut] di: int = 0;
     loop (di < .len(due_cmds)) {
@@ -110,11 +110,17 @@ pro[exp] (LuaLiveEngine[mut, bor])poll_async_jobs_vm(
         } else {};
         di = di + 1;
     };
+    return;
+};
 
-    if (.len(self.async_jobs) == 0) { return tx::new_host_tx(); } else {};
-
+pro[exp] poll_async_jobs_step(
+    jobs_in: vec[AsyncJob],
+    wreg_in: lwatch::WatchRegistry,
+    rt[mut, bor]: config::LuaRuntime,
+): AsyncPollOut = {
+    var[mut] wreg: lwatch::WatchRegistry = wreg_in;
     var[mut] kept: vec[AsyncJob] = {};
-    var[mut] jobs: vec[AsyncJob] = self.async_jobs;
+    var[mut] jobs: vec[AsyncJob] = jobs_in;
     var[mut] i: int = 0;
     loop (i < .len(jobs)) {
         var[mut] job: AsyncJob = jobs[i];
@@ -127,7 +133,7 @@ pro[exp] (LuaLiveEngine[mut, bor])poll_async_jobs_vm(
                 job.out_pos = .len(cur_o);
                 var sid: int = lheap::intern_str([mut, bor]rt.vm, chunk);
                 var args: vec[lval::Value] = { lval::Value::Str(sid) };
-                var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, job.on_stdout_cb, [bor]args);
+                var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, job.on_stdout_cb, args);
             } else {};
         } else {};
         if (rt.active and job.on_stderr_cb > 0 and .file_exists(job.err_path)) {
@@ -137,7 +143,7 @@ pro[exp] (LuaLiveEngine[mut, bor])poll_async_jobs_vm(
                 job.err_pos = .len(cur_e);
                 var sid: int = lheap::intern_str([mut, bor]rt.vm, chunk);
                 var args: vec[lval::Value] = { lval::Value::Str(sid) };
-                var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, job.on_stderr_cb, [bor]args);
+                var _r: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, job.on_stderr_cb, args);
             } else {};
         } else {};
 
@@ -160,22 +166,22 @@ pro[exp] (LuaLiveEngine[mut, bor])poll_async_jobs_vm(
                     var rem_o: str = std::strn::sub(full_out, job.out_pos, .len(full_out) - job.out_pos);
                     var sid: int = lheap::intern_str([mut, bor]rt.vm, rem_o);
                     var oargs: vec[lval::Value] = { lval::Value::Str(sid) };
-                    var _r0: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, job.on_stdout_cb, [bor]oargs);
+                    var _r0: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, job.on_stdout_cb, oargs);
                 } else {};
                 if (job.on_stderr_cb > 0 and .len(full_err) > job.err_pos) {
                     var rem_e: str = std::strn::sub(full_err, job.err_pos, .len(full_err) - job.err_pos);
                     var sid: int = lheap::intern_str([mut, bor]rt.vm, rem_e);
                     var eargs: vec[lval::Value] = { lval::Value::Str(sid) };
-                    var _r1: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, job.on_stderr_cb, [bor]eargs);
+                    var _r1: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, job.on_stderr_cb, eargs);
                 } else {};
                 if (job.on_exit_cb > 0) {
                     var s_out: int = lheap::intern_str([mut, bor]rt.vm, full_out);
                     var s_err: int = lheap::intern_str([mut, bor]rt.vm, full_err);
                     var args: vec[lval::Value] = { lval::Value::Int(code), lval::Value::Str(s_out), lval::Value::Str(s_err) };
-                    var _r2: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, job.on_exit_cb, [bor]args);
+                    var _r2: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, job.on_exit_cb, args);
                 } else {};
                 if (job.watch_cb > 0) {
-                    var fire_it: bol = (not job.watch_dedupe) or self.wreg.check_cmd_dedupe(job.watch_id, full_out);
+                    var fire_it: bol = (not job.watch_dedupe) or wreg.check_cmd_dedupe(job.watch_id, full_out);
                     if (fire_it) {
                         var ev_t: int = lheap::table_new([mut, bor]rt.vm, 0, 8);
                         var si: int = lheap::intern_str([mut, bor]rt.vm, job.watch_id);
@@ -190,16 +196,30 @@ pro[exp] (LuaLiveEngine[mut, bor])poll_async_jobs_vm(
                         lheap::set_field_str([mut, bor]rt.vm, ev_t, "raw", lval::Value::Str(so));
                         lheap::set_field_str([mut, bor]rt.vm, ev_t, "exists", lval::Value::Bool(true));
                         var wargs: vec[lval::Value] = { lval::Value::Table(ev_t) };
-                        var _rw: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, job.watch_cb, [bor]wargs);
+                        var _rw: vec[lval::Value] = lapi::invoke_cb([mut, bor]rt.vm, job.watch_cb, wargs);
                     } else {};
                 } else {};
             } else {};
         };
         i = i + 1;
     };
-    self.async_jobs = kept;
+    return { kept = kept, wreg = wreg };
+};
+
+// Poll running async spawn jobs & due watch.command entries, delivering stdout/stderr/exit callbacks to Lua.
+pro[exp] (LuaLiveEngine[mut, bor])poll_async_jobs_vm(
+    rt[mut, bor]: config::LuaRuntime,
+    now_ms: int,
+): tx::HostTx = {
+    self.spawn_due_watch_cmds(now_ms);
+    if (.len(self.async_jobs) == 0) { return tx::new_host_tx(); } else {};
+    var po: AsyncPollOut = poll_async_jobs_step(self.async_jobs, self.wreg, rt);
+    self.async_jobs = po.kept;
+    self.wreg = po.wreg;
     if (rt.active) {
-        self.sync_vm_only(rt, now_ms);
+        lapi::register_rule_cbs([mut, bor]rt.vm);
+        self.sync_vm_only([bor]rt, now_ms);
+        lapi::clear_vm_timer_specs([mut, bor]rt.vm);
         return lapi::drain_tx_from_vm([mut, bor]rt.vm);
     } else {};
     return tx::new_host_tx();
@@ -219,7 +239,8 @@ pro[exp] (LuaLiveEngine[mut, bor])handle_signal_vm(
         lapi::dispatch_watch_fire([mut, bor]rt.vm, fires[i]);
         i = i + 1;
     };
-    self.sync_vm_only(rt, now_ms);
+    self.sync_vm_only([bor]rt, now_ms);
+    lapi::clear_vm_timer_specs([mut, bor]rt.vm);
     return lapi::drain_tx_from_vm([mut, bor]rt.vm);
 };
 
@@ -239,6 +260,7 @@ pro[exp] (LuaLiveEngine[mut, bor])handle_dbus_signal_vm(
         lapi::dispatch_watch_fire([mut, bor]rt.vm, fires[i]);
         i = i + 1;
     };
-    self.sync_vm_only(rt, now_ms);
+    self.sync_vm_only([bor]rt, now_ms);
+    lapi::clear_vm_timer_specs([mut, bor]rt.vm);
     return lapi::drain_tx_from_vm([mut, bor]rt.vm);
 };

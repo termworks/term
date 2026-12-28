@@ -120,7 +120,7 @@ pro (WaylandCtx[mut, bor])sync_lua_state(cfg: app::Config, live[bor]: lrt::LuaLi
     var snap: ltx::HostSnapshot = self.build_lua_snapshot(cfg, live);
     var sb: lapi::ScreenSyncBundle = lapi::capture_screen_bundle_ex([bor]self.screen, true, false);
     lapi::sync_snapshot_to_vm([mut, bor]self.watchers.lua_rt.vm, snap);
-    lapi::sync_screen_bundle_to_vm([mut, bor]self.watchers.lua_rt.vm, [bor]sb);
+    lapi::sync_screen_bundle_to_vm([mut, bor]self.watchers.lua_rt.vm, sb);
     return;
 };
 
@@ -304,7 +304,8 @@ pro (WaylandCtx[mut, bor])apply_lua_effects(
     if (eff.keys_changed or eff.mouse_changed) {
         self.reload_input_tables(cfg);
         if (eff.keys_changed) {
-            live.sync_gestures_vm([mut, bor]self.watchers.lua_rt);
+            if (self.watchers.lua_rt.active) { lapi::register_gesture_dsl_cbs([mut, bor]self.watchers.lua_rt.vm); } else {};
+            live.sync_gestures_vm([bor]self.watchers.lua_rt);
         } else {};
     } else {};
     if (eff.grid_changed) {
@@ -386,7 +387,9 @@ pro (WaylandCtx[mut, bor])handle_lua_live_fd(
         var ltel: lrpc::RpcTelemetry = self.build_rpc_telemetry(cfg);
         var[mut] rpc_tx: ltx::HostTx = live.handle_rpc_fd_direct(fd, [mut, bor]self.screen, [bor]cfg, lsnap, [bor]ltel, lnow);
         if (live.has_pending_vm_rpcs()) {
-            var vm_tx: ltx::HostTx = live.drain_rpc_vm_reqs([mut, bor]self.watchers.lua_rt, lsnap, lnow);
+            var vm_step: lrt::LiveTxStepOut = lrt::drain_rpc_vm_reqs_step(live, [mut, bor]self.watchers.lua_rt, lsnap, lnow);
+            live.assign_from(vm_step.eng);
+            var vm_tx: ltx::HostTx = vm_step.tx_out;
             var[mut] vi: int = 0;
             loop (vi < .len(vm_tx.ops)) { rpc_tx.push(vm_tx.ops[vi], vm_tx.dirty); vi = vi + 1; };
         } else {};
@@ -409,7 +412,9 @@ pro (WaylandCtx[mut, bor])handle_lua_live_fd(
     } else {};
 
     self.sync_lua_snap_only(cfg, [bor]live);
-    var fd_tx: ltx::HostTx = live.handle_fd_vm(fd, [mut, bor]self.watchers.lua_rt, lsnap, lnow);
+    var fd_step: lrt::LiveTxStepOut = lrt::handle_fd_vm_step(live, fd, [mut, bor]self.watchers.lua_rt, lsnap, lnow);
+    live.assign_from(fd_step.eng);
+    var fd_tx: ltx::HostTx = fd_step.tx_out;
     if (.len(fd_tx.ops) > 0) {
         live.sync_screen_mask([mut, bor]self.screen);
         var fd_eff: lrt::BridgeEffects = live.apply_tx([bor]fd_tx, cfg, [mut, bor]self.screen, lnow);
@@ -473,7 +478,8 @@ pro (WaylandCtx[mut, bor])pump_lua_live(
     // 1. Drain any pending HostTx queued by key/mouse closures or custom actions.
     if (self.st.pending_lua_tx) {
         self.st.set_pending_lua_tx(false);
-        live.sync_vm_only([mut, bor]self.watchers.lua_rt, now_ms);
+        live.sync_vm_only([bor]self.watchers.lua_rt, now_ms);
+        lapi::clear_vm_timer_specs([mut, bor]self.watchers.lua_rt.vm);
         live.sync_screen_mask([mut, bor]self.screen);
         sync_dbus_watches(db, [bor]live);
         var ptx: ltx::HostTx = lapi::drain_tx_from_vm([mut, bor]self.watchers.lua_rt.vm);
@@ -511,10 +517,12 @@ pro (WaylandCtx[mut, bor])pump_lua_live(
         var h_dbg: int = self.screen.default_bg;
         var h_cwd: str = self.screen.cwd;
         var h_tit: str = self.screen.title;
-        var hout: lrt::HookTurnOut = live.process_screen_hooks_vm(
-            [mut, bor]self.watchers.lua_rt, [bor]pevs, [bor]olines, [bor]orows, [bor]oabs,
+        var hstep: lrt::HookTurnStepOut = lrt::process_screen_hooks_step(
+            live, [mut, bor]self.watchers.lua_rt, pevs, olines, orows, oabs,
             h_in_alt, h_dfg, h_dbg, h_cwd, h_tit, cwd_c, alt_c, mod_c, rst_c, rst_h, now_ms,
         );
+        live.assign_from(hstep.eng);
+        var hout: lrt::HookTurnOut = hstep.hout;
         live.sync_screen_mask([mut, bor]self.screen);
         sync_dbus_watches(db, [bor]live);
         var[mut] ri: int = 0;
@@ -547,10 +555,12 @@ pro (WaylandCtx[mut, bor])pump_lua_live(
     var r_foc: bol = self.client.focused;
     var r_col: int = self.screen.cols;
     var r_row: int = self.screen.rows;
-    var rtick: lrt::RuleTickOut = live.tick_rules_vm(
-        [mut, bor]self.watchers.lua_rt, master, child,
+    var rstep: lrt::RuleTickStepOut = lrt::tick_rules_step(
+        live, [mut, bor]self.watchers.lua_rt, master, child,
         r_cwd, r_tit, r_alt, r_prm, r_foc, r_col, r_row, false, now_ms,
     );
+    live.assign_from(rstep.eng);
+    var rtick: lrt::RuleTickOut = rstep.rtick;
     if (rtick.changed or .len(rtick.tx_out.ops) > 0) {
         live.sync_screen_mask([mut, bor]self.screen);
         var reff: lrt::BridgeEffects = live.apply_rule_tick([bor]rtick, cfg, [mut, bor]self.screen, now_ms);
@@ -568,8 +578,10 @@ pro (WaylandCtx[mut, bor])pump_lua_live(
             if (has_tick) {
                 lapi::fire_lifecycle_hook([mut, bor]self.watchers.lua_rt.vm, "tick", "", "", "now_ms", now_ms);
             } else {};
-            if (has_ovs and lapi::refresh_dynamic_overlays([mut, bor]self.watchers.lua_rt.vm, [mut, bor]live.ui_st)) {
-                self.client.mark_dirty();
+            if (has_ovs) {
+                var ovr: lapi::OverlayRefreshOut = lapi::refresh_dynamic_overlays([mut, bor]self.watchers.lua_rt.vm, live.ui_st);
+                live.ui_st = ovr.ui_st;
+                if (ovr.changed) { self.client.mark_dirty(); } else {};
             } else {};
             var t_tx: ltx::HostTx = lapi::drain_tx_from_vm([mut, bor]self.watchers.lua_rt.vm);
             if (.len(t_tx.ops) > 0) {
@@ -580,11 +592,22 @@ pro (WaylandCtx[mut, bor])pump_lua_live(
         } else {};
     } else {};
 
-    var job_tx: ltx::HostTx = live.poll_async_jobs_vm([mut, bor]self.watchers.lua_rt, now_ms);
-    if (.len(job_tx.ops) > 0) {
-        var jeff: lrt::BridgeEffects = live.apply_tx([bor]job_tx, cfg, [mut, bor]self.screen, now_ms);
-        self.apply_lua_effects(jeff, live, db, master, cfg, base_font_size, base_opacity, allow_zoom_search, with_tabs);
-        total_eff.merge(jeff);
+    live.spawn_due_watch_cmds(now_ms);
+    if (.len(live.async_jobs) > 0) {
+        var jpo: lrt::AsyncPollOut = lrt::poll_async_jobs_step(live.async_jobs, live.wreg, [mut, bor]self.watchers.lua_rt);
+        live.async_jobs = jpo.kept;
+        live.wreg = jpo.wreg;
+        if (self.watchers.lua_rt.active) {
+            lapi::register_rule_cbs([mut, bor]self.watchers.lua_rt.vm);
+            live.sync_vm_only([bor]self.watchers.lua_rt, now_ms);
+            lapi::clear_vm_timer_specs([mut, bor]self.watchers.lua_rt.vm);
+            var job_tx: ltx::HostTx = lapi::drain_tx_from_vm([mut, bor]self.watchers.lua_rt.vm);
+            if (.len(job_tx.ops) > 0) {
+                var jeff: lrt::BridgeEffects = live.apply_tx([bor]job_tx, cfg, [mut, bor]self.screen, now_ms);
+                self.apply_lua_effects(jeff, live, db, master, cfg, base_font_size, base_opacity, allow_zoom_search, with_tabs);
+                total_eff.merge(jeff);
+            } else {};
+        } else {};
     } else {};
 
     return total_eff;
@@ -630,7 +653,7 @@ pro (WaylandCtx[mut, bor])drain_osc_gesture_ops(
 
 pro (WaylandCtx[mut, bor])exec_gesture_actions(
     acts[bor]: vec[gest::GestureAction],
-    live[mut, bor]: lrt::LuaLiveEngine,
+    geng: gest::GestureEngine,
     xkb[mut, bor]: xkb_mod::XkbMap,
     master: int,
     cfg: app::Config,
@@ -646,8 +669,8 @@ pro (WaylandCtx[mut, bor])exec_gesture_actions(
         var a: gest::GestureAction = acts[i];
         if (a.kind == gest::GACT_INVOKE_LUA or a.kind == gest::GACT_HOOK_EVENT) {
             if (self.watchers.lua_rt.active) {
-                lapi::sync_held_and_layers_to_vm([mut, bor]self.watchers.lua_rt.vm, [bor]live.gestures, now_ms);
-                lapi::dispatch_gesture_action_lua([mut, bor]self.watchers.lua_rt.vm, a, [bor]live.gestures);
+                lapi::sync_held_and_layers_to_vm([mut, bor]self.watchers.lua_rt.vm, geng, now_ms);
+                lapi::dispatch_gesture_action_lua([mut, bor]self.watchers.lua_rt.vm, a, geng);
                 had_lua = true;
             } else {};
         } else {
@@ -694,6 +717,6 @@ pro (WaylandCtx[mut, bor])drain_pending_gesture_actions(
 ): non = {
     if (.len(live.pending_gacts) == 0) { return; } else {};
     var gacts: vec[gest::GestureAction] = live.take_pending_gacts();
-    self.exec_gesture_actions([bor]gacts, live, xkb, master, cfg, base_font_size, base_opacity, allow_zoom_search, std::time::now_ms());
+    self.exec_gesture_actions([bor]gacts, live.gestures, xkb, master, cfg, base_font_size, base_opacity, allow_zoom_search, std::time::now_ms());
     return;
 };

@@ -189,14 +189,43 @@ pro call_term_native(
             return lstd::ret_one(v, tid, ret_dest, lval::Value::Str(esid));
         } else {};
         var fpath: str = found[0];
-        var bytes: vec[u8] = .read_bytes(fpath);
-        // Load Lua modules strictly as text source ("t"); binary bytecode is rejected.
-        var cid: int = lcmp::load_chunk(v, [bor]bytes, "@" + fpath, "t", lval::Value::Table(g_id)) || on(e) {
-            return lstd::ret_err("error loading module '" + name + "' from file '" + fpath + "':\n\t" + e.msg);
-        };
-        record_required_file(v, fpath);
+        var lf_v: lval::Value = lheap::table_raw_get_cstr([bor]v, v.registry_table, "_TERM_LOADFILE");
+        var[mut] lf_nid: int = -1;
+        when ([bor]lf_v) { is (lval::Value::Native(nid)) { lf_nid = nid; } * {} };
+        if (lf_nid < 0) {
+            return lstd::ret_err("error loading module '" + name + "' from file '" + fpath + "':\n\tloadfile unavailable");
+        } else {};
+        var saved_top: int = .len(v.threads[tid].stack);
+        var tmp_base: int = saved_top;
         var fsid: int = lheap::intern_str(v, fpath);
-        return lstd::ret_two(v, tid, ret_dest, lval::Value::Closure(cid), lval::Value::Str(fsid));
+        var msid: int = lheap::intern_str(v, "t");
+        lheap::thread_ensure_stack(v, tid, tmp_base + 3);
+        v.threads[tid].stack[tmp_base] = lval::Value::Str(fsid);
+        v.threads[tid].stack[tmp_base + 1] = lval::Value::Str(msid);
+        v.threads[tid].stack[tmp_base + 2] = lval::Value::Table(g_id);
+        var lres: lvm::NativeOutcome = lstd::dispatch_stdlib(v, tid, lf_nid, tmp_base, 3, tmp_base, 2);
+        var rv0: lval::Value = v.threads[tid].stack[tmp_base];
+        var[mut] rv1: lval::Value = lval::Value::Nil;
+        if (tmp_base + 1 < .len(v.threads[tid].stack)) { rv1 = v.threads[tid].stack[tmp_base + 1]; } else {};
+        v.threads[tid].stack.truncate(saved_top);
+        when ([bor]rv0) {
+            is (lval::Value::Closure(cid)) {
+                record_required_file(v, fpath);
+                return lstd::ret_two(v, tid, ret_dest, lval::Value::Closure(cid), lval::Value::Str(fsid));
+            }
+            * {
+                var[mut] emsg: str = "load failed";
+                when ([bor]lres) {
+                    is (lvm::NativeOutcome::Raise(err)) { emsg = err.msg; }
+                    * {}
+                };
+                when ([bor]rv1) {
+                    is (lval::Value::Str(esid)) { emsg = lheap::str_to_str([bor]v, esid); }
+                    * {}
+                };
+                return lstd::ret_err("error loading module '" + name + "' from file '" + fpath + "':\n\t" + emsg);
+            }
+        };
     } else {};
     if (tag == TERM_LIVE_CLIENT) {
         var sid: int = lheap::intern_str(v, lrpc::term_client_stub_lua());
@@ -268,7 +297,7 @@ pro[exp] dispatch_term_native(
 };
 
 // Build a fresh Lua 5.4 VM with the host `term` module parked in package.loaded and runtimepath on package.path.
-pro init_term_vm(config_dir: str, rtp[bor]: vec[str]): lheap::Vm = {
+pro init_term_vm(config_dir: str, rtp: vec[str]): lheap::Vm = {
     var[mut] v: lheap::Vm = lstd::new_full_vm();
     var mod_tid: int = lheap::table_new([mut, bor]v, 0, 32);
 
@@ -370,6 +399,10 @@ pro init_term_vm(config_dir: str, rtp[bor]: vec[str]): lheap::Vm = {
 
     // Expose `term` as a global and in package.loaded, set package.path, and install source-only searcher.
     var g_id: int = v.globals_table;
+    var lf_fn: lval::Value = lheap::table_raw_get_cstr([bor]v, g_id, "loadfile");
+    lheap::set_field_str([mut, bor]v, reg, "_TERM_LOADFILE", lf_fn);
+    var ld_fn: lval::Value = lheap::table_raw_get_cstr([bor]v, g_id, "load");
+    lheap::set_field_str([mut, bor]v, reg, "_TERM_LOAD", ld_fn);
     lheap::set_field_str([mut, bor]v, g_id, "term", lval::Value::Table(mod_tid));
     var pkg_v: lval::Value = lheap::table_raw_get_cstr([bor]v, g_id, "package");
     when ([bor]pkg_v) {
@@ -401,12 +434,63 @@ pro init_term_vm(config_dir: str, rtp[bor]: vec[str]): lheap::Vm = {
 };
 
 // Compile and execute a Lua text chunk ("t" mode only; binary bytecode is refused).
-pro exec_lua_chunk_text(v[mut, bor]: lheap::Vm, src[bor]: vec[u8], chunk_name: str): vec[lval::Value] / lval::LuaErr = {
+pro exec_lua_chunk_text(v[mut, bor]: lheap::Vm, src: vec[u8], chunk_name: str): vec[lval::Value] / lval::LuaErr = {
     var g_id: int = v.globals_table;
-    var cid: int = lcmp::load_chunk(v, src, chunk_name, "t", lval::Value::Table(g_id)) || report;
-    var empty: vec[lval::Value] = {};
-    var out: vec[lval::Value] = lvm::run_closure(v, cid, [bor]empty, dispatch_term_native) || report;
-    return out;
+    var[mut] ld_v: lval::Value = lheap::table_raw_get_cstr([bor]v, v.registry_table, "_TERM_LOAD");
+    if (lval::is_nil([bor]ld_v)) {
+        ld_v = lheap::table_raw_get_cstr([bor]v, g_id, "load");
+    } else {};
+    var[mut] ld_nid: int = -1;
+    when ([bor]ld_v) { is (lval::Value::Native(nid)) { ld_nid = nid; } * {} };
+    if (ld_nid < 0) {
+        report lval::make_err_syntax(chunk_name, 1, "load unavailable", false);
+    } else {};
+    var mtid: int = v.main_thread;
+    var saved_top: int = .len(v.threads[mtid].stack);
+    var src_sid: int = lheap::intern_bytes(v, src);
+    var name_sid: int = lheap::intern_str(v, chunk_name);
+    var mode_sid: int = lheap::intern_str(v, "t");
+    lheap::thread_ensure_stack(v, mtid, saved_top + 4);
+    v.threads[mtid].stack[saved_top] = lval::Value::Str(src_sid);
+    v.threads[mtid].stack[saved_top + 1] = lval::Value::Str(name_sid);
+    v.threads[mtid].stack[saved_top + 2] = lval::Value::Str(mode_sid);
+    v.threads[mtid].stack[saved_top + 3] = lval::Value::Table(g_id);
+    var lres: lvm::NativeOutcome = lstd::dispatch_stdlib(v, mtid, ld_nid, saved_top, 4, saved_top, 2);
+    var rv0: lval::Value = v.threads[mtid].stack[saved_top];
+    var[mut] rv1: lval::Value = lval::Value::Nil;
+    if (saved_top + 1 < .len(v.threads[mtid].stack)) { rv1 = v.threads[mtid].stack[saved_top + 1]; } else {};
+    v.threads[mtid].stack.truncate(saved_top);
+    when ([bor]rv0) {
+        is (lval::Value::Closure(cid)) {
+            var out: vec[lval::Value] = lapi::call_lua_owned(v, lval::Value::Closure(cid), {}, dispatch_term_native) || report;
+            return out;
+        }
+        * {
+            var[mut] emsg: str = "syntax error";
+            when ([bor]lres) {
+                is (lvm::NativeOutcome::Raise(err)) { emsg = err.msg; }
+                * {}
+            };
+            when ([bor]rv1) {
+                is (lval::Value::Str(esid)) { emsg = lheap::str_to_str([bor]v, esid); }
+                * {}
+            };
+            var[mut] eline: int = 1;
+            if (std::strn::starts_with(emsg, "line ")) {
+                var rest: str = std::strn::sub(emsg, 5, .len(emsg) - 5);
+                var col: int = std::strn::find(rest, ":");
+                if (col > 0) {
+                    var ln_s: str = std::strn::sub(rest, 0, col);
+                    var ln_v: int = std::strn::to_int(ln_s, 0);
+                    if (ln_v > 0) { eline = ln_v; } else {};
+                    if (col + 2 <= .len(rest)) {
+                        emsg = std::strn::sub(rest, col + 2, .len(rest) - col - 2);
+                    } else {};
+                } else {};
+            } else {};
+            report lval::make_err_syntax(chunk_name, eline, emsg, false);
+        }
+    };
 };
 
 // Convert a LuaErr into a ConfigDiag with file and line numbers preserved.
@@ -497,7 +581,7 @@ pro[exp] fire_lua_event(
         if (rt.hooks[i].event_kind == event_kind) {
             var fn_val: lval::Value = rt.hooks[i].callable;
             var empty_ret: vec[lval::Value] = {};
-            var _res: vec[lval::Value] = lvm::run_callable([mut, bor]rt.vm, fn_val, [bor]call_args, dispatch_term_native) || on(e) {
+            var _res: vec[lval::Value] = lapi::call_lua_owned([mut, bor]rt.vm, fn_val, call_args, dispatch_term_native) || on(e) {
                 var d: ConfigDiag = lua_err_to_diag(e, "<event>");
                 var emsg: str = d.file + ":" + std::fmt::int_to_str(d.line) + ": " + d.message;
                 errs.push(emsg);
