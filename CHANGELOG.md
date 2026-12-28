@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.14.10] - 2026-12-29
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Prevent indeterminate DnD copy progress bar from looping repeatedly
+
 ## [0.14.9] - 2026-12-29
 
 ### <!-- 4 -->⚡ Performance
