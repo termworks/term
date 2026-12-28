@@ -240,6 +240,11 @@ pro (Screen[mut, bor])append_layer_cluster_cp(layer: int, srow: int, col: int, c
         } else {};
         self.layers_alt.entries[idx] = e2;
         self.layers_alt.layer_gens[layer] = self.layers_alt.layer_gens[layer] + 1;
+        if (idx < .len(self.layers_alt.entry_bpos)) {
+            self.layers_alt.record_dirty_bpos(layer, self.layers_alt.entry_bpos[idx]);
+        } else {
+            self.layers_alt.mark_layer_full_dirty(layer);
+        };
         self.layers_alt.dirty = true;
     } else {
         var[mut] e2: LayerCell = self.layers_main.entries[idx];
@@ -249,6 +254,11 @@ pro (Screen[mut, bor])append_layer_cluster_cp(layer: int, srow: int, col: int, c
         } else {};
         self.layers_main.entries[idx] = e2;
         self.layers_main.layer_gens[layer] = self.layers_main.layer_gens[layer] + 1;
+        if (idx < .len(self.layers_main.entry_bpos)) {
+            self.layers_main.record_dirty_bpos(layer, self.layers_main.entry_bpos[idx]);
+        } else {
+            self.layers_main.mark_layer_full_dirty(layer);
+        };
         self.layers_main.dirty = true;
     };
     return true;
@@ -266,7 +276,7 @@ fun (Screen[bor])layer_local_bounds(layer: int): vec[int] = {
     if (m.rw.valid and m.rh.valid
         and m.rw.u1 == osc::UNIT_CELL and m.rw.u2 == osc::UNIT_NONE
         and m.rh.u1 == osc::UNIT_CELL and m.rh.u2 == osc::UNIT_NONE
-        and m.parent == 0 and m.sx_pct == 100 and m.sy_pct == 100) {
+        and m.sx_pct == 100 and m.sy_pct == 100) {
         var rw_fast: int = .max(1, (m.rw.v1 + 50) / 100);
         var rh_fast: int = .max(1, (m.rh.v1 + 50) / 100);
         return { 0, 0, rw_fast, rh_fast };
@@ -407,35 +417,35 @@ pro (Screen[mut, bor])layer_op_copy(
 pro (LayerStore[mut, bor])scroll_rect_cells(layer: int, base_abs: int, x: int, y: int, w: int, h: int, dx: int, dy: int): bol = {
     if (layer < 1 or layer >= MAX_LAYERS or self.layer_counts[layer] <= 0) { return false; } else {};
     var is_pin: bol = self.meta[layer].pin;
-    var[mut] next: vec[LayerCell] = {};
+    var[mut] shifted: vec[LayerCell] = {};
     var[mut] changed: bol = false;
-    var n: int = .len(self.entries);
-    var[mut] i: int = 0;
-    loop (i < n) {
-        var[mut] e: LayerCell = self.entries[i];
-        if (e.layer == layer) {
-            var[mut] vr: int = e.row - base_abs;
-            if (is_pin) { vr = e.row; } else {};
-            if (vr >= y and vr < y + h and e.col >= x and e.col < x + w) {
-                changed = true;
-                var nx: int = e.col + dx;
-                var ny: int = vr + dy;
-                if (nx >= x and nx < x + w and ny >= y and ny < y + h) {
-                    e.col = nx;
-                    if (is_pin) { e.row = ny; } else { e.row = base_abs + ny; };
-                    next.push(e);
-                } else {};
-            } else {
-                next.push(e);
-            };
-        } else {
-            next.push(e);
-        };
-        i = i + 1;
+    var[mut] bi: int = .len(self.layer_buckets[layer]) - 1;
+    loop (bi >= 0) {
+        var ei: int = self.layer_buckets[layer][bi];
+        var[mut] e: LayerCell = self.entries[ei];
+        var[mut] vr: int = e.row - base_abs;
+        if (is_pin) { vr = e.row; } else {};
+        if (vr >= y and vr < y + h and e.col >= x and e.col < x + w) {
+            changed = true;
+            var nx: int = e.col + dx;
+            var ny: int = vr + dy;
+            self.del_cell(layer, e.row, e.col);
+            if (nx >= x and nx < x + w and ny >= y and ny < y + h) {
+                e.col = nx;
+                if (is_pin) { e.row = ny; } else { e.row = base_abs + ny; };
+                shifted.push(e);
+            } else {};
+        } else {};
+        bi = bi - 1;
     };
     if (not changed) { return false; } else {};
-    self.entries = next;
-    self.recount_and_rehash();
+    var sn: int = .len(shifted);
+    var[mut] si: int = 0;
+    loop (si < sn) {
+        self.put_cell(shifted[si]);
+        si = si + 1;
+    };
+    self.mark_layer_full_dirty(layer);
     return true;
 };
 
@@ -501,6 +511,7 @@ pro (Screen[mut, bor])layer_op_style(layer: int, cmd: osc::Osc1335Cmd, x0: int, 
     };
     if (changed) {
         st.layer_gens[layer] = st.layer_gens[layer] + 1;
+        st.mark_layer_full_dirty(layer);
         st.dirty = true;
         if (self.in_alt) { self.layers_alt = st; } else { self.layers_main = st; };
         self.mark_layer_dirty(self.layer_is_underlay(layer));

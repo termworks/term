@@ -182,6 +182,7 @@ pro pack_layer_cells_staging(
     count: int,
 ): vec[u8] = {
     var[mut] staging: vec[u8] = {};
+    staging.reserve(count * 32);
     var ct_len: int = .len(cluster_tail);
     var[mut] i: int = 0;
     loop (i < count) {
@@ -277,6 +278,85 @@ pro[exp] try_draw_cached_layer_cells(
     return true;
 };
 
+fun[exp] layer_cache_can_patch(
+    g[bor]: GpuRenderer,
+    layer: int,
+    pal_gen: int,
+    opacity: int,
+    row_off: int,
+    bold_key: int,
+    dirty_epoch: int,
+    dirty_len: int,
+    new_count: int,
+): int = {
+    if (not g.ok or layer < 1 or layer >= .len(g.ext.lopt.caches)) { return 0 - 1; } else {};
+    var c: LayerCellCache = g.ext.lopt.caches[layer];
+    if (c.vao == 0 or c.vbo == 0 or c.dirty_epoch != dirty_epoch) { return 0 - 1; } else {};
+    if (c.pal_gen != pal_gen or c.opacity != opacity or c.atlas_gen != g.atlas_gen
+        or c.row_off != row_off or c.bold_key != bold_key) { return 0 - 1; } else {};
+    if (new_count < c.count or new_count > c.vbo_cap) { return 0 - 1; } else {};
+    if (c.dirty_pos < 0 or c.dirty_pos > dirty_len) { return 0 - 1; } else {};
+    var delta: int = dirty_len - c.dirty_pos;
+    if (delta <= 0 or delta > .max(128, new_count / 3)) { return 0 - 1; } else {};
+    return c.dirty_pos;
+};
+
+pro[exp] patch_and_draw_cached_layer_cells(
+    g[mut, bor]: GpuRenderer,
+    f[mut, bor]: font::FontFace,
+    layer: int,
+    layer_gen: int,
+    dirty_epoch: int,
+    dirty_len: int,
+    new_count: int,
+    slots[bor]: vec[int],
+    items[bor]: vec[int],
+    cluster_tail[bor]: vec[int],
+    params: LayerDrawParams,
+    blink_on: bol,
+): bol = {
+    var sn: int = .len(slots);
+    if (not g.ok or layer < 1 or layer >= .len(g.ext.lopt.caches) or sn <= 0 or .len(items) < sn * 10) {
+        return false;
+    } else {};
+    var pre_atlas: int = g.atlas_gen;
+    var staging: vec[u8] = pack_layer_cells_staging(g, f, items, cluster_tail, sn);
+    if (g.atlas_gen != pre_atlas) { return false; } else {};
+    var[mut] c: LayerCellCache = g.ext.lopt.caches[layer];
+    gl::glBindBuffer(GL_ARRAY_BUFFER, c.vbo);
+    var[mut] i: int = 0;
+    loop (i < sn) {
+        var s0: int = slots[i];
+        var[mut] run_end: int = i;
+        loop (run_end + 1 < sn and slots[run_end + 1] == slots[run_end] + 1) {
+            run_end = run_end + 1;
+        };
+        var rlen: int = run_end - i + 1;
+        if (s0 >= 0 and s0 + rlen <= c.vbo_cap) {
+            var[mut] chunk: vec[u8] = {};
+            var bstart: int = i * 32;
+            var bbytes: int = rlen * 32;
+            chunk.reserve(bbytes);
+            var[mut] bi: int = 0;
+            loop (bi < bbytes) {
+                chunk.push(staging[bstart + bi]);
+                bi = bi + 1;
+            };
+            gl::glBufferSubData(GL_ARRAY_BUFFER, s0 * 32, bbytes, [bor]chunk);
+        } else {};
+        i = run_end + 1;
+    };
+    c.count = new_count;
+    c.layer_gen = layer_gen;
+    c.dirty_epoch = dirty_epoch;
+    c.dirty_pos = dirty_len;
+    g.ext.lopt.caches[layer] = c;
+    if (c.count > 0) {
+        draw_bound_layer_vao(g, c.vao, c.count, params, blink_on);
+    } else {};
+    return true;
+};
+
 pro[exp] upload_and_draw_cached_layer_cells(
     g[mut, bor]: GpuRenderer,
     f[mut, bor]: font::FontFace,
@@ -286,6 +366,8 @@ pro[exp] upload_and_draw_cached_layer_cells(
     opacity: int,
     row_off: int,
     bold_key: int,
+    dirty_epoch: int,
+    dirty_pos: int,
     items[bor]: vec[int],
     cluster_tail[bor]: vec[int],
     count: int,
@@ -305,6 +387,8 @@ pro[exp] upload_and_draw_cached_layer_cells(
         c.atlas_gen = g.atlas_gen;
         c.row_off = row_off;
         c.bold_key = bold_key;
+        c.dirty_epoch = dirty_epoch;
+        c.dirty_pos = dirty_pos;
         g.ext.lopt.caches[layer] = c;
         return;
     } else {};
@@ -340,6 +424,8 @@ pro[exp] upload_and_draw_cached_layer_cells(
     c.atlas_gen = g.atlas_gen;
     c.row_off = row_off;
     c.bold_key = bold_key;
+    c.dirty_epoch = dirty_epoch;
+    c.dirty_pos = dirty_pos;
     g.ext.lopt.caches[layer] = c;
     draw_bound_layer_vao(g, c.vao, count, params, blink_on);
     return;

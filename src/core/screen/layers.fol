@@ -32,6 +32,8 @@ typ[exp] LayerMeta: rec = {
     local: bol,
     scroll_x: osc::LengthExpr,
     scroll_y: osc::LengthExpr,
+    scroll_top: int,
+    scroll_bottom: int,
     own_cursor: bol,
     cur_col: int,
     cur_row: int,
@@ -137,6 +139,10 @@ typ[exp] LayerStackEntry: rec = {
 typ[exp] LayerStore: rec = {
     meta: vec[LayerMeta],
     entries: vec[LayerCell],
+    entry_bpos: vec[int],
+    layer_buckets: vec[vec[int]],
+    layer_dirty_slots: vec[vec[int]],
+    layer_dirty_epochs: vec[int],
     hkeys: vec[int],
     hvals: vec[int],
     hcap: int,
@@ -193,6 +199,7 @@ fun default_layer_meta_for(layer: int): LayerMeta = {
         has_region = false, rx = zl, ry = zl, rw = zl, rh = zl,
         has_anchor_srow = false, anchor_srow = 0,
         clip = false, clip_parent = true, local = false, scroll_x = zl, scroll_y = zl,
+        scroll_top = 0, scroll_bottom = 0 - 1,
         own_cursor = false, cur_col = 0, cur_row = 0, cur_wrap = false,
         blend = osc::BLEND_OVER,
         backdrop_dim = 0, backdrop_rgb = 0, backdrop_tok = nt, backdrop_a = 0, backdrop_blur = 0,
@@ -270,16 +277,26 @@ fun[exp] new_layer_store(): LayerStore = {
     var[mut] meta: vec[LayerMeta] = {};
     var[mut] counts: vec[int] = {};
     var[mut] gens: vec[int] = {};
+    var[mut] buckets: vec[vec[int]] = {};
+    var[mut] dslots: vec[vec[int]] = {};
+    var[mut] depochs: vec[int] = {};
     var[mut] i: int = 0;
     loop (i < MAX_LAYERS) {
         meta.push(default_layer_meta_for(i));
         counts.push(0);
         gens.push(1);
+        buckets.push({});
+        dslots.push({});
+        depochs.push(1);
         i = i + 1;
     };
     return {
         meta = meta,
         entries = {},
+        entry_bpos = {},
+        layer_buckets = buckets,
+        layer_dirty_slots = dslots,
+        layer_dirty_epochs = depochs,
         hkeys = {},
         hvals = {},
         hcap = 0,
@@ -361,12 +378,48 @@ fun[exp] (LayerStore[bor])find_idx(layer: int, row: int, col: int): int = {
     return 0 - 1;
 };
 
+fun layer_cell_eq(a: LayerCell, b: LayerCell): bol = {
+    return a.cp == b.cp and a.cluster_id == b.cluster_id
+        and a.fg == b.fg and a.fg_tag == b.fg_tag and a.fg_ns == b.fg_ns and a.fg_tone == b.fg_tone
+        and a.bg == b.bg and a.bg_tag == b.bg_tag and a.bg_ns == b.bg_ns and a.bg_tone == b.bg_tone
+        and a.tone_mode == b.tone_mode
+        and a.fg_alpha == b.fg_alpha and a.bg_alpha == b.bg_alpha
+        and a.flags == b.flags and a.ul_color == b.ul_color and a.link_id == b.link_id
+        and a.ox == b.ox and a.oy == b.oy and a.glyph_xform == b.glyph_xform;
+};
+
+pro (LayerStore[mut, bor])record_dirty_bpos(layer: int, bpos: int): non = {
+    if (layer < 1 or layer >= MAX_LAYERS) { return; } else {};
+    var[mut] ds: vec[int] = self.layer_dirty_slots[layer];
+    if (.len(ds) >= 2048) {
+        self.layer_dirty_slots[layer] = {};
+        self.layer_dirty_epochs[layer] = self.layer_dirty_epochs[layer] + 1;
+    } else {
+        ds.push(bpos);
+        self.layer_dirty_slots[layer] = ds;
+    };
+    return;
+};
+
+pro (LayerStore[mut, bor])mark_layer_full_dirty(layer: int): non = {
+    if (layer < 1 or layer >= MAX_LAYERS) { return; } else {};
+    self.layer_dirty_slots[layer] = {};
+    self.layer_dirty_epochs[layer] = self.layer_dirty_epochs[layer] + 1;
+    return;
+};
+
 pro (LayerStore[mut, bor])put_cell(cell: LayerCell): non = {
     if (cell.layer < 1 or cell.layer >= MAX_LAYERS or cell.row < 0 or cell.col < 0) { return; } else {};
     var idx: int = self.find_idx(cell.layer, cell.row, cell.col);
     if (idx >= 0) {
+        if (layer_cell_eq(self.entries[idx], cell)) { return; } else {};
         self.entries[idx] = cell;
         self.layer_gens[cell.layer] = self.layer_gens[cell.layer] + 1;
+        if (idx < .len(self.entry_bpos)) {
+            self.record_dirty_bpos(cell.layer, self.entry_bpos[idx]);
+        } else {
+            self.mark_layer_full_dirty(cell.layer);
+        };
         self.dirty = true;
         return;
     } else {};
@@ -378,6 +431,11 @@ pro (LayerStore[mut, bor])put_cell(cell: LayerCell): non = {
         self.rebuild_hash(next_cap);
     } else {};
     self.entries.push(cell);
+    var[mut] bkt: vec[int] = self.layer_buckets[cell.layer];
+    var bpos: int = .len(bkt);
+    bkt.push(n);
+    self.layer_buckets[cell.layer] = bkt;
+    self.entry_bpos.push(bpos);
     var k: int = pack_layer_key(cell.layer, cell.row, cell.col);
     var mask: int = self.hcap - 1;
     var[mut] s: int = layer_hash_slot(k, mask);
@@ -389,6 +447,7 @@ pro (LayerStore[mut, bor])put_cell(cell: LayerCell): non = {
         self.unpinned_count = self.unpinned_count + 1;
     } else {};
     self.layer_gens[cell.layer] = self.layer_gens[cell.layer] + 1;
+    self.record_dirty_bpos(cell.layer, bpos);
     self.dirty = true;
     return;
 };
@@ -399,23 +458,18 @@ pro (LayerStore[mut, bor])erase_rect_cells(layer: int, sr0: int, sr1: int, c0: i
     if (cnt <= 0) { return false; } else {};
     var area: int = (sr1 - sr0 + 1) * (c1 - c0 + 1);
     if (area > cnt * 2) {
-        var[mut] next: vec[LayerCell] = {};
         var[mut] removed: bol = false;
-        var n: int = .len(self.entries);
-        var[mut] i: int = 0;
-        loop (i < n) {
-            var e: LayerCell = self.entries[i];
-            if (e.layer == layer and e.row >= sr0 and e.row <= sr1 and e.col >= c0 and e.col <= c1) {
+        var[mut] bi: int = .len(self.layer_buckets[layer]) - 1;
+        loop (bi >= 0) {
+            var ei: int = self.layer_buckets[layer][bi];
+            var e: LayerCell = self.entries[ei];
+            if (e.row >= sr0 and e.row <= sr1 and e.col >= c0 and e.col <= c1) {
+                self.del_cell(layer, e.row, e.col);
                 removed = true;
-            } else {
-                next.push(e);
-            };
-            i = i + 1;
+            } else {};
+            bi = bi - 1;
         };
-        if (not removed) { return false; } else {};
-        self.entries = next;
-        self.recount_and_rehash();
-        return true;
+        return removed;
     } else {};
     var before: int = self.layer_counts[layer];
     var[mut] sr: int = sr0;
@@ -448,6 +502,20 @@ pro (LayerStore[mut, bor])del_cell(layer: int, row: int, col: int): non = {
     var last_idx: int = .len(self.entries) - 1;
     self.layer_counts[layer] = .max(0, self.layer_counts[layer] - 1);
 
+    // O(1) swap-remove from layer's dense bucket.
+    var del_bpos: int = self.entry_bpos[del_idx];
+    var[mut] dbkt: vec[int] = self.layer_buckets[layer];
+    var dlast: int = .len(dbkt) - 1;
+    if (del_bpos >= 0 and del_bpos <= dlast) {
+        if (del_bpos < dlast) {
+            var swap_ei: int = dbkt[dlast];
+            dbkt[del_bpos] = swap_ei;
+            self.entry_bpos[swap_ei] = del_bpos;
+        } else {};
+        dbkt.pop();
+        self.layer_buckets[layer] = dbkt;
+    } else {};
+
     // Backward-shift delete from hash table.
     var[mut] hole: int = found_slot;
     var[mut] probe: int = .bit_and(hole + 1, mask);
@@ -468,7 +536,14 @@ pro (LayerStore[mut, bor])del_cell(layer: int, row: int, col: int): non = {
 
     if (del_idx < last_idx) {
         var moved: LayerCell = self.entries[last_idx];
+        var moved_bpos: int = self.entry_bpos[last_idx];
         self.entries[del_idx] = moved;
+        self.entry_bpos[del_idx] = moved_bpos;
+        if (moved.layer >= 1 and moved.layer < MAX_LAYERS and moved_bpos >= 0 and moved_bpos < .len(self.layer_buckets[moved.layer])) {
+            var[mut] mbkt: vec[int] = self.layer_buckets[moved.layer];
+            mbkt[moved_bpos] = del_idx;
+            self.layer_buckets[moved.layer] = mbkt;
+        } else {};
         var mk: int = pack_layer_key(moved.layer, moved.row, moved.col);
         var[mut] ms: int = layer_hash_slot(mk, mask);
         loop (self.hkeys[ms] != 0) {
@@ -480,7 +555,9 @@ pro (LayerStore[mut, bor])del_cell(layer: int, row: int, col: int): non = {
         };
     } else {};
     self.entries.pop();
+    self.entry_bpos.pop();
     self.layer_gens[layer] = self.layer_gens[layer] + 1;
+    self.mark_layer_full_dirty(layer);
     self.dirty = true;
     return;
 };
@@ -488,24 +565,12 @@ pro (LayerStore[mut, bor])del_cell(layer: int, row: int, col: int): non = {
 pro (LayerStore[mut, bor])clear_layer(layer: int): non = {
     if (layer < 1 or layer >= MAX_LAYERS) { return; } else {};
     if (self.layer_counts[layer] == 0) { return; } else {};
-    var n: int = .len(self.entries);
-    var[mut] next: vec[LayerCell] = {};
-    var[mut] i: int = 0;
-    loop (i < n) {
-        if (self.entries[i].layer != layer) {
-            next.push(self.entries[i]);
-        } else {};
-        i = i + 1;
-    };
-    self.entries = next;
-    self.layer_counts[layer] = 0;
-    self.layer_gens[layer] = self.layer_gens[layer] + 1;
-    if (.len(self.entries) == 0) {
-        self.hkeys = {};
-        self.hvals = {};
-        self.hcap = 0;
-    } else {
-        self.rebuild_hash(.max(64, .len(self.entries) * 2));
+    var[mut] bi: int = .len(self.layer_buckets[layer]) - 1;
+    loop (bi >= 0) {
+        var ei: int = self.layer_buckets[layer][bi];
+        var e: LayerCell = self.entries[ei];
+        self.del_cell(layer, e.row, e.col);
+        bi = bi - 1;
     };
     self.refresh_chrome_count();
     self.dirty = true;
@@ -515,27 +580,59 @@ pro (LayerStore[mut, bor])clear_layer(layer: int): non = {
 pro (LayerStore[mut, bor])clear_all_cells(): non = {
     if (.len(self.entries) == 0) { return; } else {};
     self.entries = {};
+    self.entry_bpos = {};
     self.hkeys = {};
     self.hvals = {};
     self.hcap = 0;
     var[mut] i: int = 0;
-    loop (i < MAX_LAYERS) { self.layer_counts[i] = 0; self.layer_gens[i] = self.layer_gens[i] + 1; i = i + 1; };
+    loop (i < MAX_LAYERS) {
+        self.layer_counts[i] = 0;
+        self.layer_buckets[i] = {};
+        self.layer_dirty_slots[i] = {};
+        self.layer_dirty_epochs[i] = self.layer_dirty_epochs[i] + 1;
+        self.layer_gens[i] = self.layer_gens[i] + 1;
+        i = i + 1;
+    };
     self.refresh_chrome_count();
     self.dirty = true;
     return;
 };
 
-pro (LayerStore[mut, bor])recount_and_rehash(): non = {
+pro (LayerStore[mut, bor])recount_and_rehash_for(only_layer: int): non = {
+    var[mut] old_counts: vec[int] = {};
     var[mut] i: int = 0;
-    loop (i < MAX_LAYERS) { self.layer_counts[i] = 0; self.layer_gens[i] = self.layer_gens[i] + 1; i = i + 1; };
+    loop (i < MAX_LAYERS) {
+        old_counts.push(self.layer_counts[i]);
+        self.layer_counts[i] = 0;
+        self.layer_buckets[i] = {};
+        i = i + 1;
+    };
     var n: int = .len(self.entries);
+    var[mut] eb: vec[int] = {};
+    eb.reserve(n);
     var[mut] ei: int = 0;
     loop (ei < n) {
         var l: int = self.entries[ei].layer;
         if (l >= 1 and l < MAX_LAYERS) {
+            var[mut] bkt: vec[int] = self.layer_buckets[l];
+            eb.push(.len(bkt));
+            bkt.push(ei);
+            self.layer_buckets[l] = bkt;
             self.layer_counts[l] = self.layer_counts[l] + 1;
-        } else {};
+        } else {
+            eb.push(0 - 1);
+        };
         ei = ei + 1;
+    };
+    self.entry_bpos = eb;
+    var[mut] j: int = 0;
+    loop (j < MAX_LAYERS) {
+        if (only_layer < 0 or j == only_layer or old_counts[j] != self.layer_counts[j]) {
+            self.layer_gens[j] = self.layer_gens[j] + 1;
+            self.layer_dirty_epochs[j] = self.layer_dirty_epochs[j] + 1;
+            self.layer_dirty_slots[j] = {};
+        } else {};
+        j = j + 1;
     };
     if (n == 0) {
         self.hkeys = {};
@@ -546,6 +643,11 @@ pro (LayerStore[mut, bor])recount_and_rehash(): non = {
     };
     self.refresh_chrome_count();
     self.dirty = true;
+    return;
+};
+
+pro (LayerStore[mut, bor])recount_and_rehash(): non = {
+    self.recount_and_rehash_for(0 - 1);
     return;
 };
 
@@ -812,10 +914,11 @@ pro[exp] (Screen[mut, bor])layer_put_char(cp: int): non = {
     if (self.wrap_next) {
         if (self.auto_wrap) {
             self.cur_col = lm;
-            if (self.cur_row < max_row) {
+            var sbw: vec[int] = self.layer_scroll_bounds(layer);
+            if (self.cur_row == sbw[1] and (use_local or sbw[1] < max_row or sbw[0] > 0)) {
+                self.layer_scroll_region(layer, sbw[0], sbw[1], 0 - 1);
+            } else if (self.cur_row < max_row) {
                 self.cur_row = self.cur_row + 1;
-            } else if (use_local) {
-                self.layer_op_scroll(layer, 0, 0, rm + 1, max_row + 1, 0, 0 - 1);
             } else {};
             self.wrap_next = false;
         } else {
@@ -827,10 +930,11 @@ pro[exp] (Screen[mut, bor])layer_put_char(cp: int): non = {
     if (not use_local and self.cur_col > rm) { rlim = self.cols - 1; } else {};
     if (w == 2 and self.cur_col == rlim and self.auto_wrap) {
         self.cur_col = lm;
-        if (self.cur_row < max_row) {
+        var sbw2: vec[int] = self.layer_scroll_bounds(layer);
+        if (self.cur_row == sbw2[1] and (use_local or sbw2[1] < max_row or sbw2[0] > 0)) {
+            self.layer_scroll_region(layer, sbw2[0], sbw2[1], 0 - 1);
+        } else if (self.cur_row < max_row) {
             self.cur_row = self.cur_row + 1;
-        } else if (use_local) {
-            self.layer_op_scroll(layer, 0, 0, rm + 1, max_row + 1, 0, 0 - 1);
         } else {};
         rlim = rm;
     } else {};
@@ -906,21 +1010,72 @@ pro[exp] (Screen[mut, bor])layer_put_char(cp: int): non = {
     return;
 };
 
+fun[exp] (Screen[bor])layer_scroll_bounds(layer: int): vec[int] = {
+    var bnd: vec[int] = self.layer_local_bounds(layer);
+    var max_c: int = .max(0, bnd[2] - 1);
+    var max_r: int = .max(0, bnd[3] - 1);
+    var[mut] top: int = 0;
+    var[mut] bot: int = max_r;
+    if (layer >= 1 and layer < MAX_LAYERS) {
+        var[mut] m: LayerMeta = self.layers_main.meta[layer];
+        if (self.in_alt) { m = self.layers_alt.meta[layer]; } else {};
+        if (m.scroll_bottom >= 0) {
+            top = clamp_range(m.scroll_top, 0, max_r);
+            bot = clamp_range(m.scroll_bottom, 0, max_r);
+            if (top > bot) { top = 0; bot = max_r; } else {};
+        } else {};
+    } else {};
+    return { top, bot, max_c, max_r };
+};
+
+pro (Screen[mut, bor])layer_set_scroll_region(layer: int, top: int, bot: int): non = {
+    if (layer < 1 or layer >= MAX_LAYERS) { return; } else {};
+    var bnd: vec[int] = self.layer_local_bounds(layer);
+    var total_rows: int = .max(1, bnd[3]);
+    var t: int = top;
+    var b: int = .min(bot, total_rows - 1);
+    if ((t >= 0 and t < b) or (total_rows == 1 and t == 0 and b == 0)) {
+        if (self.in_alt) {
+            var[mut] m: LayerMeta = self.layers_alt.meta[layer];
+            m.scroll_top = t;
+            m.scroll_bottom = b;
+            self.layers_alt.meta[layer] = m;
+        } else {
+            var[mut] m: LayerMeta = self.layers_main.meta[layer];
+            m.scroll_top = t;
+            m.scroll_bottom = b;
+            self.layers_main.meta[layer] = m;
+        };
+        self.clear_last_cell();
+        self.wrap_next = false;
+        self.cur_col = 0;
+        if (self.origin_mode) { self.cur_row = t; } else { self.cur_row = 0; };
+    } else {};
+    return;
+};
+
+pro (Screen[mut, bor])layer_scroll_region(layer: int, top: int, bot: int, dy: int): non = {
+    if (layer < 1 or layer >= MAX_LAYERS or dy == 0 or bot < top) { return; } else {};
+    var bnd: vec[int] = self.layer_local_bounds(layer);
+    self.layer_op_scroll(layer, 0, top, bnd[2], bot - top + 1, 0, dy);
+    return;
+};
+
 pro (Screen[mut, bor])layer_linefeed(): non = {
     var layer: int = self.active_layer;
     self.layer_clear_last_written();
     self.wrap_next = false;
-    if (self.layer_is_local_region(layer)) {
-        var bnd: vec[int] = self.layer_local_bounds(layer);
-        var max_r: int = .max(0, bnd[3] - 1);
-        if (self.cur_row >= max_r) {
-            self.layer_op_scroll(layer, 0, 0, bnd[2], bnd[3], 0, 0 - 1);
-        } else {
-            self.cur_row = self.cur_row + 1;
-        };
+    var sb: vec[int] = self.layer_scroll_bounds(layer);
+    var ltop: int = sb[0];
+    var lbot: int = sb[1];
+    var max_r: int = sb[3];
+    if (self.cur_row == lbot) {
+        if (self.layer_is_local_region(layer) or lbot < max_r or ltop > 0) {
+            self.layer_scroll_region(layer, ltop, lbot, 0 - 1);
+        } else {};
         return;
     } else {};
-    if (self.cur_row < self.rows - 1) {
+    if (self.cur_row < max_r) {
         self.cur_row = self.cur_row + 1;
     } else {};
     return;
@@ -1438,6 +1593,8 @@ pro (Screen[mut, bor])apply_osc_layer(code: int, body: str): non = {
             m.anchor_srow = 0;
             m.clip = false;
             m.local = false;
+            m.scroll_top = 0;
+            m.scroll_bottom = 0 - 1;
         } else {};
         if (cmd.has_rx) {
             var[mut] rxe: osc::LengthExpr = cmd.rx;
@@ -1462,7 +1619,7 @@ pro (Screen[mut, bor])apply_osc_layer(code: int, body: str): non = {
             m.has_region = true;
         } else {};
         if (cmd.has_rw) { m.rw = cmd.rw; m.has_region = true; } else {};
-        if (cmd.has_rh) { m.rh = cmd.rh; m.has_region = true; } else {};
+        if (cmd.has_rh) { m.rh = cmd.rh; m.has_region = true; m.scroll_top = 0; m.scroll_bottom = 0 - 1; } else {};
         if (cmd.has_clip) { m.clip = cmd.clip; } else {};
         if (cmd.has_clip_parent) { m.clip_parent = cmd.clip_parent; } else {};
         if (cmd.has_local) { m.local = cmd.local; } else {};
@@ -2038,7 +2195,57 @@ fun[exp] (Screen[bor])resolve_layer_cell_bg(e: LayerCell): int = {
     return self.resolve_cell_bg_ns(e.bg, meta);
 };
 
-// Fetch visible cells for one specific layer pass using its resolved effective opacity.
+// Convert a single LayerCell entry to VisibleLayerCell (or dummy transparent cell when dense_slots=true).
+fun (Screen[bor])make_visible_layer_cell(
+    e: LayerCell,
+    top_abs: int,
+    m_pin: bol,
+    eff_opacity_pct: int,
+    allow_overscan: bol,
+    bold_is_bright: bol,
+    bold_color: int,
+): VisibleLayerCell = {
+    var[mut] vr: int = e.row - top_abs;
+    if (m_pin) { vr = e.row; } else {};
+    var[mut] in_bounds: bol = vr >= 0 and vr < self.rows and e.col >= 0 and e.col < self.cols;
+    if (allow_overscan) {
+        in_bounds = vr >= (0 - 256) and vr < self.rows + 512 and e.col >= 0 and e.col < 4096;
+    } else {};
+    if (in_bounds) {
+        var fa_pct: int = (e.fg_alpha * eff_opacity_pct + 50) / 100;
+        var ba_pct: int = (e.bg_alpha * eff_opacity_pct + 50) / 100;
+        if (fa_pct > 0 or ba_pct > 0) {
+            var fa_u8: int = (fa_pct * 255 + 50) / 100;
+            var ba_u8: int = (ba_pct * 255 + 50) / 100;
+            var[mut] out_cp: int = e.cp;
+            if (.bit_and(e.flags, FLAG_SIZED_TEXT) != 0) { out_cp = 32; } else {};
+            return {
+                layer = e.layer,
+                vis_row = vr,
+                col = e.col,
+                cp = out_cp,
+                cluster_id = e.cluster_id,
+                fg_rgb = self.resolve_layer_cell_fg(e, bold_is_bright, bold_color),
+                bg_rgb = self.resolve_layer_cell_bg(e),
+                fg_a_u8 = fa_u8,
+                bg_a_u8 = ba_u8,
+                flags = e.flags,
+                ul_color = e.ul_color,
+                ox = e.ox,
+                oy = e.oy,
+                glyph_xform = e.glyph_xform,
+                pin = m_pin,
+            };
+        } else {};
+    } else {};
+    return {
+        layer = e.layer, vis_row = 0, col = 0, cp = 32, cluster_id = 0,
+        fg_rgb = 0, bg_rgb = 0, fg_a_u8 = 0, bg_a_u8 = 0,
+        flags = 0, ul_color = 0 - 1, ox = 0, oy = 0, glyph_xform = 0, pin = m_pin,
+    };
+};
+
+// Fetch visible cells for one specific layer pass using its dense per-layer bucket.
 fun (Screen[bor])visible_layer_cells_from(
     st[bor]: LayerStore,
     top_abs: int,
@@ -2051,46 +2258,138 @@ fun (Screen[bor])visible_layer_cells_from(
     var[mut] out: vec[VisibleLayerCell] = {};
     if (st.layer_counts[layer] <= 0) { return out; } else {};
     var m_pin: bol = st.meta[layer].pin;
-    var n: int = .len(st.entries);
-    var[mut] i: int = 0;
-    loop (i < n) {
-        var e: LayerCell = st.entries[i];
-        if (e.layer == layer) {
-            var[mut] vr: int = e.row - top_abs;
-            if (m_pin) { vr = e.row; } else {};
-            var[mut] in_bounds: bol = vr >= 0 and vr < self.rows and e.col >= 0 and e.col < self.cols;
-            if (allow_overscan) {
-                in_bounds = vr >= (0 - 256) and vr < self.rows + 512 and e.col >= 0 and e.col < 4096;
-            } else {};
-            if (in_bounds) {
-                var fa_pct: int = (e.fg_alpha * eff_opacity_pct + 50) / 100;
-                var ba_pct: int = (e.bg_alpha * eff_opacity_pct + 50) / 100;
-                if (fa_pct > 0 or ba_pct > 0) {
-                    var fa_u8: int = (fa_pct * 255 + 50) / 100;
-                    var ba_u8: int = (ba_pct * 255 + 50) / 100;
-                    var[mut] out_cp: int = e.cp;
-                    if (.bit_and(e.flags, FLAG_SIZED_TEXT) != 0) { out_cp = 32; } else {};
-                    out.push({
-                        layer = layer,
-                        vis_row = vr,
-                        col = e.col,
-                        cp = out_cp,
-                        cluster_id = e.cluster_id,
-                        fg_rgb = self.resolve_layer_cell_fg(e, bold_is_bright, bold_color),
-                        bg_rgb = self.resolve_layer_cell_bg(e),
-                        fg_a_u8 = fa_u8,
-                        bg_a_u8 = ba_u8,
-                        flags = e.flags,
-                        ul_color = e.ul_color,
-                        ox = e.ox,
-                        oy = e.oy,
-                        glyph_xform = e.glyph_xform,
-                        pin = m_pin,
-                    });
-                } else {};
-            } else {};
+    var bn: int = .len(st.layer_buckets[layer]);
+    out.reserve(bn);
+    var[mut] bi: int = 0;
+    loop (bi < bn) {
+        var ei: int = st.layer_buckets[layer][bi];
+        var vc: VisibleLayerCell = self.make_visible_layer_cell(st.entries[ei], top_abs, m_pin, eff_opacity_pct, allow_overscan, bold_is_bright, bold_color);
+        if (vc.fg_a_u8 > 0 or vc.bg_a_u8 > 0) {
+            out.push(vc);
         } else {};
+        bi = bi + 1;
+    };
+    return out;
+};
+
+fun[exp] (Screen[bor])layer_bucket_len(layer: int): int = {
+    if (layer < 1 or layer >= MAX_LAYERS) { return 0; } else {};
+    if (self.in_alt) { return .len(self.layers_alt.layer_buckets[layer]); } else {};
+    return .len(self.layers_main.layer_buckets[layer]);
+};
+
+fun[exp] (Screen[bor])layer_dirty_epoch(layer: int): int = {
+    if (layer < 1 or layer >= MAX_LAYERS) { return 0; } else {};
+    if (self.in_alt) { return self.layers_alt.layer_dirty_epochs[layer]; } else {};
+    return self.layers_main.layer_dirty_epochs[layer];
+};
+
+fun[exp] (Screen[bor])layer_dirty_slots_len(layer: int): int = {
+    if (layer < 1 or layer >= MAX_LAYERS) { return 0; } else {};
+    if (self.in_alt) { return .len(self.layers_alt.layer_dirty_slots[layer]); } else {};
+    return .len(self.layers_main.layer_dirty_slots[layer]);
+};
+
+fun[exp] (Screen[bor])layer_dirty_slots_from(layer: int, start_pos: int): vec[int] = {
+    var[mut] out: vec[int] = {};
+    if (layer < 1 or layer >= MAX_LAYERS) { return out; } else {};
+    var[mut] n: int = 0;
+    if (self.in_alt) { n = .len(self.layers_alt.layer_dirty_slots[layer]); }
+    else { n = .len(self.layers_main.layer_dirty_slots[layer]); };
+    if (start_pos < 0 or start_pos >= n) { return out; } else {};
+    out.reserve(n - start_pos);
+    var[mut] i: int = start_pos;
+    loop (i < n) {
+        if (self.in_alt) { out.push(self.layers_alt.layer_dirty_slots[layer][i]); }
+        else { out.push(self.layers_main.layer_dirty_slots[layer][i]); };
         i = i + 1;
+    };
+    return out;
+};
+
+fun[exp] (Screen[bor])visible_layer_cells_dense(
+    layer: int,
+    eff_opacity_pct: int,
+    allow_overscan: bol,
+    bold_is_bright: bol,
+    bold_color: int,
+): vec[VisibleLayerCell] = {
+    var[mut] out: vec[VisibleLayerCell] = {};
+    if (layer < 1 or layer >= MAX_LAYERS or eff_opacity_pct <= 0) { return out; } else {};
+    var top_abs: int = self.sb_rows - self.view_offset;
+    if (self.in_alt) {
+        var bn: int = .len(self.layers_alt.layer_buckets[layer]);
+        out.reserve(bn);
+        var m_pin: bol = self.layers_alt.meta[layer].pin;
+        var[mut] bi: int = 0;
+        loop (bi < bn) {
+            var ei: int = self.layers_alt.layer_buckets[layer][bi];
+            out.push(self.make_visible_layer_cell(self.layers_alt.entries[ei], 0, m_pin, eff_opacity_pct, allow_overscan, bold_is_bright, bold_color));
+            bi = bi + 1;
+        };
+        return out;
+    } else {};
+    var bn2: int = .len(self.layers_main.layer_buckets[layer]);
+    out.reserve(bn2);
+    var m_pin2: bol = self.layers_main.meta[layer].pin;
+    var[mut] bi2: int = 0;
+    loop (bi2 < bn2) {
+        var ei2: int = self.layers_main.layer_buckets[layer][bi2];
+        out.push(self.make_visible_layer_cell(self.layers_main.entries[ei2], top_abs, m_pin2, eff_opacity_pct, allow_overscan, bold_is_bright, bold_color));
+        bi2 = bi2 + 1;
+    };
+    return out;
+};
+
+fun[exp] (Screen[bor])visible_layer_cells_at_slots(
+    layer: int,
+    eff_opacity_pct: int,
+    allow_overscan: bol,
+    bold_is_bright: bol,
+    bold_color: int,
+    slots[bor]: vec[int],
+): vec[VisibleLayerCell] = {
+    var[mut] out: vec[VisibleLayerCell] = {};
+    var sn: int = .len(slots);
+    if (layer < 1 or layer >= MAX_LAYERS or eff_opacity_pct <= 0 or sn == 0) { return out; } else {};
+    out.reserve(sn);
+    var top_abs: int = self.sb_rows - self.view_offset;
+    if (self.in_alt) {
+        var bn: int = .len(self.layers_alt.layer_buckets[layer]);
+        var m_pin: bol = self.layers_alt.meta[layer].pin;
+        var[mut] si: int = 0;
+        loop (si < sn) {
+            var bp: int = slots[si];
+            if (bp >= 0 and bp < bn) {
+                var ei: int = self.layers_alt.layer_buckets[layer][bp];
+                out.push(self.make_visible_layer_cell(self.layers_alt.entries[ei], 0, m_pin, eff_opacity_pct, allow_overscan, bold_is_bright, bold_color));
+            } else {
+                out.push({
+                    layer = layer, vis_row = 0, col = 0, cp = 32, cluster_id = 0,
+                    fg_rgb = 0, bg_rgb = 0, fg_a_u8 = 0, bg_a_u8 = 0,
+                    flags = 0, ul_color = 0 - 1, ox = 0, oy = 0, glyph_xform = 0, pin = m_pin,
+                });
+            };
+            si = si + 1;
+        };
+        return out;
+    } else {};
+    var bn2: int = .len(self.layers_main.layer_buckets[layer]);
+    var m_pin2: bol = self.layers_main.meta[layer].pin;
+    var[mut] si2: int = 0;
+    loop (si2 < sn) {
+        var bp2: int = slots[si2];
+        if (bp2 >= 0 and bp2 < bn2) {
+            var ei2: int = self.layers_main.layer_buckets[layer][bp2];
+            out.push(self.make_visible_layer_cell(self.layers_main.entries[ei2], top_abs, m_pin2, eff_opacity_pct, allow_overscan, bold_is_bright, bold_color));
+        } else {
+            out.push({
+                layer = layer, vis_row = 0, col = 0, cp = 32, cluster_id = 0,
+                fg_rgb = 0, bg_rgb = 0, fg_a_u8 = 0, bg_a_u8 = 0,
+                flags = 0, ul_color = 0 - 1, ox = 0, oy = 0, glyph_xform = 0, pin = m_pin2,
+            });
+        };
+        si2 = si2 + 1;
     };
     return out;
 };

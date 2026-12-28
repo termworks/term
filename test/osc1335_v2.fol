@@ -616,5 +616,71 @@ pro run_osc1335_v2_tests(): int = {
         and m3_pil_foc.bg == pal_m3.primary_container and m3_pil_foc.border_a >= 48
     );
 
+    // 26. DECSTBM (CSI top;bot r) + CSI S/T + CSI L/M + LF/RI on pinned OSC 44200 local layer grids,
+    //     plus per-layer bucket isolation, dirty-slot tracking, and no-op write elision.
+    var[mut] dls: grid::Screen = grid::new_screen(80, 24, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    dls.set_pixel_size(800, 480, 10, 20);
+    ext_feed([mut, bor]dls, "BASE_ROW0");
+    ext_feed([mut, bor]dls, esc + "]44200;alloc;name=paneA;z=10;pin=1;quiet=1" + st);
+    ext_feed([mut, bor]dls, esc + "]44200;cfg;layer=paneA;rx=0c;ry=0c;rw=20c;rh=6c;local=1;clip=1;own_cursor=1" + st);
+    ext_feed([mut, bor]dls, esc + "]44200;alloc;name=titleA;z=12;pin=1;quiet=1" + st);
+    ext_feed([mut, bor]dls, esc + "]44200;cfg;layer=titleA;rx=0c;ry=0c;rw=12c;rh=1c;local=1" + st);
+    ext_feed([mut, bor]dls, esc + "]44201;put;layer=titleA;x=0;y=0;text=STATIC_TITLE" + st);
+    var title_gen0: int = dls.layer_cell_gen(2);
+    // Write 6 rows on paneA: R0..R5
+    ext_feed([mut, bor]dls, esc + "]44201;use;layer=paneA" + st
+        + esc + "[1;1HR0" + esc + "[2;1HR1" + esc + "[3;1HR2"
+        + esc + "[4;1HR3" + esc + "[5;1HR4" + esc + "[6;1HR5");
+    // No-op rewrite of identical cell at (0,0) must not bump paneA gen
+    var pane_gen_before_noop: int = dls.layer_cell_gen(1);
+    var pane_dlen_before_noop: int = dls.layer_dirty_slots_len(1);
+    ext_feed([mut, bor]dls, esc + "[1;1HR");
+    var noop_elided: bol = dls.layer_cell_gen(1) == pane_gen_before_noop
+        and dls.layer_dirty_slots_len(1) == pane_dlen_before_noop;
+    // Updating 1 cell bumps layer_gens by 1 (layer_cell_gen encodes in_alt in bit 0 -> +2) and appends 1 dirty slot
+    ext_feed([mut, bor]dls, esc + "[1;1HQ");
+    var inc_dirty_ok: bol = dls.layer_cell_gen(1) == pane_gen_before_noop + 2
+        and dls.layer_dirty_slots_len(1) == pane_dlen_before_noop + 1;
+    // Set DECSTBM rows 2..5 (0-based 1..4) and scroll up 1 (CSI 1 S)
+    ext_feed([mut, bor]dls, esc + "[2;5r" + esc + "[1S");
+    // Row 0 stays Q0, Row 1 gets R2, Row 2 gets R3, Row 3 gets R4, Row 4 blank, Row 5 stays R5
+    var p_r0: int = dls.layers_main.find_idx(1, 0, 0);
+    var p_r1: int = dls.layers_main.find_idx(1, 1, 1);
+    var p_r3: int = dls.layers_main.find_idx(1, 3, 1);
+    var p_r4: int = dls.layers_main.find_idx(1, 4, 0);
+    var p_r5: int = dls.layers_main.find_idx(1, 5, 1);
+    var decstbm_su_ok: bol = p_r0 >= 0 and dls.layers_main.entries[p_r0].cp == 81
+        and p_r1 >= 0 and dls.layers_main.entries[p_r1].cp == 50
+        and p_r3 >= 0 and dls.layers_main.entries[p_r3].cp == 52
+        and p_r4 < 0
+        and p_r5 >= 0 and dls.layers_main.entries[p_r5].cp == 53;
+    // Scroll down 1 (CSI 1 T): Row 1 becomes blank, Row 2 gets R2, Row 4 gets R4, Row 5 stays R5
+    ext_feed([mut, bor]dls, esc + "[1T");
+    var d_r1: int = dls.layers_main.find_idx(1, 1, 0);
+    var d_r2: int = dls.layers_main.find_idx(1, 2, 1);
+    var d_r4: int = dls.layers_main.find_idx(1, 4, 1);
+    var d_r5: int = dls.layers_main.find_idx(1, 5, 1);
+    var decstbm_sd_ok: bol = d_r1 < 0
+        and d_r2 >= 0 and dls.layers_main.entries[d_r2].cp == 50
+        and d_r4 >= 0 and dls.layers_main.entries[d_r4].cp == 52
+        and d_r5 >= 0 and dls.layers_main.entries[d_r5].cp == 53;
+    // LF at bottom of DECSTBM (row 5 = 1-based 5 -> 0-based 4) scrolls [1..4] up without touching row 0 or row 5
+    ext_feed([mut, bor]dls, esc + "[5;1H\n" + esc + "]44201;end" + st);
+    var lf_r1: int = dls.layers_main.find_idx(1, 1, 1);
+    var lf_r4: int = dls.layers_main.find_idx(1, 4, 0);
+    var lf_r5: int = dls.layers_main.find_idx(1, 5, 1);
+    var decstbm_lf_ok: bol = lf_r1 >= 0 and dls.layers_main.entries[lf_r1].cp == 50
+        and lf_r4 < 0 and lf_r5 >= 0 and dls.layers_main.entries[lf_r5].cp == 53;
+    // Layer 0 base text & scroll margins untouched, and static titleA layer_gen never invalidated!
+    var isolation_ok: bol = dls.cell_at(0, 0).cp == 66
+        and dls.scroll_top == 0 and dls.scroll_bottom == 23
+        and dls.layer_cell_gen(2) == title_gen0;
+    bad = bad + expect_true("OSC 44200 no-op write elision skips gen/dirty bump", noop_elided);
+    bad = bad + expect_true("OSC 44200 dirty-slot log tracks incremental cell update", inc_dirty_ok);
+    bad = bad + expect_true("OSC 44200 DECSTBM + CSI S scrolls up inside layer margins", decstbm_su_ok);
+    bad = bad + expect_true("OSC 44200 DECSTBM + CSI T scrolls down inside layer margins", decstbm_sd_ok);
+    bad = bad + expect_true("OSC 44200 DECSTBM + LF scrolls inside layer margins", decstbm_lf_ok);
+    bad = bad + expect_true("OSC 44200 layer scroll leaves Layer 0 and sibling layers untouched", isolation_ok);
+
     return bad;
 };
