@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.14.4] - 2026-12-28
+
+### <!-- 0 -->🚀 Features
+
+- Support Ctrl+drag OSC 8 remote and local file hyperlinks inside TUI multiplexers and forward local/remote drops to remote-aware OSC 72 multiplexers
+
 ## [0.14.3] - 2026-12-28
 
 ### <!-- 1 -->🐛 Bug Fixes
