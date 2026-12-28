@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.14.1] - 2026-12-28
+
+### <!-- 0 -->⛰️  Features
+
+- Add per-cell glyph transforms (OSC 44800)
+
 ## [0.14.0] - 2026-12-27
 
 ### <!-- 0 -->⛰️  Features
