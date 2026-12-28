@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.14.5] - 2026-12-28
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Resolve same-window Wayland DnD drops directly from local drag source without pipe deadlock and flush OSC 72 hover/drop replies immediately
+
 ## [0.14.4] - 2026-12-28
 
 ### <!-- 0 -->🚀 Features
