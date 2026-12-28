@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.14.7] - 2026-12-28
+
+### <!-- 4 -->⚡ Performance
+
+- Add per-layer dense cell buckets, dirty-slot tracking, incremental GPU VBO patching, UIKit opaque backdrop blur short-circuits, and full `DECSTBM` (`CSI r`, `CSI S/T`, `CSI L/M`, `LF`, `RI`, `origin_mode`) inside `OSC 44200` layer grids
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Upgrade dependencies to `libluna` `v0.8.0` and `libbuzz` `v0.1.0`
+
 ## [0.14.6] - 2026-12-28
 
 ### <!-- 0 -->🚀 Features
