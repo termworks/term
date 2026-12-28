@@ -60,6 +60,60 @@ typ PendingKnotDrop: rec = {
     started_ms: int,
 };
 
+typ PendingDndConfirm: rec = {
+    active: bol,
+    selected_yes: bol,
+    route: int,
+    items: vec[osc::DndUriItem],
+    dst_scheme: str,
+    dst_did: str,
+    dst_peer: str,
+    base_dir: str,
+    col: int,
+    row: int,
+    px_x: int,
+    px_y: int,
+    use_osc72: bol,
+    title: str,
+    subtitle: str,
+    yes_x: int,
+    yes_y: int,
+    yes_w: int,
+    yes_h: int,
+    no_x: int,
+    no_y: int,
+    no_w: int,
+    no_h: int,
+};
+
+fun new_pending_dnd_confirm(): PendingDndConfirm = {
+    return {
+        active = false,
+        selected_yes = true,
+        route = 0,
+        items = {},
+        dst_scheme = "knot",
+        dst_did = "",
+        dst_peer = "",
+        base_dir = "",
+        col = 0,
+        row = 0,
+        px_x = 0,
+        px_y = 0,
+        use_osc72 = false,
+        title = "",
+        subtitle = "",
+        yes_x = 0,
+        yes_y = 0,
+        yes_w = 0,
+        yes_h = 0,
+        no_x = 0,
+        no_y = 0,
+        no_w = 0,
+        no_h = 0,
+    };
+};
+
 typ InputState: rec = {
     blink_on: bol,
     repeat_key: int,
@@ -135,6 +189,7 @@ typ InputState: rec = {
     knot_sends: vec[PendingKnotSend],
     knot_drops: vec[PendingKnotDrop],
     knot_xfer_seq: int,
+    dnd_confirm: PendingDndConfirm,
 };
 
 fun new_input_state(focused: bol): InputState = {
@@ -213,6 +268,7 @@ fun new_input_state(focused: bol): InputState = {
         knot_sends = {},
         knot_drops = {},
         knot_xfer_seq = 0,
+        dnd_confirm = new_pending_dnd_confirm(),
     };
 };
 
@@ -717,8 +773,8 @@ pro (WaylandCtx[mut, bor])dispatch_events(
         if (kind == wayland::EV_KEY_PRESS) {
             if (lua_live.ui_st.modal.kind != lui::MODAL_NONE) {
                 var mu32: int = xkb.key_utf32(a, b);
-                var mnow: int = std::time::now_ms();
-                var _mh: bol = lua_live.handle_modal_key_queue([mut, bor]self.watchers.lua_rt, a, mu32, mnow);
+                var mres: lrt::ModalKeyQueueOut = lrt::handle_modal_key_queue_step(lua_live.ui_st, [mut, bor]self.watchers.lua_rt, a, mu32);
+                lua_live.ui_st = mres.ui_st;
                 self.st.set_pending_lua_tx(true);
                 self.client.mark_dirty();
             } else if (lua_live.ui_st.info.active) {
@@ -767,7 +823,7 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                                 if (not consumed and self.watchers.lua_rt.active) {
                                     var ku32: int = xkb.key_utf32(key_ev, key_mods);
                                     if (lapi::has_extra_hooks([bor]self.watchers.lua_rt.vm, "key")) {
-                                        lapi::sync_held_and_layers_to_vm([mut, bor]self.watchers.lua_rt.vm, [bor]lua_live.gestures, now_ms);
+                                        lapi::sync_held_and_layers_to_vm([mut, bor]self.watchers.lua_rt.vm, lua_live.gestures, now_ms);
                                         var cur_ly: str = lua_live.gestures.active_layer_name();
                                         var kout: lapi::KeyInterceptOut = lapi::intercept_key_stream([mut, bor]self.watchers.lua_rt.vm, key_ev, unsh, key_mods, ku32, input::KEY_EV_PRESS, 0, now_ms, cur_ly);
                                         if (kout.vetoed) {
@@ -793,12 +849,12 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                                     var gu32: int = xkb.key_utf32(key_ev, key_mods);
                                     var gctx: gest::GestureContext = self.build_gesture_ctx([bor]lua_live);
                                     if (self.watchers.lua_rt.active and lua_live.gestures.has_lua_preds) {
-                                        lapi::eval_gesture_lua_preds([mut, bor]self.watchers.lua_rt.vm, [mut, bor]lua_live.gestures, key_ev, gctx);
+                                        lua_live.gestures.pred_allowed = lapi::eval_gesture_lua_preds([mut, bor]self.watchers.lua_rt.vm, lua_live.gestures, key_ev, gctx);
                                     } else {};
                                     var gstep: gest::GestureStepOut = lua_live.gestures.on_key_press(key_ev, unsh, gu32, key_mods, gctx, now_ms);
                                     if (gstep.suppress_repeat) { suppress_rep = true; } else {};
                                     if (.len(gstep.actions) > 0) {
-                                        self.exec_gesture_actions([bor]gstep.actions, lua_live, xkb, master, cfg, base_font_size, base_opacity, allow_zoom_search, now_ms);
+                                        self.exec_gesture_actions([bor]gstep.actions, lua_live.gestures, xkb, master, cfg, base_font_size, base_opacity, allow_zoom_search, now_ms);
                                     } else {};
                                     if (gstep.consumed) { consumed = true; } else {};
                                     lua_live.arm_next_timer(now_ms);
@@ -890,7 +946,7 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                 } else {};
                 var[mut] rel_cons: bol = false;
                 if (self.watchers.lua_rt.active and lapi::has_extra_hooks([bor]self.watchers.lua_rt.vm, "key")) {
-                    lapi::sync_held_and_layers_to_vm([mut, bor]self.watchers.lua_rt.vm, [bor]lua_live.gestures, rel_now);
+                    lapi::sync_held_and_layers_to_vm([mut, bor]self.watchers.lua_rt.vm, lua_live.gestures, rel_now);
                     var rly: str = lua_live.gestures.active_layer_name();
                     var rkout: lapi::KeyInterceptOut = lapi::intercept_key_stream([mut, bor]self.watchers.lua_rt.vm, a, rel_unsh, b, rel_u32, input::KEY_EV_RELEASE, rel_held_ms, rel_now, rly);
                     if (rkout.vetoed) {
@@ -901,7 +957,7 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                 var gctx_r: gest::GestureContext = self.build_gesture_ctx([bor]lua_live);
                 var grstep: gest::GestureStepOut = lua_live.gestures.on_key_release(a, rel_unsh, rel_u32, b, gctx_r, rel_now);
                 if (.len(grstep.actions) > 0) {
-                    self.exec_gesture_actions([bor]grstep.actions, lua_live, xkb, master, cfg, base_font_size, base_opacity, allow_zoom_search, rel_now);
+                    self.exec_gesture_actions([bor]grstep.actions, lua_live.gestures, xkb, master, cfg, base_font_size, base_opacity, allow_zoom_search, rel_now);
                 } else {};
                 if (grstep.consumed) { rel_cons = true; } else {};
                 lua_live.arm_next_timer(rel_now);
@@ -922,7 +978,7 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                             var pstep: gest::GestureStepOut = lua_live.gestures.on_pointer(pcode, self.client.mods, pnow);
                             if (pstep.consumed) {
                                 mb_cons = true;
-                                self.exec_gesture_actions([bor]pstep.actions, lua_live, xkb, master, cfg, base_font_size, base_opacity, allow_zoom_search, pnow);
+                                self.exec_gesture_actions([bor]pstep.actions, lua_live.gestures, xkb, master, cfg, base_font_size, base_opacity, allow_zoom_search, pnow);
                             } else {};
                         } else {};
                     } else {};
@@ -967,7 +1023,7 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                                     var wstep: gest::GestureStepOut = lua_live.gestures.on_pointer(wcode, self.client.mods, wnow);
                                     if (wstep.consumed) {
                                         wh_cons = true;
-                                        self.exec_gesture_actions([bor]wstep.actions, lua_live, xkb, master, cfg, base_font_size, base_opacity, allow_zoom_search, wnow);
+                                        self.exec_gesture_actions([bor]wstep.actions, lua_live.gestures, xkb, master, cfg, base_font_size, base_opacity, allow_zoom_search, wnow);
                                     } else {};
                                 } else {};
                                 if (not wh_cons) {
@@ -1074,7 +1130,7 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                                         var wstep2: gest::GestureStepOut = lua_live.gestures.on_pointer(wcode2, self.client.mods, wnow2);
                                         if (wstep2.consumed) {
                                             wh120_cons = true;
-                                            self.exec_gesture_actions([bor]wstep2.actions, lua_live, xkb, master, cfg, base_font_size, base_opacity, allow_zoom_search, wnow2);
+                                            self.exec_gesture_actions([bor]wstep2.actions, lua_live.gestures, xkb, master, cfg, base_font_size, base_opacity, allow_zoom_search, wnow2);
                                         } else {};
                                     } else {};
                                     if (not wh120_cons) {
@@ -1330,7 +1386,7 @@ pro (WaylandCtx[mut, bor])dispatch_events(
                                                 var fnow: int = std::time::now_ms();
                                                 var facts: vec[gest::GestureAction] = lua_live.gestures.reset_on_focus_loss(fnow);
                                                 if (.len(facts) > 0) {
-                                                    self.exec_gesture_actions([bor]facts, lua_live, xkb, master, cfg, base_font_size, base_opacity, allow_zoom_search, fnow);
+                                                    self.exec_gesture_actions([bor]facts, lua_live.gestures, xkb, master, cfg, base_font_size, base_opacity, allow_zoom_search, fnow);
                                                 } else {};
                                                 lua_live.arm_next_timer(fnow);
                                             } else {
@@ -1367,7 +1423,7 @@ pro (WaylandCtx[mut, bor])handle_repeat_tick(xkb[mut, bor]: xkb_mod::XkbMap, mas
         var held_ms: int = lua_live.gestures.held_duration_ms(rk, rnow);
         var runsh: int = xkb.key_level(rk, 0);
         var ru32: int = xkb.key_utf32(rk, rm);
-        lapi::sync_held_and_layers_to_vm([mut, bor]self.watchers.lua_rt.vm, [bor]lua_live.gestures, rnow);
+        lapi::sync_held_and_layers_to_vm([mut, bor]self.watchers.lua_rt.vm, lua_live.gestures, rnow);
         var rly: str = lua_live.gestures.active_layer_name();
         var kout: lapi::KeyInterceptOut = lapi::intercept_key_stream([mut, bor]self.watchers.lua_rt.vm, rk, runsh, rm, ru32, input::KEY_EV_REPEAT, held_ms, rnow, rly);
         if (kout.vetoed) {
