@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.14.2] - 2026-12-28
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Refine UIKit focus/unfocused container & pill styles, panel bg parity, `clip_parent=0`, and state-filtered Lua overrides
+
 ## [0.14.1] - 2026-12-28
 
 ### <!-- 0 -->⛰️  Features
