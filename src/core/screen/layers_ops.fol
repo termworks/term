@@ -31,12 +31,27 @@ fun[exp] (Screen[bor])resolve_layer_ref(ref: str, allow_zero: bol): int = {
 
 fun (LayerStore[bor])find_name_slot(name: str): int = {
     if (.len(name) == 0) { return 0 - 1; } else {};
+    var lim: int = self.max_active_layer;
     var[mut] l: int = 1;
-    loop (l < MAX_LAYERS) {
+    loop (l <= lim and l < MAX_LAYERS) {
         if (self.meta[l].name == name) { return l; } else {};
         l = l + 1;
     };
     return 0 - 1;
+};
+
+fun (LayerStore[bor])compute_layer_underlay(layer: int): bol = {
+    if (layer < 1 or layer >= MAX_LAYERS) { return false; } else {};
+    var[mut] top_iso: int = layer;
+    var[mut] cur: int = self.meta[layer].parent;
+    var[mut] depth: int = 0;
+    loop (cur >= 1 and cur < MAX_LAYERS and depth < 8) {
+        if (cur == layer) { break; } else {};
+        if (self.meta[cur].isolate) { top_iso = cur; } else {};
+        cur = self.meta[cur].parent;
+        depth = depth + 1;
+    };
+    return self.meta[top_iso].z < 0;
 };
 
 pro (LayerStore[mut, bor])refresh_chrome_count(): non = {
@@ -44,23 +59,51 @@ pro (LayerStore[mut, bor])refresh_chrome_count(): non = {
     var[mut] aa: int = 0;
     var[mut] nsc: int = 0;
     var[mut] upc: int = 0;
+    var[mut] max_a: int = 0;
     var[mut] l: int = 1;
     loop (l < MAX_LAYERS) {
         var m: LayerMeta = self.meta[l];
-        if (m.panel_a > 0 or m.backdrop_a > 0 or m.backdrop_dim > 0 or m.backdrop_blur > 0
+        var has_ch: bol = m.panel_a > 0 or m.backdrop_a > 0 or m.backdrop_dim > 0 or m.backdrop_blur > 0
             or (m.shadow_a > 0 and m.shadow_blur > 0) or (m.border_a > 0 and m.border_w > 0)
-            or m.cursor_vis or .len(m.shader_key) > 0) {
-            cc = cc + 1;
-        } else {};
+            or m.cursor_vis or .len(m.shader_key) > 0;
+        if (has_ch) { cc = cc + 1; } else {};
         if (m.anim_dur_ms > 0 or (m.shader_anim and .len(m.shader_key) > 0)) { aa = aa + 1; } else {};
         if (not m.sticky) { nsc = nsc + 1; } else {};
         if (not m.pin and (self.layer_counts[l] > 0 or m.has_anchor_srow)) { upc = upc + 1; } else {};
+        if (m.allocated or .len(m.name) > 0 or self.layer_counts[l] > 0 or has_ch or m.has_region) {
+            max_a = l;
+        } else {};
+        self.cached_pin[l] = m.pin;
+        var is_loc: bol = m.local and m.has_region;
+        self.cached_local[l] = is_loc;
+        self.cached_own_cursor[l] = m.own_cursor;
+        if (not is_loc) {
+            self.cached_local_w[l] = 0;
+            self.cached_local_h[l] = 0;
+        } else if (m.rw.valid and m.rh.valid
+            and m.rw.u1 == osc::UNIT_CELL and (m.rw.u2 == osc::UNIT_NONE or m.rw.v2 == 0)
+            and m.rh.u1 == osc::UNIT_CELL and (m.rh.u2 == osc::UNIT_NONE or m.rh.v2 == 0)
+            and m.sx_pct == 100 and m.sy_pct == 100) {
+            self.cached_local_w[l] = .max(1, (m.rw.v1 + 50) / 100);
+            self.cached_local_h[l] = .max(1, (m.rh.v1 + 50) / 100);
+        } else {
+            self.cached_local_w[l] = 0 - 1;
+            self.cached_local_h[l] = 0 - 1;
+        };
         l = l + 1;
+    };
+    var[mut] u: int = 1;
+    loop (u < MAX_LAYERS) {
+        var und: bol = self.compute_layer_underlay(u);
+        self.cached_is_underlay[u] = und;
+        u = u + 1;
     };
     self.chrome_count = cc;
     self.active_anims = aa;
     self.non_sticky_count = nsc;
     self.unpinned_count = upc;
+    self.max_active_layer = max_a;
+    self.layout_gen = self.layout_gen + 1;
     return;
 };
 
@@ -237,6 +280,7 @@ pro (Screen[mut, bor])append_layer_cluster_cp(layer: int, srow: int, col: int, c
         e2.cluster_id = new_cid;
         if ((self.grapheme_mode and is_vs16(cp) and can_vs16_widen(e2.cp)) or is_regional_indicator(cp)) {
             e2.flags = .bit_or(e2.flags, FLAG_WIDE_LEAD);
+            self.layers_alt.layer_has_wide[layer] = true;
         } else {};
         self.layers_alt.entries[idx] = e2;
         self.layers_alt.layer_gens[layer] = self.layers_alt.layer_gens[layer] + 1;
@@ -251,6 +295,7 @@ pro (Screen[mut, bor])append_layer_cluster_cp(layer: int, srow: int, col: int, c
         e2.cluster_id = new_cid;
         if ((self.grapheme_mode and is_vs16(cp) and can_vs16_widen(e2.cp)) or is_regional_indicator(cp)) {
             e2.flags = .bit_or(e2.flags, FLAG_WIDE_LEAD);
+            self.layers_main.layer_has_wide[layer] = true;
         } else {};
         self.layers_main.entries[idx] = e2;
         self.layers_main.layer_gens[layer] = self.layers_main.layer_gens[layer] + 1;
@@ -264,22 +309,22 @@ pro (Screen[mut, bor])append_layer_cluster_cp(layer: int, srow: int, col: int, c
     return true;
 };
 
-// Region bounds helper for local=1 stream/put/fill operations: { x0, y0, w, h }.
-fun (Screen[bor])layer_local_bounds(layer: int): vec[int] = {
-    if (layer < 1 or layer >= MAX_LAYERS) { return { 0, 0, self.cols, self.rows }; } else {};
-    var[mut] m: LayerMeta = self.layers_main.meta[layer];
-    if (self.in_alt) { m = self.layers_alt.meta[layer]; } else {};
-    if (not m.local or not m.has_region) {
-        return { 0, 0, self.cols, self.rows };
-    } else {};
-    // Fast path for cell-unit regions with no fractional or mixed units.
-    if (m.rw.valid and m.rh.valid
-        and m.rw.u1 == osc::UNIT_CELL and m.rw.u2 == osc::UNIT_NONE
-        and m.rh.u1 == osc::UNIT_CELL and m.rh.u2 == osc::UNIT_NONE
-        and m.sx_pct == 100 and m.sy_pct == 100) {
-        var rw_fast: int = .max(1, (m.rw.v1 + 50) / 100);
-        var rh_fast: int = .max(1, (m.rh.v1 + 50) / 100);
-        return { 0, 0, rw_fast, rh_fast };
+// Packed (w << 16) | h for local=1 region bounds without heap allocation or LayerMeta clone.
+fun (Screen[bor])layer_local_wh(layer: int): int = {
+    if (layer < 1 or layer >= MAX_LAYERS) { return .shl(self.cols, 16) + self.rows; } else {};
+    var[mut] cw_c: int = 0;
+    var[mut] ch_c: int = 0;
+    if (self.in_alt) {
+        if (not self.layers_alt.cached_local[layer]) { return .shl(self.cols, 16) + self.rows; } else {};
+        cw_c = self.layers_alt.cached_local_w[layer];
+        ch_c = self.layers_alt.cached_local_h[layer];
+    } else {
+        if (not self.layers_main.cached_local[layer]) { return .shl(self.cols, 16) + self.rows; } else {};
+        cw_c = self.layers_main.cached_local_w[layer];
+        ch_c = self.layers_main.cached_local_h[layer];
+    };
+    if (cw_c > 0 and ch_c > 0) {
+        return .shl(cw_c, 16) + ch_c;
     } else {};
     var cw: int = .max(1, self.cell_w);
     var ch: int = .max(1, self.cell_h);
@@ -293,7 +338,13 @@ fun (Screen[bor])layer_local_bounds(layer: int): vec[int] = {
     if (content_h < 1.0) { content_h = 1.0; } else {};
     var rw_c: int = .max(1, .flt_to_int((content_w / .int_to_flt(cw)) + 0.5));
     var rh_c: int = .max(1, .flt_to_int((content_h / .int_to_flt(ch)) + 0.5));
-    return { 0, 0, rw_c, rh_c };
+    return .shl(rw_c, 16) + rh_c;
+};
+
+// Region bounds helper for local=1 stream/put/fill operations: { x0, y0, w, h }.
+fun (Screen[bor])layer_local_bounds(layer: int): vec[int] = {
+    var wh: int = self.layer_local_wh(layer);
+    return { 0, 0, .shr(wh, 16), .bit_and(wh, 65535) };
 };
 
 // Bulk rect & layer operations.
@@ -416,36 +467,62 @@ pro (Screen[mut, bor])layer_op_copy(
 
 pro (LayerStore[mut, bor])scroll_rect_cells(layer: int, base_abs: int, x: int, y: int, w: int, h: int, dx: int, dy: int): bol = {
     if (layer < 1 or layer >= MAX_LAYERS or self.layer_counts[layer] <= 0) { return false; } else {};
-    var is_pin: bol = self.meta[layer].pin;
-    var[mut] shifted: vec[LayerCell] = {};
+    var is_pin: bol = self.cached_pin[layer];
+    var boff: int = self.bkt_off[layer];
+    if (boff < 0 or self.bkt_len[layer] <= 0) { return false; } else {};
     var[mut] changed: bol = false;
-    var[mut] bi: int = .len(self.layer_buckets[layer]) - 1;
+    // Pass 1: evict only cells scrolling out of the rect.
+    var[mut] bi: int = self.bkt_len[layer] - 1;
     loop (bi >= 0) {
-        var ei: int = self.layer_buckets[layer][bi];
-        var[mut] e: LayerCell = self.entries[ei];
+        var ei: int = self.bkt_entries[boff + bi];
+        var e: LayerCell = self.entries[ei];
         var[mut] vr: int = e.row - base_abs;
         if (is_pin) { vr = e.row; } else {};
         if (vr >= y and vr < y + h and e.col >= x and e.col < x + w) {
-            changed = true;
             var nx: int = e.col + dx;
             var ny: int = vr + dy;
-            self.del_cell(layer, e.row, e.col);
-            if (nx >= x and nx < x + w and ny >= y and ny < y + h) {
-                e.col = nx;
-                if (is_pin) { e.row = ny; } else { e.row = base_abs + ny; };
-                shifted.push(e);
+            if (nx < x or nx >= x + w or ny < y or ny >= y + h) {
+                self.del_cell(layer, e.row, e.col);
+                changed = true;
             } else {};
         } else {};
         bi = bi - 1;
     };
-    if (not changed) { return false; } else {};
-    var sn: int = .len(shifted);
+    // Pass 2: shift surviving cells inside the rect in-place and re-key only those cells.
+    var rem: int = self.bkt_len[layer];
+    var boff2: int = self.bkt_off[layer];
+    var[mut] moved_eis: vec[int] = {};
+    moved_eis.reserve(rem);
     var[mut] si: int = 0;
-    loop (si < sn) {
-        self.put_cell(shifted[si]);
+    loop (si < rem) {
+        var ei2: int = self.bkt_entries[boff2 + si];
+        var e2: LayerCell = self.entries[ei2];
+        var[mut] vr2: int = e2.row - base_abs;
+        if (is_pin) { vr2 = e2.row; } else {};
+        if (vr2 >= y and vr2 < y + h and e2.col >= x and e2.col < x + w) {
+            self.hash_delete_key(pack_layer_key(layer, e2.row, e2.col));
+            moved_eis.push(ei2);
+        } else {};
         si = si + 1;
     };
+    var mn: int = .len(moved_eis);
+    if (mn > 0) {
+        changed = true;
+        var[mut] mi: int = 0;
+        loop (mi < mn) {
+            var mei: int = moved_eis[mi];
+            var[mut] me: LayerCell = self.entries[mei];
+            me.col = me.col + dx;
+            me.row = me.row + dy;
+            self.entries[mei] = me;
+            self.hash_insert_key(pack_layer_key(layer, me.row, me.col), mei);
+            mi = mi + 1;
+        };
+    } else {};
+    if (not changed) { return false; } else {};
+    self.layer_gens[layer] = self.layer_gens[layer] + 1;
     self.mark_layer_full_dirty(layer);
+    self.dirty = true;
     return true;
 };
 

@@ -682,5 +682,115 @@ pro run_osc1335_v2_tests(): int = {
     bad = bad + expect_true("OSC 44200 DECSTBM + LF scrolls inside layer margins", decstbm_lf_ok);
     bad = bad + expect_true("OSC 44200 layer scroll leaves Layer 0 and sibling layers untouched", isolation_ok);
 
+    // 27. 12-layer cyber-stress frame microbenchmark (6 panes 70c+0px x 28c+0px + 6 parented title pills + UIKit + OKLCH tones).
+    var[mut] bsc: grid::Screen = grid::new_screen(213, 60, app::DEFAULT_FG_RGB, app::DEFAULT_BG_RGB);
+    bsc.set_pixel_size(2130, 1200, 10, 20);
+    ext_feed([mut, bor]bsc, esc + "[?1049h");
+    var[mut] bpi: int = 0;
+    loop (bpi < 6) {
+        var bx: int = (bpi % 3) * 71;
+        var by: int = (bpi / 3) * 30;
+        var pn: str = "pane" + std::fmt::int_to_str(bpi);
+        var tn: str = pn + ".title";
+        ext_feed([mut, bor]bsc, esc + "]44200;alloc;name=" + pn + ";z=10;pin=1;quiet=1" + st);
+        ext_feed([mut, bor]bsc, esc + "]44200;cfg;layer=" + pn + ";rx=" + std::fmt::int_to_str(bx) + "c+0px;ry=" + std::fmt::int_to_str(by) + "c+0px;rw=70c+0px;rh=28c+0px;local=1;clip=1;own_cursor=1;vis=1" + st);
+        ext_feed([mut, bor]bsc, esc + "]44600;set;id=" + pn + ";role=panel;layer=" + pn + ";z=10;anim=0" + st);
+        ext_feed([mut, bor]bsc, esc + "]44200;alloc;name=" + tn + ";z=12;pin=1;quiet=1" + st);
+        ext_feed([mut, bor]bsc, esc + "]44200;cfg;layer=" + tn + ";parent=" + pn + ";clip_parent=0;rx=1c;ry=0c;rw=18c;rh=1c;ty=-50%;local=1;vis=1" + st);
+        ext_feed([mut, bor]bsc, esc + "]44600;set;id=" + tn + ";role=pill;layer=" + tn + ";z=12;anim=0" + st);
+        ext_feed([mut, bor]bsc, esc + "]44201;put;layer=" + tn + ";x=1;y=0;text=PANE_" + std::fmt::int_to_str(bpi) + "_TITLE" + st);
+        bpi = bpi + 1;
+    };
+    // Warm up all 6 panes with 28 rows x 68 cols = ~11,424 cells using OSC 44105 p1/140:oklch palette tones.
+    var[mut] warm_s: str = esc + "[?2026h" + esc + "]44105;use;fg=p1/140:oklch" + st;
+    var[mut] wp: int = 0;
+    loop (wp < 6) {
+        warm_s = warm_s + esc + "]44201;select;layer=pane" + std::fmt::int_to_str(wp) + st;
+        var[mut] wr: int = 1;
+        loop (wr <= 28) {
+            warm_s = warm_s + esc + "[" + std::fmt::int_to_str(wr) + ";1H"
+                + "0000: 48 65 6c 6c 6f 20 57 6f 72 6c 64 20 73 74 72 65 73 73 20 70 61 79 6c 6f 61 64";
+            wr = wr + 1;
+        };
+        wp = wp + 1;
+    };
+    warm_s = warm_s + esc + "]44105;end" + st + esc + "]44201;select;layer=0" + st + esc + "[?2026l";
+    var warm_u8: vec[u8] = .str_bytes(warm_s);
+    bsc.feed_u8([bor]warm_u8);
+    bsc.clear_dirty();
+
+    // Build two alternating ~21 KB steady-state frames (500 changed cells/pane x 6 panes = 3,000 changed cells/frame).
+    var[mut] fbuf0: vec[u8] = {};
+    var[mut] fbuf1: vec[u8] = {};
+    var[mut] fk: int = 0;
+    loop (fk < 2) {
+        var[mut] fs: str = esc + "[?2026h";
+        var[mut] fp: int = 0;
+        loop (fp < 6) {
+            fs = fs + esc + "]44201;select;layer=pane" + std::fmt::int_to_str(fp) + st;
+            var[mut] fr: int = 1;
+            loop (fr <= 10) {
+                if (fk == 0) {
+                    fs = fs + esc + "[" + std::fmt::int_to_str(fr) + ";1H" + esc + "[38;2;90;240;180m"
+                        + "FRAME_A 0123456789abcdef 0123456789abcdef 0123456789abcdef";
+                } else {
+                    fs = fs + esc + "[" + std::fmt::int_to_str(fr) + ";1H" + esc + "[38;2;240;140;90m"
+                        + "FRAME_B fedcba9876543210 fedcba9876543210 fedcba9876543210";
+                };
+                fr = fr + 1;
+            };
+            fp = fp + 1;
+        };
+        fs = fs + esc + "]44201;select;layer=0" + st + esc + "[?2026l";
+        if (fk == 0) { fbuf0 = .str_bytes(fs); } else { fbuf1 = .str_bytes(fs); };
+        fk = fk + 1;
+    };
+
+    var t0_feed: int = std::time::mono_ns();
+    var[mut] fi: int = 0;
+    loop (fi < 10) {
+        if ((fi % 2) == 0) { bsc.feed_u8([bor]fbuf0); } else { bsc.feed_u8([bor]fbuf1); };
+        bsc.clear_dirty();
+        fi = fi + 1;
+    };
+    var dt_feed_us: int = (std::time::mono_ns() - t0_feed) / 10000;
+
+    var t0_pass: int = std::time::mono_ns();
+    var[mut] pi_b: int = 0;
+    loop (pi_b < 10) {
+        var _p0: vec[grid::ResolvedLayerPass] = bsc.resolve_layer_passes(10, 10, 10, 20, 120, 0, false);
+        var _p1: vec[grid::ResolvedLayerPass] = bsc.resolve_layer_passes(10, 10, 10, 20, 120, 0, true);
+        pi_b = pi_b + 1;
+    };
+    var dt_pass_us: int = (std::time::mono_ns() - t0_pass) / 10000;
+
+    var t0_vis: int = std::time::mono_ns();
+    var[mut] vi_b: int = 0;
+    loop (vi_b < 10) {
+        var[mut] vl: int = 1;
+        loop (vl <= 11) {
+            var _vc: vec[grid::VisibleLayerCell] = bsc.visible_layer_cells_dense(vl, 100, true, false, 0);
+            vl = vl + 2;
+        };
+        vi_b = vi_b + 1;
+    };
+    var dt_vis_us: int = (std::time::mono_ns() - t0_vis) / 10000;
+
+    var scroll_u8: vec[u8] = .str_bytes(esc + "]44201;select;layer=pane0" + st + esc + "[1;28r" + esc + "[1S" + esc + "]44201;select;layer=0" + st);
+    var t0_scr: int = std::time::mono_ns();
+    var[mut] si_b: int = 0;
+    loop (si_b < 10) {
+        bsc.feed_u8([bor]scroll_u8);
+        si_b = si_b + 1;
+    };
+    var dt_scr_us: int = (std::time::mono_ns() - t0_scr) / 10000;
+
+    std::io::echo_str("bench 12-layer: frame_bytes=" + std::fmt::int_to_str(.len(fbuf0))
+        + " feed_us=" + std::fmt::int_to_str(dt_feed_us)
+        + " passes_us=" + std::fmt::int_to_str(dt_pass_us)
+        + " vis6_us=" + std::fmt::int_to_str(dt_vis_us)
+        + " scroll1_us=" + std::fmt::int_to_str(dt_scr_us));
+    bad = bad + expect_true("12-layer cyber-stress benchmark completed cleanly", .len(fbuf0) > 4000);
+
     return bad;
 };

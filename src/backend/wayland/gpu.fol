@@ -124,6 +124,10 @@ pro wayland_gpu_loop(
     var[mut] frame_was_pending: bol = false;
     var[mut] prev_layer_y0: int = 0;
     var[mut] prev_layer_y1: int = 0;
+    var[mut] lpass_dmg_key: int = 0 - 1;
+    var[mut] lpass_dmg_full: bol = false;
+    var[mut] lpass_dmg_y0: int = 0;
+    var[mut] lpass_dmg_y1: int = 0;
     var[mut] pending_pty_rz_ms: int = 0;
     var[mut] last_cfg_poll_ms: int = std::time::now_ms();
     var[mut] last_cfg_mtime: int = 0;
@@ -610,42 +614,53 @@ pro wayland_gpu_loop(
                     var dpr: app::PadRect = app::compute_padding_ex(dw, dh, pcfg.padding, cfg.cell_w, cfg.cell_h, ctx.screen.cols, ctx.screen.rows, pcfg.window_padding_balance, pcfg.vis);
                     var dtop: int = dpr.top;
                     if (has_ov_layers and not layer_full_dmg) {
-                        var lpasses: vec[grid::ResolvedLayerPass] = ctx.screen.resolve_layer_passes(dpr.left, dtop, cfg.cell_w, cfg.cell_h, des, 0, false);
-                        var[mut] lpi: int = 0;
-                        loop (lpi < .len(lpasses)) {
-                            var lrp: grid::ResolvedLayerPass = lpasses[lpi];
-                            if (lrp.backdrop_a > 0 or lrp.backdrop_dim > 0) {
-                                layer_full_dmg = true;
-                                break;
+                        var ldk: int = .wrapping_add(.wrapping_mul(.wrapping_add(.wrapping_mul(ctx.screen.layer_layout_gen(), 131071), ctx.screen.uikit_gen()), 65537), dw * 16384 + dh * 32 + des);
+                        if (ldk == lpass_dmg_key) {
+                            layer_full_dmg = lpass_dmg_full;
+                            cur_ly0 = lpass_dmg_y0;
+                            cur_ly1 = lpass_dmg_y1;
+                        } else {
+                            var lpasses: vec[grid::ResolvedLayerPass] = ctx.screen.resolve_layer_passes(dpr.left, dtop, cfg.cell_w, cfg.cell_h, des, 0, false);
+                            var[mut] lpi: int = 0;
+                            loop (lpi < .len(lpasses)) {
+                                var lrp: grid::ResolvedLayerPass = lpasses[lpi];
+                                if (lrp.backdrop_a > 0 or lrp.backdrop_dim > 0) {
+                                    layer_full_dmg = true;
+                                    break;
+                                } else {};
+                                var[mut] ly0: int = dh;
+                                var[mut] ly1: int = 0;
+                                var[mut] pad_m: int = lrp.shadow_blur + lrp.border_w + 6;
+                                if (ctx.screen.osc_uikit_active()) { pad_m = .max(pad_m, 40); } else {};
+                                if (lrp.panel_h > 0.0) {
+                                    var py0: int = .flt_to_int(lrp.panel_y) - pad_m;
+                                    var py1: int = .flt_to_int(lrp.panel_y + lrp.panel_h + 1.0) + pad_m + .max(0, lrp.shadow_dy);
+                                    if (py0 < ly0) { ly0 = py0; } else {};
+                                    if (py1 > ly1) { ly1 = py1; } else {};
+                                } else {};
+                                if (lrp.has_clip and lrp.clip_h > 0) {
+                                    var cy0: int = lrp.clip_y - pad_m;
+                                    var cy1: int = lrp.clip_y + lrp.clip_h + pad_m;
+                                    if (cy0 < ly0) { ly0 = cy0; } else {};
+                                    if (cy1 > ly1) { ly1 = cy1; } else {};
+                                } else {};
+                                if (ly1 <= ly0) {
+                                    layer_full_dmg = true;
+                                    break;
+                                } else {};
+                                if (ly0 < cur_ly0) { cur_ly0 = ly0; } else {};
+                                if (ly1 > cur_ly1) { cur_ly1 = ly1; } else {};
+                                lpi = lpi + 1;
+                            };
+                            if (not layer_full_dmg and cur_ly1 > cur_ly0) {
+                                cur_ly0 = .max(0, cur_ly0);
+                                cur_ly1 = .min(dh, cur_ly1);
                             } else {};
-                            var[mut] ly0: int = dh;
-                            var[mut] ly1: int = 0;
-                            var[mut] pad_m: int = lrp.shadow_blur + lrp.border_w + 6;
-                            if (ctx.screen.osc_uikit_active()) { pad_m = .max(pad_m, 40); } else {};
-                            if (lrp.panel_h > 0.0) {
-                                var py0: int = .flt_to_int(lrp.panel_y) - pad_m;
-                                var py1: int = .flt_to_int(lrp.panel_y + lrp.panel_h + 1.0) + pad_m + .max(0, lrp.shadow_dy);
-                                if (py0 < ly0) { ly0 = py0; } else {};
-                                if (py1 > ly1) { ly1 = py1; } else {};
-                            } else {};
-                            if (lrp.has_clip and lrp.clip_h > 0) {
-                                var cy0: int = lrp.clip_y - pad_m;
-                                var cy1: int = lrp.clip_y + lrp.clip_h + pad_m;
-                                if (cy0 < ly0) { ly0 = cy0; } else {};
-                                if (cy1 > ly1) { ly1 = cy1; } else {};
-                            } else {};
-                            if (ly1 <= ly0) {
-                                layer_full_dmg = true;
-                                break;
-                            } else {};
-                            if (ly0 < cur_ly0) { cur_ly0 = ly0; } else {};
-                            if (ly1 > cur_ly1) { cur_ly1 = ly1; } else {};
-                            lpi = lpi + 1;
+                            lpass_dmg_key = ldk;
+                            lpass_dmg_full = layer_full_dmg;
+                            lpass_dmg_y0 = cur_ly0;
+                            lpass_dmg_y1 = cur_ly1;
                         };
-                        if (not layer_full_dmg and cur_ly1 > cur_ly0) {
-                            cur_ly0 = .max(0, cur_ly0);
-                            cur_ly1 = .min(dh, cur_ly1);
-                        } else {};
                     } else {};
                     var full_dmg: bol = dfup or ctx.client.dirty or ctx.client.configure_pending or gpu_anim or ctx.screen.all_dirty or ctx.screen.gfx_dirty or layer_full_dmg or bms > 0 or rov_ms > 0 or ctx.screen.progress_state > 0;
                     if (not full_dmg) {

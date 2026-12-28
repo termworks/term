@@ -1044,6 +1044,94 @@ pro[exp] (Screen[mut, bor])feed_u8(bytes[bor]: vec[u8]): non = {
     return;
 };
 
+pro (Screen[mut, bor])feed_layer_ascii_run_u8(bytes[bor]: vec[u8], start: int, n: int): int = {
+    var layer: int = self.active_layer;
+    if (layer < 1 or layer >= MAX_LAYERS) { return start; } else {};
+    var[mut] rm: int = self.eff_right();
+    var use_local: bol = self.layer_is_local_region(layer);
+    if (use_local) {
+        var wh: int = self.layer_local_wh(layer);
+        rm = .max(0, .shr(wh, 16) - 1);
+    } else {};
+    var[mut] col: int = self.cur_col;
+    var row: int = self.cur_row;
+    var[mut] rlim: int = rm;
+    if (not use_local and col > rm) { rlim = self.cols - 1; } else {};
+    if (col > rlim) { return start; } else {};
+
+    var srow: int = self.layer_storage_row(layer, row);
+    var[mut] fl: int = self.cur_flags;
+    if (self.cur_fg_idx >= 0 and self.cur_fg_idx <= 7) {
+        fl = .bit_or(fl, FLAG_FG_ANSI8 + .shl(self.cur_fg_idx, FLAG_FG_IDX_SHIFT));
+    } else {};
+    var[mut] cell_ba: int = self.active_layer_ba;
+    if (cell_ba < 0) {
+        if ((self.cur_bg_pal == COLOR_TAG_DEFAULT or self.cur_bg == self.default_bg) and .bit_and(fl, FLAG_INVERSE) == 0) {
+            cell_ba = 0;
+        } else {
+            cell_ba = 100;
+        };
+    } else {};
+    var[mut] lc: LayerCell = {
+        layer = layer,
+        row = srow,
+        col = col,
+        cp = 32,
+        cluster_id = 0,
+        fg = self.cur_fg,
+        fg_tag = self.cur_fg_pal,
+        fg_ns = self.ns_pal.cur_ns,
+        fg_tone = self.eff_fg_tone(),
+        bg = self.cur_bg,
+        bg_tag = self.cur_bg_pal,
+        bg_ns = self.ns_pal.cur_ns,
+        bg_tone = self.eff_bg_tone(),
+        tone_mode = self.eff_tone_mode(),
+        fg_alpha = self.active_layer_fa,
+        bg_alpha = cell_ba,
+        flags = fl,
+        ul_color = self.cur_ul_color,
+        link_id = self.cur_link_id,
+        ox = self.active_layer_ox,
+        oy = self.active_layer_oy,
+        glyph_xform = self.eff_glyph_xform(),
+    };
+    var has_wide: bol = self.layer_has_wide_cells(layer);
+    var has_sized: bol = (self.in_alt and .len(self.sized_alt) > 0) or (not self.in_alt and .len(self.sized_main) > 0);
+    var has_slices: bol = self.slices_layer_has(layer);
+    var in_alt: bol = self.in_alt;
+    var max_run: int = .min(n - start, rlim - col + 1);
+    var run_len: int = vts::vt_scan_ascii(bytes, start, max_run);
+    if (run_len <= 0) { return start; } else {};
+
+    var[mut] k: int = 0;
+    var[mut] last_col: int = col;
+    loop (k < run_len) {
+        var b: int = .widen(bytes[start + k]);
+        if (has_wide) { self.layer_clear_wide_overlap(layer, srow, col); } else {};
+        if (has_sized) { self.sized_on_layer_overwrite(layer, srow, col); } else {};
+        if (has_slices) { self.slices_on_overwrite(layer, row, col); } else {};
+        lc.col = col;
+        lc.cp = b;
+        if (in_alt) { self.layers_alt.put_cell(lc); } else { self.layers_main.put_cell(lc); };
+        last_col = col;
+        k = k + 1;
+        if (col + 1 > rlim) {
+            if (self.auto_wrap) { self.wrap_next = true; } else {};
+            break;
+        } else {
+            col = col + 1;
+        };
+    };
+    if (k > 0) {
+        self.cur_col = col;
+        self.last_cp = .widen(bytes[start + k - 1]);
+        self.layer_set_last_written(layer, srow, last_col);
+        self.mark_layer_dirty(self.layer_is_underlay(layer));
+    } else {};
+    return start + k;
+};
+
 pro[exp] (Screen[mut, bor])feed_u8_n(bytes[bor]: vec[u8], count: int): non = {
     var n: int = .min(count, .len(bytes));
     var[mut] i: int = 0;
@@ -1056,6 +1144,17 @@ pro[exp] (Screen[mut, bor])feed_u8_n(bytes[bor]: vec[u8], count: int): non = {
                 var next_i: int = self.feed_ascii_run_u8(bytes, i, n);
                 if (next_i > i) {
                     i = next_i;
+                } else {
+                    self.feed_byte(b0);
+                    i = i + 1;
+                };
+            } else if (b0 >= 32 and b0 < 127 and self.active_layer > 0 and not self.insert_mode and not self.grapheme_mode
+                and not self.wrap_next and not self.slice_pen.active and not self.stretch_is_open()
+                and not self.glyph_xform.once_active and not self.hooks.wants_output()
+                and self.g0 == 0 and self.g1 == 0 and self.g2 == 0 and self.g3 == 0 and self.charset_single_shift == 0) {
+                var next_l: int = self.feed_layer_ascii_run_u8(bytes, i, n);
+                if (next_l > i) {
+                    i = next_l;
                 } else {
                     self.feed_byte(b0);
                     i = i + 1;
