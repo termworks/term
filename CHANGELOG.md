@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.14.3] - 2026-12-28
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Fix inverted GLSL ES 3.00 `smoothstep` UB and shadow blend state in UIKit/vector passes
+
 ## [0.14.2] - 2026-12-28
 
 ### <!-- 1 -->🐛 Bug Fixes
