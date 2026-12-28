@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.14.6] - 2026-12-28
+
+### <!-- 0 -->🚀 Features
+
+- Add centered frosted-glass Yes/No copy confirmation popup for non-mux DnD drops, suppress prompt pasting after copies, and isolate Wayland DnD hover to the target surface
+
 ## [0.14.5] - 2026-12-28
 
 ### <!-- 1 -->🐛 Bug Fixes
