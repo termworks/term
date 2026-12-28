@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.14.8] - 2026-12-28
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Destroy active Wayland drag source on self-drop/cancel/click to prevent lingering drag overlays across windows, add hover highlight on DnD confirm buttons, and show an OSC 44600 progress slider during file copies
+
 ## [0.14.7] - 2026-12-28
 
 ### <!-- 4 -->⚡ Performance
