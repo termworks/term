@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.9] - 2026-12-29
+
+### <!-- 4 -->⚡ Performance
+
+- Flatten `LayerStore` buckets/dirty-slot ring buffers, `ToneState` multi-mode LUTs, and `NsPaletteState` slot0 checks to eliminate per-cell clones (~10–28× faster 12-layer frame handling)
+- Add `feed_layer_ascii_run_u8`, O(1) `OSC 44201;select;layer=<ref>` fast path, in-place `DECSTBM` layer scrolling, flat GPU shadow VBO coalesced patching, and cached Wayland layer damage bounds
+
 ## [0.14.8] - 2026-12-28
 
 ### <!-- 1 -->🐛 Bug Fixes
