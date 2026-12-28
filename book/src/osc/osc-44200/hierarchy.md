@@ -129,7 +129,7 @@ Attach any layer to a parent layer (`parent=<id|name>`, or `parent=0`/`parent=no
 | Transform (`tx`, `ty`) | Summed along the chain; moving/animating a parent moves all children in lockstep. |
 | Scale (`sx`, `sy`) | Multiplied along the chain (`parent.sx * child.sx`). |
 | Region & Anchors | Child `anchor=`, `rx`/`ry`, and `pw`/`ph` units resolve against the **parent's** region box. |
-| Clipping (`clip=1`) | Child clip rectangle is **intersected** with every clipped ancestor's box. |
+| Clipping (`clip=1`, `clip_parent=0`) | By default (`clip_parent=1` / `overflow=clip`), a child's clip rectangle is **intersected** with every clipped ancestor's box. Set `clip_parent=0` (or `overflow=visible`) on a child layer so border-straddling or outside attachments (such as title pills with `ty=-50%` or `ty=-100%`) escape their parent's clip while still moving, scaling, and fading in GPU lockstep with the parent. |
 | Glass Cell Alpha | Child cell layers without their own `44600` role automatically inherit `fg_a`/`bg_a`/glass alpha from their parent's `44600` surface. |
 | Cascade `free` | `free;layer=parent` recursively frees all descendant layers, their borders, and attached vectors. |
 

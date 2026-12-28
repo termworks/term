@@ -1,14 +1,40 @@
 // Lua extractor for term.ui theme preset, motion/glass settings, theme-specific options, and per-role overrides.
 
-pro (LuaExtractCtx[mut, bor])extract_ui_role_override(v[bor]: lheap::Vm, tid: int, role: int, label: str): non = {
-    var allowed: vec[str] = {
-        "radius", "blur", "backdrop_blur", "panel_a", "a", "opacity", "fg_a", "bg_a",
+fun parse_ui_override_state(raw: str): int = {
+    var s: str = normalize_key(raw);
+    if (.len(s) == 0 or s == "any" or s == "*") { return 0; } else {};
+    if (s == "normal" or s == "default") { return 0 - 1; } else {};
+    var m: int = app::parse_ui_state(s);
+    if (m > 0) { return m; } else {};
+    return 0 - 2;
+};
+
+pro (LuaExtractCtx[mut, bor])extract_ui_role_override_entry(v[bor]: lheap::Vm, tid: int, role: int, state_filter: int, allow_substates: bol, label: str): non = {
+    var[mut] allowed: vec[str] = {
+        "state", "radius", "blur", "backdrop_blur", "panel_a", "a", "opacity", "fg_a", "bg_a",
         "shadow", "shadow_a", "border_w", "border_a", "pad_x", "pad_y", "pad",
         "decor", "anim_dur", "anim_dur_ms",
     };
+    if (allow_substates) {
+        allowed.push("focused");
+        allowed.push("unfocused");
+        allowed.push("normal");
+    } else {};
     self.check_known_keys(v, tid, label, [bor]allowed);
+    var[mut] eff_state: int = state_filter;
+    var stv: lval::Value = tbl_get(v, tid, "state");
+    if (not lval::is_nil([bor]stv)) {
+        when (lval_str_opt(v, [bor]stv)) {
+            on (s) {
+                var parsed: int = parse_ui_override_state(s);
+                if (parsed == 0 - 2) { self.err(label + ".state invalid: " + s); } else { eff_state = parsed; };
+            }
+            * { self.err(label + ".state must be string"); }
+        };
+    } else {};
     var[mut] ov: app::UiRoleOverride = {
         role = role,
+        state_filter = eff_state,
         has_radius = false, radius = 0,
         has_blur = false, blur = 0,
         has_panel_a = false, panel_a = 85,
@@ -105,13 +131,61 @@ pro (LuaExtractCtx[mut, bor])extract_ui_role_override(v[bor]: lheap::Vm, tid: in
         if (ms >= 0 and ms <= 5000) { ov.has_anim_dur = true; ov.anim_dur_ms = ms; } else { self.err(label + ".anim_dur must be 0..5000ms"); };
     } else {};
 
-    var[mut] ins: app::InstanceConfig = self.cfg.instance;
-    var[mut] uc: app::UiThemeConfig = ins.ui_theme;
-    var[mut] ovs: vec[app::UiRoleOverride] = uc.overrides;
-    ovs.push(ov);
-    uc.overrides = ovs;
-    ins.ui_theme = uc;
-    self.cfg.instance = ins;
+    var has_any: bol = ov.has_radius or ov.has_blur or ov.has_panel_a or ov.has_fg_a or ov.has_bg_a
+        or ov.has_shadow or ov.has_shadow_a or ov.has_border_w or ov.has_border_a
+        or ov.has_pad_x or ov.has_pad_y or ov.has_decor or ov.has_anim_dur;
+    if (has_any) {
+        var[mut] ins: app::InstanceConfig = self.cfg.instance;
+        var[mut] uc: app::UiThemeConfig = ins.ui_theme;
+        var[mut] ovs: vec[app::UiRoleOverride] = uc.overrides;
+        ovs.push(ov);
+        uc.overrides = ovs;
+        ins.ui_theme = uc;
+        self.cfg.instance = ins;
+    } else {};
+    if (allow_substates) {
+        var norm_v: lval::Value = tbl_get(v, tid, "normal");
+        when ([bor]norm_v) {
+            is (lval::Value::Table(ntid)) { self.extract_ui_role_override_entry(v, ntid, role, 0 - 1, false, label + ".normal"); }
+            * {}
+        };
+        var foc_v: lval::Value = tbl_get(v, tid, "focused");
+        when ([bor]foc_v) {
+            is (lval::Value::Table(ftid)) { self.extract_ui_role_override_entry(v, ftid, role, app::UI_STATE_FOCUSED, false, label + ".focused"); }
+            * {}
+        };
+        var unf_v: lval::Value = tbl_get(v, tid, "unfocused");
+        when ([bor]unf_v) {
+            is (lval::Value::Table(utid)) { self.extract_ui_role_override_entry(v, utid, role, app::UI_STATE_UNFOCUSED, false, label + ".unfocused"); }
+            * {}
+        };
+    } else {};
+    return;
+};
+
+pro (LuaExtractCtx[mut, bor])extract_ui_role_override(v[bor]: lheap::Vm, tid: int, role: int, label: str): non = {
+    var first_v: lval::Value = lheap::table_raw_get(v, tid, lval::Value::Int(1));
+    var[mut] is_list: bol = false;
+    when ([bor]first_v) {
+        is (lval::Value::Table(_)) { is_list = true; }
+        * {}
+    };
+    if (is_list) {
+        var[mut] idx: int = 1;
+        loop (true) {
+            var ev: lval::Value = lheap::table_raw_get(v, tid, lval::Value::Int(idx));
+            if (lval::is_nil([bor]ev)) { break; } else {};
+            when ([bor]ev) {
+                is (lval::Value::Table(etid)) {
+                    self.extract_ui_role_override_entry(v, etid, role, 0, false, label + "[" + std::fmt::int_to_str(idx) + "]");
+                }
+                * { self.err(label + "[" + std::fmt::int_to_str(idx) + "] must be a table"); }
+            };
+            idx = idx + 1;
+        };
+        return;
+    } else {};
+    self.extract_ui_role_override_entry(v, tid, role, 0, true, label);
     return;
 };
 
