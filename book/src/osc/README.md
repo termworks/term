@@ -14,7 +14,7 @@ ESC ] <code> ; <payload> <ST | BEL>
 - **Terminator**: Either `BEL` (`0x07`) or 7-bit String Terminator `ST` (`ESC \`, `0x1B 0x5C`).
 - **Reply terminator mirroring**: Synchronous replies mirror the terminator used by the caller (`BEL` -> `BEL`, `ST` -> `ST`). Asynchronous replies emitted later from D-Bus callbacks (such as OSC 99 click/close notifications) always terminate with `ST` (`ESC \`).
 - **Maximum payload size**: **`osc_buf` is capped at 256 KiB** (262,144 bytes). Sequences exceeding this limit are safely truncated/aborted without stalling the parser.
-- **Zero-round-trip discovery (`TERM_EXT_OSC`)**: `term` exports `TERM_EXT_OSC=44000:1,44001:1,44100:1,44101:1,44102:1,44103:1,44104:1,44105:1,44200:1,44201:1,44202:1,44203:1,44204:1,44205:1,44300:1,44400:1,44401:1,44402:1,44500:1,44501:1,44502:1,44503:1,44600:1,44700:1` in the PTY environment so TUIs and shells can detect extended protocol versions without blocking on `ask` queries (and over SSH, `OSC 44000;ask` returns the exact same table).
+- **Zero-round-trip discovery (`TERM_EXT_OSC`)**: `term` exports `TERM_EXT_OSC=44000:1,44001:1,44100:1,44101:1,44102:1,44103:1,44104:1,44105:1,44200:1,44201:1,44202:1,44203:1,44204:1,44205:1,44300:1,44400:1,44401:1,44402:1,44500:1,44501:1,44502:1,44503:1,44600:1,44700:1,44800:1` in the PTY environment so TUIs and shells can detect extended protocol versions without blocking on `ask` queries (and over SSH, `OSC 44000;ask` returns the exact same table).
 
 ## Universal Color Specification Parser (`osc::parse_hex_color`)
 
@@ -44,7 +44,7 @@ See [Hooks, Spatial VT Matchers & Interceptors](../lua-api/hooks-and-interceptor
 
 ---
 
-## Complete Index of Implemented OSCs (46 Native Codes)
+## Complete Index of Implemented OSCs (47 Native Codes)
 
 | Code | Name | Reply? | Category | Page |
 | --- | --- | --- | --- | --- |
@@ -97,6 +97,7 @@ See [Hooks, Spatial VT Matchers & Interceptors](../lua-api/hooks-and-interceptor
 | **44501** | Native Frosted-Glass Toasts & History | Bidirectional | Native UI | [OSC 44501](osc-44501.md) |
 | **44502** | Floating Markdown Popovers & Hover Cards | Bidirectional | Native UI | [OSC 44502](osc-44502.md) |
 | **44503** | Floating HUD Pills & Status Badges | Bidirectional | Native UI | [OSC 44503](osc-44503.md) |
+| **44800** | Glyph Transforms (Mirror & Rotate) | On `ask` | Glyphs / Text | [OSC 44800](osc-44800.md) |
 | **44900–44999** | Reserved User / Plugin Private OSCs | Via Lua | Custom | [Custom OSCs](custom-osc.md) |
 
 ## Visual Showcase
@@ -124,6 +125,7 @@ Every screenshot and animation below was rendered directly by `term` using its b
 | [**OSC 44501**](osc-44501.md) — Frosted-Glass Toasts | ![OSC 44501](images/osc-44501-anim.webp) |
 | [**OSC 44502**](osc-44502.md) — Floating Markdown Popovers | ![OSC 44502](images/osc-44502-anim.webp) |
 | [**OSC 44503**](osc-44503.md) — Floating HUD Pills | ![OSC 44503](images/osc-44503-anim.webp) |
+| [**OSC 44800**](osc-44800.md) — Glyph Transforms | ![OSC 44800](images/osc-44800.png) |
 | [**OSC 44900–44999**](custom-osc.md) — Custom Lua OSCs | ![Custom OSC 44900](images/osc-44900.png) |
 
 ### Core XTerm, Shell, Media & Kitty OSCs

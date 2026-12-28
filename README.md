@@ -10,7 +10,7 @@ A GPU-accelerated terminal emulator written in **FOL** with embedded **Lua 5.4**
 
 - **Wayland + bare-metal KMS** — pure-FOL Wayland client with fractional HiDPI and layer-shell `--quick-terminal`, or boot straight into `--kms --login` on DRM/KMS + `libseat` + `evdev` with zero desktop environment.
 - **GPU engine & `buzz` typography** — GLES 3.1 instanced rendering, linear-light sRGB AA, FreeType + HarfBuzz ligatures, styled underlines, variable fonts, BiDi, procedural sprites, Sixel, ReGIS, and full Kitty graphics, keyboard & text-sizing (`OSC 66`) protocols.
-- **Native GPU UI & vector protocols (`OSC 44xxx`)** — 63-layer frosted-glass compositing & blend modes (`44200`), SDF vector & chart canvas (`44300`), native spotlight menus (`44500`), progress toasts (`44501`), Markdown popovers (`44502`), HUD pills (`44503`), 32 palette namespaces (`44100`), and dynamic palette tones (`44105`).
+- **Native GPU UI & vector protocols (`OSC 44xxx`)** — 63-layer frosted-glass compositing & blend modes (`44200`), SDF vector & chart canvas (`44300`), native spotlight menus (`44500`), progress toasts (`44501`), Markdown popovers (`44502`), HUD pills (`44503`), 32 palette namespaces (`44100`), dynamic palette tones (`44105`), and per-cell glyph mirror/rotate transforms (`44800`).
 - **Live Lua 5.4 scripting & RPC** — hot-reloaded `~/.config/term/init.lua`, `inotify` watchers, context rules, spatial VT hooks, plugin runtimepath, `term @` remote control, and cross-tool `term api` Unix RPC.
 - **Built-in PNG screenshots** — capture headless VT/OSC streams (`term +screenshot`) or a live GPU window (`term @ screenshot` / `Ctrl+Shift+S`).
 

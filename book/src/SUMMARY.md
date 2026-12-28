@@ -113,4 +113,5 @@
   - [OSC 44502 — Floating Markdown Popovers](osc/osc-44502.md)
   - [OSC 44503 — Floating HUD Pills](osc/osc-44503.md)
   - [OSC 44600 — Themed UI Kit & Unified UI Themes](osc/osc-44600.md)
+  - [OSC 44800 — Glyph Transforms (Mirror & Rotate)](osc/osc-44800.md)
   - [Custom & Unknown OSC Sequences (44900–44999)](osc/custom-osc.md)

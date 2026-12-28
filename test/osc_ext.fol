@@ -822,5 +822,83 @@ pro[] run_osc_ext_tests(): int = {
         and sb_fg_after == grid::apply_color_tone(0x33ff88, 91, grid::TONE_MODE_OKLCH)
     );
 
+    // Phase 3: OSC 44800 per-cell glyph transforms (flip H/V, 90/180/270 deg, diagonal, once/put/use/end/layers/scrollback).
+    var[mut] gs: grid::Screen = grid::new_screen(24, 6, 0xd8dee9, 0x1b1e28);
+    bad = bad + expect_true(
+        "TERM_EXT_OSC_SPEC advertises 44800:1",
+        std::strn::contains(osc::TERM_EXT_OSC_SPEC, "44800:1")
+    );
+    ext_feed([mut, bor]gs, esc + "]44800;ask" + st);
+    bad = bad + expect_true("osc44800 ask replies ST", ext_reply_str([mut, bor]gs) == (esc + "]44800;have;1;h,v,hv,r90,r180,r270,d1,d2" + st));
+    ext_feed([mut, bor]gs, esc + "]44800;ask" + bel);
+    bad = bad + expect_true("osc44800 ask mirrors BEL", ext_reply_str([mut, bor]gs) == (esc + "]44800;have;1;h,v,hv,r90,r180,r270,d1,d2" + bel));
+
+    // One-shot transforms only the next character; put transforms inline string without changing active state.
+    ext_feed([mut, bor]gs,
+        "A"
+        + esc + "]44800;once;h" + st + "BC"
+        + esc + "]44800;put;v;DE" + st + "F"
+    );
+    bad = bad + expect_true(
+        "osc44800 once affects only next char and put transforms inline text cleanly",
+        grid::color_meta_glyph_xform(gs.cell_at(0, 0).color_meta) == grid::GLYPH_XFORM_NONE
+        and grid::color_meta_glyph_xform(gs.cell_at(1, 0).color_meta) == grid::GLYPH_XFORM_FLIP_H
+        and grid::color_meta_glyph_xform(gs.cell_at(2, 0).color_meta) == grid::GLYPH_XFORM_NONE
+        and grid::color_meta_glyph_xform(gs.cell_at(3, 0).color_meta) == grid::GLYPH_XFORM_FLIP_V
+        and grid::color_meta_glyph_xform(gs.cell_at(4, 0).color_meta) == grid::GLYPH_XFORM_FLIP_V
+        and grid::color_meta_glyph_xform(gs.cell_at(5, 0).color_meta) == grid::GLYPH_XFORM_NONE
+    );
+
+    // Scoped use/end stack survives SGR 0; select swaps without pushing; reset clears.
+    gs.move_to(0, 1);
+    ext_feed([mut, bor]gs,
+        esc + "]44800;use;hv" + st + "1"
+        + esc + "[0m2"
+        + esc + "]44800;use;r90" + st + "3"
+        + esc + "]44800;end" + st + "4"
+        + esc + "]44800;select;r270" + st + "5"
+        + esc + "]44800;end" + st + "6"
+    );
+    bad = bad + expect_true(
+        "osc44800 use/select/end stack survives SGR 0 and restores cleanly",
+        grid::color_meta_glyph_xform(gs.cell_at(0, 1).color_meta) == grid::GLYPH_XFORM_ROT_180
+        and grid::color_meta_glyph_xform(gs.cell_at(1, 1).color_meta) == grid::GLYPH_XFORM_ROT_180
+        and grid::color_meta_glyph_xform(gs.cell_at(2, 1).color_meta) == grid::GLYPH_XFORM_ROT_90
+        and grid::color_meta_glyph_xform(gs.cell_at(3, 1).color_meta) == grid::GLYPH_XFORM_ROT_180
+        and grid::color_meta_glyph_xform(gs.cell_at(4, 1).color_meta) == grid::GLYPH_XFORM_ROT_270
+        and grid::color_meta_glyph_xform(gs.cell_at(5, 1).color_meta) == grid::GLYPH_XFORM_NONE
+    );
+
+    // Upper-layer OSC 44201 flip= and OSC 44203 style flip= propagate to VisibleLayerCell.
+    ext_feed([mut, bor]gs,
+        esc + "]44201;put;layer=1;x=0;y=2;fg=p1;fa=100;ba=0;flip=h;text=R" + st
+        + esc + "]44201;put;layer=1;x=1;y=2;fg=p2;fa=100;ba=0;text=L" + st
+        + esc + "]44203;style;layer=1;x=1;y=2;w=1;h=1;flip=d1" + st
+    );
+    var glc: vec[grid::VisibleLayerCell] = gs.visible_layer_cells(false, 0 - 1);
+    var[mut] gl_ok0: bol = false;
+    var[mut] gl_ok1: bol = false;
+    var[mut] gli: int = 0;
+    loop (gli < .len(glc)) {
+        if (glc[gli].col == 0 and glc[gli].glyph_xform == grid::GLYPH_XFORM_FLIP_H) { gl_ok0 = true; } else {};
+        if (glc[gli].col == 1 and glc[gli].glyph_xform == grid::GLYPH_XFORM_TRANSPOSE) { gl_ok1 = true; } else {};
+        gli = gli + 1;
+    };
+    bad = bad + expect_true("osc44201/44203 carry glyph_xform to upper layer cells", gl_ok0 and gl_ok1);
+
+    // Sealed 64-bit cold scrollback preserves glyph_xform alongside tone metadata.
+    var[mut] sb_g: grid::Screen = grid::new_screen(12, 4, 0xd8dee9, 0x1b1e28);
+    ext_feed([mut, bor]sb_g, esc + "]44800;once;r90" + st + esc + "[38:5:1:160mR" + esc + "[0m");
+    var[mut] sgi: int = 0;
+    loop (sgi < 320) { ext_feed([mut, bor]sb_g, "\r\n"); sgi = sgi + 1; };
+    sb_g.scroll_view(320);
+    var sbg_c: grid::Cell = sb_g.cell_at(0, 0);
+    bad = bad + expect_true(
+        "cold scrollback slab preserves glyph_xform alongside color tones",
+        sbg_c.cp == 82
+        and grid::color_meta_glyph_xform(sbg_c.color_meta) == grid::GLYPH_XFORM_ROT_90
+        and grid::color_meta_fg_tone(sbg_c.color_meta) == 161
+    );
+
     return bad;
 };
