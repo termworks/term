@@ -1,13 +1,18 @@
-// Built-in '+' utility subcommands: show-config, validate-config, list-themes, install-terminfo.
+// CLI subcommand dispatcher and config/theme/terminfo utilities styled with libargs, libcolr, and libdata.
 use std: pkg = {"std"};
-use pfont: loc = {"../platform/font"};
-use app: loc = {"../core/app"};
+use args: pkg = {"libargs"};
+use colr: pkg = {"libcolr"};
+use dcore: pkg = {"libdata/core"};
+use djson: pkg = {"libdata/json"};
+use pfont: pkg = {"libterm/pfont"};
+use app: pkg = {"libterm/app"};
+use host: loc = {"../core/host"};
 use config: loc = {"../core/config"};
-use osc: loc = {"../core/screen/osc"};
-use kitty: loc = {"../core/screen/kitty"};
-use media: loc = {"../core/media"};
-use grid: loc = {"../core/screen"};
-use render: loc = {"../render"};
+use osc: pkg = {"libterm/osc"};
+use kitty: pkg = {"libterm/kitty"};
+use media: pkg = {"libterm/media"};
+use grid: pkg = {"libterm/vt"};
+use render: pkg = {"libterm/render"};
 use lrpc: loc = {"../core/lua/rpc"};
 
 fun cli_bytes_to_str(buf[bor]: vec[int], count: int): str = {
@@ -22,13 +27,10 @@ fun cli_bytes_to_str(buf[bor]: vec[int], count: int): str = {
     return out;
 };
 
-fun ansi_swatch(rgb: int): str = {
-    if (rgb < 0) { return "  "; } else {};
-    var r: int = .bit_and(rgb / 65536, 255);
-    var g: int = .bit_and(rgb / 256, 255);
-    var b: int = .bit_and(rgb, 255);
-    var esc: str = .byte_to_str(27);
-    return esc + "[48;2;" + std::fmt::int_to_str(r) + ";" + std::fmt::int_to_str(g) + ";" + std::fmt::int_to_str(b) + "m  " + esc + "[0m";
+pro ansi_swatch_pol(rgb: int, pol[bor]: colr::ColorPolicy): str = {
+    if (rgb < 0 or not pol.enabled) { return "  "; } else {};
+    var st: colr::Style = colr::style_bg(colr::color_from_u24(rgb));
+    return colr::style_paint_with([bor]st, "  ", pol);
 };
 
 fun pad_right(s: str, width: int): str = {
@@ -37,52 +39,57 @@ fun pad_right(s: str, width: int): str = {
     return out;
 };
 
-pro cmd_show_config(args[bor]: vec[str]): int = {
+pro cmd_show_config(argv[bor]: vec[str]): int = {
     var[mut] cfg_path: str = config::default_config_path();
     var[mut] noplugin: bol = false;
     var[mut] clean: bol = false;
     var[mut] scheme: int = 1;
     var[mut] pass_args: vec[str] = {};
-    var n: int = .len(args);
+    var n: int = .len(argv);
     var[mut] i: int = 0;
     loop (i < n) {
-        var a: str = args[i];
-        if ((a == "-c" or a == "--config") and i + 1 < n) {
-            cfg_path = args[i + 1];
+        var a: str = argv[i];
+        if (a == "-h" or a == "--help") {
+            var _w: str = std::io::write(render_styled_help("show-config"));
+            return 0;
+        } else if ((a == "-c" or a == "--config") and i + 1 < n) {
+            cfg_path = argv[i + 1];
+            i = i + 2;
+        } else if (std::strn::starts_with(a, "--config=")) {
+            cfg_path = std::strn::sub(a, 9, .len(a) - 9);
+            i = i + 1;
+        } else if (a == "--noplugin") {
+            noplugin = true;
+            i = i + 1;
+        } else if (a == "--clean") {
+            clean = true;
+            noplugin = true;
+            i = i + 1;
+        } else if (a == "--scheme" and i + 1 < n) {
+            if (argv[i + 1] == "light") { scheme = 2; } else { scheme = 1; };
             i = i + 2;
         } else {
-            if (std::strn::starts_with(a, "--config=")) {
-                cfg_path = std::strn::sub(a, 9, .len(a) - 9);
-                i = i + 1;
-            } else {
-                if (a == "--noplugin") {
-                    noplugin = true;
-                    i = i + 1;
-                } else {
-                    if (a == "--clean") {
-                        clean = true;
-                        noplugin = true;
-                        i = i + 1;
-                    } else {
-                        if (a == "--scheme" and i + 1 < n) {
-                            if (args[i + 1] == "light") { scheme = 2; } else { scheme = 1; };
-                            i = i + 2;
-                        } else {
-                            pass_args.push(a);
-                            i = i + 1;
-                        };
-                    };
-                };
-            };
+            pass_args.push(a);
+            i = i + 1;
         };
     };
-    var res: config::LoadResult = config::load_config_ex(app::default_config(), cfg_path, false, noplugin, clean);
+    var res: config::LoadResult = config::load_config_ex(host::default_config(), cfg_path, false, noplugin, clean);
     if (res.had_errors) {
+        var pol: colr::ColorPolicy = args::resolve_stderr_color_policy(args::ColorMode::Auto);
+        var th: args::HelpTheme = args::help_theme_catppuccin();
         var ds: vec[config::ConfigDiag] = res.diags;
         var[mut] di: int = 0;
         loop (di < .len(ds)) {
             var d: config::ConfigDiag = ds[di];
-            std::io::write_err(d.file + ":" + std::fmt::int_to_str(d.line) + ": [error] " + d.message + "\n");
+            var loc_s: str = d.file + ":" + std::fmt::int_to_str(d.line) + ":";
+            if (pol.enabled) {
+                var _e: str = std::io::write_err(
+                    colr::style_paint_with([bor]th.meta, loc_s, [bor]pol) + " "
+                    + colr::style_paint_with([bor]th.error, "[error]", [bor]pol) + " " + d.message + "\n"
+                );
+            } else {
+                var _e: str = std::io::write_err(loc_s + " [error] " + d.message + "\n");
+            };
             di = di + 1;
         };
         return 1;
@@ -92,7 +99,7 @@ pro cmd_show_config(args[bor]: vec[str]): int = {
         var home: str = std::os::env("HOME");
         var cli_res: config::CliApplyResult = config::apply_cli_args(cfg, [bor]pass_args, home);
         if (not cli_res.ok) {
-            std::io::write_err(cli_res.err + "\n");
+            print_launch_error(cli_res.err);
             return 2;
         } else {};
         cfg = cli_res.cfg;
@@ -102,16 +109,19 @@ pro cmd_show_config(args[bor]: vec[str]): int = {
     return 0;
 };
 
-pro cmd_validate_config(args[bor]: vec[str]): int = {
+pro cmd_validate_config(argv[bor]: vec[str]): int = {
     var[mut] cfg_path: str = config::default_config_path();
     var[mut] noplugin: bol = false;
     var[mut] clean: bol = false;
-    var n: int = .len(args);
+    var n: int = .len(argv);
     var[mut] i: int = 0;
     loop (i < n) {
-        var a: str = args[i];
-        if ((a == "-c" or a == "--config") and i + 1 < n) {
-            cfg_path = args[i + 1];
+        var a: str = argv[i];
+        if (a == "-h" or a == "--help") {
+            var _w: str = std::io::write(render_styled_help("validate-config"));
+            return 0;
+        } else if ((a == "-c" or a == "--config") and i + 1 < n) {
+            cfg_path = argv[i + 1];
             i = i + 2;
         } else {
             if (std::strn::starts_with(a, "--config=")) {
@@ -122,39 +132,108 @@ pro cmd_validate_config(args[bor]: vec[str]): int = {
             i = i + 1;
         };
     };
-    var res: config::LoadResult = config::load_config_ex(app::default_config(), cfg_path, true, noplugin, clean);
+    var res: config::LoadResult = config::load_config_ex(host::default_config(), cfg_path, true, noplugin, clean);
+    var pol_err: colr::ColorPolicy = args::resolve_stderr_color_policy(args::ColorMode::Auto);
+    var th: args::HelpTheme = args::help_theme_catppuccin();
     var ds: vec[config::ConfigDiag] = res.diags;
     var dn: int = .len(ds);
     var[mut] di: int = 0;
     loop (di < dn) {
         var d: config::ConfigDiag = ds[di];
-        var[mut] sev: str = "warn";
-        if (d.level == config::DIAG_ERROR) { sev = "error"; } else {};
-        std::io::write_err(d.file + ":" + std::fmt::int_to_str(d.line) + ": [" + sev + "] " + d.message + "\n");
+        var loc_s: str = d.file + ":" + std::fmt::int_to_str(d.line) + ":";
+        var is_err: bol = d.level == config::DIAG_ERROR;
+        if (pol_err.enabled) {
+            var badge: str = colr::style_paint_with([bor]th.warning, "[warn]", [bor]pol_err);
+            var[mut] b_eff: str = badge;
+            if (is_err) { b_eff = colr::style_paint_with([bor]th.error, "[error]", [bor]pol_err); } else {};
+            var _e: str = std::io::write_err(
+                colr::style_paint_with([bor]th.meta, loc_s, [bor]pol_err) + " " + b_eff + " " + d.message + "\n"
+            );
+        } else {
+            var[mut] sev: str = "warn";
+            if (is_err) { sev = "error"; } else {};
+            var _e: str = std::io::write_err(loc_s + " [" + sev + "] " + d.message + "\n");
+        };
         di = di + 1;
     };
     if (res.had_errors) {
         return 1;
     } else {};
     var fcnt: int = .len(res.loaded_files);
-    std::io::echo_str("OK (" + std::fmt::int_to_str(fcnt) + " files checked)");
+    var pol_out: colr::ColorPolicy = args::resolve_color_policy(args::ColorMode::Auto);
+    if (pol_out.enabled) {
+        std::io::echo_str(
+            colr::style_paint_with([bor]th.tip, "OK", [bor]pol_out) + " "
+            + colr::style_paint_with([bor]th.meta, "(" + std::fmt::int_to_str(fcnt) + " files checked)", [bor]pol_out)
+        );
+    } else {
+        std::io::echo_str("OK (" + std::fmt::int_to_str(fcnt) + " files checked)");
+    };
     return 0;
 };
 
-pro cmd_list_themes(): int = {
+pro cmd_list_themes(argv[bor]: vec[str]): int = {
+    var[mut] want_json: bol = false;
+    var[mut] ai: int = 0;
+    loop (ai < .len(argv)) {
+        if (argv[ai] == "-h" or argv[ai] == "--help") {
+            var _w: str = std::io::write(render_styled_help("list-themes"));
+            return 0;
+        } else if (argv[ai] == "--json") {
+            want_json = true;
+        } else {};
+        ai = ai + 1;
+    };
     var names: vec[str] = config::list_all_theme_names();
     var n: int = .len(names);
+    if (want_json) {
+        var[mut] doc: dcore::Doc = dcore::doc_new();
+        var sp: dcore::Span = dcore::span_empty();
+        var[mut] items: vec[int] = {};
+        var[mut] i: int = 0;
+        loop (i < n) {
+            var nm: str = names[i];
+            var td: config::ThemeDef = config::resolve_theme(nm);
+            var[mut] pairs: vec[dcore::Pair] = {};
+            pairs.push({ key = "name", key_span = sp, val = dcore::add_str([mut, bor]doc, nm, sp) });
+            if (td.found) {
+                pairs.push({ key = "bg", key_span = sp, val = dcore::add_str([mut, bor]doc, colr::format_u24_hex(td.bg_rgb), sp) });
+                pairs.push({ key = "fg", key_span = sp, val = dcore::add_str([mut, bor]doc, colr::format_u24_hex(td.fg_rgb), sp) });
+                pairs.push({ key = "cursor", key_span = sp, val = dcore::add_str([mut, bor]doc, colr::format_u24_hex(td.cursor_rgb), sp) });
+                var[mut] pal_ids: vec[int] = {};
+                var pal: vec[int] = td.palette;
+                var[mut] pi: int = 0;
+                loop (pi < 16 and pi < .len(pal)) {
+                    pal_ids.push(dcore::add_str([mut, bor]doc, colr::format_u24_hex(pal[pi]), sp));
+                    pi = pi + 1;
+                };
+                pairs.push({ key = "palette", key_span = sp, val = dcore::add_array([mut, bor]doc, pal_ids, sp) });
+            } else {};
+            items.push(dcore::add_object([mut, bor]doc, pairs, sp));
+            i = i + 1;
+        };
+        var root_id: int = dcore::add_array([mut, bor]doc, items, sp);
+        doc.root = root_id;
+        std::io::echo_str(lrpc::datadoc_to_pretty_json([bor]doc, root_id));
+        return 0;
+    } else {};
+    var pol: colr::ColorPolicy = args::resolve_color_policy(args::ColorMode::Auto);
+    var th: args::HelpTheme = args::help_theme_catppuccin();
     var[mut] i: int = 0;
     loop (i < n) {
         var nm: str = names[i];
         var td: config::ThemeDef = config::resolve_theme(nm);
-        var[mut] line: str = pad_right(nm, 22) + " ";
+        var label: str = pad_right(nm, 22);
+        var[mut] line: str = label + " ";
+        if (pol.enabled) {
+            line = colr::style_paint_with([bor]th.literal, label, [bor]pol) + " ";
+        } else {};
         if (td.found) {
-            line = line + ansi_swatch(td.bg_rgb) + ansi_swatch(td.fg_rgb) + ansi_swatch(td.cursor_rgb) + " ";
+            line = line + ansi_swatch_pol(td.bg_rgb, [bor]pol) + ansi_swatch_pol(td.fg_rgb, [bor]pol) + ansi_swatch_pol(td.cursor_rgb, [bor]pol) + " ";
             var pal: vec[int] = td.palette;
             var[mut] pi: int = 0;
             loop (pi < 16 and pi < .len(pal)) {
-                line = line + ansi_swatch(pal[pi]);
+                line = line + ansi_swatch_pol(pal[pi], [bor]pol);
                 pi = pi + 1;
             };
         } else {};
@@ -181,52 +260,77 @@ pro find_terminfo_src(): str = {
     return "";
 };
 
-pro cmd_install_terminfo(): int = {
+pro cmd_install_terminfo(argv[bor]: vec[str]): int = {
+    if (.len(argv) > 0 and (argv[0] == "-h" or argv[0] == "--help")) {
+        var _w: str = std::io::write(render_styled_help("install-terminfo"));
+        return 0;
+    } else {};
     var src: str = find_terminfo_src();
     if (.len(src) == 0) {
-        std::io::write_err("term +install-terminfo: xterm-term.terminfo not found\n");
+        print_cli_error("xterm-term.terminfo not found", "set TERM_RESOURCES_DIR or run from the term repository root");
         return 1;
     } else {};
     var home: str = std::os::env("HOME");
     var[mut] out_dir: str = "";
     if (.len(home) > 0) { out_dir = std::path::join(home, ".terminfo"); } else {};
-    var[mut] argv: vec[str] = { "-x" };
+    var[mut] argv_tic: vec[str] = { "-x" };
     if (.len(out_dir) > 0) {
-        argv.push("-o");
-        argv.push(out_dir);
+        argv_tic.push("-o");
+        argv_tic.push(out_dir);
     } else {};
-    argv.push(src);
-    var pid: int = std::os::spawn("tic", argv);
+    argv_tic.push(src);
+    var pid: int = std::os::spawn("tic", argv_tic);
     if (pid < 0) {
-        std::io::write_err("term +install-terminfo: failed to spawn tic\n");
+        print_cli_error("failed to spawn tic", "ensure ncurses (tic) is installed in PATH");
         return 1;
     } else {};
     var rc: int = std::os::await_child(pid);
     if (rc == 0) {
-        std::io::echo_str("installed xterm-term terminfo into " + out_dir);
+        var pol: colr::ColorPolicy = args::resolve_color_policy(args::ColorMode::Auto);
+        var th: args::HelpTheme = args::help_theme_catppuccin();
+        if (pol.enabled) {
+            std::io::echo_str(colr::style_paint_with([bor]th.tip, "installed", [bor]pol) + " xterm-term terminfo into " + out_dir);
+        } else {
+            std::io::echo_str("installed xterm-term terminfo into " + out_dir);
+        };
     } else {};
     return rc;
 };
 
-pro[exp] run_subcommand(sub: str, args[bor]: vec[str]): int = {
-    if (sub == "+show-config") { return cmd_show_config(args); } else {};
-    if (sub == "+validate-config") { return cmd_validate_config(args); } else {};
-    if (sub == "+list-themes") { return cmd_list_themes(); } else {};
-    if (sub == "+list-fonts") { return cmd_list_fonts(); } else {};
-    if (sub == "+show-key") { return cmd_show_key(); } else {};
-    if (sub == "+icat") { return cmd_icat(args); } else {};
-    if (sub == "+show-face") { return cmd_show_face(args); } else {};
-    if (sub == "+install-terminfo") { return cmd_install_terminfo(); } else {};
-    if (sub == "+unicode-input") { return cmd_unicode_input(args); } else {};
-    if (sub == "+menu") { return cmd_menu(args); } else {};
-    if (sub == "+notify") { return cmd_notify(args); } else {};
-    if (sub == "+popover") { return cmd_popover(args); } else {};
-    if (sub == "+pill") { return cmd_pill(args); } else {};
-    if (sub == "+screenshot") { return cmd_screenshot(args); } else {};
-    if (sub == "@") { return cmd_remote(args); } else {};
-    if (sub == "api") { return cmd_live_api(args); } else {};
-    if (sub == "lua-api") { return cmd_lua_api(args); } else {};
-    std::io::write_err("unknown subcommand: " + sub + "\n");
-    std::io::write_err("available: @ api lua-api +show-config +validate-config +list-themes +list-fonts +show-key +icat +show-face +unicode-input +menu +notify +popover +pill +screenshot +install-terminfo\n");
+pro[exp] run_subcommand(sub: str, argv[bor]: vec[str]): int = {
+    if (sub == "show-config" or sub == "+show-config") { return cmd_show_config(argv); } else {};
+    if (sub == "validate-config" or sub == "+validate-config") { return cmd_validate_config(argv); } else {};
+    if (sub == "list-themes" or sub == "+list-themes") { return cmd_list_themes(argv); } else {};
+    if (sub == "list-fonts" or sub == "+list-fonts") { return cmd_list_fonts(argv); } else {};
+    if (sub == "show-key" or sub == "+show-key") { return cmd_show_key(argv); } else {};
+    if (sub == "icat" or sub == "+icat") { return cmd_icat(argv); } else {};
+    if (sub == "show-face" or sub == "+show-face") { return cmd_show_face(argv); } else {};
+    if (sub == "install-terminfo" or sub == "+install-terminfo") { return cmd_install_terminfo(argv); } else {};
+    if (sub == "unicode-input" or sub == "+unicode-input") { return cmd_unicode_input(argv); } else {};
+    if (sub == "menu" or sub == "+menu") { return cmd_menu(argv); } else {};
+    if (sub == "notify" or sub == "+notify") { return cmd_notify(argv); } else {};
+    if (sub == "popover" or sub == "+popover") { return cmd_popover(argv); } else {};
+    if (sub == "pill" or sub == "+pill") { return cmd_pill(argv); } else {};
+    if (sub == "screenshot" or sub == "+screenshot") { return cmd_screenshot(argv); } else {};
+    if (sub == "@" or sub == "remote" or sub == "ctl") { return cmd_remote(argv); } else {};
+    if (sub == "api") { return cmd_live_api(argv); } else {};
+    if (sub == "lua-api") { return cmd_lua_api(argv); } else {};
+    if (sub == "completions") { return cmd_completions(argv); } else {};
+    if (sub == "man") { return cmd_man(argv); } else {};
+    if (sub == "tree") { return cmd_tree(argv); } else {};
+    if (sub == "help") { return cmd_help(argv); } else {};
+
+    var cmd: args::Command = build_term_cmd();
+    var cands: vec[str] = collect_subcommand_names([bor]cmd);
+    var[mut] probe: str = sub;
+    if (std::strn::starts_with(probe, "+")) { probe = std::strn::sub(probe, 1, .len(probe) - 1); } else {};
+    var sugs: vec[str] = args::suggest_top(probe, [bor]cands, 3, 2);
+    var[mut] tip: str = "run 'term --help' to list all subcommands";
+    if (.len(sugs) == 1) {
+        tip = "did you mean '" + sugs[0] + "'?";
+    } else if (.len(sugs) >= 2) {
+        tip = "did you mean '" + sugs[0] + "' or '" + sugs[1] + "'?";
+    } else {};
+    print_cli_error("unknown subcommand '" + sub + "'", tip);
     return 2;
 };

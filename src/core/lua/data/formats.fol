@@ -1,4 +1,4 @@
-// TOML, KV/shell/conf, lines, sandboxed Lua data loader, FS helpers, and FNV-64 hashing.
+// TOML (libdata), KV/shell/conf, lines, sandboxed Lua data loader, FS helpers, and FNV-64 hashing.
 
 fun[exp] fnv64_hash_bytes(raw[bor]: vec[u8]): int = {
     var[mut] h: int = 1469598103934665603;
@@ -47,100 +47,12 @@ fun strip_inline_comment(line: str): str = {
     return std::strn::trim(line);
 };
 
-pro parse_scalar_lval(v[mut, bor]: lheap::Vm, raw_in: str): lval::Value = {
-    var s: str = std::strn::trim(raw_in);
-    if (s == "true") { return lval::Value::Bool(true); } else {};
-    if (s == "false") { return lval::Value::Bool(false); } else {};
-    if (.len(s) >= 2 and ((std::strn::starts_with(s, "\"") and std::strn::ends_with(s, "\""))
-            or (std::strn::starts_with(s, "'") and std::strn::ends_with(s, "'")))) {
-        var sid: int = lheap::intern_str(v, std::strn::sub(s, 1, .len(s) - 2));
-        return lval::Value::Str(sid);
-    } else {};
-    if (std::strn::starts_with(s, "[") and std::strn::ends_with(s, "]")) {
-        var inner: str = std::strn::trim(std::strn::sub(s, 1, .len(s) - 2));
-        var parts: vec[str] = std::strn::split(inner, ",");
-        var tid: int = lheap::table_new(v, .len(parts), 0);
-        var[mut] out_i: int = 1;
-        var[mut] pi: int = 0;
-        loop (pi < .len(parts)) {
-            var item: str = std::strn::trim(parts[pi]);
-            if (.len(item) > 0) {
-                var iv: lval::Value = parse_scalar_lval(v, item);
-                var _st: int = lheap::table_raw_set(v, tid, lval::Value::Int(out_i), iv) || on(_) { 0 };
-                out_i = out_i + 1;
-            } else {};
-            pi = pi + 1;
-        };
-        return lval::Value::Table(tid);
-    } else {};
-    var bs: vec[u8] = .str_bytes(s);
-    var[mut] is_num: bol = .len(bs) > 0;
-    var[mut] has_dot: bol = false;
-    var[mut] bi: int = 0;
-    loop (bi < .len(bs)) {
-        var b: int = .widen(bs[bi]);
-        if (b == 46) { has_dot = true; } else {
-            if (not ((b >= 48 and b <= 57) or (bi == 0 and (b == 45 or b == 43)))) {
-                is_num = false;
-                break;
-            } else {};
-        };
-        bi = bi + 1;
-    };
-    if (is_num) {
-        if (has_dot) { return lval::Value::Float(parse_flt_data(s)); } else {};
-        return lval::Value::Int(std::strn::to_int(s, 0));
-    } else {};
-    var sid: int = lheap::intern_str(v, s);
-    return lval::Value::Str(sid);
-};
-
-// Parse flat or sectioned TOML (e.g. colors.toml, alacritty.toml) into a nested Lua table.
+// Parse TOML v1.0.0 text into a nested Lua table via libdata/toml.
 pro[exp] toml_decode_to_lval(v[mut, bor]: lheap::Vm, text: str): lval::Value = {
-    var root: int = lheap::table_new(v, 0, 16);
-    var[mut] cur: int = root;
-    var lines: vec[str] = std::strn::lines(text);
-    var[mut] i: int = 0;
-    loop (i < .len(lines)) {
-        var ln: str = strip_inline_comment(lines[i]);
-        if (.len(ln) > 0) {
-            if (std::strn::starts_with(ln, "[") and std::strn::ends_with(ln, "]")) {
-                var sec: str = std::strn::trim(std::strn::sub(ln, 1, .len(ln) - 2));
-                var segs: vec[str] = std::strn::split(sec, ".");
-                cur = root;
-                var[mut] si: int = 0;
-                loop (si < .len(segs)) {
-                    var seg: str = strip_quotes(segs[si]);
-                    if (.len(seg) > 0) {
-                        var ex: lval::Value = lheap::table_raw_get_cstr([bor]v, cur, seg);
-                        var[mut] next_t: int = 0 - 1;
-                        when ([bor]ex) {
-                            is (lval::Value::Table(et)) { next_t = et; }
-                            * {}
-                        };
-                        if (next_t < 0) {
-                            next_t = lheap::table_new(v, 0, 8);
-                            lheap::set_field_str(v, cur, seg, lval::Value::Table(next_t));
-                        } else {};
-                        cur = next_t;
-                    } else {};
-                    si = si + 1;
-                };
-            } else {
-                var eq: int = std::strn::find(ln, "=");
-                if (eq > 0) {
-                    var k: str = strip_quotes(std::strn::sub(ln, 0, eq));
-                    var rv: str = std::strn::trim(std::strn::sub(ln, eq + 1, .len(ln) - eq - 1));
-                    if (.len(k) > 0) {
-                        var lv: lval::Value = parse_scalar_lval(v, rv);
-                        lheap::set_field_str(v, cur, k, lv);
-                    } else {};
-                } else {};
-            };
-        } else {};
-        i = i + 1;
+    var doc: dcore::Doc = dtoml::parse(text) || on(_) {
+        return lval::Value::Table(lheap::table_new(v, 0, 4));
     };
-    return lval::Value::Table(root);
+    return datadoc_node_to_lval(v, [bor]doc, doc.root, 0);
 };
 
 // Parse shell/conf/ini/Xresources key-value text (colors.sh, colors.conf, colors).
@@ -208,7 +120,6 @@ pro[exp] lua_data_decode_to_lval(v[mut, bor]: lheap::Vm, text: str, chunk_name: 
     return json_decode_to_lval(v, env_j);
 };
 
-// Expand leading '~/' and simple $VAR references in paths.
 pro[exp] expand_user_path(raw: str): str = {
     var[mut] out: str = raw;
     if (std::strn::starts_with(out, "~/")) {

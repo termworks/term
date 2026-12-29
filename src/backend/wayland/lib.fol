@@ -1,17 +1,18 @@
 use std: pkg = {"std"};
-use pfont: loc = {"../../platform/font"};
-use pgpu: loc = {"../../platform/gpu"};
-use app: loc = {"../../core/app"};
-use layout: loc = {"../../core/app/layout"};
-use lui: loc = {"../../core/app/ui"};
+use pfont: pkg = {"libterm/pfont"};
+use pgpu: pkg = {"libterm/gpu"};
+use app: pkg = {"libterm/app"};
+use host: loc = {"../../core/host"};
+use layout: pkg = {"libterm/app/layout"};
+use lui: pkg = {"libterm/app/ui"};
 use config: loc = {"../../core/config"};
-use grid: loc = {"../../core/screen"};
-use shooks: loc = {"../../core/app/hooks"};
-use osc: loc = {"../../core/screen/osc"};
-use kitty: loc = {"../../core/screen/kitty"};
-use media: loc = {"../../core/media"};
-use input: loc = {"../../core/input"};
-use gest: loc = {"../../core/input/gesture"};
+use grid: pkg = {"libterm/vt"};
+use shooks: pkg = {"libterm/app/hooks"};
+use osc: pkg = {"libterm/osc"};
+use kitty: pkg = {"libterm/kitty"};
+use media: pkg = {"libterm/media"};
+use input: pkg = {"libterm/input"};
+use gest: pkg = {"libterm/input/gesture"};
 use dbus: loc = {"../../core/dbus"};
 use ltx: loc = {"../../core/lua/tx"};
 use lwatch: loc = {"../../core/lua/watch"};
@@ -20,14 +21,14 @@ use lrpc: loc = {"../../core/lua/rpc"};
 use lrt: loc = {"../../core/lua/runtime"};
 use lheap: pkg = {"libluna/heap"};
 use lval: pkg = {"libluna/value"};
-use render: loc = {"../../render"};
+use render: pkg = {"libterm/render"};
 use xkb_mod: loc = {"../../platform/xkb"};
 use piouring: loc = {"../../platform/iouring"};
 use rawfd: loc = {"../../platform/rawfd"};
 use wayland: loc = {"protocol"};
 
-pro resolve_shell(cfg: app::Config): str = {
-    if (cfg.login_mode) { return "/bin/login"; } else {};
+pro resolve_shell(cfg: app::Config, login_mode: bol): str = {
+    if (login_mode) { return "/bin/login"; } else {};
     if (.len(cfg.shell) > 0) { return cfg.shell; } else {};
     var env_shell: str = std::os::env("SHELL");
     if (.len(env_shell) > 0) { return env_shell; } else {};
@@ -109,6 +110,7 @@ pro wayland_event_loop(
     initial_lua_rt: config::LuaRuntime,
     noplugin: bol,
     clean: bol,
+    login_mode: bol,
 ): int = {
     var[mut] cfg: app::Config = initial_cfg;
     var base_font_size: int = cfg.font_size;
@@ -156,7 +158,7 @@ pro wayland_event_loop(
     var master: int = pty_fds[0];
     var slave: int = pty_fds[1];
 
-    var sp: SpawnSpec = build_spawn_spec(cfg);
+    var sp: SpawnSpec = build_spawn_spec(cfg, login_mode);
     var child: int = std::term::pty_spawn(slave, sp.prog, sp.args, sp.cwd, sp.env);
     var cl_slave: int = std::unix::close(slave);
     if (child < 0) {
@@ -168,11 +170,12 @@ pro wayland_event_loop(
     var nb_m: int = std::unix::set_nonblock(master, true);
 
     var[mut] screen: grid::Screen = grid::new_screen(g.cols, g.rows, cfg.fg_rgb, cfg.bg_rgb);
+    screen.title = cfg.title;
     screen.set_pixel_size(g.cols * cfg.cell_w, g.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
     screen.set_term_name(sp.term_name);
     var[mut] db: dbus::DbusClient = dbus::dbus_open();
     var dbus_fd: int = db.fd_handle();
-    if (cfg.instance.linux_cgroup != app::CGROUP_NEVER and not cfg.login_mode and not cfg.instance.systemd_scope and child > 0) {
+    if (cfg.instance.linux_cgroup != app::CGROUP_NEVER and not login_mode and not cfg.instance.systemd_scope and child > 0) {
         var cg_pid: int = resolve_pty_os_pid(child, master);
         if (cg_pid > 1) {
             var cg_unit: str = "app-term-surface-" + std::fmt::int_to_str(app::self_pid()) + "-" + std::fmt::int_to_str(cg_pid) + ".scope";
@@ -699,11 +702,12 @@ pro wayland_event_loop_client(
     initial_lua_rt: config::LuaRuntime,
     noplugin: bol,
     clean: bol,
+    login_mode: bol,
 ): int = {
     var[mut] c: wayland::Client = [mov]existing;
     c.close();
     var atlas: render::FontAtlas = render::build_atlas_ft(face);
-    return wayland_event_loop(xkb, face, true, atlas, cfg, cfg_path, cli_overrides, watched_dirs, [mov]initial_lua_rt, noplugin, clean);
+    return wayland_event_loop(xkb, face, true, atlas, cfg, cfg_path, cli_overrides, watched_dirs, [mov]initial_lua_rt, noplugin, clean, login_mode);
 };
 
 pro run_wayland_with_font(
@@ -715,13 +719,14 @@ pro run_wayland_with_font(
     initial_lua_rt: config::LuaRuntime,
     noplugin: bol,
     clean: bol,
+    login_mode: bol,
 ): int = {
     var[mut] face: pfont::FontFace = pfont::open(cfg.font_family, cfg.font_size);
     if (not face.ok) {
-        return wayland_loop_no_face(xkb, cfg, cfg_path);
+        return wayland_loop_no_face(xkb, cfg, cfg_path, login_mode);
     } else {};
     render::apply_font_config([mut, bor]face, cfg);
-    var rc: int = try_wayland_gpu(xkb, [mut, bor]face, cfg, cfg_path, cli_overrides, watched_dirs, [mov]initial_lua_rt, noplugin, clean);
+    var rc: int = try_wayland_gpu(xkb, [mut, bor]face, cfg, cfg_path, cli_overrides, watched_dirs, [mov]initial_lua_rt, noplugin, clean, login_mode);
     pfont::close([mut, bor]face);
     return rc;
 };
@@ -734,10 +739,11 @@ pro[exp] run_wayland_ex(
     initial_lua_rt: config::LuaRuntime,
     noplugin: bol,
     clean: bol,
+    login_mode: bol,
 ): int = {
     var[mut] xkb: xkb_mod::XkbMap = xkb_mod::xkb_open();
     if (not xkb.ok) { return 3; } else {};
-    var rc: int = run_wayland_with_font([mut, bor]xkb, cfg, cfg_path, cli_overrides, watched_dirs, [mov]initial_lua_rt, noplugin, clean);
+    var rc: int = run_wayland_with_font([mut, bor]xkb, cfg, cfg_path, cli_overrides, watched_dirs, [mov]initial_lua_rt, noplugin, clean, login_mode);
     xkb.close();
     return rc;
 };
@@ -746,5 +752,5 @@ pro[exp] run_wayland(cfg: app::Config, cfg_path: str): int = {
     var empty: vec[str] = {};
     var[mut] wdirs: vec[str] = {};
     if (.len(cfg_path) > 0) { wdirs.push(std::path::parent(cfg_path)); } else {};
-    return run_wayland_ex(cfg, cfg_path, [bor]empty, [bor]wdirs, config::empty_lua_runtime(), false, false);
+    return run_wayland_ex(cfg, cfg_path, [bor]empty, [bor]wdirs, config::empty_lua_runtime(), false, false, false);
 };

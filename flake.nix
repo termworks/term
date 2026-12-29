@@ -21,10 +21,42 @@
       url = "github:fol-libs/libbuzz/v0.1.0";
       flake = false;
     };
+    libterm = {
+      url = "github:fol-libs/libterm/v0.2.1";
+      flake = false;
+    };
+    libargs = {
+      url = "github:fol-libs/libargs/v0.1.0";
+      flake = false;
+    };
+    libcolr = {
+      url = "github:fol-libs/libcolr/v0.1.0";
+      flake = false;
+    };
+    libdata = {
+      url = "github:fol-libs/libdata/v0.1.0";
+      flake = false;
+    };
+    libunic = {
+      url = "github:fol-libs/libunic/v0.1.0";
+      flake = false;
+    };
+    libregx = {
+      url = "github:fol-libs/libregx/v0.1.0";
+      flake = false;
+    };
+    libcode = {
+      url = "github:fol-libs/libcode/v0.1.0";
+      flake = false;
+    };
+    libhash = {
+      url = "github:fol-libs/libhash/v0.1.0";
+      flake = false;
+    };
   };
 
   outputs =
-    { nixpkgs, flake-utils, nixgl, fol, libluna, libbuzz, ... }:
+    { nixpkgs, flake-utils, nixgl, fol, libluna, libbuzz, libterm, libargs, libcolr, libdata, libunic, libregx, libcode, libhash, ... }:
     flake-utils.lib.eachSystem [ "x86_64-linux" ] (
       system:
       let
@@ -115,20 +147,33 @@
             export HOME="$TMPDIR/home"
             mkdir -p "$HOME"
             cp -r ${libluna} "$TMPDIR/libluna"
-            chmod -R u+w "$TMPDIR/libluna"
             cp -r ${libbuzz} "$TMPDIR/libbuzz"
-            chmod -R u+w "$TMPDIR/libbuzz"
-            awk -v luna_t="$TMPDIR/libluna" -v buzz_t="$TMPDIR/libbuzz" '
-              /alias = "libluna",/ { dep = "libluna" }
-              /alias = "libbuzz",/ { dep = "libbuzz" }
-              dep != "" && /source = "git",/ { sub(/source = "git",/, "source = \"loc\",") }
-              dep == "libluna" && /target = / { sub(/target = "[^"]*",/, "target = \"" luna_t "\",") }
-              dep == "libbuzz" && /target = / { sub(/target = "[^"]*",/, "target = \"" buzz_t "\",") }
-              dep != "" && /version = / { next }
-              dep != "" && /\}\);/ { dep = "" }
-              { print }
-            ' build.fol > build.fol.tmp
-            mv build.fol.tmp build.fol
+            cp -r ${libterm} "$TMPDIR/libterm"
+            cp -r ${libargs} "$TMPDIR/libargs"
+            cp -r ${libcolr} "$TMPDIR/libcolr"
+            cp -r ${libdata} "$TMPDIR/libdata"
+            cp -r ${libunic} "$TMPDIR/libunic"
+            cp -r ${libregx} "$TMPDIR/libregx"
+            cp -r ${libcode} "$TMPDIR/libcode"
+            cp -r ${libhash} "$TMPDIR/libhash"
+            chmod -R u+w "$TMPDIR/libluna" "$TMPDIR/libbuzz" "$TMPDIR/libterm" "$TMPDIR/libargs" "$TMPDIR/libcolr" "$TMPDIR/libdata" "$TMPDIR/libunic" "$TMPDIR/libregx" "$TMPDIR/libcode" "$TMPDIR/libhash"
+            rewrite_deps() {
+              awk -v root="$TMPDIR" '
+                /alias = "(libluna|libbuzz|libterm|libargs|libcolr|libdata|libunic|libregx|libcode|libhash)",/ {
+                  match($0, /alias = "([^"]+)"/, m)
+                  dep = m[1]
+                }
+                dep != "" && /source = "git",/ { sub(/source = "git",/, "source = \"loc\",") }
+                dep != "" && /target = / { sub(/target = "[^"]*",/, "target = \"" root "/" dep "\",") }
+                dep != "" && /version = / { next }
+                dep != "" && /\}\);/ { dep = "" }
+                { print }
+              ' "$1" > "$1.tmp"
+              mv "$1.tmp" "$1"
+            }
+            rewrite_deps "$TMPDIR/libargs/build.fol"
+            rewrite_deps "$TMPDIR/libterm/build.fol"
+            rewrite_deps build.fol
             tic -x -o share/terminfo share/terminfo/xterm-term.terminfo
             fol code --profile release build
             runHook postBuild

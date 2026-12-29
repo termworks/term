@@ -311,5 +311,89 @@ pro[] run_slice7_config_tests(): int = {
         m_plus.kind == input::KB_MATCH_ACTION and m_plus.action == input::ACT_INCREASE_FONT_SIZE and m_kp_add.action == input::ACT_INCREASE_FONT_SIZE and m_sh_min.action == input::ACT_DECREASE_FONT_SIZE and m_kp_sub.action == input::ACT_DECREASE_FONT_SIZE and m_bs_rst.action == input::ACT_RESET_FONT_SIZE and hex_plus.ok and hex_minus.ok
     );
 
+    // 18. Clean and +-prefixed subcommand prescan + non-subcommand exec preservation.
+    var v_scr: vec[str] = { "screenshot", "--gpu", "-o", "/tmp/x.png" };
+    var v_cmp: vec[str] = { "completions", "oslo" };
+    var v_hlp: vec[str] = { "help", "notify" };
+    var v_tree: vec[str] = { "tree" };
+    var v_man: vec[str] = { "man" };
+    var v_ctl: vec[str] = { "ctl", "info" };
+    var v_exec: vec[str] = { "--theme", "nord", "ls", "-la" };
+    var p_scr: config::CliPreScan = config::prescan_cli_args([bor]v_scr, "/etc/term/init.lua");
+    var p_cmp: config::CliPreScan = config::prescan_cli_args([bor]v_cmp, "/etc/term/init.lua");
+    var p_hlp: config::CliPreScan = config::prescan_cli_args([bor]v_hlp, "/etc/term/init.lua");
+    var p_tree: config::CliPreScan = config::prescan_cli_args([bor]v_tree, "/etc/term/init.lua");
+    var p_man: config::CliPreScan = config::prescan_cli_args([bor]v_man, "/etc/term/init.lua");
+    var p_ctl: config::CliPreScan = config::prescan_cli_args([bor]v_ctl, "/etc/term/init.lua");
+    var p_exec: config::CliPreScan = config::prescan_cli_args([bor]v_exec, "/etc/term/init.lua");
+    bad = bad + expect_true(
+        "prescan recognizes clean subcommands (screenshot, completions, help, tree, man, ctl) and keeps exec commands",
+        p_scr.subcommand == "screenshot" and .len(p_scr.sub_args) == 3
+        and p_cmp.subcommand == "completions" and .len(p_cmp.sub_args) == 1 and p_cmp.sub_args[0] == "oslo"
+        and p_hlp.subcommand == "help" and .len(p_hlp.sub_args) == 1 and p_hlp.sub_args[0] == "notify"
+        and p_tree.subcommand == "tree" and p_man.subcommand == "man"
+        and p_ctl.subcommand == "ctl" and .len(p_ctl.sub_args) == 1
+        and p_exec.subcommand == ""
+    );
+
+    // 19. libcolr-backed ldata color math (hex, OKLab round-trip, mix, WCAG contrast, readable fg).
+    var lab_red: vec[flt] = ldata::rgb_to_oklab(0xe06c75);
+    var rt_red: int = ldata::oklab_to_rgb(lab_red[0], lab_red[1], lab_red[2]);
+    var r_diff: int = .abs(.bit_and(rt_red / 65536, 255) - 0xe0);
+    var g_diff: int = .abs(.bit_and(rt_red / 256, 255) - 0x6c);
+    var b_diff: int = .abs(.bit_and(rt_red, 255) - 0x75);
+    var mix_mid: int = ldata::color_mix(0x000000, 0xffffff, 0.5, "srgb");
+    var cr_bw: flt = ldata::color_contrast(0x000000, 0xffffff);
+    var rfg_dark: int = ldata::color_readable_fg(0x111111, 0x101010, 0xf0f0f0);
+    var rfg_light: int = ldata::color_readable_fg(0xf5f5f5, 0x101010, 0xf0f0f0);
+    bad = bad + expect_true(
+        "libcolr-backed ldata color helpers round-trip OKLab, mix sRGB/OKLab, and compute WCAG contrast",
+        ldata::rgb_to_hex(0x0a1b2c) == "#0a1b2c"
+        and r_diff <= 1 and g_diff <= 1 and b_diff <= 1
+        and .bit_and(mix_mid / 65536, 255) >= 127 and .bit_and(mix_mid / 65536, 255) <= 128
+        and cr_bw >= 20.9 and cr_bw <= 21.1
+        and ldata::color_is_dark(0x111111) and not ldata::color_is_dark(0xf5f5f5)
+        and rfg_dark == 0xf0f0f0 and rfg_light == 0x101010
+    );
+
+    // 20. libdata-backed JSON & TOML decode/encode + RPC pretty JSON.
+    var[mut] dvm: lheap::Vm = lstd::new_core_vm();
+    var jdec: ldata::JsonDecodeResult = ldata::json_decode_to_lval([mut, bor]dvm, "{\"a\":1,\"a\":2,\"arr\":[true,3.5,\"ok\"]}");
+    var jbad: ldata::JsonDecodeResult = ldata::json_decode_to_lval([mut, bor]dvm, "{bad json");
+    var jenc: str = ldata::lval_to_json([bor]dvm, [bor]jdec.val, 0);
+    var tval: lval::Value = ldata::toml_decode_to_lval([mut, bor]dvm, "title = \"demo\"\n[font]\nsize = 16\nfeatures = [\"calt\", \"liga\"]\n");
+    var tenc: str = ldata::lval_to_json([bor]dvm, [bor]tval, 0);
+    var[mut] rpretty: str = "";
+    when (lrpc::parse_json_doc("{\"ok\":true,\"n\":42}")) {
+        on (rdoc) {
+            rpretty = lrpc::datadoc_to_pretty_json([bor]rdoc, rdoc.root);
+        }
+        * {}
+    };
+    bad = bad + expect_true(
+        "libdata JSON (LastWins + error), TOML nested tables/arrays, and RPC pretty JSON work",
+        jdec.ok and not jbad.ok and .len(jbad.err) > 0
+        and std::strn::contains(jenc, "\"a\":2") and std::strn::contains(jenc, "3.5")
+        and std::strn::contains(tenc, "\"title\":\"demo\"") and std::strn::contains(tenc, "\"size\":16")
+        and std::strn::contains(tenc, "\"calt\"")
+        and std::strn::contains(rpretty, "\n") and std::strn::contains(rpretty, "\"n\": 42")
+    );
+
+    // 21. libargs typo suggestion, completion generation, and manpage emission.
+    var cands: vec[str] = { "--opacity", "--theme", "--title" };
+    var sugs: vec[str] = args::suggest_top("--opacty", [bor]cands, 3, 2);
+    var sample_cmd: args::Command = args::cmd_new("term")
+        .with_version(host::VERSION)
+        .about("GPU terminal")
+        .arg(args::option("theme").value_name("NAME").help("Color theme"));
+    var oslo_comp: str = args::generate_completion([bor]sample_cmd, args::ShellKind::Oslo);
+    var man_out: str = args::render_manpage([bor]sample_cmd, 1);
+    bad = bad + expect_true(
+        "libargs typo suggestions, oslo completions, and manpage rendering work",
+        .len(sugs) >= 1 and sugs[0] == "--opacity"
+        and std::strn::contains(oslo_comp, "theme")
+        and std::strn::contains(man_out, ".TH")
+    );
+
     return bad;
 };

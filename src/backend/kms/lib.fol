@@ -1,24 +1,25 @@
 use std: pkg = {"std"};
-use pfont: loc = {"../../platform/font"};
+use pfont: pkg = {"libterm/pfont"};
 use pkms: loc = {"../../platform/kms"};
-use pgpu: loc = {"../../platform/gpu"};
-use app: loc = {"../../core/app"};
-use layout: loc = {"../../core/app/layout"};
-use lui: loc = {"../../core/app/ui"};
+use pgpu: pkg = {"libterm/gpu"};
+use app: pkg = {"libterm/app"};
+use host: loc = {"../../core/host"};
+use layout: pkg = {"libterm/app/layout"};
+use lui: pkg = {"libterm/app/ui"};
 use config: loc = {"../../core/config"};
-use grid: loc = {"../../core/screen"};
-use osc: loc = {"../../core/screen/osc"};
-use shooks: loc = {"../../core/app/hooks"};
-use kitty: loc = {"../../core/screen/kitty"};
-use media: loc = {"../../core/media"};
-use input: loc = {"../../core/input"};
-use gest: loc = {"../../core/input/gesture"};
+use grid: pkg = {"libterm/vt"};
+use osc: pkg = {"libterm/osc"};
+use shooks: pkg = {"libterm/app/hooks"};
+use kitty: pkg = {"libterm/kitty"};
+use media: pkg = {"libterm/media"};
+use input: pkg = {"libterm/input"};
+use gest: pkg = {"libterm/input/gesture"};
 use ltx: loc = {"../../core/lua/tx"};
 use lwatch: loc = {"../../core/lua/watch"};
 use lapi: loc = {"../../core/lua/api"};
 use lrpc: loc = {"../../core/lua/rpc"};
 use lrt: loc = {"../../core/lua/runtime"};
-use render: loc = {"../../render"};
+use render: pkg = {"libterm/render"};
 use xkb_mod: loc = {"../../platform/xkb"};
 
 // Bridge standard OSC 9 / 99 / 777 notifications to in-terminal HUD toasts on KMS consoles.
@@ -126,8 +127,8 @@ pro resolve_login_bin(): str = {
     return "login";
 };
 
-pro resolve_program(cfg: app::Config): str = {
-    if (cfg.login_mode) { return resolve_login_bin(); } else {};
+pro resolve_program(cfg: app::Config, login_mode: bol): str = {
+    if (login_mode) { return resolve_login_bin(); } else {};
     if (.len(cfg.shell) > 0) { return cfg.shell; } else {};
     var env_shell: str = std::os::env("SHELL");
     if (.len(env_shell) > 0) { return env_shell; } else {};
@@ -211,12 +212,14 @@ pro kms_event_loop(
     has_face: bol,
     initial_atlas: render::FontAtlas,
     initial_cfg: app::Config,
+    initial_kms_opts: host::KmsOpts,
     cfg_path: str,
     cli_overrides[bor]: vec[str],
     initial_watched_dirs[bor]: vec[str],
     initial_lua_rt: config::LuaRuntime,
 ): int = {
     var[mut] cfg: app::Config = initial_cfg;
+    var[mut] kms_opts: host::KmsOpts = initial_kms_opts;
     var[mut] atlas: render::FontAtlas = initial_atlas;
     var[mut] live_face: bol = has_face;
     cfg.cell_w = atlas.cell_w;
@@ -226,10 +229,10 @@ pro kms_event_loop(
     var fb_h: int = pkms::height(kms);
     var g: app::Grid = app::compute_grid_sized(fb_w, fb_h, cfg.padding, cfg.cell_w, cfg.cell_h);
 
-    var attached_mode: bol = .len(cfg.kms_attach_sock) > 0;
+    var attached_mode: bol = .len(kms_opts.kms_attach_sock) > 0;
     var[mut] master: int = 0 - 1;
     var[mut] child: int = 0 - 1;
-    var sp: KmsSpawnSpec = build_kms_spawn_spec(cfg);
+    var sp: KmsSpawnSpec = build_kms_spawn_spec(cfg, kms_opts.login_mode);
     if (not attached_mode) {
         var pty_fds: vec[int] = std::term::pty_open(g.cols, g.rows, g.cols * cfg.cell_w, g.rows * cfg.cell_h);
         if (.len(pty_fds) < 2 or pty_fds[0] < 0 or pty_fds[1] < 0) {
@@ -247,9 +250,10 @@ pro kms_event_loop(
         } else {};
         var nb: int = std::unix::set_nonblock(master, true);
     } else {};
-    var[mut] attach_srv: KmsAttachSrv = kms_attach_open(cfg.kms_attach_sock);
+    var[mut] attach_srv: KmsAttachSrv = kms_attach_open(kms_opts.kms_attach_sock);
 
     var[mut] init_screen: grid::Screen = grid::new_screen(g.cols, g.rows, cfg.fg_rgb, cfg.bg_rgb);
+    init_screen.title = cfg.title;
     init_screen.set_pixel_size(g.cols * cfg.cell_w, g.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
     init_screen.set_term_name(sp.term_name);
     var init_kbs: vec[str] = cfg.keybind_specs;
@@ -290,7 +294,7 @@ pro kms_event_loop(
     } else {};
     var[mut] store: media::MediaStore = media::new_media_store();
     var[mut] sync_w: KmsSyncWatch = { start_ms = 0, last_seq = 0 };
-    var[mut] cons: KmsConsole = kms_console_open(cfg.kms_console, cfg.kms_kmsg, g.cols, g.rows, cfg.cell_w, cfg.cell_h);
+    var[mut] cons: KmsConsole = kms_console_open(kms_opts.kms_console, kms_opts.kms_kmsg, g.cols, g.rows, cfg.cell_w, cfg.cell_h);
 
     loop (running) {
         ctx.flush_screen_io(master);
@@ -307,8 +311,9 @@ pro kms_event_loop(
         if (want_reload) {
             want_reload = false;
             var prev_cfg: app::Config = cfg;
-            var rb: KmsReloadBundle = reload_kms_config(prev_cfg, cfg_path, cli_overrides);
+            var rb: KmsReloadBundle = reload_kms_config(prev_cfg, kms_opts, cfg_path, cli_overrides);
             cfg = rb.cfg;
+            kms_opts = rb.kms;
             if (cfg.font_family != prev_cfg.font_family or cfg.font_size != prev_cfg.font_size or cfg.font_variation != prev_cfg.font_variation or cfg.symbol_map != prev_cfg.symbol_map or cfg.adjust_cell_w != prev_cfg.adjust_cell_w or cfg.adjust_cell_h != prev_cfg.adjust_cell_h or cfg.adjust_baseline != prev_cfg.adjust_baseline) {
                 atlas = render::load_font_atlas_cfg(cfg);
                 live_face = false;
@@ -364,27 +369,29 @@ pro kms_event_loop(
         } else {};
         var active: bol = pkms::active(kms) != 0;
         if (running and active and (dirty or ctx.screen.has_dirty()) and not ctx.screen.sync_output) {
+            var kmap: int = pkms::active_fb_map([bor]kms);
+            var kstride: int = pkms::stride_px([bor]kms);
             if (live_face) {
-                render::draw_screen_kms_ft(kms, [bor]store, cfg, [bor]ctx.screen, [bor]atlas, face, blink_on);
+                render::draw_screen_mmap_ft(kmap, kstride, fb_w, fb_h, [bor]store, cfg, [bor]ctx.screen, [bor]atlas, face, true, blink_on);
             } else {
-                render::draw_screen_kms(kms, [bor]store, cfg, [bor]ctx.screen, [bor]atlas, blink_on);
+                render::draw_screen_mmap(kmap, kstride, fb_w, fb_h, [bor]store, cfg, [bor]ctx.screen, [bor]atlas, true, blink_on);
             };
             var kpr: app::PadRect = app::compute_padding_ex(fb_w, fb_h, cfg.padding, cfg.cell_w, cfg.cell_h, ctx.screen.cols, ctx.screen.rows, cfg.window_padding_balance, cfg.vis);
-            render::draw_lua_ui_kms(kms, face, live_face, fb_w, fb_h, kpr.left, kpr.top, cfg.cell_w, cfg.cell_h, [bor]lua_live.ui_st);
+            render::draw_lua_ui_mmap(kmap, kstride, fb_w, fb_h, face, live_face, kpr.left, kpr.top, cfg.cell_w, cfg.cell_h, [bor]lua_live.ui_st);
             if (ctx.screen.osc_uikit_active()) {
-                render::draw_osc_uikit_kms(kms, face, live_face, kpr.left, kpr.top, cfg.cell_w, cfg.cell_h, cfg, [bor]ctx.screen);
+                render::draw_osc_uikit_mmap(kmap, kstride, fb_w, fb_h, face, live_face, kpr.left, kpr.top, cfg.cell_w, cfg.cell_h, cfg, [bor]ctx.screen);
             } else {};
             if (ctx.screen.osc_pills_active()) {
-                render::draw_osc_pills_kms(kms, face, live_face, cfg.cell_w, cfg.cell_h, cfg, [bor]ctx.screen);
+                render::draw_osc_pills_mmap(kmap, kstride, fb_w, fb_h, face, live_face, cfg.cell_w, cfg.cell_h, cfg, [bor]ctx.screen);
             } else {};
             if (ctx.screen.osc_popover_active()) {
-                render::draw_osc_popover_kms(kms, face, live_face, kpr.left, kpr.top, cfg.cell_w, cfg.cell_h, cfg, [bor]ctx.screen);
+                render::draw_osc_popover_mmap(kmap, kstride, fb_w, fb_h, face, live_face, kpr.left, kpr.top, cfg.cell_w, cfg.cell_h, cfg, [bor]ctx.screen);
             } else {};
             if (ctx.screen.osc_menu_active()) {
-                render::draw_osc_menu_kms(kms, face, live_face, kpr.left, kpr.top, cfg.cell_w, cfg.cell_h, cfg, [bor]ctx.screen, blink_on);
+                render::draw_osc_menu_mmap(kmap, kstride, fb_w, fb_h, face, live_face, kpr.left, kpr.top, cfg.cell_w, cfg.cell_h, cfg, [bor]ctx.screen, blink_on);
             } else {};
             if (ctx.screen.osc_toasts_active()) {
-                render::draw_osc_toasts_kms(kms, face, live_face, cfg.cell_w, cfg.cell_h, cfg, [bor]ctx.screen);
+                render::draw_osc_toasts_mmap(kmap, kstride, fb_w, fb_h, face, live_face, cfg.cell_w, cfg.cell_h, cfg, [bor]ctx.screen);
             } else {};
             var fl: int = pkms::present(kms);
             ctx.screen.clear_dirty();
@@ -768,18 +775,30 @@ pro try_kms_gpu(
     xkb[mut, bor]: xkb_mod::XkbMap,
     face[mut, bor]: pfont::FontFace,
     cfg: app::Config,
+    kms_opts: host::KmsOpts,
     cfg_path: str,
     cli_overrides[bor]: vec[str],
     watched_dirs[bor]: vec[str],
     initial_lua_rt: config::LuaRuntime,
 ): int = {
-    var[mut] gpu: pgpu::GpuRenderer = pgpu::open_kms(kms);
+    var kw: int = pkms::width([bor]kms);
+    var kh: int = pkms::height([bor]kms);
+    var[mut] gpu: pgpu::GpuRenderer = pgpu::open_dmabuf_on_fd(pkms::drm_fd([bor]kms), kw, kh, true, 0);
+    var[mut] fbs: KmsFbPair = { fb0 = 0, fb1 = 0 };
+    if (gpu.ok) {
+        fbs = kms_gpu_register_fbs([bor]gpu, kms, kw, kh);
+        if (fbs.fb0 <= 0 or fbs.fb1 <= 0) {
+            kms_gpu_free_fbs(kms, [mut, bor]fbs);
+            pgpu::close([mut, bor]gpu);
+        } else {};
+    } else {};
     if (not gpu.ok) {
         if (not pkms::ensure_dumb_fbs(kms)) { return 3; } else {};
         var atlas: render::FontAtlas = render::build_atlas_ft(face);
-        return kms_event_loop(kms, xkb, face, true, atlas, cfg, cfg_path, cli_overrides, watched_dirs, [mov]initial_lua_rt);
+        return kms_event_loop(kms, xkb, face, true, atlas, cfg, kms_opts, cfg_path, cli_overrides, watched_dirs, [mov]initial_lua_rt);
     } else {};
-    var rc: int = kms_gpu_loop([mut, bor]gpu, kms, xkb, face, cfg, cfg_path, cli_overrides, watched_dirs, [mov]initial_lua_rt);
+    var rc: int = kms_gpu_loop([mut, bor]gpu, [mut, bor]fbs, kms, xkb, face, cfg, kms_opts, cfg_path, cli_overrides, watched_dirs, [mov]initial_lua_rt);
+    kms_gpu_free_fbs(kms, [mut, bor]fbs);
     pgpu::close([mut, bor]gpu);
     return rc;
 };
@@ -787,6 +806,7 @@ pro try_kms_gpu(
 // Initialize XKB and fonts BEFORE pkms::open so fbcon stays live in KD_TEXT during font/keymap load.
 pro[exp] run_kms_live(
     cfg: app::Config,
+    kms_opts: host::KmsOpts,
     cfg_path: str,
     cli_overrides[bor]: vec[str],
     watched_dirs[bor]: vec[str],
@@ -797,7 +817,7 @@ pro[exp] run_kms_live(
     var base_px: int = cfg.font_size;
     var[mut] face: pfont::FontFace = pfont::open(cfg.font_family, base_px);
 
-    var[mut] kms: pkms::KmsSession = pkms::open(cfg.vt_num);
+    var[mut] kms: pkms::KmsSession = pkms::open(kms_opts.vt_num);
     if (not kms.ok) {
         if (face.ok) { pfont::close([mut, bor]face); } else {};
         xkb.close();
@@ -815,11 +835,11 @@ pro[exp] run_kms_live(
             } else {};
         } else {};
         render::apply_font_config([mut, bor]face, cfg);
-        rc = try_kms_gpu([mut, bor]kms, [mut, bor]xkb, [mut, bor]face, cfg, cfg_path, cli_overrides, watched_dirs, [mov]initial_lua_rt);
+        rc = try_kms_gpu([mut, bor]kms, [mut, bor]xkb, [mut, bor]face, cfg, kms_opts, cfg_path, cli_overrides, watched_dirs, [mov]initial_lua_rt);
         pfont::close([mut, bor]face);
     } else {
         if (pkms::ensure_dumb_fbs([mut, bor]kms)) {
-            rc = kms_loop_no_face([mut, bor]kms, [mut, bor]xkb, cfg, cfg_path);
+            rc = kms_loop_no_face([mut, bor]kms, [mut, bor]xkb, cfg, kms_opts, cfg_path);
         } else {
             rc = 3;
         };
@@ -835,7 +855,7 @@ pro[exp] run_kms_ex(
     cli_overrides[bor]: vec[str],
     watched_dirs[bor]: vec[str],
 ): int = {
-    return run_kms_live(cfg, cfg_path, cli_overrides, watched_dirs, config::empty_lua_runtime());
+    return run_kms_live(cfg, host::default_kms_opts(), cfg_path, cli_overrides, watched_dirs, config::empty_lua_runtime());
 };
 
 pro[exp] run_kms(cfg: app::Config, cfg_path: str): int = {

@@ -371,41 +371,60 @@ pro remote_print_reply(cmd_raw: str, raw_reply: str, want_json: bol): int = {
             } else {};
         } else {};
     } else {};
-    var doc: std::jsondoc::Doc = std::jsondoc::parse(raw_reply);
-    var droot: int = doc.root;
-    if (droot < 0 or std::jsondoc::kind_of([bor]doc, droot) != std::jsondoc::OBJ) {
-        std::io::echo_str(raw_reply);
-        return 0;
-    } else {};
-    var ok_i: int = std::jsondoc::field([bor]doc, droot, "ok");
-    if (ok_i >= 0 and std::jsondoc::text_of([bor]doc, ok_i) == "false") {
-        var err_i: int = std::jsondoc::field([bor]doc, droot, "error");
-        var[mut] em: str = "remote call failed";
-        if (err_i >= 0) { em = lrpc::unquote_json_scalar(std::jsondoc::text_of([bor]doc, err_i)); } else {};
-        std::io::write_err("term @: " + em + "\n");
-        return 1;
-    } else {};
-    var res_i: int = std::jsondoc::field([bor]doc, droot, "result");
-    if (res_i < 0 or std::jsondoc::kind_of([bor]doc, res_i) != std::jsondoc::ARR) { return 0; } else {};
-    var kids: vec[int] = std::jsondoc::child_indices([bor]doc, res_i);
-    if (.len(kids) == 0) { return 0; } else {};
-    var v0: int = kids[0];
-    var k0: int = std::jsondoc::kind_of([bor]doc, v0);
-    var cmd: str = lrpc::normalize_verb_name(cmd_raw);
-    if (k0 == std::jsondoc::STR) {
-        var s: str = lrpc::unquote_json_scalar(std::jsondoc::text_of([bor]doc, v0));
-        if (cmd == "get_text" or cmd == "text" or cmd == "get_config" or cmd == "config") {
-            var _w: int = std::unix::write(1, .str_bytes(s));
-        } else {
-            std::io::echo_str(s);
-        };
-        return 0;
-    } else {};
-    if (k0 == std::jsondoc::BOOL and std::jsondoc::text_of([bor]doc, v0) == "true") {
-        return 0;
-    } else {};
-    std::io::echo_str(lrpc::jsondoc_to_json([bor]doc, v0, 0));
-    return 0;
+    when (lrpc::parse_json_doc(raw_reply)) {
+        on (doc) {
+            var droot: int = doc.root;
+            if (dcore::kind_of([bor]doc, droot) != dcore::KIND_OBJECT) {
+                std::io::echo_str(raw_reply);
+                return 0;
+            } else {};
+            when (dcore::get_bool([bor]doc, droot, "ok")) {
+                on (ok_v) {
+                    if (not ok_v) {
+                        var[mut] em: str = "remote call failed";
+                        when (dcore::get_str([bor]doc, droot, "error")) {
+                            on (es) { em = es; }
+                            * {}
+                        };
+                        std::io::write_err("term @: " + em + "\n");
+                        return 1;
+                    } else {};
+                }
+                * {}
+            };
+            var res_i: int = dcore::get_key([bor]doc, droot, "result");
+            when (dcore::as_array([bor]doc, res_i)) {
+                on (kids) {
+                    if (.len(kids) == 0) { return 0; } else {};
+                    var v0: int = kids[0];
+                    var k0: int = dcore::kind_of([bor]doc, v0);
+                    var cmd: str = lrpc::normalize_verb_name(cmd_raw);
+                    if (k0 == dcore::KIND_STR) {
+                        var s: str = lrpc::datadoc_scalar_str([bor]doc, v0);
+                        if (cmd == "get_text" or cmd == "text" or cmd == "get_config" or cmd == "config") {
+                            var _w: int = std::unix::write(1, .str_bytes(s));
+                        } else {
+                            std::io::echo_str(s);
+                        };
+                        return 0;
+                    } else {};
+                    if (k0 == dcore::KIND_BOOL) {
+                        when (dcore::as_bool([bor]doc, v0)) {
+                            on (bv) { if (bv) { return 0; } else {}; }
+                            * {}
+                        };
+                    } else {};
+                    std::io::echo_str(lrpc::datadoc_to_json([bor]doc, v0));
+                    return 0;
+                }
+                * { return 0; }
+            };
+        }
+        * {
+            std::io::echo_str(raw_reply);
+            return 0;
+        }
+    };
 };
 
 pro remote_run_subscribe(fd: int, rest[bor]: vec[str], timeout_ms: int): int = {
@@ -421,14 +440,19 @@ pro remote_run_subscribe(fd: int, rest[bor]: vec[str], timeout_ms: int): int = {
         std::io::write_err("term @: subscribe timed out\n");
         return 1;
     } else {};
-    var adoc: std::jsondoc::Doc = std::jsondoc::parse(ack);
-    var aroot: int = adoc.root;
-    if (aroot >= 0) {
-        var ok_i: int = std::jsondoc::field([bor]adoc, aroot, "ok");
-        if (ok_i >= 0 and std::jsondoc::text_of([bor]adoc, ok_i) == "false") {
-            return remote_print_reply("subscribe", ack, false);
-        } else {};
-    } else {};
+    when (lrpc::parse_json_doc(ack)) {
+        on (adoc) {
+            when (dcore::get_bool([bor]adoc, adoc.root, "ok")) {
+                on (ok_v) {
+                    if (not ok_v) {
+                        return remote_print_reply("subscribe", ack, false);
+                    } else {};
+                }
+                * {}
+            };
+        }
+        * {}
+    };
     loop (true) {
         var ev: str = remote_read_one_frame(fd, [mut, bor]acc, 60000);
         if (.len(ev) > 0) {
@@ -588,34 +612,7 @@ pro cmd_remote(args[bor]: vec[str]): int = {
     };
 
     if ((not batch_stdin and .len(cmd) == 0) or cmd == "--help" or cmd == "-h") {
-        std::io::echo_str(
-            "Usage: term @ [--to SOCK] [--timeout MS] [--json] [--no-response] [--batch] <cmd> [ARGS...]\n\n" +
-            "Inspect & Telemetry:\n" +
-            "  ls | info | ping | metrics | verbs | session | version | bench [N]\n" +
-            "  get-text [--extent screen|all|selection|last_cmd_output] [--ansi]\n" +
-            "  get-cells [col] [row] [cols] [rows] | get-last-output | get-colors | get-config\n" +
-            "  get-user-vars [key] | set-user-var <key> <val>\n\n" +
-            "Appearance & Window:\n" +
-            "  set-window-title [--lock] <TITLE> | set-colors [--reset] [k=#rrggbb ...]\n" +
-            "  set-font-size <spec> | set-background-opacity <spec> | set-theme <NAME>\n" +
-            "  set-ui-theme <pixel|tsugumori|material|cycle> | set-padding <PX|T R B L>\n" +
-            "  set-padding-flex <0..100> | set-layout <JSON> | set-config <k> <v> | load-config\n" +
-            "  focus-window | fullscreen | maximize | minimize | clipboard | screenshot <PATH|--clipboard|--last-command>\n\n" +
-            "Overlays, OSC & Engine:\n" +
-            "  notify [title] <body> [--level info|ok|warn|error] [--ttl MS] [--id ID]\n" +
-            "  pill <id> [text] [--icon S] [--accent HEX] [--remove]\n" +
-            "  popover [markdown] [--title T] [--col C] [--row R] [--close]\n" +
-            "  menu [status|close|raw <payload>] | osc <code> [payload]\n" +
-            "  layers [list|clear [id]|visible <id> <bool>|opacity <id> <0..100>]\n" +
-            "  overlay [list|set <id> <text> [col] [row]|del <id>]\n" +
-            "  replay [status|enter|exit|toggle|step N|jump N|capture]\n" +
-            "  inspector [status|toggle|open|close|tab N|clear|lines] | palette [status|open|close|toggle]\n" +
-            "  shader [reload|uniform <name> <val>] | scroll <N|top|bottom|prompt-prev|prompt-next>\n" +
-            "  state [key [json]] | keys | key-layer [name|pop] | subscribe [events...]\n\n" +
-            "Input-Gated (requires term.live.allow_input = true or --allow-remote-input):\n" +
-            "  send-text [--bracketed] [TEXT|-] | send-key [--phase press|release|tap] <KEY...>\n" +
-            "  inject-vt [SEQ|-] | signal-child <SIG> | clear | reset | action <name> [arg] | close-window"
-        );
+        var _w: str = std::io::write(render_styled_help("remote"));
         return 0;
     } else {};
 

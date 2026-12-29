@@ -1,19 +1,66 @@
 // DRM/KMS GPU-accelerated boot VT loop (EGL + GLES3 + GBM + hardware vsync + Slice 7 visuals/keybinds).
 
+typ KmsFbPair: rec = {
+    fb0: int,
+    fb1: int,
+};
+
+pro kms_gpu_register_fbs(gpu[bor]: pgpu::GpuRenderer, kms[mut, bor]: pkms::KmsSession, w: int, h: int): KmsFbPair = {
+    var fb0: int = pkms::prime_fd_to_fb(kms, pgpu::dmabuf_fd(gpu, 0), w, h, pgpu::dmabuf_stride(gpu, 0));
+    if (fb0 <= 0) { return { fb0 = 0, fb1 = 0 }; } else {};
+    var fb1: int = pkms::prime_fd_to_fb(kms, pgpu::dmabuf_fd(gpu, 1), w, h, pgpu::dmabuf_stride(gpu, 1));
+    if (fb1 <= 0) {
+        pkms::rm_fb_id(kms, fb0);
+        return { fb0 = 0, fb1 = 0 };
+    } else {};
+    return { fb0 = fb0, fb1 = fb1 };
+};
+
+pro kms_gpu_free_fbs(kms[mut, bor]: pkms::KmsSession, fbs[mut, bor]: KmsFbPair): non = {
+    if (fbs.fb0 > 0) { pkms::rm_fb_id(kms, fbs.fb0); fbs.fb0 = 0; } else {};
+    if (fbs.fb1 > 0) { pkms::rm_fb_id(kms, fbs.fb1); fbs.fb1 = 0; } else {};
+    return;
+};
+
+pro kms_gpu_resize(gpu[mut, bor]: pgpu::GpuRenderer, kms[mut, bor]: pkms::KmsSession, fbs[mut, bor]: KmsFbPair, w: int, h: int): int = {
+    kms_gpu_free_fbs(kms, fbs);
+    if (pgpu::resize(gpu, w, h) != 0) { return 0 - 1; } else {};
+    gpu.active_slot = 0;
+    var nf: KmsFbPair = kms_gpu_register_fbs([bor]gpu, kms, w, h);
+    fbs.fb0 = nf.fb0;
+    fbs.fb1 = nf.fb1;
+    if (fbs.fb0 <= 0 or fbs.fb1 <= 0) { return 0 - 1; } else {};
+    return 0;
+};
+
+pro kms_gpu_present(gpu[mut, bor]: pgpu::GpuRenderer, kms[mut, bor]: pkms::KmsSession, fbs[bor]: KmsFbPair): int = {
+    if (not gpu.ok) { return 0 - 1; } else {};
+    pgpu::finish([bor]gpu);
+    var[mut] fb_id: int = fbs.fb0;
+    if (gpu.active_slot != 0) { fb_id = fbs.fb1; } else {};
+    if (fb_id <= 0) { return 0 - 1; } else {};
+    var rc: int = pkms::flip_fb(kms, fb_id);
+    gpu.active_slot = 1 - gpu.active_slot;
+    return rc;
+};
+
 pro kms_gpu_loop(
     gpu[mut, bor]: pgpu::GpuRenderer,
+    fbs[mut, bor]: KmsFbPair,
     kms[mut, bor]: pkms::KmsSession,
     xkb[mut, bor]: xkb_mod::XkbMap,
     face[mut, bor]: pfont::FontFace,
     initial_cfg: app::Config,
+    initial_kms_opts: host::KmsOpts,
     cfg_path: str,
     cli_overrides[bor]: vec[str],
     initial_watched_dirs[bor]: vec[str],
     initial_lua_rt: config::LuaRuntime,
 ): int = {
     var[mut] cfg: app::Config = initial_cfg;
-    pkms::set_pointer_speed(kms, cfg.instance.kms_pointer_speed);
-    pkms::set_prefer_external(kms, cfg.instance.kms_prefer_external);
+    var[mut] kms_opts: host::KmsOpts = initial_kms_opts;
+    pkms::set_pointer_speed(kms, kms_opts.kms_pointer_speed);
+    pkms::set_prefer_external(kms, kms_opts.kms_prefer_external);
     var base_font_size: int = cfg.font_size;
     cfg.cell_w = pfont::cell_w(face);
     cfg.cell_h = pfont::cell_h(face);
@@ -22,10 +69,10 @@ pro kms_gpu_loop(
     var[mut] fb_h: int = pkms::height(kms);
     var g: app::Grid = app::compute_grid_sized(fb_w, fb_h, cfg.padding, cfg.cell_w, cfg.cell_h);
 
-    var attached_mode: bol = .len(cfg.kms_attach_sock) > 0;
+    var attached_mode: bol = .len(kms_opts.kms_attach_sock) > 0;
     var[mut] master: int = 0 - 1;
     var[mut] child: int = 0 - 1;
-    var sp: KmsSpawnSpec = build_kms_spawn_spec(cfg);
+    var sp: KmsSpawnSpec = build_kms_spawn_spec(cfg, kms_opts.login_mode);
     if (not attached_mode) {
         var pty_fds: vec[int] = std::term::pty_open(g.cols, g.rows, g.cols * cfg.cell_w, g.rows * cfg.cell_h);
         if (.len(pty_fds) < 2 or pty_fds[0] < 0 or pty_fds[1] < 0) {
@@ -43,9 +90,10 @@ pro kms_gpu_loop(
         } else {};
         var nb: int = std::unix::set_nonblock(master, true);
     } else {};
-    var[mut] attach_srv: KmsAttachSrv = kms_attach_open(cfg.kms_attach_sock);
+    var[mut] attach_srv: KmsAttachSrv = kms_attach_open(kms_opts.kms_attach_sock);
 
     var[mut] init_screen: grid::Screen = grid::new_screen(g.cols, g.rows, cfg.fg_rgb, cfg.bg_rgb);
+    init_screen.title = cfg.title;
     init_screen.set_pixel_size(g.cols * cfg.cell_w, g.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
     init_screen.set_term_name(sp.term_name);
     var init_kbs: vec[str] = cfg.keybind_specs;
@@ -99,7 +147,7 @@ pro kms_gpu_loop(
     } else {};
     var[mut] store: media::MediaStore = media::new_media_store();
     var[mut] sync_w: KmsSyncWatch = { start_ms = 0, last_seq = 0 };
-    var[mut] cons: KmsConsole = kms_console_open(cfg.kms_console, cfg.kms_kmsg, g.cols, g.rows, cfg.cell_w, cfg.cell_h);
+    var[mut] cons: KmsConsole = kms_console_open(kms_opts.kms_console, kms_opts.kms_kmsg, g.cols, g.rows, cfg.cell_w, cfg.cell_h);
 
     loop (running) {
         ctx.flush_screen_io(master);
@@ -118,10 +166,11 @@ pro kms_gpu_loop(
         if (want_reload) {
             want_reload = false;
             var prev_cfg: app::Config = cfg;
-            var rb: KmsReloadBundle = reload_kms_config(prev_cfg, cfg_path, cli_overrides);
+            var rb: KmsReloadBundle = reload_kms_config(prev_cfg, kms_opts, cfg_path, cli_overrides);
             cfg = rb.cfg;
-            pkms::set_pointer_speed(kms, cfg.instance.kms_pointer_speed);
-            pkms::set_prefer_external(kms, cfg.instance.kms_prefer_external);
+            kms_opts = rb.kms;
+            pkms::set_pointer_speed(kms, kms_opts.kms_pointer_speed);
+            pkms::set_prefer_external(kms, kms_opts.kms_prefer_external);
             var spx: int = kms_scaled_px(kms, cfg.font_size);
             var fch: bol = render::reload_gpu_font_if_changed(gpu, face, prev_cfg, cfg, spx);
             render::apply_gpu_config(gpu, cfg);
@@ -189,14 +238,17 @@ pro kms_gpu_loop(
             } else {
                 if (ctx.screen.mouse_mode > 0) { ptr_shape = cfg.beh.pointer_shape_grabbed; } else {};
             };
-            pgpu::set_kms_pointer(gpu, kms_ptr_x, kms_ptr_y, ptr_shape, kms_ptr_vis);
+            var[mut] sw_shape: int = 0;
+            if (ptr_shape == "text" or ptr_shape == "xterm") { sw_shape = 1; }
+            else if (ptr_shape == "pointer" or ptr_shape == "hand") { sw_shape = 2; } else {};
+            pgpu::set_software_cursor(gpu, kms_ptr_x, kms_ptr_y, sw_shape, kms_ptr_vis);
             render::draw_screen_gpu_ui(
                 gpu, [bor]store, face, kms_slot, fb_w, fb_h, cfg, [bor]ctx.screen,
                 true, blink_on, full_upload, 120, false, false, 0,
                 [bor]lua_live.ui_st,
             );
             full_upload = false;
-            var fl: int = pgpu::present_kms(gpu, kms);
+            var fl: int = kms_gpu_present(gpu, kms, [bor]fbs);
             ctx.screen.clear_dirty();
             dirty = false;
         } else {};
@@ -363,7 +415,7 @@ pro kms_gpu_loop(
                                     if (ev == KMS_EV_RESIZED and a >= 64 and b >= 64) {
                                         fb_w = a;
                                         fb_h = b;
-                                        var _rk: int = pgpu::resize_kms(gpu, kms, fb_w, fb_h);
+                                        var _rk: int = kms_gpu_resize(gpu, kms, fbs, fb_w, fb_h);
                                         kms_ptr_x = .max(0, .min(fb_w - 1, kms_ptr_x));
                                         kms_ptr_y = .max(0, .min(fb_h - 1, kms_ptr_y));
                                         var ng: layout::AdjustedGrid = layout::compute_grid_adjusted_flex(

@@ -35,24 +35,26 @@ fun rpc_json_str(s: str): str = {
     return "\"" + std::json::escape(s) + "\"";
 };
 
-fun rpc_arg_str(req[bor]: lrpc::RpcRequest, idx: int, key: str, fallback: str): str = {
+pro rpc_arg_str(req[bor]: lrpc::RpcRequest, idx: int, key: str, fallback: str): str = {
     if (.len(req.args_obj_json) > 0 and .len(key) > 0) {
-        var doc: std::jsondoc::Doc = std::jsondoc::parse(req.args_obj_json);
-        var dr: int = doc.root;
-        if (dr >= 0) {
-            var fi: int = std::jsondoc::field([bor]doc, dr, key);
-            if (fi >= 0) { return lrpc::unquote_json_scalar(std::jsondoc::text_of([bor]doc, fi)); } else {};
-        } else {};
+        when (lrpc::parse_json_doc(req.args_obj_json)) {
+            on (doc) {
+                var fi: int = dcore::get_key([bor]doc, doc.root, key);
+                if (fi >= 0) { return lrpc::datadoc_scalar_str([bor]doc, fi); } else {};
+            }
+            * {}
+        };
     } else {};
     if (idx >= 0 and idx < .len(req.args_json)) {
         var raw: str = std::strn::trim(req.args_json[idx]);
         if (.len(raw) > 0 and std::strn::starts_with(raw, "{") and .len(key) > 0) {
-            var doc2: std::jsondoc::Doc = std::jsondoc::parse(raw);
-            var dr2: int = doc2.root;
-            if (dr2 >= 0) {
-                var fi2: int = std::jsondoc::field([bor]doc2, dr2, key);
-                if (fi2 >= 0) { return lrpc::unquote_json_scalar(std::jsondoc::text_of([bor]doc2, fi2)); } else {};
-            } else {};
+            when (lrpc::parse_json_doc(raw)) {
+                on (doc2) {
+                    var fi2: int = dcore::get_key([bor]doc2, doc2.root, key);
+                    if (fi2 >= 0) { return lrpc::datadoc_scalar_str([bor]doc2, fi2); } else {};
+                }
+                * {}
+            };
             return fallback;
         } else {};
         if (raw == "null") { return fallback; } else {};
@@ -61,13 +63,13 @@ fun rpc_arg_str(req[bor]: lrpc::RpcRequest, idx: int, key: str, fallback: str): 
     return fallback;
 };
 
-fun rpc_arg_int(req[bor]: lrpc::RpcRequest, idx: int, key: str, fallback: int): int = {
+pro rpc_arg_int(req[bor]: lrpc::RpcRequest, idx: int, key: str, fallback: int): int = {
     var s: str = rpc_arg_str(req, idx, key, "");
     if (.len(s) == 0) { return fallback; } else {};
     return std::strn::to_int(s, fallback);
 };
 
-fun rpc_arg_bool(req[bor]: lrpc::RpcRequest, idx: int, key: str, fallback: bol): bol = {
+pro rpc_arg_bool(req[bor]: lrpc::RpcRequest, idx: int, key: str, fallback: bol): bol = {
     var s: str = std::strn::to_lower(rpc_arg_str(req, idx, key, ""));
     if (s == "true" or s == "1" or s == "yes" or s == "on") { return true; } else {};
     if (s == "false" or s == "0" or s == "no" or s == "off") { return false; } else {};
@@ -286,7 +288,7 @@ pro[exp] (LuaLiveEngine[mut, bor])dispatch_rpc_screen_verb(
     } else {};
 
     if (c == "version") {
-        return rpc_ok_exec(rpc_json_str(app::VERSION), out_tx, false);
+        return rpc_ok_exec(rpc_json_str(host::VERSION), out_tx, false);
     } else {};
 
     if (c == "session") {
@@ -400,16 +402,21 @@ pro[exp] (LuaLiveEngine[mut, bor])dispatch_rpc_screen_verb(
             loop (ai < .len(req.args_json)) {
                 var raw_a: str = std::strn::trim(req.args_json[ai]);
                 if (std::strn::starts_with(raw_a, "[")) {
-                    var adoc: std::jsondoc::Doc = std::jsondoc::parse(raw_a);
-                    var ar: int = adoc.root;
-                    if (ar >= 0 and std::jsondoc::kind_of([bor]adoc, ar) == std::jsondoc::ARR) {
-                        var kids: vec[int] = std::jsondoc::child_indices([bor]adoc, ar);
-                        var[mut] ki: int = 0;
-                        loop (ki < .len(kids)) {
-                            mask = .bit_or(mask, lrpc::parse_sub_mask(lrpc::unquote_json_scalar(std::jsondoc::text_of([bor]adoc, kids[ki]))));
-                            ki = ki + 1;
-                        };
-                    } else {};
+                    when (lrpc::parse_json_doc(raw_a)) {
+                        on (adoc) {
+                            when (dcore::as_array([bor]adoc, adoc.root)) {
+                                on (kids) {
+                                    var[mut] ki: int = 0;
+                                    loop (ki < .len(kids)) {
+                                        mask = .bit_or(mask, lrpc::parse_sub_mask(lrpc::datadoc_scalar_str([bor]adoc, kids[ki])));
+                                        ki = ki + 1;
+                                    };
+                                }
+                                * {}
+                            };
+                        }
+                        * {}
+                    };
                 } else {
                     mask = .bit_or(mask, lrpc::parse_sub_mask(lrpc::unquote_json_scalar(raw_a)));
                 };
@@ -435,38 +442,42 @@ pro[exp] (LuaLiveEngine[mut, bor])dispatch_rpc_screen_verb(
     if (c == "batch") {
         if (depth >= 1) { return rpc_err_exec("nested batch is not allowed"); } else {};
         if (.len(req.args_json) < 1) { return rpc_err_exec("batch expects an array of call objects"); } else {};
-        var bdoc: std::jsondoc::Doc = std::jsondoc::parse(req.args_json[0]);
-        var br: int = bdoc.root;
-        if (br < 0 or std::jsondoc::kind_of([bor]bdoc, br) != std::jsondoc::ARR) {
-            return rpc_err_exec("batch argument must be a JSON array");
-        } else {};
-        var kids: vec[int] = std::jsondoc::child_indices([bor]bdoc, br);
-        if (.len(kids) > lrpc::RPC_MAX_BATCH_OPS) {
-            return rpc_err_exec("batch exceeds max ops (" + std::fmt::int_to_str(lrpc::RPC_MAX_BATCH_OPS) + ")");
-        } else {};
-        var[mut] replies: str = "[";
-        var[mut] dirty_any: bol = false;
-        var[mut] bi: int = 0;
-        loop (bi < .len(kids)) {
-            if (bi > 0) { replies = replies + ","; } else {};
-            var item_json: str = lrpc::jsondoc_to_json([bor]bdoc, kids[bi], 0);
-            var sub_req: lrpc::RpcRequest = lrpc::parse_rpc_request(item_json);
-            var sub_res: RpcExecResult = self.dispatch_rpc_screen_verb(sub_req, screen, cfg, snap, tel, now_ms, depth + 1);
-            if (sub_res.needs_vm) {
-                replies = replies + lrpc::wire_err("verb '" + sub_req.call + "' is not supported inside batch");
-            } else {
-                replies = replies + sub_res.reply_json;
-                if (sub_res.screen_dirty) { dirty_any = true; } else {};
-                var[mut] oi: int = 0;
-                loop (oi < .len(sub_res.tx_out.ops)) {
-                    out_tx.push(sub_res.tx_out.ops[oi], sub_res.tx_out.dirty);
-                    oi = oi + 1;
+        when (lrpc::parse_json_doc(req.args_json[0])) {
+            on (bdoc) {
+                when (dcore::as_array([bor]bdoc, bdoc.root)) {
+                    on (kids) {
+                        if (.len(kids) > lrpc::RPC_MAX_BATCH_OPS) {
+                            return rpc_err_exec("batch exceeds max ops (" + std::fmt::int_to_str(lrpc::RPC_MAX_BATCH_OPS) + ")");
+                        } else {};
+                        var[mut] replies: str = "[";
+                        var[mut] dirty_any: bol = false;
+                        var[mut] bi: int = 0;
+                        loop (bi < .len(kids)) {
+                            if (bi > 0) { replies = replies + ","; } else {};
+                            var item_json: str = lrpc::datadoc_to_json([bor]bdoc, kids[bi]);
+                            var sub_req: lrpc::RpcRequest = lrpc::parse_rpc_request(item_json);
+                            var sub_res: RpcExecResult = self.dispatch_rpc_screen_verb(sub_req, screen, cfg, snap, tel, now_ms, depth + 1);
+                            if (sub_res.needs_vm) {
+                                replies = replies + lrpc::wire_err("verb '" + sub_req.call + "' is not supported inside batch");
+                            } else {
+                                replies = replies + sub_res.reply_json;
+                                if (sub_res.screen_dirty) { dirty_any = true; } else {};
+                                var[mut] oi: int = 0;
+                                loop (oi < .len(sub_res.tx_out.ops)) {
+                                    out_tx.push(sub_res.tx_out.ops[oi], sub_res.tx_out.dirty);
+                                    oi = oi + 1;
+                                };
+                            };
+                            bi = bi + 1;
+                        };
+                        replies = replies + "]";
+                        return rpc_ok_exec(replies, out_tx, dirty_any);
+                    }
+                    * { return rpc_err_exec("batch argument must be a JSON array"); }
                 };
-            };
-            bi = bi + 1;
+            }
+            * { return rpc_err_exec("batch argument must be a JSON array"); }
         };
-        replies = replies + "]";
-        return rpc_ok_exec(replies, out_tx, dirty_any);
     } else {};
 
     if (c == "text" or c == "get_text") {
@@ -554,27 +565,33 @@ pro[exp] (LuaLiveEngine[mut, bor])dispatch_rpc_screen_verb(
             );
             dirty_c = true;
         } else if (.len(req.args_json) >= 1) {
-            var[mut] csrc: str = req.args_json[0];
-            var pdoc: std::jsondoc::Doc = std::jsondoc::parse(csrc);
-            var[mut] proot: int = pdoc.root;
-            if (proot >= 0 and std::jsondoc::kind_of([bor]pdoc, proot) == std::jsondoc::OBJ) {
-                var sub_c: int = std::jsondoc::field([bor]pdoc, proot, "colors");
-                if (sub_c >= 0 and std::jsondoc::kind_of([bor]pdoc, sub_c) == std::jsondoc::OBJ) {
-                    proot = sub_c;
-                } else {};
-                var mems: vec[int] = std::jsondoc::child_indices([bor]pdoc, proot);
-                var[mut] mi: int = 0;
-                loop (mi < .len(mems)) {
-                    var k: str = std::jsondoc::text_of([bor]pdoc, mems[mi]);
-                    if (k != "reset") {
-                        var vidx: int = std::jsondoc::member_value([bor]pdoc, mems[mi]);
-                        var val_s: str = lrpc::unquote_json_scalar(std::jsondoc::text_of([bor]pdoc, vidx));
-                        out_tx.push_kv(k, val_s);
-                        dirty_c = true;
+            when (lrpc::parse_json_doc(req.args_json[0])) {
+                on (pdoc) {
+                    var[mut] proot: int = pdoc.root;
+                    if (dcore::kind_of([bor]pdoc, proot) == dcore::KIND_OBJECT) {
+                        var sub_c: int = dcore::get_key([bor]pdoc, proot, "colors");
+                        if (sub_c >= 0 and dcore::kind_of([bor]pdoc, sub_c) == dcore::KIND_OBJECT) {
+                            proot = sub_c;
+                        } else {};
+                        when (dcore::as_object([bor]pdoc, proot)) {
+                            on (pairs) {
+                                var[mut] mi: int = 0;
+                                loop (mi < .len(pairs)) {
+                                    var k: str = pairs[mi].key;
+                                    if (k != "reset") {
+                                        var val_s: str = lrpc::datadoc_scalar_str([bor]pdoc, pairs[mi].val);
+                                        out_tx.push_kv(k, val_s);
+                                        dirty_c = true;
+                                    } else {};
+                                    mi = mi + 1;
+                                };
+                            }
+                            * {}
+                        };
                     } else {};
-                    mi = mi + 1;
-                };
-            } else {};
+                }
+                * {}
+            };
         } else {};
         return rpc_ok_exec(format_resolved_colors_json([bor]screen, cfg), out_tx, dirty_c);
     } else {};
@@ -589,19 +606,22 @@ pro[exp] (LuaLiveEngine[mut, bor])dispatch_rpc_screen_verb(
             out_tx.push_kv(ck, cv);
             return rpc_ok_exec("true", out_tx, true);
         } else {};
-        var cdoc: std::jsondoc::Doc = std::jsondoc::parse(req.args_json[0]);
-        var cr: int = cdoc.root;
-        if (cr >= 0 and std::jsondoc::kind_of([bor]cdoc, cr) == std::jsondoc::OBJ) {
-            var mems: vec[int] = std::jsondoc::child_indices([bor]cdoc, cr);
-            var[mut] mi: int = 0;
-            loop (mi < .len(mems)) {
-                var k: str = std::jsondoc::text_of([bor]cdoc, mems[mi]);
-                var vidx: int = std::jsondoc::member_value([bor]cdoc, mems[mi]);
-                out_tx.push_kv(k, lrpc::unquote_json_scalar(std::jsondoc::text_of([bor]cdoc, vidx)));
-                mi = mi + 1;
-            };
-            return rpc_ok_exec("true", out_tx, true);
-        } else {};
+        when (lrpc::parse_json_doc(req.args_json[0])) {
+            on (cdoc) {
+                when (dcore::as_object([bor]cdoc, cdoc.root)) {
+                    on (pairs) {
+                        var[mut] mi: int = 0;
+                        loop (mi < .len(pairs)) {
+                            out_tx.push_kv(pairs[mi].key, lrpc::datadoc_scalar_str([bor]cdoc, pairs[mi].val));
+                            mi = mi + 1;
+                        };
+                        return rpc_ok_exec("true", out_tx, true);
+                    }
+                    * {}
+                };
+            }
+            * {}
+        };
         return rpc_err_exec("config expects (key, val) or {key: val}");
     } else {};
 
@@ -689,7 +709,7 @@ pro[exp] (LuaLiveEngine[mut, bor])dispatch_rpc_screen_verb(
     } else {};
 
     if (c == "layout" or c == "set_layout") {
-        var d: lrpc::LiveRpcDispatchOut = lrpc::dispatch_live_verb_ex(req, snap, app::VERSION, self.rpc_srv.sock_path, allow_in);
+        var d: lrpc::LiveRpcDispatchOut = lrpc::dispatch_live_verb_ex(req, snap, host::VERSION, self.rpc_srv.sock_path, allow_in);
         return {
             handled = true,
             needs_vm = false,
@@ -1099,37 +1119,45 @@ pro[exp] (LuaLiveEngine[mut, bor])dispatch_rpc_screen_verb(
         } else {};
         var[mut] kspecs: vec[str] = {};
         if (.len(req.args_obj_json) > 0) {
-            var kdoc: std::jsondoc::Doc = std::jsondoc::parse(req.args_obj_json);
-            var kr: int = kdoc.root;
-            if (kr >= 0) {
-                var ki: int = std::jsondoc::field([bor]kdoc, kr, "keys");
-                if (ki >= 0 and std::jsondoc::kind_of([bor]kdoc, ki) == std::jsondoc::ARR) {
-                    var kids: vec[int] = std::jsondoc::child_indices([bor]kdoc, ki);
-                    var[mut] j: int = 0;
-                    loop (j < .len(kids)) {
-                        kspecs.push(lrpc::unquote_json_scalar(std::jsondoc::text_of([bor]kdoc, kids[j])));
-                        j = j + 1;
+            when (lrpc::parse_json_doc(req.args_obj_json)) {
+                on (kdoc) {
+                    var ki: int = dcore::get_key([bor]kdoc, kdoc.root, "keys");
+                    when (dcore::as_array([bor]kdoc, ki)) {
+                        on (kids) {
+                            var[mut] j: int = 0;
+                            loop (j < .len(kids)) {
+                                kspecs.push(lrpc::datadoc_scalar_str([bor]kdoc, kids[j]));
+                                j = j + 1;
+                            };
+                        }
+                        * {
+                            var ks1: str = rpc_arg_str([bor]req, 0, "key", "");
+                            if (.len(ks1) > 0) { kspecs.push(ks1); } else {};
+                        }
                     };
-                } else {
-                    var ks1: str = rpc_arg_str([bor]req, 0, "key", "");
-                    if (.len(ks1) > 0) { kspecs.push(ks1); } else {};
-                };
-            } else {};
+                }
+                * {}
+            };
         } else {
             var[mut] ai: int = 0;
             loop (ai < .len(req.args_json)) {
                 var raw_k: str = std::strn::trim(req.args_json[ai]);
                 if (std::strn::starts_with(raw_k, "[")) {
-                    var kdoc2: std::jsondoc::Doc = std::jsondoc::parse(raw_k);
-                    var kr2: int = kdoc2.root;
-                    if (kr2 >= 0 and std::jsondoc::kind_of([bor]kdoc2, kr2) == std::jsondoc::ARR) {
-                        var kids2: vec[int] = std::jsondoc::child_indices([bor]kdoc2, kr2);
-                        var[mut] j2: int = 0;
-                        loop (j2 < .len(kids2)) {
-                            kspecs.push(lrpc::unquote_json_scalar(std::jsondoc::text_of([bor]kdoc2, kids2[j2])));
-                            j2 = j2 + 1;
-                        };
-                    } else {};
+                    when (lrpc::parse_json_doc(raw_k)) {
+                        on (kdoc2) {
+                            when (dcore::as_array([bor]kdoc2, kdoc2.root)) {
+                                on (kids2) {
+                                    var[mut] j2: int = 0;
+                                    loop (j2 < .len(kids2)) {
+                                        kspecs.push(lrpc::datadoc_scalar_str([bor]kdoc2, kids2[j2]));
+                                        j2 = j2 + 1;
+                                    };
+                                }
+                                * {}
+                            };
+                        }
+                        * {}
+                    };
                 } else {
                     kspecs.push(lrpc::unquote_json_scalar(raw_k));
                 };
