@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.0.0] - 2026-12-30
+
+### <!-- 0 -->🚀 Features
+
+- Extract the VT/OSC engine, PTY session manager, font/shaping pipeline, sprites, and GPU/CPU renderer into `libterm` (`v0.2.1`) so `term` is a thin Wayland/KMS/Lua/CLI host
+- Overhaul the CLI with `libargs` + `libcolr`: Catppuccin-themed categorized `--help`, clean subcommands alongside `+`-prefixed/`@`/`ctl` aliases, typo suggestions, `--json` output on `list-themes`/`list-fonts`, and `completions` (`bash`/`zsh`/`fish`/`oslo`), `man`, `tree`, and `help` subcommands
+- Migrate Lua color utilities to `libcolr` and JSON/TOML/RPC codecs to `libdata` (removing all `std::jsondoc` usage)
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Update `live_used` tracking in `libterm v0.2.1` on `OSC 44102` stretched rows, `OSC 66` sized text, and `DECALN` so recycled rows clear cleanly on scroll-wrap and preserve scrollback
+
 ## [0.14.11] - 2026-12-29
 
 ### <!-- 4 -->⚡ Performance
