@@ -229,16 +229,54 @@ pro pack_layer_cells_staging(
             if (.bit_and(flags, FLAG_BOLD) != 0) { style = .bit_or(style, 1); } else {};
             if (.bit_and(flags, FLAG_ITALIC) != 0) { style = .bit_or(style, 2); } else {};
             var wide: bol = .bit_and(flags, FLAG_WIDE_LEAD) != 0;
-            if (cp >= 0x2500 and not wide and sprites::analytical_encode(cp) != 0) {
-                atlas_xy = sprites::analytical_encode(cp);
-                has_glyph = 4;
-            } else {
-                var pua: bol = (not wide) and is_nerd_pua(cp);
-                var glk: GlyphLookup = ensure_glyph(g, f, cp, style, wide, pua);
-                if (glk.kind != font::GLYPH_NONE) {
-                    atlas_xy = pack_atlas_xy(glk.ax, glk.ay);
-                    has_glyph = glk.kind;
+            if (cp < 127 and not wide) {
+                var aslot: int = .shl(style, 7) + cp;
+                var ak: int = g.ascii_kind[aslot];
+                if (ak > 0) {
+                    atlas_xy = g.ascii_xy[aslot];
+                    has_glyph = ak;
+                } else if (ak == 0) {
+                    var glk_a: GlyphLookup = ensure_glyph(g, f, cp, style, false, false);
+                    if (glk_a.kind != font::GLYPH_NONE) {
+                        atlas_xy = pack_atlas_xy(glk_a.ax, glk_a.ay);
+                        has_glyph = glk_a.kind;
+                        g.ascii_xy[aslot] = atlas_xy;
+                        g.ascii_kind[aslot] = has_glyph;
+                    } else {
+                        g.ascii_kind[aslot] = 0 - 1;
+                    };
                 } else {};
+            } else {
+                var[mut] an_enc: int = 0;
+                if (cp >= 0x2500 and not wide) { an_enc = sprites::analytical_encode(cp); } else {};
+                if (an_enc != 0) {
+                    atlas_xy = an_enc;
+                    has_glyph = 4;
+                } else if (cp >= 0x2500 and cp <= 0x28FF and not wide and style == 0) {
+                    var bslot: int = cp - 0x2500;
+                    var bk: int = g.bmp_sym_kind[bslot];
+                    if (bk > 0) {
+                        atlas_xy = g.bmp_sym_xy[bslot];
+                        has_glyph = bk;
+                    } else if (bk == 0) {
+                        var glk_b: GlyphLookup = ensure_glyph(g, f, cp, 0, false, false);
+                        if (glk_b.kind != font::GLYPH_NONE) {
+                            atlas_xy = pack_atlas_xy(glk_b.ax, glk_b.ay);
+                            has_glyph = glk_b.kind;
+                            g.bmp_sym_xy[bslot] = atlas_xy;
+                            g.bmp_sym_kind[bslot] = has_glyph;
+                        } else {
+                            g.bmp_sym_kind[bslot] = 0 - 1;
+                        };
+                    } else {};
+                } else {
+                    var pua: bol = (not wide) and is_nerd_pua(cp);
+                    var glk: GlyphLookup = ensure_glyph(g, f, cp, style, wide, pua);
+                    if (glk.kind != font::GLYPH_NONE) {
+                        atlas_xy = pack_atlas_xy(glk.ax, glk.ay);
+                        has_glyph = glk.kind;
+                    } else {};
+                };
             };
         } else {};
 
@@ -301,20 +339,64 @@ fun[exp] layer_cache_can_patch(
     return c.dirty_pos;
 };
 
+pro compact_layer_shadow_buf(g[mut, bor]: GpuRenderer): non = {
+    var[mut] live_tot: int = 0;
+    var[mut] li: int = 1;
+    loop (li < 128) {
+        if (g.ext.lopt.shadow_off[li] >= 0 and g.ext.lopt.shadow_cap[li] > 0) {
+            live_tot = live_tot + g.ext.lopt.shadow_cap[li];
+        } else {};
+        li = li + 1;
+    };
+    var[mut] next_buf: vec[u8] = {};
+    next_buf.reserve(live_tot);
+    var[mut] lj: int = 1;
+    loop (lj < 128) {
+        var o: int = g.ext.lopt.shadow_off[lj];
+        var cap: int = g.ext.lopt.shadow_cap[lj];
+        if (o >= 0 and cap > 0 and o + cap <= .len(g.ext.lopt.shadow_buf)) {
+            var new_o: int = .len(next_buf);
+            var[mut] k: int = 0;
+            loop (k < cap) {
+                next_buf.push(g.ext.lopt.shadow_buf[o + k]);
+                k = k + 1;
+            };
+            g.ext.lopt.shadow_off[lj] = new_o;
+        } else {
+            g.ext.lopt.shadow_off[lj] = 0 - 1;
+            g.ext.lopt.shadow_cap[lj] = 0;
+        };
+        lj = lj + 1;
+    };
+    g.ext.lopt.shadow_buf = [mov]next_buf;
+    return;
+};
+
 pro ensure_layer_shadow_room(g[mut, bor]: GpuRenderer, layer: int, need_bytes: int): int = {
     var cur_cap: int = g.ext.lopt.shadow_cap[layer];
     var cur_off: int = g.ext.lopt.shadow_off[layer];
     if (cur_off >= 0 and cur_cap >= need_bytes) { return cur_off; } else {};
-    var[mut] next_cap: int = cur_cap * 2;
+    var[mut] live_tot: int = 0;
+    var[mut] lc: int = 1;
+    loop (lc < 128) {
+        if (g.ext.lopt.shadow_off[lc] >= 0) { live_tot = live_tot + g.ext.lopt.shadow_cap[lc]; } else {};
+        lc = lc + 1;
+    };
+    if (.len(g.ext.lopt.shadow_buf) > 4194304 and .len(g.ext.lopt.shadow_buf) > live_tot * 2) {
+        compact_layer_shadow_buf(g);
+    } else {};
+    var old_off: int = g.ext.lopt.shadow_off[layer];
+    var old_cap: int = g.ext.lopt.shadow_cap[layer];
+    var[mut] next_cap: int = old_cap * 2;
     if (next_cap < 2048) { next_cap = 2048; } else {};
     loop (next_cap < need_bytes) { next_cap = next_cap * 2; };
     var new_off: int = .len(g.ext.lopt.shadow_buf);
     g.ext.lopt.shadow_buf.reserve(new_off + next_cap);
     var[mut] k: int = 0;
-    if (cur_off >= 0 and cur_cap > 0) {
-        var copy_n: int = .min(cur_cap, next_cap);
+    if (old_off >= 0 and old_cap > 0) {
+        var copy_n: int = .min(old_cap, next_cap);
         loop (k < copy_n) {
-            g.ext.lopt.shadow_buf.push(g.ext.lopt.shadow_buf[cur_off + k]);
+            g.ext.lopt.shadow_buf.push(g.ext.lopt.shadow_buf[old_off + k]);
             k = k + 1;
         };
     } else {};
@@ -375,13 +457,8 @@ pro[exp] patch_and_draw_cached_layer_cells(
         if (span <= .max(64, sn * 4)) {
             var bstart: int = min_s * 32;
             var bbytes: int = span * 32;
-            var[mut] chunk: vec[u8] = {};
-            chunk.reserve(bbytes);
-            var[mut] bi: int = 0;
-            loop (bi < bbytes) {
-                chunk.push(g.ext.lopt.shadow_buf[soff + bstart + bi]);
-                bi = bi + 1;
-            };
+            var[mut] chunk: vec[u8] = zero_bytes(bbytes);
+            simd_vbo_copy_bytes([mut, bor]chunk, [bor]g.ext.lopt.shadow_buf, soff + bstart, bbytes);
             gl::glBufferSubData(GL_ARRAY_BUFFER, bstart, bbytes, [bor]chunk);
         } else {
             var[mut] i: int = 0;
@@ -393,15 +470,10 @@ pro[exp] patch_and_draw_cached_layer_cells(
                 };
                 var rlen: int = run_end - i + 1;
                 if (r0 >= 0 and r0 + rlen <= c.vbo_cap) {
-                    var[mut] rchunk: vec[u8] = {};
                     var rbstart: int = i * 32;
                     var rbbytes: int = rlen * 32;
-                    rchunk.reserve(rbbytes);
-                    var[mut] rbi: int = 0;
-                    loop (rbi < rbbytes) {
-                        rchunk.push(staging[rbstart + rbi]);
-                        rbi = rbi + 1;
-                    };
+                    var[mut] rchunk: vec[u8] = zero_bytes(rbbytes);
+                    simd_vbo_copy_bytes([mut, bor]rchunk, [bor]staging, rbstart, rbbytes);
                     gl::glBufferSubData(GL_ARRAY_BUFFER, r0 * 32, rbbytes, [bor]rchunk);
                 } else {};
                 i = run_end + 1;
