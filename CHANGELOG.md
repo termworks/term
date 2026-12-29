@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.11] - 2026-12-29
+
+### <!-- 4 -->⚡ Performance
+
+- Pass `app::Config` by borrow across GPU/UIKit/theme hot paths to eliminate ~100 per-frame deep clones on multi-layer layouts
+- Use O(1) ASCII/BMP glyph tables and AVX2/SSE2 `vbo_copy_bytes` in layer VBO packing, unify ASCII + box/block/braille `0xE2` + inline SGR into `feed_layer_run_u8`, auto-compact layer bucket/shadow pools, reset freed layer cursor slots, and key Wayland layer damage on padding/cell size
+
 ## [0.14.10] - 2026-12-29
 
 ### <!-- 1 -->🐛 Bug Fixes
