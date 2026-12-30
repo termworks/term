@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.15.1] - 2026-12-30
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Route `file://` OSC 8 drags inside active `knot` sessions (such as remote `hexe`) through `start_knot_drag` instead of local `text/uri-list`
+- Fix Wayland `wl_data_source` event opcodes (`3=dnd_drop_performed`, `4=dnd_finished`, `5=action`), preserve pre-enter `wl_data_offer.action`, and clear stale drag state on `wl_pointer.enter` and focus loss
+
 ## [0.15.0] - 2026-12-30
 
 ### <!-- 0 -->🚀 Features
