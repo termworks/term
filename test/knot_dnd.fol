@@ -193,5 +193,87 @@ pro[] run_knot_dnd_tests(): int = {
         and wc_self.dnd_drop_raw == "knot://did:key:z6MkTron/home/bresilla/notes.md\r\n"
     );
 
+    // 11. wl_data_source opcodes: action(5) keeps drag, dnd_drop_performed(3) hides hover, dnd_finished(4)/cancelled(2) end drag.
+    var[mut] wc_src: wayland::Client = wayland::new_test_client();
+    wc_src.ext.drag_src_id = 88;
+    wc_src.ext.drag_is_lazy_knot = true;
+    wc_src.ext.drag_knot_paths = { "/home/tron/a.txt" };
+    wc_src.dnd_hover_active = true;
+    var[mut] act_buf: wayland::WireBuf = wayland::wire_buf();
+    act_buf.u32(1);
+    var _ds_act: bol = wc_src.dispatch_ext_wire(88, 5, [bor]act_buf.bytes);
+    var kept_after_act: bol = wc_src.ext.drag_src_id == 88 and wc_src.dnd_hover_active;
+    var empty_ev: vec[int] = {};
+    var _ds_drop: bol = wc_src.dispatch_ext_wire(88, 3, [bor]empty_ev);
+    var hid_after_drop: bol = wc_src.ext.drag_src_id == 88 and not wc_src.dnd_hover_active and wc_src.dnd_hover_dirty;
+    var _ds_fin: bol = wc_src.dispatch_ext_wire(88, 4, [bor]empty_ev);
+    var ended_after_fin: bol = wc_src.ext.drag_src_id == 0 and not wc_src.ext.drag_is_lazy_knot and .len(wc_src.ext.drag_knot_paths) == 0;
+    wc_src.ext.drag_src_id = 89;
+    var _ds_can: bol = wc_src.dispatch_ext_wire(89, 2, [bor]empty_ev);
+    bad = bad + expect_true(
+        "wl_data_source opcodes keep drag on action(5), hide hover on drop(3), cancel on finished(4)/cancelled(2)",
+        kept_after_act and hid_after_drop and ended_after_fin and wc_src.ext.drag_src_id == 0
+    );
+
+    // 12. wl_data_offer.action received before wl_data_device.enter is preserved on enter.
+    var[mut] wc_act: wayland::Client = wayland::new_test_client();
+    wc_act.data_dev_id = 30;
+    var[mut] ao_buf: wayland::WireBuf = wayland::wire_buf();
+    ao_buf.u32(95);
+    var _ao1: bol = wc_act.dispatch_data_wire(30, 0, [bor]ao_buf.bytes);
+    var[mut] am_buf: wayland::WireBuf = wayland::wire_buf();
+    am_buf.text("application/x-remote-uri-list");
+    var _ao2: bol = wc_act.dispatch_data_wire(95, 0, [bor]am_buf.bytes);
+    var[mut] aa_buf: wayland::WireBuf = wayland::wire_buf();
+    aa_buf.u32(1);
+    var _ao3: bol = wc_act.dispatch_data_wire(95, 2, [bor]aa_buf.bytes);
+    var[mut] ae_buf: wayland::WireBuf = wayland::wire_buf();
+    ae_buf.u32(11);
+    ae_buf.u32(1);
+    ae_buf.u32(0);
+    ae_buf.u32(0);
+    ae_buf.u32(95);
+    var _ao4: bol = wc_act.dispatch_data_wire(30, 1, [bor]ae_buf.bytes);
+    bad = bad + expect_true(
+        "wl_data_offer.action before wl_data_device.enter is preserved in dnd_action",
+        wc_act.dnd_offer_id == 95 and wc_act.dnd_action == 1
+    );
+
+    // 13. wl_pointer.enter cancels stale drag source and clears stuck hover chip.
+    var[mut] wc_ptr: wayland::Client = wayland::new_test_client();
+    wc_ptr.pointer_id = 40;
+    wc_ptr.ext.drag_src_id = 99;
+    wc_ptr.dnd_hover_active = true;
+    var[mut] pe_buf: wayland::WireBuf = wayland::wire_buf();
+    pe_buf.u32(12);
+    pe_buf.u32(1);
+    pe_buf.u32(20 * 256);
+    pe_buf.u32(30 * 256);
+    wc_ptr.dispatch_event_wire(40, 0, [bor]pe_buf.bytes);
+    bad = bad + expect_true(
+        "wl_pointer.enter clears stale drag source and hover state",
+        wc_ptr.pointer_entered and wc_ptr.ext.drag_src_id == 0 and not wc_ptr.dnd_hover_active and wc_ptr.dnd_hover_dirty
+    );
+
+    // 14. file:// OSC 8 link inside an active knot session encodes into knot:// remote URI list.
+    var[mut] scr3: grid::Screen = grid::new_screen(80, 24, 16777215, 0);
+    scr3.feed([bor]b_nova);
+    var osc8_file_remote: str = esc + "]8;;file://nova/home/nova/report.pdf" + esc + "\\report.pdf" + esc + "]8;;" + esc + "\\";
+    var b_frem: vec[int] = sbytes(osc8_file_remote);
+    scr3.feed([bor]b_frem);
+    var u_frem: str = scr3.url_at(2, 0);
+    var it_frem: vec[osc::DndUriItem] = osc::parse_uri_list_items(u_frem);
+    var[mut] encoded_frem: str = "";
+    if (.len(it_frem) == 1 and scr3.has_knot_session()) {
+        var fp_list: vec[str] = { it_frem[0].path };
+        encoded_frem = osc::format_remote_uri_list(scr3.knot_scheme(), scr3.knot_peer(), scr3.knot_did(), [bor]fp_list);
+    } else {};
+    var dec_frem: vec[osc::DndUriItem] = osc::parse_uri_list_items(encoded_frem);
+    bad = bad + expect_true(
+        "file:// OSC 8 link under active knot session encodes as knot:// remote URI",
+        .len(dec_frem) == 1 and dec_frem[0].is_knot
+        and dec_frem[0].did == "did:key:z6MkNova" and dec_frem[0].path == "/home/nova/report.pdf"
+    );
+
     return bad;
 };
