@@ -12,21 +12,21 @@
     nixpkgs.url = "github:NixOS/nixpkgs?rev=81aaf405385a4a2b475fa9983647adf5e057f87b";
     flake-utils.url = "github:numtide/flake-utils";
     nixgl.url = "github:nix-community/nixGL";
-    fol.url = "github:fol-lang/fol/v0.8.1";
+    fol.url = "github:fol-lang/fol/v0.10.0";
     libluna = {
-      url = "github:fol-libs/libluna/v0.8.0";
+      url = "github:fol-libs/libluna/v0.9.0";
       flake = false;
     };
     libbuzz = {
-      url = "github:fol-libs/libbuzz/v0.1.0";
+      url = "github:fol-libs/libbuzz/v0.2.0";
       flake = false;
     };
     libterm = {
-      url = "github:fol-libs/libterm/v0.2.1";
+      url = "github:fol-libs/libterm/v0.3.0";
       flake = false;
     };
     libargs = {
-      url = "github:fol-libs/libargs/v0.1.0";
+      url = "github:fol-libs/libargs/v0.2.0";
       flake = false;
     };
     libcolr = {
@@ -42,7 +42,7 @@
       flake = false;
     };
     libregx = {
-      url = "github:fol-libs/libregx/v0.1.0";
+      url = "github:fol-libs/libregx/v0.2.0";
       flake = false;
     };
     libcode = {
@@ -50,7 +50,7 @@
       flake = false;
     };
     libhash = {
-      url = "github:fol-libs/libhash/v0.1.0";
+      url = "github:fol-libs/libhash/v0.2.0";
       flake = false;
     };
   };

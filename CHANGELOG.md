@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.16.0] - 2026-12-31
+
+### <!-- 2 -->🚜 Refactor
+
+- Build with FOL 0.10.0 and its new `std`: file, terminal and process calls report errors instead of returning empty values
+- Move to `libterm` 0.3.0, `libluna` 0.9.0, `libbuzz` 0.2.0 and `libargs` 0.2.0
+
 ## [0.15.1] - 2026-12-30
 
 ### <!-- 1 -->🐛 Bug Fixes
