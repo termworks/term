@@ -146,8 +146,8 @@ pro call_data_native(
     if (tag == LIVE_FS_WRITE) {
         var p: str = ldata::expand_user_path(lstd::check_str_arg(v, tid, base, argc, 0, "term.fs.write") || on(e) { return lstd::ret_err(e); });
         var content: str = lstd::check_str_arg(v, tid, base, argc, 1, "term.fs.write") || on(e) { return lstd::ret_err(e); };
-        var rc: int = std::fs::write_atomic(p, content);
-        return lstd::ret_one(v, tid, ret_dest, lval::Value::Bool(rc == 0));
+        var failed: bol = check(std::fs::write_atomic(p, content));
+        return lstd::ret_one(v, tid, ret_dest, lval::Value::Bool(not failed));
     } else {};
 
     if (tag == LIVE_FS_EXISTS) {
@@ -162,9 +162,7 @@ pro call_data_native(
 
     if (tag == LIVE_FS_STAT) {
         var p: str = ldata::expand_user_path(lstd::check_str_arg(v, tid, base, argc, 0, "term.fs.stat") || on(e) { return lstd::ret_err(e); });
-        var raw: vec[int] = std::fs::stat(p);
-        if (.len(raw) == 0) { return lstd::ret_one(v, tid, ret_dest, lval::Value::Nil); } else {};
-        var st: std::fs::Stat = std::fs::stat_from_vec(raw);
+        var st: std::fs::Stat = std::fs::stat(p) || return lstd::ret_one(v, tid, ret_dest, lval::Value::Nil);
         var out_t: int = lheap::table_new(v, 0, 6);
         lheap::set_field_str(v, out_t, "size", lval::Value::Int(st.size));
         lheap::set_field_str(v, out_t, "mode", lval::Value::Int(st.mode));
@@ -178,40 +176,32 @@ pro call_data_native(
     if (tag == LIVE_FS_LS) {
         var p: str = ldata::expand_user_path(lstd::check_str_arg(v, tid, base, argc, 0, "term.fs.ls") || on(e) { return lstd::ret_err(e); });
         if (not .is_dir(p)) { return lstd::ret_one(v, tid, ret_dest, lval::Value::Nil); } else {};
-        var names: vec[str] = std::strn::lines(std::fs::dir_list(p));
+        var names: vec[str] = std::strn::lines(std::fs::dir_list(p) || "");
         var out_t: int = lheap::table_new(v, .len(names), 0);
         var[mut] out_i: int = 1;
         var[mut] i: int = 0;
+        var no_stat: vec[int] = {};
         loop (i < .len(names)) {
             var nm: str = std::strn::trim(names[i]);
             if (.len(nm) > 0) {
                 var full: str = std::path::join(p, nm);
-                var raw: vec[int] = std::fs::stat(full);
+                var st: std::fs::Stat = std::fs::stat(full) || std::fs::stat_from_vec([bor]no_stat);
                 var rec_t: int = lheap::table_new(v, 0, 6);
                 set_str(v, rec_t, "name", nm);
-                if (.len(raw) > 0) {
-                    var st: std::fs::Stat = std::fs::stat_from_vec(raw);
-                    var is_d: bol = std::fs::is_dir_mode(st.mode);
-                    var is_f: bol = std::fs::is_reg(st.mode);
-                    var ftype: int = .bit_and(st.mode, 61440);
-                    var[mut] kind_s: str = "other";
-                    if (is_d) { kind_s = "dir"; } else {
-                        if (is_f) { kind_s = "file"; } else {
-                            if (ftype == 49152) { kind_s = "socket"; } else {};
-                        };
+                var is_d: bol = std::fs::is_dir_mode(st.mode);
+                var is_f: bol = std::fs::is_reg(st.mode);
+                var ftype: int = .bit_and(st.mode, 61440);
+                var[mut] kind_s: str = "other";
+                if (is_d) { kind_s = "dir"; } else {
+                    if (is_f) { kind_s = "file"; } else {
+                        if (ftype == 49152) { kind_s = "socket"; } else {};
                     };
-                    lheap::set_field_str(v, rec_t, "size", lval::Value::Int(st.size));
-                    lheap::set_field_str(v, rec_t, "mtime", lval::Value::Int(st.mtime_ns / 1000000000));
-                    lheap::set_field_str(v, rec_t, "mtime_ns", lval::Value::Int(st.mtime_ns));
-                    lheap::set_field_str(v, rec_t, "is_dir", lval::Value::Bool(is_d));
-                    set_str(v, rec_t, "type", kind_s);
-                } else {
-                    lheap::set_field_str(v, rec_t, "size", lval::Value::Int(0));
-                    lheap::set_field_str(v, rec_t, "mtime", lval::Value::Int(0));
-                    lheap::set_field_str(v, rec_t, "mtime_ns", lval::Value::Int(0));
-                    lheap::set_field_str(v, rec_t, "is_dir", lval::Value::Bool(false));
-                    set_str(v, rec_t, "type", "other");
                 };
+                lheap::set_field_str(v, rec_t, "size", lval::Value::Int(st.size));
+                lheap::set_field_str(v, rec_t, "mtime", lval::Value::Int(st.mtime_ns / 1000000000));
+                lheap::set_field_str(v, rec_t, "mtime_ns", lval::Value::Int(st.mtime_ns));
+                lheap::set_field_str(v, rec_t, "is_dir", lval::Value::Bool(is_d));
+                set_str(v, rec_t, "type", kind_s);
                 var _s: int = lheap::table_raw_set(v, out_t, lval::Value::Int(out_i), lval::Value::Table(rec_t)) || on(_) { 0 };
                 out_i = out_i + 1;
             } else {};
@@ -224,7 +214,7 @@ pro call_data_native(
         var p: str = ldata::expand_user_path(lstd::check_str_arg(v, tid, base, argc, 0, "term.fs.glob") || on(e) { return lstd::ret_err(e); });
         var dir: str = std::path::parent(p);
         var pat: str = std::path::file_name(p);
-        var names: vec[str] = std::strn::lines(std::fs::dir_list(dir));
+        var names: vec[str] = std::strn::lines(std::fs::dir_list(dir) || "");
         var out_t: int = lheap::table_new(v, 8, 0);
         var[mut] out_i: int = 1;
         var[mut] i: int = 0;
@@ -242,7 +232,7 @@ pro call_data_native(
 
     if (tag == LIVE_FS_REALPATH) {
         var p: str = ldata::expand_user_path(lstd::check_str_arg(v, tid, base, argc, 0, "term.fs.realpath") || on(e) { return lstd::ret_err(e); });
-        var sid: int = lheap::intern_str(v, std::fs::resolve(p));
+        var sid: int = lheap::intern_str(v, std::fs::resolve(p) || "");
         return lstd::ret_one(v, tid, ret_dest, lval::Value::Str(sid));
     } else {};
 
@@ -325,8 +315,8 @@ pro call_exec_sync(v[mut, bor]: lheap::Vm, tid: int, base: int, argc: int, ret_d
         }
         * { return lstd::ret_err("term.exec_sync expects argv table or shell string"); }
     };
-    var tmp_out: str = std::fs::temp_path("term-exec-out");
-    var tmp_err: str = std::fs::temp_path("term-exec-err");
+    var tmp_out: str = std::fs::temp_path("term-exec-out") || on(e) { return lstd::ret_err("term.exec_sync: " + e.message); };
+    var tmp_err: str = std::fs::temp_path("term-exec-err") || on(e) { return lstd::ret_err("term.exec_sync: " + e.message); };
     var[mut] sh_cmd: str = "";
     if (prog == "/bin/sh" and .len(args) == 2 and args[0] == "-c") {
         sh_cmd = args[1] + " >" + tmp_out + " 2>" + tmp_err;
@@ -342,8 +332,8 @@ pro call_exec_sync(v[mut, bor]: lheap::Vm, tid: int, base: int, argc: int, ret_d
     var rc: int = std::os::shell(sh_cmd);
     var[mut] out_s: str = "";
     var[mut] err_s: str = "";
-    if (.file_exists(tmp_out)) { out_s = std::fs::read_file(tmp_out); var _rm1: int = std::os::shell("rm -f '" + tmp_out + "'"); } else {};
-    if (.file_exists(tmp_err)) { err_s = std::fs::read_file(tmp_err); var _rm2: int = std::os::shell("rm -f '" + tmp_err + "'"); } else {};
+    if (.file_exists(tmp_out)) { out_s = std::fs::read_file(tmp_out) || ""; var _rm1: int = std::os::shell("rm -f '" + tmp_out + "'"); } else {};
+    if (.file_exists(tmp_err)) { err_s = std::fs::read_file(tmp_err) || ""; var _rm2: int = std::os::shell("rm -f '" + tmp_err + "'"); } else {};
     var res_t: int = lheap::table_new(v, 0, 4);
     lheap::set_field_str(v, res_t, "ok", lval::Value::Bool(rc == 0));
     lheap::set_field_str(v, res_t, "code", lval::Value::Int(rc));

@@ -1,17 +1,23 @@
 // CLI commands `term lua-api [--path [ID] | --verbs | --help]` and `term api <verb> [args...]`.
 
+// The modification time of a file, 0 where there is none.
+pro mtime_ns_of(path: str): int = {
+    var st: std::fs::Stat = std::fs::stat(path) || return 0;
+    return st.mtime_ns;
+};
+
 pro discover_live_sock(): str = {
     var env_s: str = std::os::env("TERM_LIVE_SOCK");
     if (.len(env_s) > 0 and not lrpc::socket_path_too_long(env_s) and .file_exists(env_s)) {
-        var ep: int = std::unix::connect(env_s, std::unix::SOCK_STREAM);
+        var ep: int = std::unix::connect(env_s, std::unix::SOCK_STREAM) || (0 - 1);
         if (ep >= 0) {
-            var _ecl: int = std::unix::close(ep);
+            std::unix::close(ep) || {};
             return env_s;
         } else {};
     } else {};
     var dir: str = lrpc::default_live_sock_dir();
     if (not .is_dir(dir)) { return ""; } else {};
-    var entries: vec[str] = std::strn::lines(std::fs::dir_list(dir));
+    var entries: vec[str] = std::strn::lines(std::fs::dir_list(dir) || "");
     var[mut] best_path: str = "";
     var[mut] best_mtime: int = -1;
     var[mut] i: int = 0;
@@ -20,15 +26,10 @@ pro discover_live_sock(): str = {
         if (std::strn::ends_with(name, ".sock")) {
             var full: str = std::path::join(dir, name);
             if (not lrpc::socket_path_too_long(full)) {
-                var probe: int = std::unix::connect(full, std::unix::SOCK_STREAM);
+                var probe: int = std::unix::connect(full, std::unix::SOCK_STREAM) || (0 - 1);
                 if (probe >= 0) {
-                    var _cl: int = std::unix::close(probe);
-                    var raw: vec[int] = std::fs::stat(full);
-                    var[mut] mt: int = 0;
-                    if (.len(raw) > 0) {
-                        var st: std::fs::Stat = std::fs::stat_from_vec(raw);
-                        mt = st.mtime_ns;
-                    } else {};
+                    std::unix::close(probe) || {};
+                    var mt: int = mtime_ns_of(full);
                     if (mt >= best_mtime) {
                         best_mtime = mt;
                         best_path = full;
@@ -105,14 +106,14 @@ pro write_all_framed(fd: int, frame[bor]: vec[u8], timeout_ms: int): bol = {
         var[mut] sl: vec[u8] = {};
         var[mut] i: int = sent;
         loop (i < total) { sl.push(frame[i]); i = i + 1; };
-        var n: int = std::unix::write(fd, sl);
+        var n: int = std::unix::write(fd, [bor]sl) || (0 - 1);
         if (n > 0) {
             sent = sent + n;
         } else {
             if (std::os::error_kind() != std::os::ERR_WOULD_BLOCK) { return false; } else {};
             var rem: int = deadline - std::time::now_ms();
             if (rem <= 0) { return false; } else {};
-            var ready: vec[int] = std::unix::poll({ fd }, { std::unix::POLL_OUT }, rem);
+            var ready: vec[int] = .fd_poll({ fd }, { std::unix::POLL_OUT }, rem);
             if (.len(ready) < 2) { return false; } else {};
         };
     };
@@ -167,12 +168,12 @@ pro cmd_live_api(args[bor]: vec[str]): int = {
         return 0;
     } else {};
 
-    var fd: int = std::unix::connect(spath, std::unix::SOCK_STREAM);
+    var fd: int = std::unix::connect(spath, std::unix::SOCK_STREAM) || (0 - 1);
     if (fd < 0) {
         std::io::echo_str(lrpc::wire_err("failed to connect to " + spath));
         return 0;
     } else {};
-    var _nb: int = std::unix::set_nonblock(fd, true);
+    std::unix::set_nonblock(fd, true) || {};
 
     var[mut] req_j: str = "{\"call\":\"" + std::json::escape(verb) + "\",\"args\":[";
     var[mut] ai: int = 0;
@@ -185,7 +186,7 @@ pro cmd_live_api(args[bor]: vec[str]): int = {
 
     var frame: vec[u8] = lrpc::encode_frame(req_j);
     if (not write_all_framed(fd, [bor]frame, 5000)) {
-        var _c1: int = std::unix::close(fd);
+        std::unix::close(fd) || {};
         std::io::echo_str(lrpc::wire_err("failed to send RPC request"));
         return 0;
     } else {};
@@ -197,9 +198,9 @@ pro cmd_live_api(args[bor]: vec[str]): int = {
     loop (true) {
         var rem: int = deadline - std::time::now_ms();
         if (rem <= 0) { break; } else {};
-        var ready: vec[int] = std::unix::poll({ fd }, { std::unix::POLL_IN }, rem);
+        var ready: vec[int] = .fd_poll({ fd }, { std::unix::POLL_IN }, rem);
         if (.len(ready) < 2) { break; } else {};
-        var chunk: vec[u8] = std::unix::read(fd, 65536);
+        var chunk: vec[u8] = std::unix::read(fd, 65536) || ({});
         if (.len(chunk) == 0) {
             if (std::os::error_kind() != std::os::ERR_WOULD_BLOCK) {
                 err_msg = "term closed the connection";
@@ -227,7 +228,7 @@ pro cmd_live_api(args[bor]: vec[str]): int = {
             } else {};
         } else {};
     };
-    var _c2: int = std::unix::close(fd);
+    std::unix::close(fd) || {};
     if (.len(reply) == 0) {
         std::io::echo_str(lrpc::wire_err(err_msg));
         return 0;

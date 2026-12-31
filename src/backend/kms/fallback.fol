@@ -14,20 +14,20 @@ pro kms_loop_no_face(
     var fb_w: int = pkms::width(kms);
     var fb_h: int = pkms::height(kms);
     var g: app::Grid = app::compute_grid_sized(fb_w, fb_h, cfg.padding, cfg.cell_w, cfg.cell_h);
-    var pty_fds: vec[int] = std::term::pty_open(g.cols, g.rows, g.cols * cfg.cell_w, g.rows * cfg.cell_h);
+    var pty_fds: vec[int] = std::term::pty_open(g.cols, g.rows, g.cols * cfg.cell_w, g.rows * cfg.cell_h) || ({});
     if (.len(pty_fds) < 2 or pty_fds[0] < 0 or pty_fds[1] < 0) {
         return 1;
     } else {};
     var master: int = pty_fds[0];
     var slave: int = pty_fds[1];
     var sp: KmsSpawnSpec = build_kms_spawn_spec(cfg, kms_opts.login_mode);
-    var child: int = std::term::pty_spawn(slave, sp.prog, sp.args, sp.cwd, sp.env);
-    var cl_slave: int = std::unix::close(slave);
+    var child: int = .pty_spawn(slave, sp.prog, sp.args, sp.cwd, sp.env);
+    std::unix::close(slave) || {};
     if (child < 0) {
-        var cl_m: int = std::unix::close(master);
+        std::unix::close(master) || {};
         return 1;
     } else {};
-    var nb: int = std::unix::set_nonblock(master, true);
+    std::unix::set_nonblock(master, true) || {};
     var[mut] screen: grid::Screen = grid::new_screen(g.cols, g.rows, cfg.fg_rgb, cfg.bg_rgb);
     screen.title = cfg.title;
     screen.set_pixel_size(g.cols * cfg.cell_w, g.rows * cfg.cell_h, cfg.cell_w, cfg.cell_h);
@@ -38,7 +38,7 @@ pro kms_loop_no_face(
         cfg.cursor_rgb, cfg.cursor_text_rgb, cfg.sel_bg_rgb, cfg.sel_fg_rgb, false,
     );
     var kms_fd: int = pkms::fd(kms);
-    var sig_fd: int = std::unix::signalfd_open({ std::os::SIGINT, std::os::SIGTERM, 17 });
+    var sig_fd: int = .signalfd_open({ std::os::SIGINT, std::os::SIGTERM, 17 });
     var[mut] running: bol = true;
     var[mut] dirty: bol = true;
     var[mut] store: media::MediaStore = media::new_media_store();
@@ -88,7 +88,7 @@ pro kms_loop_no_face(
             if (cons.kmsg_fd >= 0) { handles.push(cons.kmsg_fd); events.push(std::unix::POLL_IN); } else {};
             pms = sync_w.poll_timeout(screen.sync_output, pms);
             pms = kms_fold_timeout(pms, screen.next_kitty_anim_ms(std::time::now_ms()));
-            var ready: vec[int] = std::unix::poll(handles, events, pms);
+            var ready: vec[int] = std::unix::poll([bor]handles, [bor]events, pms) || ({});
             var[mut] ri: int = 0;
             loop (ri + 1 < .len(ready)) {
                 var fd: int = ready[ri];
@@ -97,7 +97,7 @@ pro kms_loop_no_face(
                     if (.bit_and(rev, std::unix::POLL_IN) != 0) {
                         var[mut] reads: int = 0;
                         loop (reads < 64) {
-                            var data: vec[u8] = std::unix::read(master, 65536);
+                            var data: vec[u8] = std::unix::read(master, 65536) || ({});
                             if (.len(data) == 0) {
                                 if (std::os::error_kind() != std::os::ERR_WOULD_BLOCK) { running = false; } else {};
                                 reads = 64;
@@ -107,17 +107,17 @@ pro kms_loop_no_face(
                             };
                         };
                     } else {};
-                    if (.bit_and(rev, std::unix::POLL_HUP) != 0 or .bit_and(rev, std::unix::POLL_ERR) != 0 or not std::os::child_running(child)) { running = false; } else {};
+                    if (.bit_and(rev, std::unix::POLL_HUP) != 0 or .bit_and(rev, std::unix::POLL_ERR) != 0 or .child_try_wait(child) != std::os::still_running()) { running = false; } else {};
                 } else {
                     if (fd == sig_fd) {
                         var[mut] sig_drain: int = 0;
                         loop (sig_drain < 16) {
-                            var info: vec[int] = std::unix::signalfd_read(sig_fd);
+                            var info: vec[int] = std::unix::signalfd_read(sig_fd) || ({});
                             if (.len(info) == 0) {
                                 sig_drain = 16;
                             } else {
                                 if (info[0] == 17) {
-                                    if (not std::os::child_running(child)) { running = false; } else {};
+                                    if (.child_try_wait(child) != std::os::still_running()) { running = false; } else {};
                                 } else {
                                     running = false;
                                 };
@@ -132,7 +132,7 @@ pro kms_loop_no_face(
                 };
                 ri = ri + 2;
             };
-            if (running and not std::os::child_running(child)) { running = false; } else {};
+            if (running and .child_try_wait(child) != std::os::still_running()) { running = false; } else {};
             var[mut] ev: int = pkms::poll_event(kms, 0);
             loop (ev != KMS_EV_NONE and running) {
                 var a: int = pkms::event_a(kms);
@@ -157,9 +157,9 @@ pro kms_loop_no_face(
         } else {};
     };
     kms_console_close([mut, bor]cons);
-    if (sig_fd >= 0) { var cs: int = std::unix::close(sig_fd); } else {};
-    var cm: int = std::unix::close(master);
-    if (std::os::child_running(child)) { var kg: int = std::os::signal_child(child, std::os::SIGHUP); } else {};
-    var wr: int = std::os::await_child(child);
+    if (sig_fd >= 0) { std::unix::close(sig_fd) || {}; } else {};
+    std::unix::close(master) || {};
+    if (.child_try_wait(child) == std::os::still_running()) { var kg: int = .child_kill(child, std::os::SIGHUP); } else {};
+    var wr: int = .child_wait(child);
     return 0;
 };
