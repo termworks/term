@@ -53,6 +53,8 @@ typ[exp] WaylandExtState: rec = {
     drag_mimes: vec[str],
     drag_datas: vec[vec[int]],
     drag_is_lazy_knot: bol,
+    drag_drop_performed: bol,
+    drag_xfer_active: bol,
     drag_knot_scheme: str,
     drag_knot_peer: str,
     drag_knot_did: str,
@@ -60,6 +62,8 @@ typ[exp] WaylandExtState: rec = {
     drag_knot_uri_list: str,
     pending_send_fds: vec[int],
     pending_send_mimes: vec[str],
+    retired_data_src_ids: vec[int],
+    retired_prim_src_ids: vec[int],
     cm_mgr_id: int,
     cm_surf_id: int,
     cm_active_desc_id: int,
@@ -139,8 +143,10 @@ fun[exp] new_wayland_ext_state(): WaylandExtState = {
         ptr_v120_v = 0, ptr_v120_h = 0,
         ptr_has_v120_v = false, ptr_has_v120_h = false,
         drag_src_id = 0, drag_mimes = {}, drag_datas = {},
-        drag_is_lazy_knot = false, drag_knot_scheme = "knot", drag_knot_peer = "", drag_knot_did = "", drag_knot_paths = {}, drag_knot_uri_list = "",
+        drag_is_lazy_knot = false, drag_drop_performed = false, drag_xfer_active = false,
+        drag_knot_scheme = "knot", drag_knot_peer = "", drag_knot_did = "", drag_knot_paths = {}, drag_knot_uri_list = "",
         pending_send_fds = {}, pending_send_mimes = {},
+        retired_data_src_ids = {}, retired_prim_src_ids = {},
         cm_mgr_id = 0, cm_surf_id = 0, cm_active_desc_id = 0, cm_pending_desc_id = 0,
         cm_pending_gamut = 0, cm_active_gamut = 0,
         cm_has_parametric = false, cm_has_intent_perceptual = false,
@@ -321,6 +327,26 @@ pro[exp] (Client[mut, bor])set_ext_blur(enabled: bol): bol = {
     return self.ext.bg_effect_surf_id != 0;
 };
 
+pro[exp] (Client[mut, bor])refresh_ext_blur_region(): non = {
+    if (self.sock < 0 or self.ext.bg_effect_surf_id == 0 or self.compositor_id == 0) { return; } else {};
+    var rid: int = self.alloc_id();
+    var[mut] rreq: WireBuf = wire_buf();
+    rreq.u32(rid);
+    var _s0: int = send_msg(self.sock, self.compositor_id, 1, [bor]rreq.bytes);
+    var[mut] add: WireBuf = wire_buf();
+    add.i32(0);
+    add.i32(0);
+    add.i32(.max(1, self.logical_w));
+    add.i32(.max(1, self.logical_h));
+    var _s1: int = send_msg(self.sock, rid, 1, [bor]add.bytes);
+    var[mut] sb: WireBuf = wire_buf();
+    sb.u32(rid);
+    var _s2: int = send_msg(self.sock, self.ext.bg_effect_surf_id, 1, [bor]sb.bytes);
+    var empty: vec[int] = {};
+    var _s3: int = send_msg(self.sock, rid, 0, [bor]empty);
+    return;
+};
+
 pro[exp] (Client[mut, bor])set_toplevel_tag(tag: str, desc: str): non = {
     if (self.sock < 0 or self.ext.tag_mgr_id == 0 or self.xdg_toplevel_id == 0) { return; } else {};
     if (.len(tag) > 0) {
@@ -474,9 +500,78 @@ pro (Client[mut, bor])close_pending_drag_send_fds(): non = {
     return;
 };
 
+pro (Client[mut, bor])retire_data_src_id(id: int): non = {
+    if (id == 0) { return; } else {};
+    if (.len(self.ext.retired_data_src_ids) >= 32) {
+        var[mut] trimmed: vec[int] = {};
+        var[mut] i: int = 1;
+        loop (i < .len(self.ext.retired_data_src_ids)) { trimmed.push(self.ext.retired_data_src_ids[i]); i = i + 1; };
+        self.ext.retired_data_src_ids = trimmed;
+    } else {};
+    self.ext.retired_data_src_ids.push(id);
+    return;
+};
+
+pro (Client[mut, bor])retire_prim_src_id(id: int): non = {
+    if (id == 0) { return; } else {};
+    if (.len(self.ext.retired_prim_src_ids) >= 32) {
+        var[mut] trimmed: vec[int] = {};
+        var[mut] i: int = 1;
+        loop (i < .len(self.ext.retired_prim_src_ids)) { trimmed.push(self.ext.retired_prim_src_ids[i]); i = i + 1; };
+        self.ext.retired_prim_src_ids = trimmed;
+    } else {};
+    self.ext.retired_prim_src_ids.push(id);
+    return;
+};
+
+fun vec_has_int(xs[bor]: vec[int], v: int): bol = {
+    var[mut] i: int = 0;
+    loop (i < .len(xs)) {
+        if (xs[i] == v) { return true; } else {};
+        i = i + 1;
+    };
+    return false;
+};
+
+fun vec_remove_int(xs[bor]: vec[int], v: int): vec[int] = {
+    var[mut] out: vec[int] = {};
+    var[mut] i: int = 0;
+    loop (i < .len(xs)) {
+        if (xs[i] != v) { out.push(xs[i]); } else {};
+        i = i + 1;
+    };
+    return out;
+};
+
+pro (Client[mut, bor])forget_retired_id(id: int): non = {
+    if (id == 0) { return; } else {};
+    if (vec_has_int([bor]self.ext.retired_data_src_ids, id)) {
+        self.ext.retired_data_src_ids = vec_remove_int([bor]self.ext.retired_data_src_ids, id);
+    } else {};
+    if (vec_has_int([bor]self.ext.retired_prim_src_ids, id)) {
+        self.ext.retired_prim_src_ids = vec_remove_int([bor]self.ext.retired_prim_src_ids, id);
+    } else {};
+    return;
+};
+
+fun (Client[bor])is_retired_data_src(id: int): bol = {
+    return id != 0 and vec_has_int([bor]self.ext.retired_data_src_ids, id);
+};
+
+fun (Client[bor])is_retired_prim_src(id: int): bol = {
+    return id != 0 and vec_has_int([bor]self.ext.retired_prim_src_ids, id);
+};
+
 pro[exp] (Client[mut, bor])start_drag_multi(mimes[bor]: vec[str], datas[bor]: vec[vec[int]], actions: int): bol = {
     if (self.sock < 0 or self.data_mgr_id == 0 or self.data_dev_id == 0 or self.surface_id == 0) {
         return false;
+    } else {};
+    if (self.ext.drag_src_id != 0) {
+        var old_d: int = self.ext.drag_src_id;
+        var empty_old: vec[int] = {};
+        var _so: int = send_msg(self.sock, old_d, 1, [bor]empty_old);
+        self.retire_data_src_id(old_d);
+        self.ext.drag_src_id = 0;
     } else {};
     self.close_pending_drag_send_fds();
     var src_id: int = self.alloc_id();
@@ -495,16 +590,19 @@ pro[exp] (Client[mut, bor])start_drag_multi(mimes[bor]: vec[str], datas[bor]: ve
         sa.u32(.max(1, actions));
         var s2: int = send_msg(self.sock, src_id, 2, [bor]sa.bytes);
     } else {};
+    var[mut] grab_ser: int = self.last_grab_serial;
+    if (grab_ser == 0) { grab_ser = self.last_serial; } else {};
     var[mut] sd: WireBuf = wire_buf();
     sd.u32(src_id);
     sd.u32(self.surface_id);
     sd.u32(0);
-    sd.u32(self.last_serial);
+    sd.u32(grab_ser);
     if (send_msg(self.sock, self.data_dev_id, 0, [bor]sd.bytes) < 0) { return false; } else {};
     self.ext.drag_src_id = src_id;
     self.ext.drag_mimes = mimes;
     self.ext.drag_datas = datas;
     self.ext.drag_is_lazy_knot = false;
+    self.ext.drag_drop_performed = false;
     self.ext.drag_knot_scheme = "knot";
     self.ext.drag_knot_peer = "";
     self.ext.drag_knot_did = "";
@@ -538,15 +636,18 @@ pro[exp] (Client[mut, bor])start_knot_drag(
 
 pro[exp] (Client[mut, bor])cancel_active_drag(): non = {
     if (self.ext.drag_src_id != 0) {
+        var old_d: int = self.ext.drag_src_id;
         if (self.sock >= 0) {
             var empty: vec[int] = {};
-            var _s: int = send_msg(self.sock, self.ext.drag_src_id, 1, [bor]empty);
+            var _s: int = send_msg(self.sock, old_d, 1, [bor]empty);
         } else {};
+        self.retire_data_src_id(old_d);
         self.ext.drag_src_id = 0;
     } else {};
     self.ext.drag_mimes = {};
     self.ext.drag_datas = {};
     self.ext.drag_is_lazy_knot = false;
+    self.ext.drag_drop_performed = false;
     self.ext.drag_knot_paths = {};
     self.ext.drag_knot_uri_list = "";
     self.close_pending_drag_send_fds();
@@ -638,6 +739,7 @@ pro (Client[mut, bor])handle_ext_event(obj_id: int, opcode: int, body_off: int, 
             if (opcode == 2 or opcode == 4) {
                 self.cancel_active_drag();
             } else if (opcode == 3) {
+                self.ext.drag_drop_performed = true;
                 self.dnd_hover_active = false;
                 self.dnd_hover_dirty = true;
                 self.dirty = true;

@@ -69,7 +69,8 @@ pro write_all_fd(fd: int, data[bor]: vec[int]): non = {
                 off = off + w;
                 stalls = 0;
             } else {
-                if (std::os::error_kind() == std::os::ERR_WOULD_BLOCK) {
+                var wek: int = std::os::error_kind();
+                if (wek == std::os::ERR_WOULD_BLOCK or wek == std::os::ERR_INTERRUPTED) {
                     stalls = stalls + 1;
                 } else {
                     break;
@@ -88,8 +89,10 @@ pro[exp] (Client[mut, bor])set_clipboard(text: str): non = {
         return;
     } else {};
     if (self.data_src_id != 0) {
+        var old_ds: int = self.data_src_id;
         var empty: vec[int] = {};
-        var d: int = send_msg(self.sock, self.data_src_id, 1, [bor]empty);
+        var d: int = send_msg(self.sock, old_ds, 1, [bor]empty);
+        self.retire_data_src_id(old_ds);
         self.data_src_id = 0;
     } else {};
     var src_id: int = self.alloc_id();
@@ -116,20 +119,38 @@ pro[exp] (Client[mut, bor])set_clipboard(text: str): non = {
 };
 
 pro read_fd_pipe_u8(rfd: int): vec[u8] = {
+    std::unix::set_nonblock(rfd, true) || {};
     var[mut] out: vec[u8] = {};
     var[mut] tries: int = 0;
     loop (tries < 2048 and .len(out) < 16777216) {
-        var ready: vec[int] = .fd_poll({ rfd }, { std::unix::POLL_IN }, 100);
-        if (.len(ready) == 0) { break; } else {};
-        var chunk: vec[u8] = std::unix::read(rfd, 8192) || ({});
-        var n: int = .len(chunk);
-        if (n == 0) { break; } else {};
-        var[mut] i: int = 0;
-        loop (i < n) {
-            out.push(chunk[i]);
-            i = i + 1;
+        var[mut] wait_ms: int = 1500;
+        if (.len(out) > 0) { wait_ms = 250; } else {};
+        var ready: vec[int] = .fd_poll({ rfd }, { std::unix::POLL_IN }, wait_ms);
+        if (.len(ready) == 0) {
+            if (std::os::error_kind() == std::os::ERR_INTERRUPTED) {
+                tries = tries + 1;
+            } else {
+                break;
+            };
+        } else {
+            var chunk: vec[u8] = std::unix::read(rfd, 8192) || ({});
+            var n: int = .len(chunk);
+            if (n == 0) {
+                var rek: int = std::os::error_kind();
+                if (rek == std::os::ERR_INTERRUPTED or rek == std::os::ERR_WOULD_BLOCK) {
+                    tries = tries + 1;
+                } else {
+                    break;
+                };
+            } else {
+                var[mut] i: int = 0;
+                loop (i < n) {
+                    out.push(chunk[i]);
+                    i = i + 1;
+                };
+                tries = tries + 1;
+            };
         };
-        tries = tries + 1;
     };
     return out;
 };
@@ -146,15 +167,15 @@ pro read_fd_pipe(rfd: int): str = {
 };
 
 pro[exp] (Client[mut, bor])read_clipboard(): str = {
-    if (self.data_src_id != 0 and .len(self.clip_owned) > 0) {
+    if (self.data_src_id != 0) {
         return self.clip_owned;
     } else {};
     if (self.sock < 0 or self.sel_offer_id == 0) {
-        return self.clip_owned;
+        return "";
     } else {};
     var pipe_fds: vec[int] = std::unix::socketpair(std::unix::SOCK_STREAM) || ({});
     if (.len(pipe_fds) < 2 or pipe_fds[0] < 0 or pipe_fds[1] < 0) {
-        return self.clip_owned;
+        return "";
     } else {};
     var rfd: int = pipe_fds[0];
     var wfd: int = pipe_fds[1];
@@ -167,14 +188,11 @@ pro[exp] (Client[mut, bor])read_clipboard(): str = {
     std::unix::close(wfd) || {};
     if (sent < 0) {
         std::unix::close(rfd) || {};
-        return self.clip_owned;
+        return "";
     } else {};
 
     var res: str = read_fd_pipe(rfd);
     std::unix::close(rfd) || {};
-    if (.len(res) == 0) {
-        return self.clip_owned;
-    } else {};
     return res;
 };
 
@@ -205,8 +223,10 @@ pro[exp] (Client[mut, bor])set_clipboard_multi(mimes[bor]: vec[str], datas[bor]:
     self.clip_owned_data = cd;
     if (self.sock < 0 or self.data_mgr_id == 0 or self.data_dev_id == 0) { return; } else {};
     if (self.data_src_id != 0) {
+        var old_ds: int = self.data_src_id;
         var empty: vec[int] = {};
-        var d: int = send_msg(self.sock, self.data_src_id, 1, [bor]empty);
+        var d: int = send_msg(self.sock, old_ds, 1, [bor]empty);
+        self.retire_data_src_id(old_ds);
         self.data_src_id = 0;
     } else {};
     var src_id: int = self.alloc_id();

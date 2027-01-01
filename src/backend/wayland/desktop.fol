@@ -386,6 +386,26 @@ pro knot_await_all(hs[bor]: vec[int]): int = {
     return rc;
 };
 
+pro (WaylandCtx[mut, bor])cleanup_dnd_transfers(): non = {
+    var[mut] si: int = 0;
+    loop (si < .len(self.st.knot_sends)) {
+        var ks: PendingKnotSend = self.st.knot_sends[si];
+        knot_kill_and_await_all([bor]ks.child_hs);
+        if (ks.pfd >= 0) { std::unix::close(ks.pfd) || {}; } else {};
+        si = si + 1;
+    };
+    self.st.knot_sends = {};
+    var[mut] di: int = 0;
+    loop (di < .len(self.st.knot_drops)) {
+        var kd: PendingKnotDrop = self.st.knot_drops[di];
+        knot_kill_and_await_all([bor]kd.child_hs);
+        di = di + 1;
+    };
+    self.st.knot_drops = {};
+    self.client.ext.drag_xfer_active = false;
+    return;
+};
+
 fun knot_uikit_escape(s: str): str = {
     var bs: vec[u8] = .str_bytes(s);
     var[mut] out: vec[u8] = {};
@@ -505,6 +525,7 @@ pro (WaylandCtx[mut, bor])poll_knot_dnd_transfers(master: int): non = {
         };
         self.st.knot_sends = keep_s;
     } else {};
+    self.client.ext.drag_xfer_active = .len(self.st.knot_sends) > 0;
 
     if (.len(self.st.knot_drops) > 0) {
         var[mut] keep_d: vec[PendingKnotDrop] = {};
@@ -537,8 +558,6 @@ pro (WaylandCtx[mut, bor])poll_knot_dnd_transfers(master: int): non = {
             di = di + 1;
         };
         self.st.knot_drops = keep_d;
-        var esc_p: str = .byte_to_str(27);
-        var st_p: str = esc_p + "\\";
         if (.len(keep_d) > 0) {
             var kd0: PendingKnotDrop = keep_d[0];
             var elapsed_ms: int = .max(0, now_ms - kd0.started_ms);
@@ -547,30 +566,28 @@ pro (WaylandCtx[mut, bor])poll_knot_dnd_transfers(master: int): non = {
             var ph_p: int = 86;
             var cx_p: int = .max(8, (self.client.width - pw_p) / 2);
             var cy_p: int = .max(8, (self.client.height - ph_p) / 2);
-            var pseq: str =
-                esc_p + "]44600;set;id=dnd_progress_card;role=card;px=1;x=" + std::fmt::int_to_str(cx_p)
+            self.screen.dispatch_osc_raw(
+                "44600;set;id=dnd_progress_card;role=card;px=1;x=" + std::fmt::int_to_str(cx_p)
                 + ";y=" + std::fmt::int_to_str(cy_p)
                 + ";w=" + std::fmt::int_to_str(pw_p)
                 + ";h=" + std::fmt::int_to_str(ph_p)
                 + ";z=100;pad_x=14;pad_y=10;blur=14;shadow=16;intent=primary;icon=⇣;badge=COPYING"
                 + ";title=" + knot_uikit_escape("Copying " + kd0.label)
-                + ";clickable=0;anim=0" + st_p
-                + esc_p + "]44600;set;id=dnd_progress_bar;role=progress;px=1;x=" + std::fmt::int_to_str(cx_p + 16)
+                + ";clickable=0;anim=0",
+            );
+            self.screen.dispatch_osc_raw(
+                "44600;set;id=dnd_progress_bar;role=progress;px=1;x=" + std::fmt::int_to_str(cx_p + 16)
                 + ";y=" + std::fmt::int_to_str(cy_p + ph_p - 26)
                 + ";w=" + std::fmt::int_to_str(pw_p - 32)
                 + ";h=12;z=101;intent=primary;val=" + std::fmt::int_to_str(pct_est)
-                + ";clickable=0;anim=0" + st_p
-                + esc_p + "]9;4;3;0" + st_p;
-            var pu8: vec[u8] = .str_bytes(pseq);
-            self.screen.feed_u8([bor]pu8);
+                + ";clickable=0;anim=0",
+            );
+            self.screen.dispatch_osc_raw("9;4;3;0");
             self.client.mark_dirty();
         } else {
-            var pclr: str =
-                esc_p + "]44600;del;id=dnd_progress_bar;anim=0" + st_p
-                + esc_p + "]44600;del;id=dnd_progress_card;anim=0" + st_p
-                + esc_p + "]9;4;0;0" + st_p;
-            var pcu8: vec[u8] = .str_bytes(pclr);
-            self.screen.feed_u8([bor]pcu8);
+            self.screen.dispatch_osc_raw("44600;del;id=dnd_progress_bar;anim=0");
+            self.screen.dispatch_osc_raw("44600;del;id=dnd_progress_card;anim=0");
+            self.screen.dispatch_osc_raw("9;4;0;0");
             self.st.set_full_upload(true);
             self.client.mark_dirty();
         };
@@ -580,15 +597,11 @@ pro (WaylandCtx[mut, bor])poll_knot_dnd_transfers(master: int): non = {
 
 pro (WaylandCtx[mut, bor])sync_dnd_drag_layer(cfg: app::Config): non = {
     if (not self.client.take_dnd_hover_dirty()) { return; } else {};
-    var esc: str = .byte_to_str(27);
-    var st: str = esc + "\\";
     if (not self.client.dnd_hover_active) {
         if (self.screen.dnd.drop_enabled) {
             var _ol: bol = self.screen.dnd_deliver_hover(0 - 1, 0 - 1, 0 - 1, 0 - 1, "");
         } else {};
-        var clr: str = esc + "]44600;del;id=knot_drag_chip;anim=0" + st;
-        var cu8: vec[u8] = .str_bytes(clr);
-        self.screen.feed_u8([bor]cu8);
+        self.screen.dispatch_osc_raw("44600;del;id=knot_drag_chip;anim=0");
         self.st.set_full_upload(true);
         self.client.mark_dirty();
         return;
@@ -669,8 +682,8 @@ pro (WaylandCtx[mut, bor])sync_dnd_drag_layer(cfg: app::Config): non = {
     var max_y: int = .max(8, self.client.height - ph - 8);
     var tx: int = .min(max_x, .max(8, self.client.pointer_x + 16));
     var ty: int = .min(max_y, .max(8, self.client.pointer_y + 18));
-    var seq: str =
-        esc + "]44600;set;id=knot_drag_chip;role=card;px=1;x=" + std::fmt::int_to_str(tx)
+    self.screen.dispatch_osc_raw(
+        "44600;set;id=knot_drag_chip;role=card;px=1;x=" + std::fmt::int_to_str(tx)
         + ";y=" + std::fmt::int_to_str(ty)
         + ";w=" + std::fmt::int_to_str(pw)
         + ";h=" + std::fmt::int_to_str(ph)
@@ -678,17 +691,14 @@ pro (WaylandCtx[mut, bor])sync_dnd_drag_layer(cfg: app::Config): non = {
         + ";icon=" + icon_s + ";title=" + knot_uikit_escape(title_s)
         + ";badge=" + knot_uikit_escape(badge_s)
         + ";text=" + knot_uikit_escape(sub_s)
-        + ";clickable=0;anim=0" + st;
-    var su8: vec[u8] = .str_bytes(seq);
-    self.screen.feed_u8([bor]su8);
+        + ";clickable=0;anim=0",
+    );
     self.client.mark_dirty();
     return;
 };
 
 pro (WaylandCtx[mut, bor])render_dnd_confirm_ui(cfg: app::Config): non = {
     if (not self.st.dnd_confirm.active or self.screen.lifecycle.disable_osc_ext) { return; } else {};
-    var esc: str = .byte_to_str(27);
-    var st: str = esc + "\\";
     var[mut] dc: PendingDndConfirm = self.st.dnd_confirm;
     var cw_eff: int = .max(7, cfg.cell_w);
     var ch_eff: int = .max(14, cfg.cell_h);
@@ -725,31 +735,32 @@ pro (WaylandCtx[mut, bor])render_dnd_confirm_ui(cfg: app::Config): non = {
         no_state = "active";
     };
 
-    var card_seq: str =
-        esc + "]44600;set;id=dnd_confirm_card;role=card;px=1;x=" + std::fmt::int_to_str(cx)
+    self.screen.dispatch_osc_raw(
+        "44600;set;id=dnd_confirm_card;role=card;px=1;x=" + std::fmt::int_to_str(cx)
         + ";y=" + std::fmt::int_to_str(cy)
         + ";w=" + std::fmt::int_to_str(pw)
         + ";h=" + std::fmt::int_to_str(ph)
         + ";z=100;pad_x=16;pad_y=12;blur=14;shadow=18;intent=primary;icon=⇣;badge=COPY"
         + ";title=" + knot_uikit_escape(dc.title)
         + ";text=" + knot_uikit_escape(dc.subtitle)
-        + ";clickable=0;anim=0" + st;
-    var yes_seq: str =
-        esc + "]44600;set;id=dnd_confirm_yes;role=button;px=1;x=" + std::fmt::int_to_str(dc.yes_x)
+        + ";clickable=0;anim=0",
+    );
+    self.screen.dispatch_osc_raw(
+        "44600;set;id=dnd_confirm_yes;role=button;px=1;x=" + std::fmt::int_to_str(dc.yes_x)
         + ";y=" + std::fmt::int_to_str(dc.yes_y)
         + ";w=" + std::fmt::int_to_str(dc.yes_w)
         + ";h=" + std::fmt::int_to_str(dc.yes_h)
         + ";z=101;intent=" + yes_intent + ";state=" + yes_state
-        + ";text=Yes;clickable=1;anim=0" + st;
-    var no_seq: str =
-        esc + "]44600;set;id=dnd_confirm_no;role=button;px=1;x=" + std::fmt::int_to_str(dc.no_x)
+        + ";text=Yes;clickable=1;anim=0",
+    );
+    self.screen.dispatch_osc_raw(
+        "44600;set;id=dnd_confirm_no;role=button;px=1;x=" + std::fmt::int_to_str(dc.no_x)
         + ";y=" + std::fmt::int_to_str(dc.no_y)
         + ";w=" + std::fmt::int_to_str(dc.no_w)
         + ";h=" + std::fmt::int_to_str(dc.no_h)
         + ";z=101;intent=" + no_intent + ";state=" + no_state
-        + ";text=No;clickable=1;anim=0" + st;
-    var all_u8: vec[u8] = .str_bytes(card_seq + yes_seq + no_seq);
-    self.screen.feed_u8([bor]all_u8);
+        + ";text=No;clickable=1;anim=0",
+    );
     self.st.set_full_upload(true);
     self.client.mark_dirty();
     return;
@@ -760,14 +771,9 @@ pro (WaylandCtx[mut, bor])close_dnd_confirm(): non = {
     if (self.screen.banner_kind == app::BANNER_DND_CONFIRM) {
         self.screen.clear_banner();
     } else {};
-    var esc: str = .byte_to_str(27);
-    var st: str = esc + "\\";
-    var clr: str =
-        esc + "]44600;del;id=dnd_confirm_yes;anim=0" + st
-        + esc + "]44600;del;id=dnd_confirm_no;anim=0" + st
-        + esc + "]44600;del;id=dnd_confirm_card;anim=0" + st;
-    var cu8: vec[u8] = .str_bytes(clr);
-    self.screen.feed_u8([bor]cu8);
+    self.screen.dispatch_osc_raw("44600;del;id=dnd_confirm_yes;anim=0");
+    self.screen.dispatch_osc_raw("44600;del;id=dnd_confirm_no;anim=0");
+    self.screen.dispatch_osc_raw("44600;del;id=dnd_confirm_card;anim=0");
     self.st.set_full_upload(true);
     self.client.mark_dirty();
     return;
@@ -1060,12 +1066,22 @@ pro (WaylandCtx[mut, bor])sync_desktop_io(db[mut, bor]: dbus::DbusClient, master
                         } else {};
                     } else {};
                     if (not handled_knot) {
+                        var[mut] eff_drop_mime: str = drop_mime;
+                        if (.len(eff_drop_mime) == 0) { eff_drop_mime = "text/plain"; } else {};
+                        var[mut] osc72_mime: str = "";
                         if (self.screen.dnd.drop_enabled) {
+                            if (screen_dnd_accepts_mime([bor]self.screen.dnd, eff_drop_mime)) {
+                                osc72_mime = eff_drop_mime;
+                            } else if (std::strn::starts_with(eff_drop_mime, "text/plain") and screen_dnd_accepts_mime([bor]self.screen.dnd, "text/plain")) {
+                                osc72_mime = "text/plain";
+                            } else {};
+                        } else {};
+                        if (.len(osc72_mime) > 0) {
                             var[mut] deliver_raw: str = dropped;
-                            if (drop_mime == "text/uri-list" and .len(drop_raw) > 0) { deliver_raw = drop_raw; } else {};
+                            if (osc72_mime == "text/uri-list" and .len(drop_raw) > 0) { deliver_raw = drop_raw; } else {};
                             var raw_u8: vec[u8] = .str_bytes(deliver_raw);
                             var raw_i: vec[int] = wl_u8_to_ints([bor]raw_u8);
-                            var ok_d: bol = self.screen.dnd_deliver_drop(dc, dr, self.client.pointer_x, self.client.pointer_y, "text/uri-list", [bor]raw_i);
+                            var ok_d: bol = self.screen.dnd_deliver_drop(dc, dr, self.client.pointer_x, self.client.pointer_y, osc72_mime, [bor]raw_i);
                         } else {
                             var pasted: vec[int] = input::wrap_paste(dropped, self.screen.bracketed_paste);
                             self.scroll_bottom_on_input();
@@ -1301,6 +1317,7 @@ pro (WaylandCtx[mut, bor])handle_close_request(cfg: app::Config): non = {
     self.client.clear_close_requested();
     var want_confirm: bol = cfg.confirm_os_window_close or cfg.beh.confirm_close_count > 0;
     if (want_confirm and self.screen.shell.cmd_running and self.screen.banner_kind != app::BANNER_CLOSE) {
+        if (self.st.dnd_confirm.active) { self.close_dnd_confirm(); } else {};
         self.screen.open_close_banner(self.screen.shell.last_cmdline);
         self.st.set_full_upload(true);
         self.client.mark_dirty();
