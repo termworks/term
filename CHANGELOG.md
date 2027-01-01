@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.16.1] - 2027-01-01
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Harden dnd, clipboard, and overlays
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Build a release that runs without Nix
+
 ## [0.16.0] - 2026-12-31
 
 ### <!-- 2 -->🚜 Refactor
